@@ -24,6 +24,11 @@ _REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 _STATIC_ROOT = os.path.join(_REPO_ROOT, "crl", "static")
 _BASELINE_MIGRATION = os.path.join(
     _REPO_ROOT, "migrations", "001_crl_core_baseline.sql")
+# Shipped configuration examples (product artifacts, not served by the app).
+_SHIPPED_JSON = (
+    os.path.join(_REPO_ROOT, "config.example.json"),
+    os.path.join(_REPO_ROOT, "config.v2.developer-alpha.example.json"),
+)
 
 # Retired DSR / Phase G schema and operation vocabulary.  Operation types are
 # matched as bare tokens (they contain hyphens); target kinds are matched only
@@ -114,9 +119,12 @@ def scan_sources() -> tuple[int, list[str]]:
         raise AssertionError("no served static resources found")
     for path in static:
         sources.append((os.path.relpath(path, _REPO_ROOT), _read(path)))
-    # The baseline migration is part of the product surface.
+    # The baseline migration and the shipped configuration examples are part
+    # of the product surface.
     sources.append((os.path.relpath(_BASELINE_MIGRATION, _REPO_ROOT),
                     _read(_BASELINE_MIGRATION)))
+    for path in _SHIPPED_JSON:
+        sources.append((os.path.relpath(path, _REPO_ROOT), _read(path)))
 
     violations: list[str] = []
     for label, raw in sources:
@@ -137,8 +145,9 @@ class SemanticResidueTests(unittest.TestCase):
         closure_count = len(compute_closure())
         static_count = len(_static_files())
         scanned, violations = scan_sources()
-        # Coverage assertion: closure + every served static resource + baseline.
-        self.assertEqual(scanned, closure_count + static_count + 1)
+        # Coverage assertion: closure + served static + baseline + shipped JSON.
+        self.assertEqual(
+            scanned, closure_count + static_count + 1 + len(_SHIPPED_JSON))
         self.assertEqual(violations, [], "retired semantics remain in product")
 
     def test_scan_coverage_includes_static_and_python(self):

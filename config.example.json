@@ -107,8 +107,6 @@
       "generate-artifact-sbom",
       "scan-artifact-vulnerabilities",
       "attest-crl-observation",
-      "set-harbor-project-management",
-      "sync-harbor-inventory",
       "complete-artifact-evidence-batch"
     ],
     "artifact_evidence_batches": {
