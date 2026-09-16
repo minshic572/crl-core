@@ -360,6 +360,8 @@ class SideEffectCounterexampleTests(unittest.TestCase):
                     "SELECT COUNT(*) AS n FROM object_leases"
                 ).fetchone()["n"], 0)
         self.assertEqual(self._count("evidence_records"), 0)
+        # operations/tmp: idempotent writes leave no temporary residue.
+        self.assertEqual(self._files_under(self.ops_tmp), [])
 
 
 if __name__ == "__main__":
