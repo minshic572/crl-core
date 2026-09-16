@@ -4189,18 +4189,24 @@ class _V2WorkerConfig:
         self.objects_dir = os.path.join(data_dir, "objects")
         self.worker_lock_path = os.path.join(data_dir, "worker.lock")
         self.ops_enabled = True
-        self.ops_allowed_operation_types = sorted(
-            SELECTION_OPERATION_TYPES | {
-                "complete-artifact-evidence-batch",
-                "generate-artifact-sbom",
-                "scan-artifact-vulnerabilities",
-                "scan-image",
-                "generate-image-sbom",
-                "verify-artifact",
-                "verify-upstream",
-                "scan-source",
-                "trusted-build",
-            })
+        # Tier 2 completion + selection are always claimable; operations that
+        # require a Worker-only secret are only enabled when that secret is
+        # present, so a missing secret can never make the Worker fail to start
+        # (it fails closed per-operation instead).
+        self.verifier_token = os.environ.get("CRL_VERIFIER_TOKEN")
+        self.signer_token = os.environ.get("CRL_SIGNER_TOKEN")
+        allowed = set(SELECTION_OPERATION_TYPES) | {
+            "complete-artifact-evidence-batch",
+            "generate-artifact-sbom",
+            "scan-artifact-vulnerabilities",
+            "scan-image",
+            "generate-image-sbom",
+        }
+        if self.verifier_token:
+            allowed.update({"verify-artifact", "verify-upstream"})
+        if self.verifier_token and self.signer_token:
+            allowed.add("attest-crl-observation")
+        self.ops_allowed_operation_types = sorted(allowed)
         self.ops_worker_id = "crl-core-worker-v1"
         self.ops_lease_seconds = 300
         self.ops_heartbeat_interval_seconds = 30
@@ -4211,9 +4217,7 @@ class _V2WorkerConfig:
         self.ops_gitea_dispatch_enabled = False
         self.ops_allow_tool_operations = False
         self.ops_signing_enabled = False
-        self.verifier_token = None
         self.gitea_dispatch_token = None
-        self.signer_token = None
         self.trusted_vendors: list = []
         self.raw_config_sha256 = raw_config_sha256
         self.admin_token = admin_token
