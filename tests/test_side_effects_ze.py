@@ -17,7 +17,13 @@ import unittest
 from crl import database
 from crl.database import open_connection
 from crl.evidence_importer import DiscoveryScopeRevoked, complete_discovery_run
-from crl.object_store import ObjectStore, clean_orphans, referenced_sha256
+from crl.object_store import (
+    ObjectStore,
+    clean_orphans,
+    object_lease_acquire,
+    object_lease_release,
+    referenced_sha256,
+)
 from crl.operations.queue import create_operation, finish_operation
 from crl.shared import stable_id
 from crl.worker import Worker
@@ -238,61 +244,70 @@ class SideEffectCounterexampleTests(unittest.TestCase):
             conn.rollback()
         finally:
             conn.close()
-        # Whole transaction (incl. the terminal state) rolled back.
+        # DB projection: whole transaction (incl. terminal state) rolled back.
         self.assertEqual(self._count("verification_records"), 0)
         with open_connection(self.db_path) as conn:
             row = conn.execute(
                 "SELECT status FROM operations WHERE id = ?", (_OP,)
             ).fetchone()
             self.assertEqual(row["status"], "running")
+        # Object store: nothing written on the rolled-back path.
+        self.assertEqual(self._files_under(self.objects_dir), [])
+        # operations/tmp: no residue.
+        self.assertEqual(self._files_under(self.ops_tmp), [])
 
     # -- ZE5 ----------------------------------------------------------------
     def test_ze5_cleaner_never_creates_dangling_reference(self):
         store = ObjectStore(self.objects_dir)
         old_ref = _sha256(b"referenced")
         old_orphan = _sha256(b"orphan")
-        future_pending = _sha256(b"pending")
+        in_flight = _sha256(b"in-flight")
         store.put(b"referenced", old_ref)
         store.put(b"orphan", old_orphan)
-        store.put(b"pending", future_pending)
-        store.mark_pending(future_pending)
-        # Reference old_ref from a committed row.
         with open_connection(self.db_path) as conn:
             _seed_operation(conn, result_object_sha256=old_ref)
             conn.commit()
-        # Age every file so the TTL window does not shield them.
-        old_time = 1.0
+        # An in-flight writer registers a committed lease BEFORE writing.
+        with open_connection(self.db_path) as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            object_lease_acquire(conn, in_flight, "worker", now_epoch=1.0,
+                                 ttl_seconds=1000)
+            conn.commit()
+        store.put(b"in-flight", in_flight)
         for path in self._files_under(self.objects_dir):
-            os.utime(path, (old_time, old_time))
+            os.utime(path, (1.0, 1.0))
 
         with open_connection(self.db_path) as conn:
             deleted = clean_orphans(
                 store, conn, now_epoch=2.0, ttl_seconds=0)
             referenced = referenced_sha256(conn)
+        # DB projection: the orphan reference is untouched.
+        self.assertEqual(self._count("operations"), 1)
+        # Object store: referenced + leased survive, orphan removed.
         self.assertEqual(deleted["objects"], 1)
         self.assertTrue(store.exists(old_ref))
-        self.assertTrue(store.exists(future_pending))
+        self.assertTrue(store.exists(in_flight))
         self.assertFalse(store.exists(old_orphan))
-        # Every referenced object still exists → no dangling reference.
         for digest in referenced:
             self.assertTrue(store.exists(digest), digest)
 
-        # The future reference commits, then the cleaner runs again.
-        store.clear_pending(future_pending)
+        # The in-flight writer commits its reference and releases the lease in
+        # one transaction; a second pass still keeps every referenced object.
         with open_connection(self.db_path) as conn:
-            conn.execute(
-                "UPDATE operations SET result_object_sha256 = NULL "
-                "WHERE result_object_sha256 = ?", (old_ref,))
+            conn.execute("BEGIN IMMEDIATE")
+            self.assertTrue(object_lease_release(conn, in_flight, "worker"))
             conn.execute(
                 "UPDATE operations SET result_object_sha256 = ? WHERE id = ?",
-                (future_pending, _OP))
+                (in_flight, _OP))
             conn.commit()
         with open_connection(self.db_path) as conn:
             referenced = referenced_sha256(conn)
             clean_orphans(store, conn, now_epoch=2.0, ttl_seconds=0)
-        self.assertIn(future_pending, referenced)
+        self.assertIn(in_flight, referenced)
         for digest in referenced:
             self.assertTrue(store.exists(digest), digest)
+        # operations/tmp: no residue is produced by the cleaner.
+        self.assertEqual(self._files_under(self.ops_tmp), [])
 
     # -- ZE6 ----------------------------------------------------------------
     def test_ze6_operations_tmp_residue_is_cleaned(self):
@@ -313,6 +328,8 @@ class SideEffectCounterexampleTests(unittest.TestCase):
         self.assertEqual(deleted["operation_tmp_dirs"], 1)
         self.assertFalse(os.path.exists(os.path.dirname(stale)))
         self.assertTrue(os.path.exists(fresh))
+        # Object store dimension: cleanup does not touch objects.
+        self.assertEqual(self._files_under(self.objects_dir), [])
         # No visible evidence is produced by cleanup.
         self.assertEqual(self._count("evidence_records"), 0)
 
@@ -324,14 +341,25 @@ class SideEffectCounterexampleTests(unittest.TestCase):
         first = store.put(payload, digest)
         second = store.put(payload, digest)
         self.assertEqual(first, second)
-        objects = [p for p in self._files_under(self.objects_dir)
-                   if not p.endswith(".pending")]
-        self.assertEqual(len(objects), 1)
-        store.mark_pending(digest)
-        store.mark_pending(digest)
-        store.clear_pending(digest)
-        store.clear_pending(digest)
-        self.assertFalse(store.is_pending(digest))
+        self.assertEqual(len(self._files_under(self.objects_dir)), 1)
+        # Repeated lease acquire/release is idempotent and leaves no row.
+        with open_connection(self.db_path) as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            object_lease_acquire(conn, digest, "worker", now_epoch=1.0,
+                                 ttl_seconds=100)
+            object_lease_acquire(conn, digest, "worker", now_epoch=1.0,
+                                 ttl_seconds=100)
+            self.assertEqual(
+                conn.execute(
+                    "SELECT COUNT(*) AS n FROM object_leases"
+                ).fetchone()["n"], 1)
+            self.assertTrue(object_lease_release(conn, digest, "worker"))
+            conn.commit()
+            self.assertEqual(
+                conn.execute(
+                    "SELECT COUNT(*) AS n FROM object_leases"
+                ).fetchone()["n"], 0)
+        self.assertEqual(self._count("evidence_records"), 0)
 
 
 if __name__ == "__main__":

@@ -46,6 +46,9 @@ class _EnvSecretResolver:
         return os.environ.get(selector)
 
 
+# Result-object write lease TTL (>= the longest expected tool run).
+_RESULT_OBJECT_LEASE_TTL_SECONDS = 6 * 3600
+
 # OCI Artifact/Repository-targeted operations whose dynamic managed project
 # scope must be re-validated by the Worker before execution (Phase G2).
 _OCI_OPERATION_TYPES = frozenset({
@@ -84,6 +87,10 @@ def _runtime_blocked_message(code: str) -> str:
         ),
         "invalid_artifact_projection": (
             "the artifact identity is not canonical"
+        ),
+        "object_lease_lost": (
+            "the persisted result object lease was reclaimed; the object may "
+            "no longer exist"
         ),
         "target_not_allowed": (
             "the artifact repository is not in the current effective "
@@ -844,6 +851,25 @@ class Worker:
                         # snapshot — never the handler's un-compared dict.
                         result["upstream_snapshot"] = snapshot
 
+                # Z2: release-and-verify the result-object write lease on THIS
+                # terminal-transaction connection.  A reclaimed lease means the
+                # cleaner may have removed the object, so the reference must
+                # not be committed (fail closed).
+                lease_code = self._recheck_result_object_lease(conn, result)
+                if lease_code is not None:
+                    result = {
+                        "status": "blocked",
+                        "error_code": lease_code,
+                        "error_message": _runtime_blocked_message(lease_code),
+                        "status_reason": (
+                            "result object lease was reclaimed before commit"
+                        ),
+                        "event_message": (
+                            f"result object not committed: {lease_code}"
+                        ),
+                        "event_details_json": "{}",
+                    }
+
                 # If the handler produced a verification record or dispatch
                 # record, write it now inside the same transaction.
                 if "verification_record" in result:
@@ -1348,6 +1374,63 @@ class Worker:
         except ArtifactRuntimeError as exc:
             return exc.code
         return None
+
+    # ----------------------------------------------------------------
+    # Result-object write leases (design Z2/Z3 writer/cleaner protocol)
+    # ----------------------------------------------------------------
+
+    def _acquire_result_object_lease(self, digest_hex: str) -> str:
+        """Register a committed lease before writing a result object.
+
+        The lease protects the object from the orphan cleaner until the
+        terminal transaction that commits its reference releases it.
+        """
+        import time as _time
+
+        from .object_store import object_lease_acquire
+
+        owner = f"{self._config.ops_worker_id}:{digest_hex[:12]}"
+        with open_connection(self._db_path) as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            object_lease_acquire(
+                conn, digest_hex, owner, now_epoch=_time.time(),
+                ttl_seconds=_RESULT_OBJECT_LEASE_TTL_SECONDS)
+            conn.commit()
+        return owner
+
+    def _recheck_result_object_lease(
+        self, conn, result: dict[str, Any],
+    ) -> str | None:
+        """Release-and-verify the result-object lease inside the terminal
+        transaction.  A missing lease means the object may have been reclaimed
+        by the cleaner — the caller must fail the operation closed and never
+        commit a possibly-dangling reference."""
+        from .object_store import object_lease_release
+
+        record = result.get("result_object_record")
+        if not isinstance(record, dict):
+            return None
+        owner = record.get("lease_owner")
+        if not isinstance(owner, str) or not owner:
+            return None
+        digest_hex = record.get("sha256_hex")
+        if not isinstance(digest_hex, str) or len(digest_hex) != 64 \
+                or any(ch not in "0123456789abcdef" for ch in digest_hex):
+            return "invalid_target"
+        if not object_lease_release(conn, digest_hex, owner):
+            return "object_lease_lost"
+        return None
+
+    def _write_result_object_with_lease(
+        self, data: bytes, digest_hex: str,
+    ) -> tuple[Any, str]:
+        """Acquire a lease, then persist a content-addressed result object."""
+        from .object_store import ObjectStore
+
+        owner = self._acquire_result_object_lease(digest_hex)
+        store = ObjectStore(self._config.objects_dir)
+        store.put(data, digest_hex)
+        return store, owner
 
     def _load_config_request(self, claimed: dict[str, Any]) -> dict[str, Any]:
         """Load and parse the canonical ``request`` payload of a config op."""
@@ -3434,7 +3517,8 @@ class Worker:
         storage_uri = f"objects://sha256/{result.result_object_sha256}"
 
         try:
-            store.put(output_data, result.result_object_sha256)
+            store, lease_owner = self._write_result_object_with_lease(
+                output_data, result.result_object_sha256)
         except Exception as exc:
             return {
                 "status": "failed",
@@ -3478,6 +3562,7 @@ class Worker:
                 "size_bytes": result.result_size_bytes,
                 "storage_uri": storage_uri,
                 "created_at": _utcnow(),
+                "lease_owner": lease_owner,
                 "summary_json": _json.dumps(
                     {**result.result_summary, "platform": scan_platform},
                     ensure_ascii=False,
@@ -3606,9 +3691,9 @@ class Worker:
                 "error_message": "syft output digest or size does not match",
             }
 
-        store = ObjectStore(self._config.objects_dir)
         try:
-            store.put(output_data, result.result_object_sha256)
+            store, lease_owner = self._write_result_object_with_lease(
+                output_data, result.result_object_sha256)
         except Exception:
             return {
                 "status": "failed",
@@ -3654,6 +3739,7 @@ class Worker:
                 "size_bytes": result.result_size_bytes,
                 "storage_uri": storage_uri,
                 "created_at": _utcnow(),
+                "lease_owner": lease_owner,
                 "summary_json": _json.dumps(
                     {**result.result_summary, "platform": scan_platform},
                     ensure_ascii=False,
@@ -3934,7 +4020,8 @@ class Worker:
         storage_uri = f"objects://sha256/{result.result_object_sha256}"
 
         try:
-            store.put(output_data, result.result_object_sha256)
+            store, lease_owner = self._write_result_object_with_lease(
+                output_data, result.result_object_sha256)
         except Exception as exc:
             return {
                 "status": "failed",
@@ -4010,6 +4097,7 @@ class Worker:
                 "size_bytes": result.result_size_bytes,
                 "storage_uri": storage_uri,
                 "created_at": _utcnow(),
+                "lease_owner": lease_owner,
                 "summary_json": _json.dumps(observation_summary, ensure_ascii=False),
             },
             "evidence_entry": evidence,

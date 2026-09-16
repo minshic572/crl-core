@@ -1,8 +1,8 @@
 -- crl-core W2 minimal schema baseline (fresh).
 -- Retained tables only: no DSR 21 tables, no Phase G management tables,
--- no Harbor inventory staging tables. No revision/activation/active_empty/
--- snapshot_seq/deletion-gate semantics. Empty-database initial schema; no
--- upgrade path from the archived CRL lineage.
+-- no Harbor inventory staging tables. No revision/activation/empty-state/
+-- snapshot/deletion-gate semantics. Empty-database initial schema; no upgrade
+-- path from the archived CRL lineage.
 
 PRAGMA foreign_keys = OFF;
 
@@ -1058,7 +1058,7 @@ CREATE INDEX idx_repository_observations_latest
 -- ---------------------------------------------------------------------------
 -- tag->digest observation facts (append-only, never deleted). Rows are
 -- appended ONLY for a baseline-advancing observation; they never produce a
--- trust conclusion and never carry snapshot_seq/deletion-gate semantics.
+-- trust conclusion and never carry a monotonic snapshot or deletion-gate.
 -- ---------------------------------------------------------------------------
 CREATE TABLE tag_observations (
     seq                  INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -1080,3 +1080,23 @@ CREATE TABLE tag_observations (
 CREATE INDEX idx_tag_observations_repo_tag
   ON tag_observations(repository_uri, tag, observed_at DESC, seq DESC);
 
+-- ---------------------------------------------------------------------------
+-- Object-write lease (design Z2/Z3 writer/cleaner coordination). A handler
+-- that persists a content-addressed object BEFORE committing its referencing
+-- row registers a lease here (committed) before writing the file and releases
+-- it in the SAME transaction that commits the reference. The cleaner skips
+-- leased objects, so at any interleaving an in-flight object is protected by
+-- either its lease or its committed reference.
+-- ---------------------------------------------------------------------------
+CREATE TABLE object_leases (
+    sha256          TEXT PRIMARY KEY,
+    owner           TEXT NOT NULL,
+    created_at      TEXT NOT NULL,
+    expires_at      REAL NOT NULL,
+    CHECK(length(sha256) = 64 AND sha256 NOT GLOB '*[^0-9a-f]*'),
+    CHECK(length(owner) BETWEEN 1 AND 160),
+    CHECK(created_at NOT GLOB '*[' || char(1) || '-' || char(31) || ']*')
+);
+
+CREATE INDEX idx_object_leases_expires
+  ON object_leases(expires_at);

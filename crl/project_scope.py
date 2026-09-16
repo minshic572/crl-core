@@ -32,16 +32,7 @@ from .shared import parse_canonical_oci_repository_uri
 # of the single scope predicate.
 ERR_TARGET_NOT_ALLOWED = "target_not_allowed"
 
-# Legacy Harbor/policy codes — no longer produced by the authorization path.
-ERR_HARBOR_PROJECT_NOT_FOUND = "harbor_project_not_found"
-ERR_HARBOR_PROJECT_NOT_VISIBLE = "harbor_project_not_visible"
-ERR_HARBOR_REPOSITORY_NOT_FOUND = "harbor_repository_not_found"
-ERR_HARBOR_REPOSITORY_NOT_VISIBLE = "harbor_repository_not_visible"
-ERR_APPLICATION_NOT_FOUND = "application_not_found"
-ERR_MANAGED_PROJECT_REQUIRED = "managed_project_required"
-ERR_MANAGED_PROJECT_SCOPE_REVOKED = "managed_project_scope_revoked"
-ERR_PROJECT_PREFIX_MISMATCH = "project_prefix_mismatch"
-ERR_POLICY_CONFIG_CONFLICT = "policy_config_conflict"
+# Legacy artifact-ownership conflict code (data consistency, not authorization).
 ERR_MANAGED_PROJECT_APPLICATION_CONFLICT = "managed_project_application_conflict"
 ERR_DYNAMIC_TARGET_LIMIT_EXCEEDED = "dynamic_target_limit_exceeded"
 

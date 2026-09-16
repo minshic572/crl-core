@@ -29,14 +29,6 @@ from ..shared import (
     utcnow,
     validate_upstream_repository_path,
 )
-from ..project_scope import (
-    ERR_HARBOR_PROJECT_NOT_FOUND,
-    ERR_HARBOR_PROJECT_NOT_VISIBLE,
-    ERR_APPLICATION_NOT_FOUND,
-    ERR_MANAGED_PROJECT_REQUIRED,
-    ERR_PROJECT_PREFIX_MISMATCH,
-    ERR_MANAGED_PROJECT_APPLICATION_CONFLICT,
-)
 from ..validation import (
     validate_sha256_digest,
     validate_sha256_digest_hex,
@@ -136,25 +128,6 @@ ERR_UPSTREAM_DECLARED_MODE_DISABLED = "upstream_declared_mode_disabled"
 # configured repository (or a path that drifts from it at creation).
 ERR_UPSTREAM_FIXED_REPOSITORY_MISMATCH = "upstream_fixed_repository_mismatch"
 ERR_EVIDENCE_SUBJECT_MISMATCH = "evidence_subject_mismatch"
-# Phase G2 — managed Harbor project scope.
-ERR_HARBOR_PROJECT_NOT_FOUND = "harbor_project_not_found"
-ERR_HARBOR_PROJECT_NOT_VISIBLE = "harbor_project_not_visible"
-ERR_HARBOR_REPOSITORY_NOT_FOUND = "harbor_repository_not_found"
-ERR_HARBOR_REPOSITORY_NOT_VISIBLE = "harbor_repository_not_visible"
-ERR_APPLICATION_NOT_FOUND = "application_not_found"
-ERR_MANAGED_PROJECT_REQUIRED = "managed_project_required"
-ERR_MANAGED_PROJECT_SCOPE_REVOKED = "managed_project_scope_revoked"
-ERR_PROJECT_PREFIX_MISMATCH = "project_prefix_mismatch"
-ERR_POLICY_CONFIG_CONFLICT = "policy_config_conflict"
-ERR_MANAGED_PROJECT_APPLICATION_CONFLICT = "managed_project_application_conflict"
-# Phase G3 — Project Profile / Repository Override configuration.
-ERR_POLICY_CONFIGURATION_INVALID = "policy_configuration_invalid"
-ERR_POLICY_PROFILE_UNCONFIGURED = "policy_profile_unconfigured"
-ERR_POLICY_OVERRIDE_ORPHANED = "policy_override_orphaned"
-ERR_POLICY_OVERRIDE_NOT_FOUND = "policy_override_not_found"
-# Phase G4 — inventory refresh Operation.
-ERR_HARBOR_INVENTORY_DISABLED = "harbor_inventory_disabled"
-ERR_HARBOR_INVENTORY_BUSY = "harbor_inventory_busy"
 
 # Maximum idempotency key length.
 _MAX_IDEMPOTENCY_KEY_LEN = 256

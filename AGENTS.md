@@ -36,8 +36,10 @@ crl-core 是 CyberResilienceLaboratory（CRL）的**最小核心**实现：多�
 ## 目标与入口
 
 - 入口沿用 `python -m crl.api` / `python -m crl.worker` 命名；另有 `crl.sync`、
-  `crl.scope_config_operator`、`crl.legacy_config_report`。
-- 保留 B9（v1+v2 双配置）与 8081 选择工具；本阶段不改造。
+  `crl.scope_config_operator`。
+- 保留 B9 的 v1 配置加载器与 CLI（`crl.config`）与 8081 选择工具；本阶段不改造。
+- crl-core **不携带** `crl.legacy_config_report`：该工具用于从归档 A 遗留配置/数据库迁移
+  的报告，而 crl-core 明确拒绝 A lineage，故在 crl-core 无对象；B9 的"保留"由 A 归档满足。
 
 ## 目录
 

@@ -23,8 +23,8 @@ Hard invariants (design P1–P4):
 * ``latest_baseline`` is selected from a single observation record by a
   deterministic total order on the same row (``observed_at`` DESC, stable
   monotonic ``seq`` DESC) — never by stitching ``MAX(time)`` and ``MAX(id)``.
-* Observations are append-only and never deleted; there is no
-  ``snapshot_seq``, deletion gate or causally-monotonic snapshot.
+* Observations are append-only and never deleted; there is no monotonic
+  snapshot sequence, deletion gate or causally-monotonic snapshot.
 """
 
 from __future__ import annotations

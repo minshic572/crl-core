@@ -91,11 +91,6 @@ from .operations.queue import (
     ERR_UPSTREAM_DECLARED_MODE_DISABLED,
     ERR_UPSTREAM_FIXED_REPOSITORY_MISMATCH,
     ERR_REQUEST_TOO_LARGE, ERR_UNSUPPORTED_MEDIA_TYPE,
-    ERR_HARBOR_PROJECT_NOT_FOUND, ERR_HARBOR_PROJECT_NOT_VISIBLE,
-    ERR_HARBOR_REPOSITORY_NOT_FOUND,
-    ERR_APPLICATION_NOT_FOUND, ERR_MANAGED_PROJECT_SCOPE_REVOKED,
-    ERR_MANAGED_PROJECT_APPLICATION_CONFLICT, ERR_PROJECT_PREFIX_MISMATCH,
-    ERR_HARBOR_INVENTORY_DISABLED,
     SELECTION_OPERATION_TYPES,
 )
 from .artifact_runtime import ERR_INVALID_ARTIFACT_PROJECTION
@@ -110,10 +105,6 @@ from .provenance import (
     validate_provenance_evidence_row,
 )
 # No DSR / Phase G management imports: those layers are retired in crl-core.
-SCOPE_OPERATION_TYPES: frozenset[str] = frozenset()
-ERR_POLICY_CONFIGURATION_INVALID = "policy_configuration_invalid"
-ERR_POLICY_PROFILE_UNCONFIGURED = "policy_profile_unconfigured"
-ERR_POLICY_OVERRIDE_NOT_FOUND = "policy_override_not_found"
 
 
 # ---------------------------------------------------------------------------
@@ -279,11 +270,6 @@ _ARTIFACT_EVIDENCE_BATCH_ITEMS_SUFFIX = "/items"
 _ARTIFACT_EVIDENCE_BATCH_CANCEL_SUFFIX = "/cancel"
 
 # Phase G3 configuration operation types.
-_CONFIG_OPERATION_TYPES = frozenset({
-    "set-project-policy-profile",
-    "set-repository-policy-override",
-    "delete-repository-policy-override",
-})
 
 # Phase G5 — the five fixed evidence-completion Operation types.  Their POST
 # payload is a strict, auditable wrapper: for the four non-upstream types only
@@ -4370,95 +4356,6 @@ def _parse_json_strict(body_bytes: bytes):    # type: ignore[return]
         raise _HttpError(400, "bad_request", "request body is not valid JSON")
 
 
-def _scope_ops_enabled(config) -> bool:
-    return bool(getattr(config, "ops_scope_enabled", False))
-
-
-def _scope_body_cap(config) -> int:
-    limits = getattr(config, "scope_limits", None)
-    import_bytes = int(limits.json_import_max_bytes) if limits else 1048576
-    return max(1048576, import_bytes)
-
-
-def _create_scope_operation(handler, raw: bytes, body_obj, body: bool) -> None:
-    """Create one DSR-2 Repository Scope Operation from the strict envelope."""
-    allowed_top = frozenset({
-        "operationType", "target", "request", "idempotencyKey",
-    })
-    for key in body_obj:
-        if key not in allowed_top:
-            raise _HttpError(
-                400, "bad_request",
-                f"unknown field for {body_obj.get('operationType')}")
-    operation_type = body_obj["operationType"]
-    target = body_obj.get("target")
-    if not isinstance(target, dict) or set(target) != {"kind", "uri"}:
-        raise _HttpError(400, "invalid_target", "invalid scope target shape")
-    if target.get("kind") != "repositoryScope" or \
-            target.get("uri") != "active":
-        raise _HttpError(
-            400, "invalid_target",
-            "scope target must be repositoryScope/active")
-    request = body_obj.get("request")
-    if not isinstance(request, dict):
-        raise _HttpError(
-            400, "bad_request",
-            f"request is required for {operation_type}")
-    if not _scope_ops_enabled(handler.config) or \
-            not handler.config.ops_operation_type_allowed(operation_type):
-        raise _HttpError(503, ERR_OPERATION_TYPE_DISABLED,
-                         f"operation type '{operation_type}' is not enabled")
-
-    idempotency_key = handler.headers.get("Idempotency-Key")
-    if not idempotency_key:
-        idempotency_key = body_obj.get("idempotencyKey")
-    if isinstance(idempotency_key, str):
-        idempotency_key = idempotency_key.strip()
-        if not idempotency_key:
-            idempotency_key = None
-
-    with database.open_connection(handler.db_path) as conn:
-        conn.execute("BEGIN IMMEDIATE")
-        try:
-            result = create_operation(
-                conn,
-                operation_type=operation_type,
-                target=target,
-                requested_by="api",
-                idempotency_key=idempotency_key,
-                ops_config={},
-                scope_request=request,
-                scope_limits=getattr(handler.config, "scope_limits", None),
-            )
-            conn.commit()
-        except ValueError as exc:
-            conn.rollback()
-            msg = str(exc)
-            code = "bad_request"
-            status = 400
-            if msg.startswith(ERR_IDEMPOTENCY_CONFLICT):
-                status = 409
-                code = ERR_IDEMPOTENCY_CONFLICT
-            elif msg.startswith(ERR_INVALID_TARGET):
-                status = 400
-                code = ERR_INVALID_TARGET
-            elif msg.startswith(ERR_INVALID_IDEMPOTENCY_KEY):
-                status = 400
-                code = ERR_INVALID_IDEMPOTENCY_KEY
-            elif msg.startswith(ERR_OPERATION_TYPE_DISABLED):
-                status = 503
-                code = ERR_OPERATION_TYPE_DISABLED
-            raise _HttpError(status, code, msg)
-        except Exception:
-            conn.rollback()
-            raise
-
-    status_code = 202 if result["created"] else 200
-    handler._json_response(status_code, result["operation"], body)
-
-
-# --------------- POST /api/v1/operations ------------------------
-
 def _create_operation(self, body: bool) -> None:  # type: ignore[no-untyped-def]
     # self is _Handler instance.
     # Validate admin token.
@@ -4475,13 +4372,9 @@ def _create_operation(self, body: bool) -> None:  # type: ignore[no-untyped-def]
         raise _HttpError(415, ERR_UNSUPPORTED_MEDIA_TYPE,
                         "Content-Type must be application/json")
 
-    # Read body.  The v2 Scope API outer reader first enforces
-    # max(1,048,576, repository_scope_limits.json_import_max_bytes) without
-    # reading excess bytes; every other Operation retains the 65,536-byte
-    # limit.  Content-Length missing/invalid/negative/oversized, a short read
-    # or trailing bytes fail before Operation creation.
-    max_body = _scope_body_cap(self.config) \
-        if _scope_ops_enabled(self.config) else 65536
+    # Read body.  Content-Length missing/invalid/negative/oversized, a short
+    # read or trailing bytes fail before Operation creation.
+    max_body = 65536
     cl_str = self.headers.get("Content-Length", "0")
     try:
         cl = int(cl_str)
@@ -4507,11 +4400,6 @@ def _create_operation(self, body: bool) -> None:  # type: ignore[no-untyped-def]
     if not isinstance(operation_type, str) or not operation_type.strip():
         raise _HttpError(400, "bad_request", "operationType is required")
 
-    # DSR-2 Repository Scope Operations use the strict closed scope creation
-    # path (exact envelope, exact target, canonical private request).
-    if operation_type in SCOPE_OPERATION_TYPES:
-        return _create_scope_operation(self, raw, body_obj, body)
-
     target = body_obj.get("target")
     if not isinstance(target, dict):
         raise _HttpError(400, "bad_request", "target must be an object")
@@ -4519,96 +4407,6 @@ def _create_operation(self, body: bool) -> None:  # type: ignore[no-untyped-def]
     target_kind = target.get("kind")
     if not isinstance(target_kind, str) or not target_kind.strip():
         raise _HttpError(400, "bad_request", "target.kind is required")
-
-    # Phase G2/G3/G4: configuration/inventory operations accept a strict,
-    # nested, auditable payload.  Unknown top-level, target or request fields
-    # are rejected so a mistyped/secret-like field can never be silently
-    # stored.  The sync-harbor-inventory request MUST be the empty object
-    # ``{}``.
-    if operation_type == "set-harbor-project-management":
-        allowed_top = frozenset({
-            "operationType", "target", "request", "idempotencyKey",
-        })
-        for key in body_obj:
-            if key not in allowed_top:
-                raise _HttpError(
-                    400, "bad_request",
-                    f"unknown field for set-harbor-project-management: {key}")
-        for key in target:
-            if key not in ("kind", "uri"):
-                raise _HttpError(
-                    400, "bad_request",
-                    f"unknown target field for harborProject: {key}")
-        request = body_obj.get("request")
-        if not isinstance(request, dict):
-            raise _HttpError(
-                400, "bad_request",
-                "request is required for set-harbor-project-management")
-        for key in request:
-            if key not in ("projectId", "enabled", "applicationId",
-                           "expectedVersion"):
-                raise _HttpError(
-                    400, "bad_request",
-                    f"unknown request field: {key}")
-    elif operation_type in _CONFIG_OPERATION_TYPES:
-        allowed_top = frozenset({
-            "operationType", "target", "request", "idempotencyKey",
-        })
-        for key in body_obj:
-            if key not in allowed_top:
-                raise _HttpError(
-                    400, "bad_request",
-                    f"unknown field for {operation_type}: {key}")
-        allowed_target_keys = ("kind", "uri")
-        for key in target:
-            if key not in allowed_target_keys:
-                raise _HttpError(
-                    400, "bad_request",
-                    f"unknown target field for {operation_type}: {key}")
-        request = body_obj.get("request")
-        if not isinstance(request, dict):
-            raise _HttpError(
-                400, "bad_request",
-                f"request is required for {operation_type}")
-        if operation_type == "set-project-policy-profile":
-            allowed_request = frozenset({
-                "projectId", "bundleId", "mode", "rules", "expectedVersion",
-            })
-        elif operation_type == "set-repository-policy-override":
-            allowed_request = frozenset({
-                "repositoryId", "inherit", "ruleOverrides", "additionalRules",
-                "reason", "expectedVersion",
-            })
-        else:
-            allowed_request = frozenset({"repositoryId", "expectedVersion"})
-        for key in request:
-            if key not in allowed_request:
-                raise _HttpError(
-                    400, "bad_request",
-                    f"unknown request field for {operation_type}: {key}")
-    elif operation_type == "sync-harbor-inventory":
-        allowed_top = frozenset({
-            "operationType", "target", "request", "idempotencyKey",
-        })
-        for key in body_obj:
-            if key not in allowed_top:
-                raise _HttpError(
-                    400, "bad_request",
-                    f"unknown field for sync-harbor-inventory: {key}")
-        for key in target:
-            if key not in ("kind", "uri"):
-                raise _HttpError(
-                    400, "bad_request",
-                    f"unknown target field for harborRegistry: {key}")
-        request = body_obj.get("request")
-        if not isinstance(request, dict):
-            raise _HttpError(
-                400, "bad_request",
-                "request is required for sync-harbor-inventory")
-        if request:
-            raise _HttpError(
-                400, "bad_request",
-                "request must be an empty object for sync-harbor-inventory")
 
     # Phase G5 — the five evidence-completion Operation payloads are a strict
     # wrapper (contract §5): only operationType / target / idempotencyKey, plus
@@ -4667,21 +4465,6 @@ def _create_operation(self, body: bool) -> None:  # type: ignore[no-untyped-def]
             raise _HttpError(400, "repository_path_too_long",
                              "repositoryPath exceeds 512 UTF-8 bytes")
 
-    # Phase G2/G3/G4: optional request object for configuration/inventory
-    # operations.  Strictly validated by create_operation.
-    management_request = body_obj.get("request")
-    if management_request is not None and not isinstance(management_request, dict):
-        raise _HttpError(400, "bad_request",
-                         "request must be an object")
-    policy_request = body_obj.get("request")
-    if policy_request is not None and not isinstance(policy_request, dict):
-        raise _HttpError(400, "bad_request",
-                         "request must be an object")
-    inventory_request = body_obj.get("request")
-    if inventory_request is not None and not isinstance(inventory_request, dict):
-        raise _HttpError(400, "bad_request",
-                         "request must be an object")
-
     # Check operation type is allowed.
     _valid_types = {
         "verify-artifact", "scan-source", "trusted-build",
@@ -4691,14 +4474,6 @@ def _create_operation(self, body: bool) -> None:  # type: ignore[no-untyped-def]
         "generate-artifact-sbom", "scan-artifact-vulnerabilities",
         # Phase E — CRL Observation Attestation.
         "attest-crl-observation",
-        # Phase G2 — managed Harbor project configuration.
-        "set-harbor-project-management",
-        # Phase G3 — Project Profile / Repository Override configuration.
-        "set-project-policy-profile",
-        "set-repository-policy-override",
-        "delete-repository-policy-override",
-        # Phase G4 — refresh the read-only Harbor Project/Repository inventory.
-        "sync-harbor-inventory",
     }
     if operation_type not in _valid_types:
         raise _HttpError(400, "bad_request",
@@ -4707,15 +4482,6 @@ def _create_operation(self, body: bool) -> None:  # type: ignore[no-untyped-def]
     if not self.config.ops_operation_type_allowed(operation_type):
         raise _HttpError(503, ERR_OPERATION_TYPE_DISABLED,
                         f"operation type '{operation_type}' is not enabled in config")
-
-    # Phase G4: sync-harbor-inventory additionally requires the inventory
-    # feature flag — an existing deployment is never implicitly granted
-    # inventory-refresh permission.
-    if operation_type == "sync-harbor-inventory":
-        if not self.config.ops_harbor_inventory_refresh_allowed():
-            raise _HttpError(
-                503, ERR_HARBOR_INVENTORY_DISABLED,
-                "Harbor inventory is disabled in local config")
 
     # Extra check: tool-operation types require allow_tool_operations.
     if operation_type in (
@@ -4778,17 +4544,6 @@ def _create_operation(self, body: bool) -> None:  # type: ignore[no-untyped-def]
                     if operation_type == "verify-upstream"
                     else None
                 ),
-                management_request=management_request,
-                policy_request=(
-                    policy_request
-                    if operation_type in _CONFIG_OPERATION_TYPES
-                    else None
-                ),
-                inventory_request=(
-                    inventory_request
-                    if operation_type == "sync-harbor-inventory"
-                    else None
-                ),
             )
             conn.commit()
         except ValueError as exc:
@@ -4831,36 +4586,6 @@ def _create_operation(self, body: bool) -> None:  # type: ignore[no-untyped-def]
                 # is sanitized and never echoes the raw invalid path.
                 status = 400
                 code = msg.split(":", 1)[0]
-            elif msg.startswith(ERR_HARBOR_PROJECT_NOT_FOUND):
-                status = 404
-                code = ERR_HARBOR_PROJECT_NOT_FOUND
-            elif msg.startswith(ERR_HARBOR_PROJECT_NOT_VISIBLE):
-                status = 400
-                code = ERR_HARBOR_PROJECT_NOT_VISIBLE
-            elif msg.startswith(ERR_HARBOR_REPOSITORY_NOT_FOUND):
-                status = 404
-                code = ERR_HARBOR_REPOSITORY_NOT_FOUND
-            elif msg.startswith(ERR_APPLICATION_NOT_FOUND):
-                status = 404
-                code = ERR_APPLICATION_NOT_FOUND
-            elif msg.startswith(ERR_MANAGED_PROJECT_SCOPE_REVOKED):
-                status = 403
-                code = ERR_MANAGED_PROJECT_SCOPE_REVOKED
-            elif msg.startswith(ERR_MANAGED_PROJECT_APPLICATION_CONFLICT):
-                status = 409
-                code = ERR_MANAGED_PROJECT_APPLICATION_CONFLICT
-            elif msg.startswith(ERR_PROJECT_PREFIX_MISMATCH):
-                status = 400
-                code = ERR_PROJECT_PREFIX_MISMATCH
-            elif msg.startswith(ERR_POLICY_PROFILE_UNCONFIGURED):
-                status = 404
-                code = ERR_POLICY_PROFILE_UNCONFIGURED
-            elif msg.startswith(ERR_POLICY_CONFIGURATION_INVALID):
-                status = 503
-                code = ERR_POLICY_CONFIGURATION_INVALID
-            elif msg.startswith(ERR_POLICY_OVERRIDE_NOT_FOUND):
-                status = 404
-                code = ERR_POLICY_OVERRIDE_NOT_FOUND
             elif msg.startswith(ERR_INVALID_TARGET):
                 status = 400
                 code = ERR_INVALID_TARGET
@@ -4875,14 +4600,7 @@ def _create_operation(self, body: bool) -> None:  # type: ignore[no-untyped-def]
             conn.rollback()
             raise
 
-    # A created configuration/inventory operation returns 202 Accepted
-    # (docs/design/harbor-project-policy-management.md §13.2); idempotent
-    # replays return the existing operation with 200.
-    if (operation_type in ("set-harbor-project-management", "sync-harbor-inventory")
-            or operation_type in _CONFIG_OPERATION_TYPES) and result["created"]:
-        status_code = 202
-    else:
-        status_code = 201 if result["created"] else 200
+    status_code = 201 if result["created"] else 200
     self._json_response(status_code, result["operation"], body)
 
 # --------------- POST /api/v1/operations/{id}/cancel -------------
@@ -4905,365 +4623,6 @@ def _cancel_operation(self, operation_id: str, body: bool) -> None:  # type: ign
         if result["code"] == ERR_OPERATION_NOT_FOUND:
             status = 404
         raise _HttpError(status, result["code"], result["message"])
-
-# --------------- DSR-2 Scope-safe operation projectors -------------
-#
-# The four Repository Scope Operation types must dispatch list/detail/events/
-# result/error/log projections to closed projectors.  Malformed persisted JSON
-# yields the fixed ``scope_projection_invalid`` marker or null; it never falls
-# back to raw JSON, repr, exception, SQL or the generic projection.
-
-_SCOPE_COMMON_FIELDS = (
-    "id", "operationType", "target", "status", "statusReason",
-    "attemptCount", "createdAt", "startedAt", "finishedAt", "updatedAt",
-)
-_SCOPE_RESULT_FIELDS = (
-    "action", "previousRevisionId", "activeRevisionId",
-    "revisionContentSha256", "entryCount", "activationId", "activationSeq",
-    "revisionReused", "derivedState", "resultCode",
-)
-
-_SCOPE_HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
-_SCOPE_REVISION_RE = re.compile(r"^scope-rev-[0-9a-f]{64}$")
-_SCOPE_ACTIVATION_RE = re.compile(r"^scope-act-[0-9a-f]{32}$")
-
-# Every stable code that may legally appear in a Scope error/event projection.
-_SCOPE_SAFE_CODES = frozenset({
-    "scope_revision_activated", "scope_revision_unchanged",
-    "bad_request", "request_too_large", "invalid_target",
-    "target_not_allowed", "idempotency_conflict", "operation_type_disabled",
-    "scope_changeset_too_large", "scope_changeset_invalid",
-    "scope_import_invalid", "scope_revision_invalid",
-    "scope_revision_conflict", "scope_remove_target_missing",
-    "scope_repository_duplicate", "scope_static_binding_mismatch",
-    "scope_authority_mixed", "scope_bootstrap_not_allowed",
-    "scope_bootstrap_busy", "scope_target_not_active",
-    "scope_revision_not_found", "scope_revision_unsealed",
-    "scope_active_capacity_exceeded", "scope_revision_bytes_exceeded",
-    "scope_revision_rows_exceeded", "scope_history_capacity_exceeded",
-    "scope_apply_budget_exceeded", "scope_capacity_policy_mismatch",
-    "scope_state_corrupt",
-    "worker_execution_error", "worker_lease_expired",
-    "database_unavailable", "scope_projection_invalid",
-})
-_SCOPE_ACTIONS = frozenset({"bootstrap", "apply", "json_import", "rollback"})
-_SCOPE_DERIVED_STATES = frozenset({"active_empty", "active_unobserved"})
-_SCOPE_RESULT_CODES = frozenset({
-    "scope_revision_activated", "scope_revision_unchanged"})
-_SCOPE_EVENT_TYPES = frozenset({
-    "created", "claimed", "status_changed", "blocked", "failed"})
-_SCOPE_EVENT_STATUSES = frozenset({
-    "queued", "running", "succeeded", "failed", "blocked"})
-_SCOPE_EVENT_MESSAGES = {
-    ("created", "queued"): "operation created",
-    ("claimed", "running"): "operation claimed by worker",
-    ("status_changed", "succeeded"): "succeeded",
-    ("status_changed", "failed"): "failed",
-    ("failed", "failed"): "worker_lease_expired",
-}
-_SCOPE_PROJECTION_INVALID = "scope_projection_invalid"
-
-
-def _scope_is_hex64(value: Any) -> bool:
-    return isinstance(value, str) and bool(_SCOPE_HEX64_RE.match(value))
-
-
-def _scope_is_revision_id(value: Any) -> bool:
-    return isinstance(value, str) and bool(_SCOPE_REVISION_RE.match(value))
-
-
-def _scope_is_activation_id(value: Any) -> bool:
-    return isinstance(value, str) and bool(_SCOPE_ACTIVATION_RE.match(value))
-
-
-def _scope_is_int(value: Any, lo: int, hi: int) -> bool:
-    return (not isinstance(value, bool)) and isinstance(value, int) \
-        and lo <= value <= hi
-
-
-def _scope_request_view(outer: Any) -> dict[str, Any] | None:
-    """Type-specific safe request projection for a Scope Operation.
-
-    The complete persisted outer object and inner request are validated as a
-    closed shape: exact keys, types, revision IDs, digests, sequence/count
-    ranges and enum values.  Any malformed persisted value returns ``None`` so
-    a tampered or drifted row can never project arbitrary text.
-    """
-    if not isinstance(outer, dict) \
-            or set(outer) != {"operationType", "target", "request"}:
-        return None
-    if outer.get("target") != {"kind": "repositoryScope", "uri": "active"}:
-        return None
-    op_type = outer.get("operationType")
-    req = outer.get("request")
-    if not isinstance(req, dict):
-        return None
-    if op_type == "bootstrap-repository-scope-from-json":
-        if set(req) != {"schema", "expected_legacy_config_sha256"}:
-            return None
-        if req.get("schema") != "crl-repository-scope-bootstrap-v1":
-            return None
-        value = req.get("expected_legacy_config_sha256")
-        if not _scope_is_hex64(value):
-            return None
-        return {"expectedLegacyConfigSha256": value}
-    if op_type == "apply-repository-scope-revision":
-        if set(req) != {
-                "schema", "expected_active_revision_id",
-                "expected_activation_seq", "expected_result_content_sha256",
-                "upserts", "removes", "changeset_sha256"}:
-            return None
-        if req.get("schema") != "crl-repository-scope-changeset-v2":
-            return None
-        if not _scope_is_revision_id(req.get("expected_active_revision_id")):
-            return None
-        if not _scope_is_int(req.get("expected_activation_seq"), 1, 1000000):
-            return None
-        if not _scope_is_hex64(req.get("expected_result_content_sha256")):
-            return None
-        if not _scope_is_hex64(req.get("changeset_sha256")):
-            return None
-        upserts = req.get("upserts")
-        removes = req.get("removes")
-        if not isinstance(upserts, list) or not isinstance(removes, list):
-            return None
-        total = len(upserts) + len(removes)
-        if total < 1 or total > 256:
-            return None
-        return {
-            "expectedActiveRevisionId": req["expected_active_revision_id"],
-            "expectedActivationSeq": req["expected_activation_seq"],
-            "expectedResultContentSha256":
-                req["expected_result_content_sha256"],
-            "changesetSha256": req["changeset_sha256"],
-            "upsertCount": len(upserts),
-            "removeCount": len(removes),
-            "mutationCount": total,
-        }
-    if op_type == "import-repository-scope-revision":
-        if set(req) != {
-                "schema", "expected_active_revision_id",
-                "expected_activation_seq", "source_document_sha256",
-                "document"}:
-            return None
-        if req.get("schema") != "crl-repository-scope-import-request-v1":
-            return None
-        if not _scope_is_revision_id(req.get("expected_active_revision_id")):
-            return None
-        if not _scope_is_int(req.get("expected_activation_seq"), 1, 1000000):
-            return None
-        if not _scope_is_hex64(req.get("source_document_sha256")):
-            return None
-        document = req.get("document")
-        if not isinstance(document, dict) or set(document) != {
-                "schema", "revisionId", "revisionContentSha256", "entries"}:
-            return None
-        if document.get("schema") != "crl-repository-scope-export-v1":
-            return None
-        if not _scope_is_revision_id(document.get("revisionId")):
-            return None
-        if not _scope_is_hex64(document.get("revisionContentSha256")):
-            return None
-        entries = document.get("entries")
-        if not isinstance(entries, list):
-            return None
-        try:
-            body = json.dumps(
-                document, ensure_ascii=True, allow_nan=False, sort_keys=True,
-                separators=(",", ":")).encode("utf-8") + b"\n"
-        except (TypeError, ValueError):
-            return None
-        return {
-            "expectedActiveRevisionId": req["expected_active_revision_id"],
-            "expectedActivationSeq": req["expected_activation_seq"],
-            "sourceDocumentSha256": req["source_document_sha256"],
-            "revisionId": document["revisionId"],
-            "revisionContentSha256": document["revisionContentSha256"],
-            "entryCount": len(entries),
-            "canonicalByteCount": len(body),
-        }
-    if op_type == "rollback-repository-scope-revision":
-        if set(req) != {
-                "schema", "expected_active_revision_id",
-                "expected_activation_seq", "target_revision_id"}:
-            return None
-        if req.get("schema") != "crl-repository-scope-rollback-v1":
-            return None
-        if not _scope_is_revision_id(req.get("expected_active_revision_id")):
-            return None
-        if not _scope_is_int(req.get("expected_activation_seq"), 1, 1000000):
-            return None
-        if not _scope_is_revision_id(req.get("target_revision_id")):
-            return None
-        return {
-            "expectedActiveRevisionId": req["expected_active_revision_id"],
-            "expectedActivationSeq": req["expected_activation_seq"],
-            "targetRevisionId": req["target_revision_id"],
-        }
-    return None
-
-
-def _scope_result_view(result: Any) -> dict[str, Any] | None:
-    """Closed result projection; any malformed value returns the marker."""
-    if result is None:
-        return None
-    invalid = {"resultCode": _SCOPE_PROJECTION_INVALID}
-    if not isinstance(result, dict) \
-            or set(result) != set(_SCOPE_RESULT_FIELDS):
-        return invalid
-    previous = result.get("previousRevisionId")
-    if previous is not None and not _scope_is_revision_id(previous):
-        return invalid
-    if not _scope_is_revision_id(result.get("activeRevisionId")):
-        return invalid
-    if not _scope_is_hex64(result.get("revisionContentSha256")):
-        return invalid
-    if not _scope_is_int(result.get("entryCount"), 0, 100000):
-        return invalid
-    if not _scope_is_activation_id(result.get("activationId")):
-        return invalid
-    if not _scope_is_int(result.get("activationSeq"), 1, 1000000):
-        return invalid
-    if not isinstance(result.get("revisionReused"), bool):
-        return invalid
-    if result.get("derivedState") not in _SCOPE_DERIVED_STATES:
-        return invalid
-    if result.get("resultCode") not in _SCOPE_RESULT_CODES:
-        return invalid
-    if result.get("action") not in _SCOPE_ACTIONS:
-        return invalid
-    return {field: result[field] for field in _SCOPE_RESULT_FIELDS}
-
-
-def _scope_error_view(row) -> dict[str, Any] | None:
-    code = row["error_code"]
-    if not code:
-        return None
-    if not isinstance(code, str) or code not in _SCOPE_SAFE_CODES:
-        code = _SCOPE_PROJECTION_INVALID
-    return {"code": code, "message": code}
-
-
-def _scope_status_reason_view(row) -> str | None:
-    """Closed ``statusReason`` projection: stable code or null only."""
-    reason = row["status_reason"]
-    if reason is None:
-        return None
-    if isinstance(reason, str) and reason in _SCOPE_SAFE_CODES:
-        return reason
-    return _SCOPE_PROJECTION_INVALID
-
-
-def _scope_list_item(row) -> dict[str, Any]:
-    item: dict[str, Any] = {
-        "id": row["id"],
-        "operationType": row["operation_type"],
-        "target": {"kind": "repositoryScope", "uri": "active"},
-        "status": row["status"],
-        "statusReason": _scope_status_reason_view(row),
-        "attemptCount": row["attempt_count"],
-        "createdAt": row["created_at"],
-        "startedAt": row["started_at"],
-        "finishedAt": row["finished_at"],
-        "updatedAt": row["updated_at"],
-        "error": None,
-        "result": None,
-    }
-    item["error"] = _scope_error_view(row)
-    if row["result_json"]:
-        try:
-            parsed = json.loads(row["result_json"])
-        except (json.JSONDecodeError, TypeError):
-            parsed = None
-        item["result"] = _scope_result_view(parsed) if parsed is not None \
-            else {"resultCode": _SCOPE_PROJECTION_INVALID}
-    return item
-
-
-def _scope_detail_view(row, events) -> dict[str, Any]:
-    detail: dict[str, Any] = {
-        "id": row["id"],
-        "operationType": row["operation_type"],
-        "target": {"kind": "repositoryScope", "uri": "active"},
-        "status": row["status"],
-        "statusReason": _scope_status_reason_view(row),
-        "attemptCount": row["attempt_count"],
-        "createdAt": row["created_at"],
-        "startedAt": row["started_at"],
-        "finishedAt": row["finished_at"],
-        "updatedAt": row["updated_at"],
-        "request": None,
-        "events": [],
-        "error": _scope_error_view(row),
-        "result": None,
-    }
-    if row["request_json"]:
-        try:
-            parsed = json.loads(row["request_json"])
-        except (json.JSONDecodeError, TypeError):
-            parsed = None
-        detail["request"] = _scope_request_view(parsed)
-    if row["result_json"]:
-        try:
-            parsed_result = json.loads(row["result_json"])
-        except (json.JSONDecodeError, TypeError):
-            parsed_result = None
-        detail["result"] = _scope_result_view(parsed_result) \
-            if parsed_result is not None \
-            else {"resultCode": _SCOPE_PROJECTION_INVALID}
-    detail["events"] = [_scope_event_object(ev) for ev in events]
-    return detail
-
-
-def _scope_event_message(
-    event_type: str, status: str, stored: Any,
-) -> str:
-    if event_type == "blocked":
-        return stored if isinstance(stored, str) and \
-            stored in _SCOPE_SAFE_CODES else _SCOPE_PROJECTION_INVALID
-    return _SCOPE_EVENT_MESSAGES.get(
-        (event_type, status), _SCOPE_PROJECTION_INVALID)
-
-
-def _scope_event_object(ev) -> dict[str, Any]:
-    event_type = ev["event_type"]
-    status = ev["status"]
-    if event_type not in _SCOPE_EVENT_TYPES \
-            or status not in _SCOPE_EVENT_STATUSES:
-        event_type = _SCOPE_PROJECTION_INVALID
-        status = _SCOPE_PROJECTION_INVALID
-        message = _SCOPE_PROJECTION_INVALID
-    else:
-        message = _scope_event_message(event_type, status, ev["message"])
-    obj: dict[str, Any] = {
-        "sequence": ev["sequence"],
-        "eventType": event_type,
-        "status": status,
-        "message": message,
-        "createdAt": ev["created_at"],
-    }
-    try:
-        details = json.loads(ev["details_json"]) if ev["details_json"] else {}
-    except (json.JSONDecodeError, TypeError):
-        details = {}
-    if isinstance(details, dict):
-        revision_id = details.get("revisionId")
-        if _scope_is_revision_id(revision_id):
-            obj["revisionId"] = revision_id
-        content_sha = details.get("contentSha256")
-        if _scope_is_hex64(content_sha):
-            obj["contentSha256"] = content_sha
-        activation_id = details.get("activationId")
-        if _scope_is_activation_id(activation_id):
-            obj["activationId"] = activation_id
-        activation_seq = details.get("activationSeq")
-        if _scope_is_int(activation_seq, 1, 1000000):
-            obj["activationSeq"] = activation_seq
-        entry_count = details.get("entryCount")
-        if _scope_is_int(entry_count, 0, 100000):
-            obj["entryCount"] = entry_count
-    return obj
-
 
 # --------------- GET /api/v1/operations ---------------------------
 
@@ -5310,9 +4669,6 @@ def _operations_list(self, body: bool) -> None:  # type: ignore[no-untyped-def]
 
     items = []
     for row in rows:
-        if row["operation_type"] in SCOPE_OPERATION_TYPES:
-            items.append(_scope_list_item(row))
-            continue
         items.append({
             "id": row["id"],
             "operationType": row["operation_type"],
@@ -5389,8 +4745,6 @@ def _operation_detail(self, operation_id: str, body: bool) -> None:  # type: ign
         raise _HttpError(503, "database_unavailable",
                         "could not query operation detail")
 
-    if row["operation_type"] in SCOPE_OPERATION_TYPES:
-        self._json_response(200, _scope_detail_view(row, events), body)
         return
 
     detail: dict[str, Any] = {
@@ -5547,8 +4901,6 @@ def _operation_events(self, operation_id: str, body: bool) -> None:  # type: ign
             if not op:
                 raise _HttpError(404, ERR_OPERATION_NOT_FOUND,
                                 "operation not found")
-            scope_events = op["operation_type"] in SCOPE_OPERATION_TYPES
-
             events = conn.execute(
                 "SELECT sequence, event_type, status, message, "
                 "details_json, created_at "
@@ -5564,9 +4916,6 @@ def _operation_events(self, operation_id: str, body: bool) -> None:  # type: ign
 
     items = []
     for ev in events:
-        if scope_events:
-            items.append(_scope_event_object(ev))
-            continue
         ev_obj = {
             "sequence": ev["sequence"],
             "eventType": ev["event_type"],
@@ -6295,9 +5644,6 @@ class _V2ReadOnlyConfig:
     @property
     def gitea_origin(self) -> str | None:
         return self.configured_source_origins().get("gitea")
-
-    def ops_harbor_inventory_refresh_allowed(self) -> bool:
-        return False
 
     def ops_operation_type_allowed(self, operation_type: str) -> bool:
         return operation_type in SELECTION_OPERATION_TYPES \

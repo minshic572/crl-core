@@ -307,14 +307,6 @@ _VALID_OPERATION_TYPES = frozenset({
     "scan-artifact-vulnerabilities",
     # Phase E — CRL Observation Attestation.
     "attest-crl-observation",
-    # Phase G2 — managed Harbor project configuration.
-    "set-harbor-project-management",
-    # Phase G3 — Project Profile / Repository Override configuration.
-    "set-project-policy-profile",
-    "set-repository-policy-override",
-    "delete-repository-policy-override",
-    # Phase G4 — refresh the read-only Harbor Project/Repository inventory.
-    "sync-harbor-inventory",
     # Artifact Evidence Batch Completion — parent batch Operation.  Only
     # enqueued by the batch API (never by a client loop of single Operations);
     # the Worker coordinator materialises the batch and windows child
@@ -2885,22 +2877,6 @@ class Config:
         if not self.ops_enabled:
             return False
         return operation_type in self.ops_allowed_operation_types
-
-    def ops_harbor_inventory_refresh_allowed(self) -> bool:
-        """Check if the ``sync-harbor-inventory`` Operation can be enqueued.
-
-        Phase G4: the "Refresh inventory" button only enqueues an Operation;
-        the Worker re-verifies every precondition before it runs.  Creating
-        the Operation requires both the inventory feature flag
-        (``sync.harbor_inventory.enabled``) and the explicit operation-type
-        allowlist entry, so an existing deployment is never implicitly granted
-        inventory-write permission.
-        """
-        if not self.ops_enabled:
-            return False
-        if "sync-harbor-inventory" not in self.ops_allowed_operation_types:
-            return False
-        return self.harbor_inventory_enabled
 
     def policy_bundle(self) -> dict[str, Any]:
         """Return the validated policy bundle as a plain dict.

@@ -20,7 +20,9 @@ from __future__ import annotations
 import hashlib
 import os
 import re
+import sqlite3
 import tempfile
+from datetime import datetime, timezone
 from pathlib import Path
 
 # Matches 64 lowercase hex characters — the only valid SHA-256 hex form.
@@ -188,37 +190,16 @@ class ObjectStore:
         return str(path.relative_to(self.root_dir))
 
     # ------------------------------------------------------------------
-    # Writer/cleaner coordination: pending markers (design Z2/Z5)
+    # Writer/cleaner coordination: DB write leases (design Z2/Z3)
     # ------------------------------------------------------------------
     #
-    # A handler writes a content-addressed object BEFORE its DB reference row
-    # is committed.  The cleaner must never delete an object in that window.
-    # The writer therefore drops a sidecar ``<object>.pending`` marker when it
-    # persists a not-yet-committed object and removes it only after the
-    # referencing transaction commits.  The cleaner never deletes an object
-    # that has a pending marker.
-
-    def _pending_path(self, digest_hex: str) -> Path:
-        return self._object_path(digest_hex).with_name(
-            self._object_path(digest_hex).name + ".pending")
-
-    def mark_pending(self, digest_hex: str) -> None:
-        """Mark an object as written-but-not-yet-referenced."""
-        target = self._object_path(digest_hex)
-        self._ensure_parent(target)
-        marker = self._pending_path(digest_hex)
-        if not marker.exists():
-            marker.touch()
-
-    def clear_pending(self, digest_hex: str) -> None:
-        """Clear the pending marker after the referencing commit."""
-        try:
-            os.unlink(str(self._pending_path(digest_hex)))
-        except OSError:
-            pass
-
-    def is_pending(self, digest_hex: str) -> bool:
-        return self._pending_path(digest_hex).exists()
+    # A handler that persists a content-addressed object BEFORE committing its
+    # referencing row MUST register a lease row (committed) before writing the
+    # file and release it in the SAME transaction that commits the reference.
+    # The cleaner then skips leased objects, so at any interleaving an in-flight
+    # object is protected by either its live lease or its committed reference.
+    # The lease helpers live at module level because they need the DB
+    # connection; see ``object_lease_acquire`` / ``object_lease_release``.
 
 
 # ---------------------------------------------------------------------------
@@ -231,8 +212,17 @@ class ObjectStore:
 #   2. final content-addressed objects referenced by NO committed DB row;
 #   3. ``operations/tmp/<operation-id>`` tool-output directories.
 #
-# Referenced objects and pending objects are NEVER deleted.  Any filesystem
-# error fails the cleanup closed (the caller surfaces a stable failure).
+# Provable safety (Z2):
+#   * the cleaner holds the SQLite write lock (``BEGIN IMMEDIATE``) for the
+#     whole reference-read + deletion pass, so no writer can commit a new
+#     reference between the read and the unlink;
+#   * it re-verifies every candidate against the committed references with a
+#     fresh, strict query immediately before unlinking (a stale up-front
+#     snapshot can never cause a referenced object to be deleted);
+#   * it never deletes a leased object (an in-flight writer holds a lease until
+#     its reference commit, which releases the lease atomically);
+#   * any reference-read/lock/deletion failure aborts the pass fail-closed
+#     (nothing further is deleted and the caller observes ``CleanupError``).
 
 # Columns that hold the SHA-256 of a locally stored object.
 _REFERENCED_SHA256_COLUMNS: tuple[tuple[str, str], ...] = (
@@ -247,14 +237,23 @@ _REFERENCED_SHA256_COLUMNS: tuple[tuple[str, str], ...] = (
 
 _DEFAULT_ORPHAN_TTL_SECONDS = 3600
 _DEFAULT_MAX_CLEAN_DELETIONS = 1000
+_DEFAULT_LEASE_TTL_SECONDS = 6 * 3600
+
+
+class CleanupError(Exception):
+    """A bounded cleanup could not prove safety and stopped fail-closed."""
+
+    def __init__(self, code: str) -> None:
+        self.code = code
+        super().__init__(code)
 
 
 def referenced_sha256(conn) -> set[str]:
     """Return the set of content SHA-256 values referenced by committed rows.
 
-    Only columns whose table and column both exist are queried, so the cleaner
-    is safe against a partially migrated schema.  A NULL/empty value is never
-    a reference.
+    Strict and fail-closed: if any reference query fails (missing table,
+    column or a database error), the set cannot be proven complete and
+    ``CleanupError`` is raised.  A NULL/empty value is never a reference.
     """
     referenced: set[str] = set()
     for table, column in _REFERENCED_SHA256_COLUMNS:
@@ -264,12 +263,75 @@ def referenced_sha256(conn) -> set[str]:
                 f"WHERE {column} IS NOT NULL AND {column} <> ''"
             ).fetchall()
         except Exception:
-            continue
+            raise CleanupError("cleanup_reference_read_failed") from None
         for row in rows:
             value = row["v"] if hasattr(row, "keys") else row[0]
             if isinstance(value, str) and value:
                 referenced.add(value)
     return referenced
+
+
+def _digest_is_referenced(conn, digest_hex: str) -> bool:
+    """Fresh, strict single-digest reference check (fail-closed)."""
+    for table, column in _REFERENCED_SHA256_COLUMNS:
+        try:
+            row = conn.execute(
+                f"SELECT 1 FROM {table} WHERE {column} = ? LIMIT 1",
+                (digest_hex,),
+            ).fetchone()
+        except Exception:
+            raise CleanupError("cleanup_reference_read_failed") from None
+        if row is not None:
+            return True
+    return False
+
+
+def object_lease_acquire(
+    conn, digest_hex: str, owner: str, *,
+    now_epoch: float, ttl_seconds: int = _DEFAULT_LEASE_TTL_SECONDS,
+) -> None:
+    """Register a committed lease for an object about to be written.
+
+    The caller MUST commit the enclosing transaction before writing the object
+    file, so the lease is durable while the object is in flight.
+    """
+    _validate_digest_hex(digest_hex)
+    if not isinstance(owner, str) or not (1 <= len(owner) <= 160):
+        raise ValueError("owner must be a bounded string")
+    if ttl_seconds < 0:
+        raise ValueError("ttl_seconds must be non-negative")
+    created = datetime.fromtimestamp(
+        now_epoch, timezone.utc).isoformat()
+    conn.execute(
+        "INSERT INTO object_leases (sha256, owner, created_at, expires_at) "
+        "VALUES (?, ?, ?, ?) ON CONFLICT(sha256) DO UPDATE SET "
+        "owner = excluded.owner, created_at = excluded.created_at, "
+        "expires_at = excluded.expires_at",
+        (digest_hex, owner, created, float(now_epoch) + float(ttl_seconds)),
+    )
+
+
+def object_lease_release(conn, digest_hex: str, owner: str) -> bool:
+    """Release a lease. Returns False when no matching lease existed.
+
+    A False result in the reference-commit transaction means the lease was
+    reclaimed (the object may already be gone) — the caller MUST fail closed
+    and roll back rather than commit a possibly-dangling reference.
+    """
+    result = conn.execute(
+        "DELETE FROM object_leases WHERE sha256 = ? AND owner = ?",
+        (digest_hex, owner),
+    )
+    return result.rowcount == 1
+
+
+def object_leases(conn) -> set[str]:
+    """Return the set of currently leased object digests (fail-closed)."""
+    try:
+        rows = conn.execute("SELECT sha256 FROM object_leases").fetchall()
+    except Exception:
+        raise CleanupError("cleanup_lease_read_failed") from None
+    return {(row["sha256"] if hasattr(row, "keys") else row[0]) for row in rows}
 
 
 def _iter_object_files(root_dir: Path):
@@ -295,88 +357,108 @@ def clean_orphans(
 ) -> dict[str, int]:
     """Delete bounded, provably-unreferenced orphans; fail closed on error.
 
-    Ordering and safety:
-
-    * the referenced set is read from committed DB rows on the caller's
-      connection;
-    * an object is only a candidate when it is unreferenced, has no pending
-      marker, and its mtime is at or before ``now_epoch - ttl_seconds`` — so a
-      concurrent writer/committer inside the retention window is never
-      deleted (Z2);
-    * ``.tmp-*`` files and stale ``operations/tmp/<id>`` directories older than
-      the window are removed;
-    * every deletion is bounded by ``max_deletions`` — a backlog never causes
-      an unbounded single pass (Z4).
+    Holds the SQLite write lock across the reference read and every deletion,
+    re-checks each candidate immediately before unlinking, never deletes a
+    leased or referenced object, and aborts (``CleanupError``) on any
+    lock/reference/deletion failure.  ``max_deletions`` bounds one pass.
 
     Returns per-class deletion counts.
     """
     if ttl_seconds < 0:
         raise ValueError("ttl_seconds must be non-negative")
+    if max_deletions < 0:
+        raise ValueError("max_deletions must be non-negative")
     cutoff = now_epoch - ttl_seconds
-    referenced = referenced_sha256(conn)
-    deleted = {"tmp_files": 0, "objects": 0, "operation_tmp_dirs": 0}
-    budget = max_deletions
+    owns_tx = not conn.in_transaction
+    if owns_tx:
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+        except sqlite3.Error:
+            raise CleanupError("cleanup_lock_unavailable") from None
+    try:
+        referenced = referenced_sha256(conn)
+        # Reclaim only leases that already expired: the matching writer can no
+        # longer release them, so its reference commit fails closed and can
+        # never produce a dangling reference.
+        conn.execute(
+            "DELETE FROM object_leases WHERE expires_at <= ?",
+            (float(now_epoch),),
+        )
+        leased = object_leases(conn)
 
-    root_dir = store.root_dir
-    base = root_dir / "sha256"
-    if base.is_dir():
-        for prefix_dir, entry in list(_iter_object_files(root_dir)):
-            if budget <= 0:
-                break
-            name = entry.name
-            try:
-                if name.startswith(".tmp-"):
-                    if entry.stat().st_mtime <= cutoff:
-                        os.unlink(str(entry))
-                        deleted["tmp_files"] += 1
-                        budget -= 1
+        deleted = {"tmp_files": 0, "objects": 0, "operation_tmp_dirs": 0}
+        budget = max_deletions
+
+        root_dir = store.root_dir
+        base = root_dir / "sha256"
+        if base.is_dir():
+            for prefix_dir, entry in list(_iter_object_files(root_dir)):
+                if budget <= 0:
+                    break
+                name = entry.name
+                try:
+                    if name.startswith(".tmp-"):
+                        if entry.stat().st_mtime <= cutoff:
+                            os.unlink(str(entry))
+                            deleted["tmp_files"] += 1
+                            budget -= 1
+                        continue
+                    if entry.stat().st_mtime > cutoff:
+                        continue
+                except FileNotFoundError:
                     continue
-                if name.endswith(".pending"):
-                    # Pending marker sidecar: never delete, and never treat the
-                    # object as cleanable while the marker exists.
-                    continue
-                if entry.stat().st_mtime > cutoff:
-                    continue
+                except OSError:
+                    raise CleanupError("cleanup_delete_failed") from None
                 digest_hex = f"{prefix_dir.name}{name}"
                 if len(digest_hex) != 64:
                     continue
-                if digest_hex in referenced:
+                if digest_hex in referenced or digest_hex in leased:
                     continue
-                if store.is_pending(digest_hex):
+                # Fresh, per-candidate check inside the write lock.
+                if _digest_is_referenced(conn, digest_hex):
                     continue
-                os.unlink(str(entry))
+                try:
+                    os.unlink(str(entry))
+                except FileNotFoundError:
+                    continue
+                except OSError:
+                    raise CleanupError("cleanup_delete_failed") from None
                 deleted["objects"] += 1
                 budget -= 1
-            except OSError:
-                # Partial cleanup is safe (idempotent); a subsequent pass
-                # retries.  The object/reference invariant is never weakened.
-                continue
-        for prefix_dir in sorted(base.iterdir()):
-            if prefix_dir.is_dir():
-                try:
-                    prefix_dir.rmdir()
-                except OSError:
-                    pass
+            for prefix_dir in sorted(base.iterdir()):
+                if prefix_dir.is_dir():
+                    try:
+                        prefix_dir.rmdir()
+                    except OSError:
+                        pass
 
-    if operations_tmp_dir:
-        tmp_root = Path(operations_tmp_dir)
-        if tmp_root.is_dir():
-            for child in sorted(tmp_root.iterdir()):
-                if budget <= 0:
-                    break
-                try:
-                    if child.stat().st_mtime > cutoff:
+        if operations_tmp_dir:
+            tmp_root = Path(operations_tmp_dir)
+            if tmp_root.is_dir():
+                for child in sorted(tmp_root.iterdir()):
+                    if budget <= 0:
+                        break
+                    try:
+                        if child.stat().st_mtime > cutoff:
+                            continue
+                        if child.is_dir():
+                            import shutil
+                            shutil.rmtree(child)
+                            deleted["operation_tmp_dirs"] += 1
+                            budget -= 1
+                        else:
+                            os.unlink(str(child))
+                            deleted["tmp_files"] += 1
+                            budget -= 1
+                    except FileNotFoundError:
                         continue
-                    if child.is_dir():
-                        import shutil
-                        shutil.rmtree(child)
-                        deleted["operation_tmp_dirs"] += 1
-                        budget -= 1
-                    else:
-                        os.unlink(str(child))
-                        deleted["tmp_files"] += 1
-                        budget -= 1
-                except OSError:
-                    continue
+                    except OSError:
+                        raise CleanupError("cleanup_delete_failed") from None
 
-    return deleted
+        if owns_tx:
+            conn.commit()
+        return deleted
+    except BaseException:
+        if owns_tx and conn.in_transaction:
+            conn.rollback()
+        raise
