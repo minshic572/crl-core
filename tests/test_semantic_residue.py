@@ -160,6 +160,13 @@ def _static_relpaths(static_root: str | None = None) -> list[str]:
     return sorted(relpaths)
 
 
+def _shipped_json_files(root: str | None = None) -> list[str]:
+    base = root or _REPO_ROOT
+    return sorted(
+        os.path.basename(p)
+        for p in __import__("glob").glob(os.path.join(base, "*.example.json")))
+
+
 def _served_manifest() -> set[str]:
     """The static filenames the API actually serves (from api.py)."""
     with open(os.path.join(_REPO_ROOT, "crl", "api.py"),
@@ -196,6 +203,10 @@ def scan_sources(static_root: str | None = None) -> tuple[int, list[str]]:
         raise ScanFailure(
             "api.py served manifest differs from the frozen static set: "
             f"{sorted(_served_manifest())}")
+    if _shipped_json_files() != sorted(EXPECTED_SHIPPED_JSON):
+        raise ScanFailure(
+            "shipped JSON set differs from the frozen expected set: "
+            f"actual={_shipped_json_files()}")
 
     sources: list[tuple[str, str]] = []
     for name in sorted(EXPECTED_CLOSURE):
@@ -264,6 +275,18 @@ class SemanticResidueTests(unittest.TestCase):
                 scan_sources()
         finally:
             globals()["compute_closure"] = original
+
+    def test_control_extra_shipped_json_fails(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmp:
+            for name in EXPECTED_SHIPPED_JSON:
+                with open(os.path.join(tmp, name), "w", encoding="utf-8") as fh:
+                    fh.write("{}")
+            with open(os.path.join(tmp, "config.extra.example.json"), "w",
+                      encoding="utf-8") as fh:
+                fh.write("{}")
+            self.assertNotEqual(_shipped_json_files(tmp),
+                                sorted(EXPECTED_SHIPPED_JSON))
 
     def test_control_missing_module_file_fails(self):
         original = globals()["_module_file"]
