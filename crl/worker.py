@@ -93,17 +93,11 @@ def _runtime_blocked_message(code: str) -> str:
             "no longer exist"
         ),
         "target_not_allowed": (
-            "the artifact repository is not in the current effective "
-            "managed project scope"
-        ),
-        "managed_project_scope_revoked": (
-            "the managed project scope was revoked or is inconsistent"
+            "the artifact repository is not in the authoritative scope"
         ),
         "managed_project_application_conflict": (
-            "the managed project application mapping conflicts with the artifact"
-        ),
-        "project_prefix_mismatch": (
-            "the repository does not belong to the managed project prefix"
+            "the artifact application conflicts with the authoritative "
+            "application mapping"
         ),
         # Phase 3 — verify-upstream preflight/config-drift blocks.
         "upstream_invalid_request_payload": (

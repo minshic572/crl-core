@@ -56,7 +56,6 @@ from .artifact_evidence_batch_planner import (
     RC_COORDINATOR_ERROR,
     RC_DEPENDENCY_FAILED,
     RC_MANAGED_PROJECT_APPLICATION_CONFLICT,
-    RC_MANAGED_PROJECT_SCOPE_REVOKED,
     RC_OPERATION_ALREADY_ACTIVE,
     RC_OPERATION_TYPE_DISABLED,
     RC_REGISTRY_PRESENCE_UNKNOWN,
@@ -732,10 +731,8 @@ def _map_create_error(message: str) -> str:
         "target_not_found": "target_not_found",
         "target_not_allowed": "target_not_allowed",
         "invalid_artifact_projection": "invalid_artifact_projection",
-        "managed_project_scope_revoked": "managed_project_scope_revoked",
         "managed_project_application_conflict":
             "managed_project_application_conflict",
-        "project_prefix_mismatch": "project_prefix_mismatch",
         "operation_type_disabled": "operation_type_disabled",
         "tool_operations_disabled": "tool_operations_disabled",
         "signing_disabled": "signing_disabled",

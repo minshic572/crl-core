@@ -249,43 +249,17 @@
     return status || "Unknown";
   }
 
-  // Stable, human-readable explanations for the server error codes that the
-  // G4 management flows can surface.  The server error.code is always shown;
-  // this is only ever presentation copy, never a client-side decision.
+  // Stable, human-readable explanations for the server error codes that an
+  // Operation can surface.  The server error.code is always shown; this is
+  // only ever presentation copy, never a client-side decision.
   function operationErrorCopy(code) {
     var copy = {
-      policy_config_conflict:
-        "Version conflict: the configuration changed since it was loaded. " +
-        "Your draft was kept; compare it against the latest version and resubmit.",
-      policy_override_orphaned:
-        "This change would orphan repository policy overrides. " +
-        "Update or delete the affected overrides first; your draft was kept.",
-      managed_project_scope_revoked:
-        "The managed project scope was revoked (disabled or no longer visible). " +
-        "No write was applied.",
       operation_type_disabled:
         "This operation type is not enabled in the server configuration.",
-      policy_configuration_invalid:
-        "The stored policy configuration is invalid and cannot be safely updated. " +
-        "No write was applied.",
-      harbor_inventory_disabled:
-        "Harbor inventory refresh is disabled in the server configuration.",
-      harbor_inventory_busy:
-        "Another sync is already in progress. Wait a moment and retry.",
       idempotency_conflict:
         "The same idempotency key was reused with a different request.",
       target_not_allowed:
-        "The target is not in the effective managed scope or evidence allowlist.",
-      project_prefix_mismatch:
-        "The target does not match the fixed project identity.",
-      application_not_found:
-        "The selected application no longer exists.",
-      managed_project_required:
-        "The project must be managed before this action.",
-      policy_profile_unconfigured:
-        "The project policy profile is not configured.",
-      policy_override_not_found:
-        "The repository override does not exist.",
+        "The target repository is not in the authoritative scope.",
       admin_token_required:
         "An admin token is required. Connect with the admin token bar.",
       admin_token_invalid:
@@ -1273,11 +1247,7 @@
     operation_type_disabled:
       "This operation type is not enabled in the server configuration.",
     target_not_allowed:
-      "The target is not in the effective managed scope or evidence allowlist.",
-    managed_project_scope_revoked:
-      "The managed project scope was revoked (disabled or no longer visible).",
-    managed_project_application_conflict:
-      "The artifact's application conflicts with the managed project mapping.",
+      "The target repository is not in the authoritative scope.",
     incomplete_crl_observation_evidence:
       "Both CRL observation objects (SBOM and vulnerability) must be complete " +
       "before attestation.",
@@ -2450,8 +2420,6 @@
         "Local tool operations are disabled in the server configuration.",
       signing_disabled:
         "Evidence signing/attestation is disabled in the server configuration.",
-      managed_project_scope_revoked:
-        "The managed project scope was revoked (disabled or no longer visible).",
       registry_presence_unknown:
         "The artifact's registry presence is unknown; it cannot be processed.",
       artifact_not_present:

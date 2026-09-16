@@ -1,15 +1,13 @@
-"""F-02 semantic-residue scan (retained closure + served product surface).
+"""F-02 semantic-residue scan over an explicitly frozen product surface.
 
-Extends the import-closure gate from "no retired C *modules*" to "no retired
-DSR / Phase G semantics" across the whole served product surface:
+Coverage gate (MODEL-COLLABORATION §4.13): the expected source set is frozen
+as an explicit constant.  A missing required item, an extra served resource,
+a closure that differs from the frozen set, or a retired-semantics match all
+fail.  The scan never derives its expectation from the currently-present files.
 
-* the Python production import closure (all 76 modules, packages resolved to
-  ``__init__.py``);
-* the served static product resources under ``crl/static/`` (HTML/JS/CSS);
-* the baseline migration.
-
-The scan is fail-closed: a missing source file, a source set that does not
-match the closure, or a normalized-text match aborts the test.
+Constant controls (always run): removing a required static resource, adding an
+extra served resource, dropping a closure module, or pointing a module at a
+missing file must each make the scan fail.
 """
 
 from __future__ import annotations
@@ -22,19 +20,61 @@ from tests.test_import_closure import compute_closure
 
 _REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 _STATIC_ROOT = os.path.join(_REPO_ROOT, "crl", "static")
-_BASELINE_MIGRATION = os.path.join(
-    _REPO_ROOT, "migrations", "001_crl_core_baseline.sql")
-# Shipped configuration examples (product artifacts, not served by the app).
-_SHIPPED_JSON = (
-    os.path.join(_REPO_ROOT, "config.example.json"),
-    os.path.join(_REPO_ROOT, "config.v2.developer-alpha.example.json"),
+
+# --- Frozen expected product surface (do not derive from the filesystem) ----
+
+EXPECTED_CLOSURE: frozenset[str] = frozenset("""
+crl crl.adapters.assembly crl.adapters.capabilities crl.adapters.contracts
+crl.adapters.gitea crl.adapters.harbor crl.adapters.oci_distribution
+crl.adapters.oci_factory crl.adapters.oci_realm_contract
+crl.adapters.oci_v2_factory crl.adapters.registry
+crl.adapters.repository_inventory crl.adapters.v2_capability_matrix crl.api
+crl.artifact_evidence_batch_coordinator crl.artifact_evidence_batch_planner
+crl.artifact_runtime crl.collectors crl.collectors.gitea
+crl.collectors.gitea_client crl.collectors.harbor
+crl.collectors.harbor_client crl.collectors.harbor_inventory
+crl.collectors.oci_named_resolve crl.config crl.config_v2
+crl.config_v2_assembly crl.configured_oci_targets crl.database crl.dsse_parser
+crl.evidence crl.evidence_discovery crl.evidence_importer crl.evidence_level
+crl.evidence_target_source crl.http_transport crl.imports
+crl.legacy_022_single_source crl.models crl.normalized_imports
+crl.object_store crl.oci_client crl.oci_manifest_resolution crl.oci_transport
+crl.operation_eligibility crl.operations.crl_observation_manifest
+crl.operations.dispatch_client crl.operations.evidence_set
+crl.operations.queue crl.operations.scan_resolver crl.operations.signer_client
+crl.operations.tool_handlers crl.operations.trusted_build_result
+crl.operations.upstream_verifier crl.origin_paths crl.policy
+crl.policy_validation crl.project_scope crl.provenance crl.registry_presence
+crl.sbom_validator crl.scope_config_inventory crl.scope_config_operator
+crl.scope_config_pages crl.scope_config_render crl.scope_config_session
+crl.scope_repositories crl.shared crl.spki crl.sync crl.sync_state
+crl.validation crl.vendor_background crl.vendor_verifier crl.verifier_client
+crl.worker
+""".split())
+
+EXPECTED_STATIC_RELPATHS: tuple[str, ...] = (
+    "crl/static/app.js",
+    "crl/static/index.html",
+    "crl/static/styles.css",
+)
+EXPECTED_INLINE_STATIC: frozenset[str] = frozenset(
+    os.path.basename(p) for p in EXPECTED_STATIC_RELPATHS)
+
+EXPECTED_BASELINE = "migrations/001_crl_core_baseline.sql"
+EXPECTED_SHIPPED_JSON: tuple[str, ...] = (
+    "config.example.json",
+    "config.v2.developer-alpha.example.json",
+)
+EXPECTED_TOTAL_SOURCES = (
+    len(EXPECTED_CLOSURE)
+    + len(EXPECTED_STATIC_RELPATHS)
+    + 1
+    + len(EXPECTED_SHIPPED_JSON)
 )
 
-# Retired DSR / Phase G schema and operation vocabulary.  Operation types are
-# matched as bare tokens (they contain hyphens); target kinds are matched only
-# as quoted strings so ordinary identifiers (e.g. ``harborProjectSearch``) do
-# not produce false positives.
-_FORBIDDEN_TOKENS = (
+# --- Retired semantics (operation names, tables, states, user-visible copy) --
+
+_FORBIDDEN_TOKENS: tuple[str, ...] = (
     # DSR / Phase G tables.
     "repository_scope_",
     "managed_harbor_projects",
@@ -61,16 +101,28 @@ _FORBIDDEN_TOKENS = (
     "scope-revision",
     "scope-act-",
     "scope-rev-",
+    # Retired Phase G management/policy/inventory error codes and copy.
+    "policy_config_conflict",
+    "policy_override_orphaned",
+    "policy_configuration_invalid",
+    "harbor_inventory_disabled",
+    "harbor_inventory_busy",
+    "managed_project_required",
+    "policy_profile_unconfigured",
+    "policy_override_not_found",
+    "managed_project_scope_revoked",
+    "project_prefix_mismatch",
+    "application_not_found",
+    "harbor_project_not_found",
+    "harbor_project_not_visible",
+    "harbor_repository_not_found",
+    "harbor_repository_not_visible",
 )
 
-# Quoted target-kind vocabulary (normalized to lowercase).
 _FORBIDDEN_QUOTED = re.compile(
     r"""["'`](harborproject|harborregistry)["'`]""")
 
-# SQL access to the excluded Harbor inventory staging tables.  The bare names
-# are legitimate B9 legacy v1 configuration keys, so only SQL access is
-# forbidden.  Matched against whitespace-normalized lowercase text.
-_FORBIDDEN_SQL_FRAGMENTS = (
+_FORBIDDEN_SQL_FRAGMENTS: tuple[str, ...] = (
     "from harbor_projects",
     "from harbor_repositories",
     "join harbor_projects",
@@ -80,6 +132,10 @@ _FORBIDDEN_SQL_FRAGMENTS = (
     "update harbor_projects",
     "update harbor_repositories",
 )
+
+
+class ScanFailure(AssertionError):
+    """The frozen coverage contract was violated."""
 
 
 def _normalize(text: str) -> str:
@@ -93,38 +149,66 @@ def _module_file(name: str) -> str:
     return base + ".py"
 
 
-def _static_files() -> list[str]:
-    files: list[str] = []
-    for dirpath, _dirs, names in os.walk(_STATIC_ROOT):
+def _static_relpaths(static_root: str | None = None) -> list[str]:
+    root = static_root or _STATIC_ROOT
+    relpaths: list[str] = []
+    for dirpath, _dirs, names in os.walk(root):
         for name in sorted(names):
-            files.append(os.path.join(dirpath, name))
-    return sorted(files)
+            rel = os.path.relpath(os.path.join(dirpath, name), root)
+            relpaths.append(os.path.join("crl", "static", rel).replace(
+                os.sep, "/"))
+    return sorted(relpaths)
+
+
+def _served_manifest() -> set[str]:
+    """The static filenames the API actually serves (from api.py)."""
+    with open(os.path.join(_REPO_ROOT, "crl", "api.py"),
+              encoding="utf-8") as handle:
+        text = handle.read()
+    return set(re.findall(r'_static\("([^"]+)"', text))
 
 
 def _read(path: str) -> str:
     if not os.path.isfile(path):
-        raise AssertionError(f"semantic scan source missing: {path}")
+        raise ScanFailure(f"semantic scan source missing: {path}")
     with open(path, encoding="utf-8") as handle:
         return handle.read()
 
 
-def scan_sources() -> tuple[int, list[str]]:
-    """Return ``(scanned_count, violations)``; fail-closed on missing files."""
+def scan_sources(static_root: str | None = None) -> tuple[int, list[str]]:
+    """Return ``(scanned_count, violations)``; fail-closed on any mismatch."""
+    # 1. Frozen closure check (no self-referential "current actual" set).
     closure = compute_closure()
+    if closure != EXPECTED_CLOSURE:
+        raise ScanFailure(
+            "import closure differs from the frozen expected set: "
+            f"missing={sorted(EXPECTED_CLOSURE - closure)} "
+            f"extra={sorted(closure - EXPECTED_CLOSURE)}")
+
+    # 2. Frozen served-static check.
+    actual_static = _static_relpaths(static_root)
+    if set(actual_static) != set(EXPECTED_STATIC_RELPATHS):
+        raise ScanFailure(
+            "served static set differs from the frozen expected set: "
+            f"missing={sorted(set(EXPECTED_STATIC_RELPATHS) - set(actual_static))} "
+            f"extra={sorted(set(actual_static) - set(EXPECTED_STATIC_RELPATHS))}")
+    if _served_manifest() != EXPECTED_INLINE_STATIC:
+        raise ScanFailure(
+            "api.py served manifest differs from the frozen static set: "
+            f"{sorted(_served_manifest())}")
+
     sources: list[tuple[str, str]] = []
-    for name in sorted(closure):
+    for name in sorted(EXPECTED_CLOSURE):
         sources.append((name, _read(_module_file(name))))
-    static = _static_files()
-    if not static:
-        raise AssertionError("no served static resources found")
-    for path in static:
-        sources.append((os.path.relpath(path, _REPO_ROOT), _read(path)))
-    # The baseline migration and the shipped configuration examples are part
-    # of the product surface.
-    sources.append((os.path.relpath(_BASELINE_MIGRATION, _REPO_ROOT),
-                    _read(_BASELINE_MIGRATION)))
-    for path in _SHIPPED_JSON:
-        sources.append((os.path.relpath(path, _REPO_ROOT), _read(path)))
+    for rel in EXPECTED_STATIC_RELPATHS:
+        physical = os.path.join(_REPO_ROOT, rel)
+        if static_root is not None:
+            physical = os.path.join(static_root, os.path.basename(rel))
+        sources.append((rel, _read(physical)))
+    sources.append((EXPECTED_BASELINE, _read(
+        os.path.join(_REPO_ROOT, EXPECTED_BASELINE))))
+    for rel in EXPECTED_SHIPPED_JSON:
+        sources.append((rel, _read(os.path.join(_REPO_ROOT, rel))))
 
     violations: list[str] = []
     for label, raw in sources:
@@ -141,27 +225,47 @@ def scan_sources() -> tuple[int, list[str]]:
 
 
 class SemanticResidueTests(unittest.TestCase):
-    def test_scan_covers_all_sources_and_finds_no_residue(self):
-        closure_count = len(compute_closure())
-        static_count = len(_static_files())
+    def test_scan_covers_frozen_set_and_finds_no_residue(self):
         scanned, violations = scan_sources()
-        # Coverage assertion: closure + served static + baseline + shipped JSON.
-        self.assertEqual(
-            scanned, closure_count + static_count + 1 + len(_SHIPPED_JSON))
+        self.assertEqual(scanned, EXPECTED_TOTAL_SOURCES)
         self.assertEqual(violations, [], "retired semantics remain in product")
 
-    def test_scan_coverage_includes_static_and_python(self):
-        labels = []
-        for name in compute_closure():
-            labels.append(_module_file(name))
-        from tests.test_semantic_residue import _module_file as _mf
-        self.assertTrue(all(os.path.isfile(_mf(n))
-                            for n in compute_closure()))
-        self.assertTrue(any(p.endswith(".js") for p in _static_files()))
-        self.assertTrue(any(p.endswith(".html") for p in _static_files()))
+    def test_served_manifest_matches_frozen_static_set(self):
+        self.assertEqual(_served_manifest(), EXPECTED_INLINE_STATIC)
 
-    def test_scan_fails_closed_on_missing_module(self):
-        import crl.evidence
+    # -- §4.13 coverage controls: removing/adding a required item fails ------
+
+    def test_control_missing_required_static_fails(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmp:
+            with open(os.path.join(tmp, "index.html"), "w",
+                      encoding="utf-8") as handle:
+                handle.write("<html></html>")
+            with self.assertRaises(ScanFailure):
+                scan_sources(static_root=tmp)
+
+    def test_control_extra_served_resource_fails(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmp:
+            for name in EXPECTED_INLINE_STATIC:
+                with open(os.path.join(tmp, name), "w", encoding="utf-8") as fh:
+                    fh.write("")
+            with open(os.path.join(tmp, "extra-served.js"), "w",
+                      encoding="utf-8") as fh:
+                fh.write("")
+            with self.assertRaises(ScanFailure):
+                scan_sources(static_root=tmp)
+
+    def test_control_dropped_closure_module_fails(self):
+        original = globals()["compute_closure"]
+        globals()["compute_closure"] = lambda: EXPECTED_CLOSURE - {"crl.api"}
+        try:
+            with self.assertRaises(ScanFailure):
+                scan_sources()
+        finally:
+            globals()["compute_closure"] = original
+
+    def test_control_missing_module_file_fails(self):
         original = globals()["_module_file"]
 
         def _broken(name: str) -> str:
@@ -171,7 +275,7 @@ class SemanticResidueTests(unittest.TestCase):
 
         globals()["_module_file"] = _broken
         try:
-            with self.assertRaises(AssertionError):
+            with self.assertRaises(ScanFailure):
                 scan_sources()
         finally:
             globals()["_module_file"] = original

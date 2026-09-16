@@ -92,8 +92,8 @@ RC_BATCH_MATERIALIZATION_DRIFT = "batch_materialization_drift"
 RC_ARTIFACT_NOT_PRESENT = "artifact_not_present"
 RC_REGISTRY_PRESENCE_UNKNOWN = "registry_presence_unknown"
 RC_ARTIFACT_IDENTITY_CHANGED = "artifact_identity_changed"
-RC_MANAGED_PROJECT_SCOPE_REVOKED = "managed_project_scope_revoked"
 RC_MANAGED_PROJECT_APPLICATION_CONFLICT = "managed_project_application_conflict"
+RC_TARGET_NOT_ALLOWED = "target_not_allowed"
 RC_OPERATION_ALREADY_ACTIVE = "operation_already_active"
 RC_ALREADY_SATISFIED = "already_satisfied"
 RC_DEPENDENCY_FAILED = "dependency_failed"
@@ -505,7 +505,7 @@ def compute_batch_plan(
             base["itemStatus"] = ITEM_BLOCKED
             base["reasonCode"] = (
                 scope["reasonCode"]
-                or RC_MANAGED_PROJECT_SCOPE_REVOKED
+                or RC_TARGET_NOT_ALLOWED
             )
             base["steps"] = []
             items.append(base)
