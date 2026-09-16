@@ -1,0 +1,408 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Cyber Supply Chain Security</title>
+<link rel="stylesheet" href="/styles.css">
+</head>
+<body>
+<header>
+  <h1>Cyber Supply Chain Security</h1>
+  <nav>
+    <a href="#" class="nav-dashboard active">Dashboard</a>
+    <a href="#" class="nav-applications">Applications</a>
+    <a href="#" class="nav-artifacts">Artifacts</a>
+    <a href="#" class="nav-revisions">Revisions</a>
+    <a href="#" class="nav-builds">Builds</a>
+    <a href="#" class="nav-sync-status">Sync Status</a>
+    <a href="#" class="nav-data-quality">Data Quality</a>
+    <a href="#" class="nav-evidence">Evidence</a>
+    <a href="#" class="nav-trust">Trust</a>
+    <a href="#" class="nav-source-links">Source Links</a>
+    <a href="#" class="nav-harbor-projects">Harbor Projects</a>
+    <a href="#" class="nav-policy">Policy</a>
+    <a href="#" class="nav-trusted-vendors">Trusted Vendors</a>
+  </nav>
+</header>
+
+<main>
+  <section class="status-banner" id="health-banner">
+    <span class="status-indicator loading"></span>
+    <span id="health-text">Checking platform health&hellip;</span>
+  </section>
+
+  <!-- Admin Token session bar (Phase G4) -->
+  <section class="admin-token-bar" id="admin-token-bar">
+    <label for="admin-token-input">Admin Token</label>
+    <input type="password" id="admin-token-input" autocomplete="off"
+           autocorrect="off" autocapitalize="off" spellcheck="false"
+           placeholder="Enter the admin token to enable management writes">
+    <label class="admin-token-persist">
+      <input type="checkbox" id="admin-token-persist"> Keep in this tab
+    </label>
+    <button type="button" id="admin-token-set" class="btn">Connect</button>
+    <button type="button" id="admin-token-clear" class="btn hidden">Disconnect</button>
+    <span id="admin-token-status" class="obs-note"></span>
+  </section>
+
+  <!-- Dashboard View -->
+  <div id="view-dashboard">
+    <section class="summary-grid" id="summary-grid">
+      <div class="summary-card"><div class="value skeleton">—</div><div class="label">Applications</div></div>
+      <div class="summary-card"><div class="value skeleton">—</div><div class="label">Revisions</div></div>
+      <div class="summary-card"><div class="value skeleton">—</div><div class="label">Build Runs</div></div>
+      <div class="summary-card"><div class="value skeleton">—</div><div class="label">Artifacts</div></div>
+      <div class="summary-card"><div class="value skeleton">—</div><div class="label">Evidence Records</div></div>
+      <div class="summary-card"><div class="value skeleton">—</div><div class="label">Operations</div></div>
+    </section>
+
+    <section class="empty-state" id="empty-state">
+      <div class="empty-icon">&#9670;</div>
+      <h2>No Data Yet</h2>
+      <p>
+        Slice 2 is running. This dashboard shows data imported from sanitized
+        Gitea and Harbor fixtures. Check the Applications, Revisions, and
+        Artifacts pages for details.
+      </p>
+      <p class="meta">
+        Control Plane &middot; poc-v0.1-slice4 &middot;
+        Python 3.13 stdlib &middot; SQLite
+      </p>
+    </section>
+  </div>
+
+  <!-- Applications View -->
+  <div id="view-applications" class="hidden">
+    <h2 class="page-title">Applications</h2>
+    <div id="applications-list" class="card-list">
+      <div class="empty-state"><p>Loading&hellip;</p></div>
+    </div>
+  </div>
+
+  <!-- Revisions View -->
+  <div id="view-revisions" class="hidden">
+    <h2 class="page-title">Revisions</h2>
+    <div class="filter-bar">
+      <input type="text" id="revision-search" placeholder="Search by commit SHA or repository&hellip;">
+    </div>
+    <div id="revisions-list" class="card-list">
+      <div class="empty-state"><p>Loading&hellip;</p></div>
+    </div>
+  </div>
+
+  <!-- Artifacts View -->
+  <div id="view-artifacts" class="hidden">
+    <h2 class="page-title">Artifacts</h2>
+    <div class="filter-bar">
+      <input type="text" id="artifact-search" placeholder="Search by repository or digest&hellip;">
+      <label class="filter-checkbox" for="artifact-hide-absent">
+        <input type="checkbox" id="artifact-hide-absent" checked>
+        Hide artifacts no longer in the registry
+      </label>
+    </div>
+
+    <!-- Artifact Evidence Batch toolbar (Artifact Evidence Batch Completion) -->
+    <div id="aeb-toolbar" class="aeb-toolbar">
+      <span class="aeb-selected" id="aeb-selected-count">Selected: 0</span>
+      <button type="button" id="aeb-select-all" class="btn">Select all shown</button>
+      <button type="button" id="aeb-clear-selection" class="btn">Clear</button>
+      <button type="button" id="aeb-fill-gaps" class="btn">Complete missing evidence</button>
+      <button type="button" id="aeb-refresh-evidence" class="btn">Force refresh CRL evidence</button>
+      <span id="aeb-toolbar-status" class="obs-note"></span>
+    </div>
+
+    <!-- Artifact Evidence Batch preview/confirm + progress panel -->
+    <div id="aeb-panel" class="hidden">
+      <button type="button" id="aeb-panel-close" class="btn">&#8592; Back to Artifacts</button>
+      <h3 class="page-title" id="aeb-panel-title"></h3>
+      <div id="aeb-preview-summary" class="detail-card"></div>
+      <div id="aeb-preview-items" class="detail-card"></div>
+      <div id="aeb-confirm-row" class="form-actions">
+        <button type="button" id="aeb-confirm" class="btn">Start completion</button>
+        <button type="button" id="aeb-cancel-batch" class="btn btn-danger hidden">Cancel batch</button>
+      </div>
+      <div id="aeb-status"></div>
+      <div id="aeb-progress" class="detail-card hidden"></div>
+      <div id="aeb-progress-items" class="detail-card hidden"></div>
+    </div>
+
+    <div id="artifacts-list" class="card-list">
+      <div class="empty-state"><p>Loading&hellip;</p></div>
+    </div>
+
+    <!-- Phase G5: Evidence completion detail panel -->
+    <div id="artifact-evidence-panel" class="hidden">
+      <button type="button" id="artifact-evidence-back" class="btn">&#8592; Back to Artifacts</button>
+      <h3 class="page-title" id="artifact-evidence-title"></h3>
+      <div id="artifact-evidence-identity" class="detail-card"></div>
+      <div id="artifact-evidence-scope" class="detail-card"></div>
+      <h4 class="subheading">Evidence gaps</h4>
+      <div id="artifact-evidence-gaps" class="detail-card"></div>
+      <h4 class="subheading">Evidence completion operations</h4>
+      <div id="artifact-evidence-operations" class="detail-card"></div>
+      <div id="artifact-evidence-status"></div>
+    </div>
+
+    <!-- External-Origin Phase 6: Origin path detail panel (read-only) -->
+    <div id="artifact-origin-paths-panel" class="hidden">
+      <button type="button" id="artifact-origin-paths-back" class="btn">&#8592; Back to Artifacts</button>
+      <h3 class="page-title" id="artifact-origin-paths-title"></h3>
+      <div id="artifact-origin-paths-summary" class="detail-card"></div>
+      <h4 class="subheading">Origin path history</h4>
+      <div id="artifact-origin-paths-list" class="detail-card"></div>
+      <p class="obs-note">Source verification only &mdash; not a policy decision or promotion.</p>
+    </div>
+  </div>
+
+  <!-- Builds View -->
+  <div id="view-builds" class="hidden">
+    <h2 class="page-title">Build Runs</h2>
+    <div class="filter-bar">
+      <input type="text" id="build-search" placeholder="Search by revision ID&hellip;">
+    </div>
+    <div id="builds-list" class="card-list">
+      <div class="empty-state"><p>Loading&hellip;</p></div>
+    </div>
+  </div>
+
+  <!-- Sync Status View -->
+  <div id="view-sync-status" class="hidden">
+    <h2 class="page-title">Sync Status</h2>
+    <div id="sync-status-list" class="card-list">
+      <div class="empty-state"><p>Loading&hellip;</p></div>
+    </div>
+  </div>
+
+  <!-- Data Quality View -->
+  <div id="view-data-quality" class="hidden">
+    <h2 class="page-title">Data Quality Issues</h2>
+    <div class="filter-bar">
+      <input type="text" id="dq-search" placeholder="Search by collector or target&hellip;">
+    </div>
+    <div id="dq-issues-list" class="card-list">
+      <div class="empty-state"><p>Loading&hellip;</p></div>
+    </div>
+  </div>
+
+  <!-- Evidence View (Slice 4) -->
+  <div id="view-evidence" class="hidden">
+    <h2 class="page-title">Evidence</h2>
+    <div class="filter-bar">
+      <input type="text" id="evidence-search" placeholder="Search by subject digest or artifact ID&hellip;">
+    </div>
+    <div id="evidence-list" class="card-list">
+      <div class="empty-state"><p>Loading&hellip;</p></div>
+    </div>
+  </div>
+
+  <!-- Trust View (Slice 4) -->
+  <div id="view-trust" class="hidden">
+    <h2 class="page-title">Trust</h2>
+    <div class="filter-bar">
+      <input type="text" id="trust-search" placeholder="Search by repository or digest&hellip;">
+    </div>
+    <div id="trust-list" class="card-list">
+      <div class="empty-state"><p>Loading&hellip;</p></div>
+    </div>
+  </div>
+
+  <!-- Source Links View (Link-B) -->
+  <div id="view-source-links" class="hidden">
+    <h2 class="page-title">Source Links</h2>
+    <div class="filter-bar">
+      <input type="text" id="source-links-search" placeholder="Search by commit SHA or digest&hellip;">
+    </div>
+    <div id="source-links-list" class="card-list">
+      <div class="empty-state"><p>Loading&hellip;</p></div>
+    </div>
+  </div>
+
+  <!-- Harbor Projects View (Phase G1/G4) -->
+  <div id="view-harbor-projects" class="hidden">
+    <h2 class="page-title">Harbor Projects</h2>
+    <div class="filter-bar">
+      <select id="harbor-project-filter" aria-label="Filter by visibility status">
+        <option value="all">All projects</option>
+        <option value="visible">Visible</option>
+        <option value="not_visible">Not visible</option>
+        <option value="unknown">Unknown</option>
+      </select>
+      <input type="text" id="harbor-project-search" placeholder="Search by project name&hellip;">
+      <button type="button" id="harbor-inventory-refresh" class="btn">Refresh inventory</button>
+    </div>
+    <div id="harbor-inventory-operation-status"></div>
+    <div id="harbor-projects-list" class="card-list">
+      <div class="empty-state"><p>Loading&hellip;</p></div>
+    </div>
+    <div id="harbor-repositories-panel" class="hidden">
+      <button type="button" id="harbor-repo-back" class="btn">&#8592; Back to Projects</button>
+      <h3 id="harbor-repositories-title" class="page-title"></h3>
+      <div id="harbor-repositories-list" class="card-list">
+        <div class="empty-state"><p>Loading&hellip;</p></div>
+      </div>
+    </div>
+    <div id="harbor-repository-detail-panel" class="hidden">
+      <button type="button" id="harbor-repository-detail-back" class="btn">&#8592; Back to Repositories</button>
+      <div id="harbor-repository-detail" class="card-list">
+        <div class="empty-state"><p>Loading&hellip;</p></div>
+      </div>
+    </div>
+
+    <!-- Project management panel (Phase G4) -->
+    <div id="harbor-project-management-panel" class="hidden">
+      <button type="button" id="harbor-management-back" class="btn">&#8592; Back to Projects</button>
+      <h3 class="page-title" id="harbor-management-title"></h3>
+      <div id="harbor-management-facts" class="detail-card"></div>
+      <div class="detail-card">
+        <fieldset>
+          <legend>Managed Project</legend>
+          <div class="form-field">
+            <label for="harbor-management-application">Application</label>
+            <select id="harbor-management-application"></select>
+          </div>
+          <div class="form-field">
+            <label>Project Prefix (fixed, cannot be edited)</label>
+            <code id="harbor-management-prefix" class="mono-block break-all"></code>
+          </div>
+          <div class="form-field">
+            <label for="harbor-management-prefix-confirm" class="inline-label">
+              <input type="checkbox" id="harbor-management-prefix-confirm">
+              I confirm the Project Prefix shown above is the correct Project
+              boundary, and that enabling manages this Project in CRL (its visible
+              Repositories become dynamic sync targets and the Project becomes the
+              default policy boundary).
+            </label>
+          </div>
+          <div class="form-actions">
+            <button type="button" id="harbor-management-enable" class="btn">Enable project</button>
+          </div>
+          <hr>
+          <div class="form-field">
+            <label for="harbor-management-disable-confirm" class="inline-label">
+              <input type="checkbox" id="harbor-management-disable-confirm">
+              I understand disabling keeps historical Artifact/Evidence/Profile/Override
+              data but blocks new dynamic sync and new evidence-completion Operations.
+            </label>
+          </div>
+          <div class="form-actions">
+            <button type="button" id="harbor-management-disable" class="btn">Disable project</button>
+          </div>
+        </fieldset>
+      </div>
+      <div id="harbor-management-operation-status"></div>
+    </div>
+
+    <!-- Project Profile editor panel (Phase G4) -->
+    <div id="harbor-profile-editor-panel" class="hidden">
+      <button type="button" id="harbor-profile-editor-back" class="btn">&#8592; Back to Projects</button>
+      <h3 class="page-title" id="harbor-profile-editor-title"></h3>
+      <div id="harbor-profile-editor-facts" class="detail-card"></div>
+      <div class="detail-card">
+        <fieldset>
+          <legend>Project Default Policy Profile</legend>
+          <div class="form-field">
+            <label for="harbor-profile-bundle-id">Bundle ID</label>
+            <input type="text" id="harbor-profile-bundle-id" maxlength="128">
+          </div>
+          <div class="form-field">
+            <label for="harbor-profile-mode">Mode</label>
+            <select id="harbor-profile-mode">
+              <option value="observe">observe</option>
+              <option value="enforce">enforce</option>
+            </select>
+          </div>
+          <p class="obs-note hidden" id="harbor-profile-mode-warning">
+            Declaration only &mdash; this phase does not trigger Harbor promotion,
+            quarantine or admission.
+          </p>
+          <div id="harbor-profile-rules-builder"></div>
+          <div class="form-actions">
+            <button type="button" id="harbor-profile-add-rule" class="btn">Add rule</button>
+            <button type="button" id="harbor-profile-save" class="btn">Save profile</button>
+          </div>
+          <div id="harbor-profile-validation"></div>
+          <div id="harbor-profile-dependency-warning"></div>
+        </fieldset>
+      </div>
+      <div id="harbor-profile-operation-status"></div>
+    </div>
+
+    <!-- Repository Override editor panel (Phase G4) -->
+    <div id="harbor-repository-override-panel" class="hidden">
+      <button type="button" id="harbor-repository-override-back" class="btn">&#8592; Back to Repository</button>
+      <h3 class="page-title" id="harbor-repository-override-title"></h3>
+      <div id="harbor-repository-override-base" class="detail-card"></div>
+      <div id="harbor-repository-override-override" class="detail-card"></div>
+      <div id="harbor-repository-override-effective" class="detail-card"></div>
+      <div class="detail-card">
+        <fieldset>
+          <legend>Edit Repository Override</legend>
+          <div class="form-field">
+            <label for="harbor-override-reason">Reason (required)</label>
+            <textarea id="harbor-override-reason" rows="3" maxlength="512"></textarea>
+          </div>
+          <div class="form-field">
+            <label>Rule replacements</label>
+            <p class="obs-note">Replace a Project base rule by selecting it below.
+              The full replacement rule keeps the same rule ID.</p>
+            <div id="harbor-override-replacements-builder"></div>
+          </div>
+          <div class="form-field">
+            <label>Additional rules</label>
+            <div id="harbor-override-additional-builder"></div>
+            <div class="form-actions">
+              <button type="button" id="harbor-override-add-additional" class="btn">Add additional rule</button>
+            </div>
+          </div>
+          <div id="harbor-override-validation"></div>
+          <div class="form-actions">
+            <button type="button" id="harbor-override-save" class="btn">Save override</button>
+            <button type="button" id="harbor-override-delete" class="btn btn-danger">Delete override</button>
+          </div>
+          <p class="obs-note hidden" id="harbor-override-delete-note">
+            Deleting the override restores inheritance of the Project default
+            policy. This cannot be undone.
+          </p>
+        </fieldset>
+      </div>
+      <div id="harbor-repository-override-operation-status"></div>
+    </div>
+  </div>
+
+  <!-- Policy View (Phase F) -->
+  <div id="view-policy" class="hidden">
+    <h2 class="page-title">Policy</h2>
+    <div class="policy-meta" id="policy-meta">
+      <div class="empty-state"><p>Loading policy bundle&hellip;</p></div>
+    </div>
+    <div class="filter-bar">
+      <input type="text" id="policy-search" placeholder="Search by repository or digest&hellip;">
+    </div>
+    <div id="policy-list" class="card-list">
+      <div class="empty-state"><p>Loading&hellip;</p></div>
+    </div>
+  </div>
+
+  <!-- Trusted Vendors View (External-Origin Phase 6, read-only) -->
+  <div id="view-trusted-vendors" class="hidden">
+    <h2 class="page-title">Trusted Vendors</h2>
+    <p class="obs-note">Configured offline verification public keys. Source verification only &mdash; not a policy decision or promotion.</p>
+    <div id="trusted-vendors-list" class="card-list">
+      <div class="empty-state"><p>Loading&hellip;</p></div>
+    </div>
+  </div>
+
+  <section class="error-state hidden" id="error-state">
+    <h2>Connection Error</h2>
+    <p id="error-message"></p>
+  </section>
+</main>
+
+<footer>
+  <p>Cyber Supply Chain Security — PoC v0.1</p>
+</footer>
+
+<script src="/app.js"></script>
+</body>
+</html>

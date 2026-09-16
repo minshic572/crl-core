@@ -1,0 +1,183 @@
+"""
+Gitea 1.24.7 HTTP client — paginated, bounded, capability-gated.
+
+Uses the shared BoundedHTTPTransport.  Never accesses the network
+directly — all requests go through the transport layer.
+
+The Workflow Run endpoint is capability-gated: only a reviewed ``404``
+from ``GET /api/v1/repos/{owner}/{repo}/actions/runs`` marks the
+capability missing.  ``403``/``401`` are permission/credential
+failures and propagate as :class:`TransportError` — they are never a
+missing capability (P1 design §5.2, remediation of audit P1-4).
+
+Path segments are percent-encoded individually.
+"""
+
+from __future__ import annotations
+
+from typing import Any
+from urllib.parse import quote
+
+from ..http_transport import (
+    BoundedHTTPTransport,
+    TransportError,
+    PAGINATION_LIMIT_EXCEEDED,
+    UNEXPECTED_JSON_SHAPE,
+)
+
+
+# ---------------------------------------------------------------------------
+# Client
+# ---------------------------------------------------------------------------
+
+class GiteaClient:
+    """Read-only Gitea API client for a single repository target."""
+
+    def __init__(
+        self,
+        transport: BoundedHTTPTransport,
+        base_url: str,
+        owner: str,
+        repository: str,
+        page_size: int = 50,
+        max_pages: int = 100,
+        max_attempts: int = 3,
+        retry_base_seconds: int = 1,
+        retry_max_seconds: int = 30,
+    ):
+        self._transport = transport
+        self._base = base_url.rstrip("/")
+        self.owner = owner
+        self.repository = repository
+        self.page_size = page_size
+        self.max_pages = max_pages
+        self.max_attempts = max_attempts
+        self.retry_base_seconds = retry_base_seconds
+        self.retry_max_seconds = retry_max_seconds
+
+        # Capability flags.
+        self._workflow_runs_available: bool | None = None
+
+    @property
+    def target_key(self) -> str:
+        return f"gitea:{self.owner}/{self.repository}"
+
+    @property
+    def full_name(self) -> str:
+        return f"{self.owner}/{self.repository}"
+
+    def _url(self, path: str) -> str:
+        """Build a full URL from an API path."""
+        return f"{self._base}{path}"
+
+    def _get(self, path: str) -> Any:
+        """Fetch a single JSON response."""
+        return self._transport.get_json(
+            self._url(path),
+            max_attempts=self.max_attempts,
+            retry_base_seconds=self.retry_base_seconds,
+            retry_max_seconds=self.retry_max_seconds,
+        )
+
+    def _paginate(self, path_fmt: str, page_param: str = "page",
+                  limit_param: str = "limit") -> list[dict[str, Any]]:
+        """Paginate through a list endpoint.
+
+        Returns the concatenated list of items from all pages.
+        Raises TransportError on pagination limit exceeded or shape errors.
+        """
+        all_items: list[dict[str, Any]] = []
+        for page_num in range(1, self.max_pages + 1):
+            encoded_owner = quote(self.owner, safe="")
+            encoded_repo = quote(self.repository, safe="")
+            path = path_fmt.format(owner=encoded_owner, repo=encoded_repo)
+            sep = "&" if "?" in path else "?"
+            full_path = f"{path}{sep}{page_param}={page_num}&{limit_param}={self.page_size}"
+
+            data = self._get(full_path)
+
+            if not isinstance(data, list):
+                raise TransportError(
+                    UNEXPECTED_JSON_SHAPE,
+                    f"expected JSON array for page {page_num}, "
+                    f"got {type(data).__name__}",
+                )
+
+            all_items.extend(data)
+
+            # End conditions: empty page or short page.
+            if len(data) == 0:
+                break
+            if len(data) < self.page_size:
+                break
+        else:
+            # Reached max_pages — could be more data.
+            raise TransportError(
+                PAGINATION_LIMIT_EXCEEDED,
+                f"reached max_pages={self.max_pages} for "
+                f"{self.full_name}",
+            )
+
+        return all_items
+
+    # ------------------------------------------------------------------
+    # Repository
+    # ------------------------------------------------------------------
+
+    def get_repository(self) -> dict[str, Any]:
+        """Fetch repository metadata.
+
+        GET /api/v1/repos/{owner}/{repo}
+        """
+        encoded_owner = quote(self.owner, safe="")
+        encoded_repo = quote(self.repository, safe="")
+        data = self._get(f"/api/v1/repos/{encoded_owner}/{encoded_repo}")
+        if not isinstance(data, dict):
+            raise TransportError(
+                UNEXPECTED_JSON_SHAPE,
+                "repository response must be a JSON object",
+            )
+        return data
+
+    # ------------------------------------------------------------------
+    # Commits
+    # ------------------------------------------------------------------
+
+    def get_commits(self) -> list[dict[str, Any]]:
+        """Fetch recent commits.
+
+        GET /api/v1/repos/{owner}/{repo}/commits
+        """
+        fmt = "/api/v1/repos/{owner}/{repo}/commits"
+        return self._paginate(fmt, page_param="page", limit_param="limit")
+
+    # ------------------------------------------------------------------
+    # Workflow runs (capability-gated)
+    # ------------------------------------------------------------------
+
+    def get_workflow_runs(self) -> list[dict[str, Any]]:
+        """Fetch workflow runs — capability-gated.
+
+        GET /api/v1/repos/{owner}/{repo}/actions/runs
+        """
+        if self._workflow_runs_available is False:
+            return []
+
+        encoded_owner = quote(self.owner, safe="")
+        encoded_repo = quote(self.repository, safe="")
+        fmt = f"/api/v1/repos/{encoded_owner}/{encoded_repo}/actions/runs"
+        try:
+            return self._paginate(fmt, page_param="page", limit_param="limit")
+        except TransportError as exc:
+            # Only a reviewed 404 (endpoint absent on this Gitea version)
+            # latches the capability as missing.  401/403 are permission
+            # failures and propagate; the sync orchestrator maps them to
+            # a permanent auth failure (audit P1-4 remediation).
+            if exc.code == "http_404":
+                self._workflow_runs_available = False
+                return []
+            raise
+
+    @property
+    def workflow_runs_capability_missing(self) -> bool:
+        return self._workflow_runs_available is False

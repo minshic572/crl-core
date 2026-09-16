@@ -1,0 +1,62 @@
+# macOS / editors
+.DS_Store
+**/.DS_Store
+.idea/
+.vscode/
+*.swp
+*~
+
+# Local secrets and environment overrides
+.env
+.env.*
+**/.env
+**/.env.*
+!.env.example
+!**/.env.example
+
+# Private keys and local credentials
+*.key
+*.pem
+*.p12
+*.pfx
+*.kdbx
+
+# Databases and runtime state
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite3
+*.pid
+*.log
+
+# Local runtime data, object store and local configuration
+data/
+config.json
+config.live.json
+config.v2.*.json
+!config.example.json
+!config.v2.developer-alpha.example.json
+scope-candidates.json
+
+# Generated reports, evidence and build output
+artifacts/
+output/
+reports/
+coverage/
+dist/
+build/
+*.sarif
+
+# Tool caches
+.cache/
+__pycache__/
+*.pyc
+.pytest_cache/
+.venv/
+
+# Temporary and backup files
+tmp/
+temp/
+*.bak
+*.tmp

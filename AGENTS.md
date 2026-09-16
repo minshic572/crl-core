@@ -1,0 +1,75 @@
+# crl-core 项目级说明
+
+crl-core 是 CyberResilienceLaboratory（CRL）的**最小核心**实现：多源软件供应链安全证据
+管理平台的证据发现、保存、验证、关联、缺口、受控补全与只读 API/UI。它从空库初始化，
+使用全新的最小 schema 基线，并以 `scope_repositories` 作为唯一授权范围权威。
+
+产品合同以本仓库两份文件为准：
+
+- `PRODUCT-SCOPE.md`：产品定位、核心能力、补全与外部平台边界、核心/扩展/环境、Policy 边界、
+  管理范围与资产发现责任、多源含义、成功标准。
+- `CORE-DOMAIN-MODEL.md`：模型原则、核心对象、身份规则、状态分离、核心与 Adapter 数据边界、
+  扩展规则。
+
+## 不可变工程边界
+
+- 标准原始 Evidence 是事实；SQLite/UI/存在性分类是可重建投影。
+- 稳定身份使用 Repository URI、完整 Commit SHA、完整 OCI Digest 和内容 SHA-256。
+  Tag、Branch、Commit 前缀和 Provider 私有 ID 永不作身份或授权键。
+- **唯一范围权威**：仓库级 `scope_repositories`（规范 Repository URI 唯一键）。唯一写入者 =
+  Worker，且只在 Scope 纳入 Operation 的成功事务内写入；HTTP 请求线程不写范围。
+- **授权单一判据**：任何 Tier 1/Tier 2 操作的可执行性只由目标的规范 Repository URI 是否在
+  `scope_repositories` 中决定。Harbor 项目纳管、Provider 私有分组、inventory、application
+  映射、project prefix 以及冻结配置 target 都**不是**授权条件。
+- **永不删除历史**：Artifact、Evidence、Observation、tag 观测记录、范围纳入历史都不删除；
+  无 `deleted` 语义；无 revision/seal/activation/`snapshot_seq`/删除门/因果单调权威快照。
+- **观察与授权分离**：是否在范围内、是否观察到、是否发现合法 Evidence、是否验证通过、
+  是否被 Trust Policy 接受、Operation 是否成功、下游是否放行，互不推导；`unknown` ≠ `absent`。
+- **确认与发现分离**：确认（范围内已知仓库 = 标准 OCI `tags/list` + tag→digest 闭环）属 Tier 0；
+  发现（注册表内未知仓库 = Provider 原生枚举）只作可选只读来源，不参与授权与确认。
+- **写路径**：HTTP 请求线程只解析、校验、入队 Operation；同步、扫描、Shell、签名、验证、长任务
+  只由 Worker 执行，白名单参数数组、`shell=False`。
+- **Provider 观察只读**：Base URL/Origin/Credential/Header/重定向只来自服务端固定配置，客户端
+  不可覆盖。
+- **Secret 边界**：Secret 不进入样例、日志、异常、SQLite、API、Fixture、CLI JSON 或 Git diff。
+
+## 目标与入口
+
+- 入口沿用 `python -m crl.api` / `python -m crl.worker` 命名；另有 `crl.sync`、
+  `crl.scope_config_operator`、`crl.legacy_config_report`。
+- 保留 B9（v1+v2 双配置）与 8081 选择工具；本阶段不改造。
+
+## 目录
+
+| 路径 | 作用 |
+| --- | --- |
+| `crl/` | CRL Core 与 Provider 实现 |
+| `crl/adapters/` | Adapter/Capability 合同与装配 |
+| `crl/collectors/` | Gitea/Harbor Parser/Client；OCI 命名解析 |
+| `migrations/` | 顺序、带校验和的 SQLite 基线 Migration |
+| `tests/` | 脱敏 Fixture、假 HTTP/OCI 服务和回归测试 |
+
+## 编码规范
+
+- Python 最低源码兼容 3.11，权威目标 3.13；使用类型提示、短函数和显式失败语义。
+- SQLite 使用参数化 SQL；每个工作单元独立连接；事务、Lease 和外部投影有明确原子边界。
+- 新输入必须验证类型、长度、数量、URI/Origin、Digest、Commit、Media Type 和控制字符。
+- “最近记录”必须按同一行确定性排序，不能拼接分别计算的 `MAX(time)` 与 `MAX(id)`。
+- 不添加任何注释，除非确有解释必要；与相邻代码风格一致。
+
+## 测试
+
+```bash
+python3.11 -m unittest discover -s tests -v
+python3.13 -m unittest discover -s tests -v
+python3.11 -m compileall -q crl tests
+python3.13 -m compileall -q crl tests
+node --check crl/static/app.js
+git diff --check
+```
+
+## Git 与交付
+
+- 一次变更只处理一个明确目标；提交前检查 `git status --short`、`git diff`、`git diff --cached`。
+- 不提交生成文件、运行状态、Secret、本地配置、临时脚本或未脱敏输出。
+- 未经用户明确要求，不提交、不 Push、不创建 PR。

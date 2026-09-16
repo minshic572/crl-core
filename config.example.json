@@ -1,0 +1,142 @@
+{
+  "data_dir": "./data",
+  "listen_host": "127.0.0.1",
+  "listen_port": 8080,
+  "user_declared_upstreams_enabled": true,
+  "gitea_base_url": "http://gitea.example:3000",
+  "harbor_base_url": "http://harbor.example:5080",
+  "signer_url": "http://signer.example:8090",
+  "verifier_url": "http://verifier.example:8091",
+  "trivy_server_url": "http://trivy-server.example:4954",
+  "sync_interval_seconds": 300,
+  "request_timeout_seconds": 30,
+  "max_body_bytes": 1048576,
+  "max_object_bytes": 104857600,
+  "operation_timeout_seconds": 3600,
+  "sync": {
+    "page_size": 50,
+    "max_pages": 100,
+    "max_response_bytes": 4194304,
+    "max_attempts": 3,
+    "retry_base_seconds": 1,
+    "retry_max_seconds": 30,
+    "applications": [
+      {
+        "slug": "target-v3-cicd",
+        "display_name": "Target v3 CICD",
+        "gitea_repositories": [
+          {
+            "owner": "admin",
+            "repository": "target-v3-cicd"
+          }
+        ],
+        "harbor_repositories": []
+      }
+    ],
+    "harbor_inventory": {
+      "enabled": false,
+      "max_projects": 1000,
+      "max_repositories_per_project": 1000
+    }
+  },
+    "evidence": {
+      "enabled": true,
+      "max_referrers_pages": 20,
+      "max_referrers_per_page": 100,
+      "max_manifest_bytes": 1048576,
+      "max_blob_bytes": 16777216,
+      "max_total_blob_bytes_per_artifact": 67108864,
+      "max_evidence_per_artifact": 50,
+      "allow_cosign_legacy_fallback": true,
+      "verifier_timeout_seconds": 30,
+      "crl_signer_identities": [
+        "uRaG67fGQRHVCtuo+v2wlp3S4tQ2+QI77KH1pUaJ1UA="
+      ],
+      "harbor_registry": {
+        "registry_base_url": "http://harbor.example:5080",
+        "registry_origin": "http://harbor.example:5080",
+        "allow_http": true,
+        "auth": {
+          "type": "basic",
+          "username_env": "OCI_REGISTRY_USERNAME",
+          "password_env": "OCI_REGISTRY_PASSWORD"
+        }
+      }
+    },
+    "trusted_upstreams": [
+      {
+        "id": "dockerhub-official-python-v1",
+        "registry": "docker.io",
+        "repository": "library/python",
+        "allowed_target_repositories": [
+          "oci://harbor.example:5080/target-v3-cicd/target-v3-cicd"
+        ],
+        "require_digest_match": true
+      },
+      {
+        "id": "dockerhub-v1",
+        "registry": "registry-1.docker.io",
+        "allow_http": false,
+        "require_digest_match": true,
+        "token_realm_origin": "https://auth.docker.io",
+        "repository_inference": {
+          "mode": "strip-harbor-project"
+        }
+      }
+    ],
+    "trusted_vendors": [],
+  "operations": {
+    "enabled": true,
+    "worker_id": "local-worker-1",
+    "lease_seconds": 300,
+    "heartbeat_interval_seconds": 30,
+    "stale_running_after_seconds": 900,
+    "max_attempts": 1,
+    "max_events_per_operation": 200,
+    "max_event_message_bytes": 2048,
+    "max_result_json_bytes": 65536,
+    "tool_timeout_seconds": 900,
+    "tool_output_max_bytes": 16777216,
+    "allow_tool_operations": false,
+    "allowed_operation_types": [
+      "verify-artifact",
+      "verify-upstream",
+      "scan-source",
+      "trusted-build",
+      "sign-evidence",
+      "generate-artifact-sbom",
+      "scan-artifact-vulnerabilities",
+      "attest-crl-observation",
+      "set-harbor-project-management",
+      "sync-harbor-inventory",
+      "complete-artifact-evidence-batch"
+    ],
+    "artifact_evidence_batches": {
+      "enabled": false,
+      "max_active_child_operations": 10
+    },
+    "signing": {
+      "enabled": true,
+      "signer_id": "crl-signer",
+      "timeout_seconds": 180,
+      "max_request_bytes": 20971520,
+      "max_response_bytes": 65536,
+      "require_verified_before_signing": true
+    },
+    "gitea_dispatch": {
+      "enabled": true,
+      "timeout_seconds": 30,
+      "repositories": [
+        {
+          "application_slug": "target-v3-cicd",
+          "owner": "admin",
+          "repository": "target-v3-cicd",
+          "source_security_workflow": "security-toolchain-test.yml",
+          "trusted_build_workflow": "build-push-harbor.yml",
+          "ref": "main",
+          "use_revision_ref": false
+        }
+      ]
+    }
+  }
+}

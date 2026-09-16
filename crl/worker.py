@@ -1,0 +1,4337 @@
+"""
+Worker — serial operation executor for Slice 5.
+
+Usage::
+
+    python -m crl.worker --config config.json --run-once
+    python -m crl.worker --config config.json --loop
+    python -m crl.worker --config config.json --recover-stale
+    python -m crl.worker --config config.json --operation-id op_...
+
+The Worker:
+- Uses an exclusive file lock (data_dir/worker.lock) to prevent concurrent runs.
+- Runs stale recovery on startup.
+- Claims operations atomically with a lease token.
+- Executes handler functions based on operation type.
+- Writes terminal states and events.
+- Heartbeats long-running operations.
+- Handles SIGINT/SIGTERM for clean shutdown.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import re
+import signal
+import sys
+from pathlib import Path
+from typing import Any
+
+from .config import Config, ConfigError, load_config
+from .database import connect, migrate, open_connection
+from .shared import utcnow
+
+class _EnvSecretResolver:
+    """Resolve a server-configured secret selector from the process env.
+
+    Selector names only ever reach this resolver; values stay in locals and
+    are never logged, persisted or returned to a client.
+    """
+
+    def resolve(self, selector: str) -> str | None:
+        if not selector:
+            return None
+        return os.environ.get(selector)
+
+
+# OCI Artifact/Repository-targeted operations whose dynamic managed project
+# scope must be re-validated by the Worker before execution (Phase G2).
+_OCI_OPERATION_TYPES = frozenset({
+    "verify-artifact", "scan-image", "generate-image-sbom",
+    "sign-evidence", "verify-upstream",
+    "generate-artifact-sbom", "scan-artifact-vulnerabilities",
+    "attest-crl-observation",
+})
+
+
+# ---------------------------------------------------------------------------
+# Stable runtime-blocked messages (G5-R2 remediation)
+# ---------------------------------------------------------------------------
+# The Worker re-validates the Artifact identity + current managed/legacy scope
+# and the current Operation type allowlist / feature gates before dispatch and
+# again inside the terminal transaction.  Every failure is surfaced with a
+# stable, sanitized message — never raw exception text, URL userinfo,
+# Authorization, Token or response fragments.
+
+def _runtime_blocked_message(code: str) -> str:
+    _messages = {
+        "operation_type_disabled": (
+            "operation type is no longer allowed by config"
+        ),
+        "tool_operations_disabled": (
+            "local tool operations are disabled in config"
+        ),
+        "signing_disabled": (
+            "evidence signing/attestation is disabled in config"
+        ),
+        "invalid_target": (
+            "the operation target is not a canonical sha256 artifact"
+        ),
+        "target_not_found": (
+            "the artifact no longer exists or its identity changed"
+        ),
+        "invalid_artifact_projection": (
+            "the artifact identity is not canonical"
+        ),
+        "target_not_allowed": (
+            "the artifact repository is not in the current effective "
+            "managed project scope"
+        ),
+        "managed_project_scope_revoked": (
+            "the managed project scope was revoked or is inconsistent"
+        ),
+        "managed_project_application_conflict": (
+            "the managed project application mapping conflicts with the artifact"
+        ),
+        "project_prefix_mismatch": (
+            "the repository does not belong to the managed project prefix"
+        ),
+        # Phase 3 — verify-upstream preflight/config-drift blocks.
+        "upstream_invalid_request_payload": (
+            "the upstream verification request payload is invalid"
+        ),
+        "upstream_not_configured": (
+            "the trusted upstream is no longer configured"
+        ),
+        "upstream_target_not_allowed": (
+            "the repository is not allowed for the trusted upstream"
+        ),
+        "upstream_fixed_repository_mismatch": (
+            "the fixed upstream repository path no longer matches the "
+            "stored declaration"
+        ),
+        "repository_path_required": (
+            "the upstream repository path is missing"
+        ),
+        "repository_path_invalid_type": (
+            "the upstream repository path is invalid"
+        ),
+        "repository_path_too_long": (
+            "the upstream repository path is invalid"
+        ),
+        "repository_path_too_many_segments": (
+            "the upstream repository path is invalid"
+        ),
+        "repository_path_invalid_segment": (
+            "the upstream repository path is invalid"
+        ),
+        "repository_path_not_lowercase": (
+            "the upstream repository path is invalid"
+        ),
+        "repository_path_control_character": (
+            "the upstream repository path is invalid"
+        ),
+        "repository_path_uri_forbidden": (
+            "the upstream repository path is invalid"
+        ),
+        "repository_path_registry_prefix_forbidden": (
+            "the upstream repository path is invalid"
+        ),
+        "repository_path_tag_forbidden": (
+            "the upstream repository path is invalid"
+        ),
+        "repository_path_digest_forbidden": (
+            "the upstream repository path is invalid"
+        ),
+        "upstream_snapshot_drift": (
+            "the upstream declaration or configuration changed during "
+            "verification"
+        ),
+    }
+    return _messages.get(
+        code, "the operation target or its authorization is no longer valid")
+
+
+def _runtime_blocked_result(code: str) -> dict[str, Any]:
+    """Build a blocked Operation result for a runtime revalidation failure."""
+    return {
+        "status": "blocked",
+        "error_code": code,
+        "error_message": _runtime_blocked_message(code),
+        "status_reason": "operation target or authorization no longer valid",
+    }
+
+
+class _LeaseLostRollback(Exception):
+    """Internal: the lease was lost before the terminal state could be
+    written, so a Phase G3 config write must not be committed."""
+
+
+def _stable_validation_failure(exc: Exception) -> dict[str, str]:
+    """Extract a stable error code from a validation ValueError without
+    forwarding the raw exception text as an outward message.
+
+    ``ValueError`` messages raised by the config request validators always
+    start with a stable error code (``code: ...``); only the code is kept and
+    the message is replaced with a fixed, sanitized phrase so no raw external
+    value ever leaks into an Operation error_message.
+    """
+    text = str(exc)
+    code = text.split(":", 1)[0].strip()
+    return {
+        "error_code": code or "invalid_target",
+        "error_message": "invalid configuration request payload",
+    }
+
+
+# ---------------------------------------------------------------------------
+# Phase G4 R7: strict, bounded inventory summary sanitizer
+# ---------------------------------------------------------------------------
+#
+# The Operation result must be a sanitized, bounded JSON document.  The
+# exception path uses fixed stable text (never an arbitrary exception
+# string); the formal ``_sync_harbor_inventory()`` return is re-validated
+# field-by-field so external Harbor text (e.g. Project names inside warnings)
+# can never enter the result, event or error message.  The JSON is built from
+# the structured, bounded fields and the encoded byte length is verified;
+# if it ever exceeded the cap, warnings are dropped and the whole document is
+# re-serialized — never sliced mid-JSON.
+
+_INVENTORY_STATUSES = frozenset({"succeeded", "succeeded_with_warnings", "failed"})
+_INVENTORY_FIXED_COLLECTOR = "harbor_inventory"
+_INVENTORY_FIXED_TARGET = "harbor:inventory"
+_INVENTORY_MAX_WARNINGS = 20
+_INVENTORY_WARNING_MARKER = "an inventory data-quality warning was recorded during this sync"
+_INVENTORY_ERROR_CODE_RE = re.compile(r"^[a-z][a-z0-9_]{0,63}$")
+_INVENTORY_ERROR_CODE_FALLBACK = "harbor_inventory_sync_failed"
+
+
+def _sanitize_inventory_summary(summary: Any) -> dict[str, Any]:
+    """Normalize ``_sync_harbor_inventory()``'s return into a strict, bounded
+    dict safe for ``result_json``.  Any unexpected type/value fails closed to
+    a stable default instead of propagating external text."""
+    if not isinstance(summary, dict):
+        summary = {}
+    collector = (
+        _INVENTORY_FIXED_COLLECTOR
+        if summary.get("collector") == _INVENTORY_FIXED_COLLECTOR
+        else _INVENTORY_FIXED_COLLECTOR
+    )
+    target_key = (
+        _INVENTORY_FIXED_TARGET
+        if summary.get("targetKey") == _INVENTORY_FIXED_TARGET
+        else _INVENTORY_FIXED_TARGET
+    )
+    status = summary.get("status")
+    if status not in _INVENTORY_STATUSES:
+        status = "failed"
+
+    def _count(value: Any) -> int | None:
+        if isinstance(value, bool) or not isinstance(value, int):
+            return None
+        if value < 0:
+            return None
+        return value
+
+    records_imported = _count(summary.get("recordsImported"))
+    records_quarantined = _count(summary.get("recordsQuarantined"))
+
+    warnings_raw = summary.get("warnings")
+    warning_total = 0
+    warnings: list[str] = []
+    if isinstance(warnings_raw, list):
+        warning_total = len(warnings_raw)
+        # External Harbor text (Project names) never enters the result: only
+        # a bounded number of fixed, stable markers plus a total count are
+        # reported.
+        warnings = [
+            _INVENTORY_WARNING_MARKER
+            for _ in range(min(warning_total, _INVENTORY_MAX_WARNINGS))
+        ]
+
+    error_code = summary.get("errorCode")
+    if not isinstance(error_code, str) or not _INVENTORY_ERROR_CODE_RE.match(error_code):
+        error_code = _INVENTORY_ERROR_CODE_FALLBACK
+
+    return {
+        "collector": collector,
+        "targetKey": target_key,
+        "status": status,
+        "recordsImported": records_imported,
+        "recordsQuarantined": records_quarantined,
+        "warningCount": warning_total,
+        "warnings": warnings,
+        "errorCode": error_code,
+    }
+
+
+def _encode_inventory_result(summary: dict[str, Any], max_bytes: int) -> str:
+    """Serialize the sanitized inventory summary as one whole JSON document
+    whose encoded byte length never exceeds *max_bytes*.  If the warnings
+    would overflow, they are dropped and the document is re-serialized whole —
+    the JSON is never truncated mid-string."""
+    import json as _json
+
+    def _serialize(payload: dict[str, Any]) -> str:
+        return _json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+
+    encoded = _serialize(summary)
+    if len(encoded.encode("utf-8")) <= max_bytes:
+        return encoded
+    compact = dict(summary)
+    compact["warnings"] = []
+    compact["warningCount"] = 0
+    encoded = _serialize(compact)
+    if len(encoded.encode("utf-8")) > max_bytes:
+        # The remaining fixed fields are tiny; this is a hard safety net.
+        encoded = _serialize({
+            "collector": _INVENTORY_FIXED_COLLECTOR,
+            "targetKey": _INVENTORY_FIXED_TARGET,
+            "status": "failed",
+            "errorCode": _INVENTORY_ERROR_CODE_FALLBACK,
+        })
+    return encoded
+
+# ---------------------------------------------------------------------------
+# v0.1 Slice 1: repository-selection sync result encoding
+# ---------------------------------------------------------------------------
+# The per-target engine results are reduced to a strict, bounded document
+# built ONLY from fixed/validated fields (repository/application were already
+# normalized to a safe charset by the Operation contract).  Raw engine text
+# never enters the result; error codes are re-validated against a stable
+# pattern and fall back to a fixed code.
+
+_SELECTION_RESULT_SCHEMA = "crl-repository-selection-sync-result-v1"
+_SELECTION_ERROR_CODE_RE = re.compile(r"^[a-z][a-z0-9_]{0,63}$")
+_SELECTION_FALLBACK_CODE = "selection_sync_failed"
+_SELECTION_MAX_TARGETS_IN_RESULT = 256
+
+
+def _sanitize_selection_error_code(value: Any) -> str | None:
+    if isinstance(value, str) and _SELECTION_ERROR_CODE_RE.match(value):
+        return value
+    return None
+
+
+def _encode_selection_result(
+    payload: dict[str, Any], max_bytes: int,
+) -> str:
+    """Serialize the bounded selection result; drop per-target rows first."""
+    import json as _json
+
+    def _serialize(value: dict[str, Any]) -> str:
+        return _json.dumps(value, ensure_ascii=False, separators=(",", ":"))
+
+    encoded = _serialize(payload)
+    if len(encoded.encode("utf-8")) <= max_bytes:
+        return encoded
+    compact = dict(payload)
+    compact["targets"] = []
+    encoded = _serialize(compact)
+    if len(encoded.encode("utf-8")) > max_bytes:
+        encoded = _serialize({
+            "schema": _SELECTION_RESULT_SCHEMA,
+            "adapterId": payload.get("adapterId"),
+            "status": "failed",
+            "errorCode": _SELECTION_FALLBACK_CODE,
+        })
+    return encoded
+
+
+def _encode_selection_event_details(
+    payload: dict[str, Any], max_bytes: int,
+) -> str:
+    """Serialize the bounded terminal-event details (F02).
+
+    The terminal event must carry the per-target ``repository/application/
+    status/errorCode`` outcomes so a partial failure can be reconstructed from
+    the Operation event ledger.  The document is fixed-shape and bounded: when
+    the full per-target list would exceed the event byte budget, the target
+    rows are dropped and ``targetsTruncated`` records how many were omitted;
+    raw engine text never enters the document.
+    """
+    import json as _json
+
+    def _serialize(value: dict[str, Any]) -> str:
+        return _json.dumps(value, ensure_ascii=False, separators=(",", ":"))
+
+    encoded = _serialize(payload)
+    if len(encoded.encode("utf-8")) <= max_bytes:
+        return encoded
+    compact = dict(payload)
+    compact["targets"] = []
+    compact["targetsTruncated"] = len(payload.get("targets", []))
+    encoded = _serialize(compact)
+    if len(encoded.encode("utf-8")) > max_bytes:
+        encoded = _serialize({
+            "schema": _SELECTION_RESULT_SCHEMA,
+            "adapterId": payload.get("adapterId"),
+            "status": payload.get("status"),
+            "targets": [],
+            "targetsTruncated": len(payload.get("targets", [])),
+        })
+    return encoded
+
+# ---------------------------------------------------------------------------
+# File lock helpers
+# ---------------------------------------------------------------------------
+
+def _acquire_file_lock(lock_path: str) -> int | None:
+    """Try to acquire an exclusive file lock. Returns fd on success, None on failure."""
+    try:
+        fd = os.open(lock_path, os.O_CREAT | os.O_WRONLY | os.O_EXCL, 0o644)
+        return fd
+    except FileExistsError:
+        try:
+            # Try to detect stale lock (should not happen if properly released).
+            fd = os.open(lock_path, os.O_RDONLY)
+            os.close(fd)
+        except OSError:
+            pass
+        return None
+    except OSError:
+        return None
+
+
+def _release_file_lock(lock_path: str, fd: int) -> None:
+    """Release the file lock and remove the lock file."""
+    try:
+        os.close(fd)
+    except OSError:
+        pass
+    try:
+        os.unlink(lock_path)
+    except OSError:
+        pass
+
+
+# ---------------------------------------------------------------------------
+# Worker
+# ---------------------------------------------------------------------------
+
+
+class Worker:
+    """Serial operation executor."""
+
+    def __init__(self, config: Config):
+        self._config = config
+        self._db_path = config.db_path
+        self._running = True
+        self._current_operation: str | None = None
+        self._claimed_count = 0
+        self._succeeded_count = 0
+        self._failed_count = 0
+        self._blocked_count = 0
+
+        # Validate required env vars.
+        if not config.ops_enabled:
+            raise ConfigError("operations.enabled is not set to true")
+
+        # Verify worker-only secrets.
+        if "verify-artifact" in config.ops_allowed_operation_types:
+            if not config.verifier_token:
+                raise ConfigError(
+                    "CRL_VERIFIER_TOKEN must be set when verify-artifact is allowed"
+                )
+        if config.ops_gitea_dispatch_enabled:
+            if not config.gitea_dispatch_token:
+                raise ConfigError(
+                    "GITEA_DISPATCH_TOKEN must be set when gitea_dispatch is enabled"
+                )
+        # Slice 6: sign-evidence requires signer and verifier tokens.
+        if "sign-evidence" in config.ops_allowed_operation_types:
+            if not config.signer_token:
+                raise ConfigError(
+                    "CRL_SIGNER_TOKEN must be set when sign-evidence is allowed"
+                )
+            if not config.verifier_token:
+                raise ConfigError(
+                    "CRL_VERIFIER_TOKEN must be set when sign-evidence is allowed"
+                )
+        # Phase E: attest-crl-observation also calls the independent Signer.
+        if "attest-crl-observation" in config.ops_allowed_operation_types:
+            if not config.signer_token:
+                raise ConfigError(
+                    "CRL_SIGNER_TOKEN must be set when attest-crl-observation is allowed"
+                )
+            if not config.verifier_token:
+                raise ConfigError(
+                    "CRL_VERIFIER_TOKEN must be set when attest-crl-observation is allowed"
+                )
+
+        # External-Origin Phase 4 (design §5.1): when vendor trust anchors are
+        # configured, the Worker must fail closed unless the pinned Cosign
+        # binary is present with the exact version.  Startup preflight only —
+        # no vendor verification runs here (Phase 5).
+        if config.trusted_vendors:
+            self._vendor_cosign_startup_preflight(config)
+
+        # Web process must not have worker-only secrets — skip; Worker is
+        # standalone process.
+
+        # Create operations temp directory.
+        ops_tmp = Path(config.data_dir) / "operations" / "tmp"
+        ops_tmp.mkdir(parents=True, exist_ok=True)
+
+    def _vendor_cosign_startup_preflight(self, config: Config) -> None:
+        """Fail closed unless the pinned Cosign binary is present and exact.
+
+        Only runs when ``trusted_vendors`` is non-empty.  The binary is bound
+        to the fixed worker-image path, the pinned version AND the current
+        platform's fixed release asset SHA-256 (P1-1): a file that merely
+        self-reports ``v3.1.2`` cannot pass.  A missing binary, wrong version,
+        digest mismatch, timeout or execution error raises
+        :class:`ConfigError` so the Worker never enters a state where vendor
+        verification could be attempted without the fixed tool (design §5.1/
+        §15 阶段 4).  No verification is performed here.
+        """
+        import shutil
+        import tempfile
+
+        from .vendor_verifier import CosignTool, VendorVerificationError
+
+        workdir = Path(tempfile.mkdtemp(prefix="crl-cosign-preflight-"))
+        try:
+            tool = CosignTool(
+                workdir=str(workdir),
+                registry_authority=(
+                    config.evidence_vendor_registry_authority
+                ),
+                timeout_seconds=config.evidence_vendor_cosign_timeout_seconds,
+            )
+            tool.assert_pinned_version()
+        except VendorVerificationError as exc:
+            raise ConfigError(
+                "vendor cosign startup preflight failed "
+                f"({exc.reason_code})"
+            ) from None
+        finally:
+            shutil.rmtree(workdir, ignore_errors=True)
+
+    # ----------------------------------------------------------------
+    # Main loop
+    # ----------------------------------------------------------------
+
+    def run_once(self, operation_id: str | None = None) -> int:
+        """Claim and execute one operation. Returns exit code."""
+        from .operations.queue import claim_next, start_worker_run
+
+        start_claimed = self._claimed_count
+        start_succeeded = self._succeeded_count
+        start_failed = self._failed_count
+        start_blocked = self._blocked_count
+
+        with open_connection(self._db_path) as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                run_id = start_worker_run(conn, self._config.ops_worker_id)
+                conn.commit()
+            except Exception:
+                conn.rollback()
+                raise
+
+        try:
+            with open_connection(self._db_path) as conn:
+                claimed = claim_next(
+                    conn,
+                    self._config.ops_worker_id,
+                    self._config.ops_lease_seconds,
+                    operation_id=operation_id,
+                )
+        except Exception as exc:
+            self._stop_worker_run(
+                run_id, start_claimed, start_succeeded,
+                start_failed, start_blocked, status="failed",
+                error_code="worker_claim_error",
+                error_message=str(exc)[:1024],
+            )
+            raise
+
+        if claimed is None:
+            # No queued operations.  Reconcile the active Artifact Evidence
+            # Batch so a crash-mid-materialize Batch is recovered even when
+            # the Worker is idle (RR-01): the coordinator either completes the
+            # incomplete materialization or terminates the Batch.
+            self._reconcile_artifact_evidence_batches()
+            self._stop_worker_run(
+                run_id, start_claimed, start_succeeded,
+                start_failed, start_blocked,
+            )
+            return 0
+
+        self._current_operation = claimed["id"]
+        self._claimed_count += 1
+
+        try:
+            exit_code = self._execute(claimed)
+            # An ordinary Operation (child or otherwise) just finished —
+            # reconcile the active Artifact Evidence Batch and enqueue its
+            # next windowed wave of child Operations (best-effort).
+            self._reconcile_artifact_evidence_batches()
+            return exit_code
+        except Exception as exc:
+            self._stop_worker_run(
+                run_id, start_claimed, start_succeeded,
+                start_failed, start_blocked, status="failed",
+                error_code="worker_execution_error",
+                error_message=str(exc)[:1024],
+            )
+            raise
+        finally:
+            if "exit_code" in locals():
+                self._stop_worker_run(
+                    run_id, start_claimed, start_succeeded,
+                    start_failed, start_blocked,
+                )
+            self._current_operation = None
+
+    def _stop_worker_run(
+        self,
+        run_id: str,
+        start_claimed: int,
+        start_succeeded: int,
+        start_failed: int,
+        start_blocked: int,
+        *,
+        status: str = "stopped",
+        error_code: str | None = None,
+        error_message: str | None = None,
+    ) -> None:
+        """Best-effort worker run finalization."""
+        from .operations.queue import stop_worker_run
+
+        with open_connection(self._db_path) as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                stop_worker_run(
+                    conn,
+                    run_id,
+                    status=status,
+                    error_code=error_code,
+                    error_message=error_message,
+                    claimed=self._claimed_count - start_claimed,
+                    succeeded=self._succeeded_count - start_succeeded,
+                    failed=self._failed_count - start_failed,
+                    blocked=self._blocked_count - start_blocked,
+                )
+                conn.commit()
+            except Exception:
+                conn.rollback()
+
+    def run_loop(self) -> int:
+        """Continuously claim and execute operations. Returns exit code."""
+        import time
+
+        # Register signal handlers for clean shutdown.
+        self._setup_signal_handlers()
+
+        while self._running:
+            exit_code = self.run_once()
+
+            if exit_code != 0 and exit_code != 0:
+                pass  # keep looping on execution failures
+
+            # Small sleep to prevent tight loop when no tasks.
+            if not self._has_queued_tasks():
+                time.sleep(5)
+
+        # Signal handler caught shutdown — mark current operation.
+        if self._current_operation is not None:
+            with open_connection(self._db_path) as conn:
+                conn.execute("BEGIN IMMEDIATE")
+                try:
+                    now = utcnow()
+                    conn.execute(
+                        """UPDATE operations
+                           SET status = 'failed',
+                               error_code = 'worker_shutdown',
+                               error_message = 'worker was shut down mid-execution',
+                               finished_at = ?,
+                               updated_at = ?,
+                               lease_token = NULL,
+                               lease_expires_at = NULL
+                           WHERE id = ? AND status = 'running'""",
+                        (now, now, self._current_operation),
+                    )
+                    conn.commit()
+                except Exception:
+                    conn.rollback()
+
+        return 0
+
+    def recover_stale(self) -> int:
+        """Recover stale operations only. Returns exit code."""
+        from .operations.queue import recover_stale
+
+        with open_connection(self._db_path) as conn:
+            recovered = recover_stale(
+                conn, self._config.ops_stale_running_after_seconds,
+            )
+            if recovered:
+                print(json.dumps({
+                    "status": "recovered",
+                    "count": len(recovered),
+                    "operation_ids": recovered,
+                }))
+            else:
+                print(json.dumps({"status": "no_stale_operations"}))
+
+        return 0
+
+    # ----------------------------------------------------------------
+    # Execution
+    # ----------------------------------------------------------------
+
+    def _execute(self, claimed: dict[str, Any]) -> int:
+        """Execute an operation by type."""
+        from .operations.queue import (
+            finish_operation, heartbeat, get_event_count,
+        )
+
+        op_type = claimed["operation_type"]
+
+        # Start heartbeat thread.
+        import threading
+        import time
+
+        hb_stop = threading.Event()
+
+        def _heartbeat_loop():
+            while not hb_stop.is_set():
+                hb_stop.wait(self._config.ops_heartbeat_interval_seconds)
+                if hb_stop.is_set():
+                    break
+                with open_connection(self._db_path) as hb_conn:
+                    try:
+                        ok = heartbeat(
+                            hb_conn,
+                            claimed["id"],
+                            claimed["lease_token"],
+                            self._config.ops_lease_seconds,
+                        )
+                        if not ok:
+                            # Lease lost — stop execution.
+                            hb_stop.set()
+                    except Exception:
+                        pass  # Don't crash heartbeat on transient DB issues.
+
+        hb_thread = threading.Thread(target=_heartbeat_loop, daemon=True)
+        hb_thread.start()
+
+        exit_code = 0
+        try:
+            # Phase G2: re-validate the managed project scope for OCI
+            # operations before any handler runs.  The Worker never trusts the
+            # creation-time scope state — a revoked scope blocks the operation
+            # without calling any external tool or writing any projection.
+            scope_block = self._managed_scope_preflight(claimed, op_type)
+            if scope_block is not None:
+                result = scope_block
+            elif op_type == "verify-artifact":
+                result = self._handle_verify_artifact(claimed)
+            elif op_type == "sign-evidence":
+                result = self._handle_sign_evidence(claimed)
+            elif op_type in ("scan-source", "trusted-build"):
+                result = self._handle_gitea_dispatch(claimed, op_type)
+            elif op_type == "scan-image":
+                result = self._handle_scan_image(claimed)
+            elif op_type == "generate-image-sbom":
+                result = self._handle_generate_image_sbom(claimed)
+            elif op_type == "generate-artifact-sbom":
+                result = self._handle_generate_artifact_sbom(claimed)
+            elif op_type == "scan-artifact-vulnerabilities":
+                result = self._handle_scan_artifact_vulnerabilities(claimed)
+            elif op_type == "verify-upstream":
+                result = self._handle_verify_upstream(claimed)
+            elif op_type == "attest-crl-observation":
+                result = self._handle_attest_crl_observation(claimed)
+            elif op_type == "complete-artifact-evidence-batch":
+                result = self._handle_complete_artifact_evidence_batch(claimed)
+            elif op_type == "sync-repository-selection":
+                result = self._handle_sync_repository_selection(claimed)
+            else:
+                result = {
+                    "status": "failed",
+                    "error_code": "unsupported_operation_type",
+                    "error_message": f"unknown operation type: {op_type}",
+                }
+        except Exception:
+            # G5-R4: never persist or log the raw exception text.  An
+            # unexpected failure from a tool / Signer / Verifier / upstream
+            # network call could carry URL userinfo, Authorization, Token or
+            # response fragments — truncation is not sanitization.  Only a
+            # fixed, stable message and code reach the Operation / events.
+            result = {
+                "status": "failed",
+                "error_code": "worker_execution_error",
+                "error_message": "worker execution failed unexpectedly",
+            }
+        finally:
+            hb_stop.set()
+            hb_thread.join(timeout=5)
+
+        # Write terminal state — verifier handler returns extra fields for
+        # atomic writing in the same transaction.
+        with open_connection(self._db_path) as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                event_count = get_event_count(conn, claimed["id"])
+                max_events = self._config.ops_max_events_per_operation
+                if event_count >= max_events:
+                    pass  # Don't add more events.
+
+                # Phase G2/G5-R2: re-validate the Artifact identity + current
+                # managed/legacy scope and the current Operation authorization
+                # on THIS connection, after the external handler returned.  If
+                # the Artifact identity changed, the Project was disabled /
+                # became not_visible, the Application was removed, a legacy
+                # target was removed from the allowlist or the Operation type
+                # was revoked while Trivy / Signer / Verifier ran, the
+                # operation is blocked and every candidate projection below is
+                # skipped.  Overwriting `result` with a blocked dict (without
+                # the projection keys) is what makes each "if X in result"
+                # guard below a no-op.
+                runtime_code = self._managed_scope_recheck_in_tx(
+                    conn, claimed, op_type)
+                if runtime_code is not None:
+                    result = {
+                        "status": "blocked",
+                        "error_code": runtime_code,
+                        "error_message": _runtime_blocked_message(runtime_code),
+                        "status_reason": (
+                            "operation target or authorization no longer valid"
+                        ),
+                        "event_message": (
+                            f"operation target or authorization invalid: "
+                            f"{runtime_code}"
+                        ),
+                        "event_details_json": "{}",
+                    }
+                # Phase 3: after the external OCI fetch, re-validate the
+                # upstream config / canonical path / mode / targets / digest on
+                # this transaction connection before any declaration or origin
+                # projection may be written (design §8.4).  The recheck rebuilds
+                # the authoritative snapshot and requires it to be byte-for-byte
+                # identical to the pre-network execution snapshot — a legal
+                # A→B drift blocks the write so A's network outcome is never
+                # recorded next to B's identity.
+                elif (op_type == "verify-upstream"
+                      and "upstream_origin" in result):
+                    snapshot, upstream_code = (
+                        self._upstream_verify_terminal_recheck(
+                            conn, claimed,
+                            result.get("upstream_snapshot")))
+                    if upstream_code is not None:
+                        result = {
+                            "status": "blocked",
+                            "error_code": upstream_code,
+                            "error_message": _runtime_blocked_message(
+                                upstream_code),
+                            "status_reason": (
+                                "upstream configuration or declaration is no "
+                                "longer valid"
+                            ),
+                            "event_message": (
+                                f"upstream configuration or declaration "
+                                f"invalid: {upstream_code}"
+                            ),
+                            "event_details_json": "{}",
+                        }
+                    else:
+                        # The writer consumes only this terminal-verified
+                        # snapshot — never the handler's un-compared dict.
+                        result["upstream_snapshot"] = snapshot
+
+                # If the handler produced a verification record or dispatch
+                # record, write it now inside the same transaction.
+                if "verification_record" in result:
+                    vr = result["verification_record"]
+                    conn.execute(
+                        """INSERT OR IGNORE INTO verification_records
+                           (id, artifact_id, verifier_id, verifier_url_origin,
+                            trust_policy_digest, verification_kind,
+                            trust_anchor_digest, status, verified_at,
+                            evidence_id, error_code, error_message,
+                            details_json)
+                           VALUES (?, ?, ?, ?, ?, 'fixed-policy', ?, ?, ?, ?,
+                                   ?, ?, ?)""",
+                        (
+                            vr["id"], vr["artifact_id"],
+                            vr["verifier_id"], vr["verifier_url_origin"],
+                            vr["trust_policy_digest"],
+                            vr.get("trust_anchor_digest",
+                                   vr.get("trust_policy_digest", "")),
+                            vr["status"], vr["verified_at"], vr["evidence_id"],
+                            vr["error_code"], vr["error_message"],
+                            vr["details_json"],
+                        ),
+                    )
+                if "dispatch_record" in result:
+                    dr = result["dispatch_record"]
+                    conn.execute(
+                        """INSERT OR IGNORE INTO operation_dispatch_records
+                           (id, operation_id, provider, repository_id, workflow_id,
+                            ref, commit_sha, request_sha256, status, external_run_id,
+                            external_url, dispatched_at, error_code, error_message,
+                            response_summary_json)
+                           VALUES (?, ?, 'gitea', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                        (
+                            dr["id"], dr["operation_id"],
+                            dr["repository_id"], dr["workflow_id"],
+                            dr["ref"], dr["commit_sha"], dr["request_sha256"],
+                            dr["status"], dr["external_run_id"],
+                            dr["external_url"], dr["dispatched_at"],
+                            dr["error_code"], dr["error_message"],
+                            dr["response_summary_json"],
+                        ),
+                    )
+                if "result_object_record" in result:
+                    ro = result["result_object_record"]
+                    conn.execute(
+                        """INSERT OR IGNORE INTO operation_result_objects
+                           (id, operation_id, artifact_id, result_kind, media_type,
+                            sha256, size_bytes, storage_uri, created_at, summary_json)
+                           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                        (
+                            ro["id"], ro["operation_id"],
+                            ro["artifact_id"], ro["result_kind"],
+                            ro["media_type"], ro["sha256_hex"],
+                            ro["size_bytes"], ro["storage_uri"],
+                            ro["created_at"], ro["summary_json"],
+                        ),
+                    )
+
+                # Phase D: CRL Observation evidence record.  Written inside the
+                # same terminal transaction so the raw object (written earlier)
+                # and its DB projection commit atomically with the operation
+                # terminal state.
+                if "evidence_entry" in result:
+                    ee = result["evidence_entry"]
+                    conn.execute(
+                        "INSERT INTO evidence_records "
+                        "(id, artifact_id, application_id, subject_kind, subject_uri, "
+                        "subject_digest_algorithm, subject_digest_hex, predicate_type, "
+                        "producer_id, producer_name, producer_version, discovery_method, "
+                        "referrer_digest, referrer_media_type, "
+                        "envelope_sha256, envelope_size_bytes, envelope_storage_uri, "
+                        "statement_sha256, statement_size_bytes, statement_storage_uri, "
+                        "statement_media_type, observed_at, last_seen_at, status, "
+                        "summary_json, signature_profile, signature_identity, "
+                        "crl_tool_name, crl_tool_version, crl_vuln_db_version, "
+                        "crl_scan_db_ref, crl_config_digest, crl_started_at, crl_finished_at) "
+                        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "
+                        "ON CONFLICT(artifact_id, predicate_type, producer_id, statement_sha256) "
+                        "DO UPDATE SET "
+                        "last_seen_at = excluded.last_seen_at, "
+                        "crl_tool_name = COALESCE(excluded.crl_tool_name, evidence_records.crl_tool_name), "
+                        "crl_tool_version = COALESCE(excluded.crl_tool_version, evidence_records.crl_tool_version), "
+                        "crl_vuln_db_version = COALESCE(excluded.crl_vuln_db_version, evidence_records.crl_vuln_db_version), "
+                        "crl_scan_db_ref = COALESCE(excluded.crl_scan_db_ref, evidence_records.crl_scan_db_ref), "
+                        "crl_config_digest = COALESCE(excluded.crl_config_digest, evidence_records.crl_config_digest)",
+                        (
+                            ee["id"], ee["artifact_id"],
+                            ee.get("application_id"),
+                            ee["subject_kind"], ee["subject_uri"],
+                            ee["subject_digest_algorithm"], ee["subject_digest_hex"],
+                            ee["predicate_type"], ee["producer_id"],
+                            ee.get("producer_name"), ee.get("producer_version"),
+                            ee["discovery_method"],
+                            ee.get("referrer_digest"), ee.get("referrer_media_type"),
+                            ee["envelope_sha256"], ee["envelope_size_bytes"],
+                            ee["envelope_storage_uri"],
+                            ee["statement_sha256"], ee["statement_size_bytes"],
+                            ee["statement_storage_uri"], ee["statement_media_type"],
+                            ee["observed_at"], ee["last_seen_at"],
+                            ee.get("status", "discovered_unverified"),
+                            ee["summary_json"], ee["signature_profile"],
+                            ee.get("signature_identity"),
+                            ee.get("crl_tool_name"), ee.get("crl_tool_version"),
+                            ee.get("crl_vuln_db_version"), ee.get("crl_scan_db_ref"),
+                            ee.get("crl_config_digest"),
+                            ee.get("crl_started_at"), ee.get("crl_finished_at"),
+                        ),
+                    )
+
+                # CRL-SYFT-05: controlled isolation of older CRL CycloneDX
+                # Evidence rows that no longer validate.  Runs INSIDE the
+                # terminal transaction (never in the read-only API): each
+                # confirmed-corrupt row is marked ``execution_error`` (the
+                # object and history are preserved) and a fixed, sanitized DQ
+                # issue is upserted with the Evidence ID as external_ref.
+                if "sbom_evidence_isolation" in result:
+                    from .imports import _upsert_data_quality_issue
+                    now_dq = utcnow()
+                    for entry in result["sbom_evidence_isolation"]:
+                        conn.execute(
+                            "UPDATE evidence_records SET status = "
+                            "'execution_error' WHERE id = ? AND status <> "
+                            "'execution_error'",
+                            (entry["evidence_id"],),
+                        )
+                        _upsert_data_quality_issue(conn, entry, now_dq)
+
+                # Slice 6: signature record from sign-evidence handler.
+                if "signature_record" in result:
+                    sr = result["signature_record"]
+                    # Use INSERT OR REPLACE so the record transitions from
+                    # signing_requested to its final status.
+                    conn.execute(
+                        """INSERT OR REPLACE INTO operation_signature_records
+                           (id, operation_id, artifact_id, repository_uri,
+                            digest_hex, signer_id, signer_url_origin,
+                            evidence_set_sha256, evidence_manifest_sha256,
+                            request_sha256, status, signed_at,
+                            verifier_record_id, error_code, error_message,
+                            response_summary_json, created_at, updated_at)
+                           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                        (
+                            sr["id"], sr["operation_id"],
+                            sr["artifact_id"], sr["repository_uri"],
+                            sr["digest_hex"], sr["signer_id"],
+                            sr["signer_url_origin"], sr["evidence_set_sha256"],
+                            sr["evidence_manifest_sha256"], sr["request_sha256"],
+                            sr["status"], sr.get("signed_at"),
+                            sr.get("verifier_record_id"),
+                            sr.get("error_code"), sr.get("error_message"),
+                            sr["response_summary_json"],
+                            sr["created_at"], sr.get("updated_at", sr["created_at"]),
+                        ),
+                    )
+
+                # Link-D: trusted-build source link.  The candidate was parsed
+                # from the result object by the handler; the authoritative DB
+                # cross-checks run here, inside the terminal transaction, so a
+                # verified link and the operation terminal state are atomic.
+                if "source_link_candidate" in result or "source_link_issue" in result:
+                    from .operations.trusted_build_result import (
+                        write_trusted_build_source_link,
+                    )
+                    from .imports import _upsert_data_quality_issue
+
+                    dq_entries: list[dict[str, object]] = []
+                    link_outcome: dict[str, object] = {
+                        "written": False, "reason": "missing_result_digest",
+                    }
+                    if "source_link_candidate" in result:
+                        link_outcome = write_trusted_build_source_link(
+                            conn,
+                            operation_id=claimed["id"],
+                            target_uri=claimed["target_uri"],
+                            target_digest=claimed["target_digest"],
+                            candidate=result["source_link_candidate"],
+                            dq_entries=dq_entries,
+                            harbor_origin=self._config.harbor_origin,
+                        )
+                    else:
+                        issue_code, issue_message = result["source_link_issue"]
+                        link_outcome["reason"] = issue_code
+                        dq_entries.append({
+                            "collector": "trusted-build",
+                            "target_key": claimed["target_uri"] or claimed["id"],
+                            "resource_kind": "source_artifact_link",
+                            "external_ref": claimed["id"],
+                            "issue_code": issue_code,
+                            "message": str(issue_message)[:1024],
+                        })
+
+                    now = utcnow()
+                    for dq in dq_entries:
+                        _upsert_data_quality_issue(conn, dq, now)
+
+                    # Backfill the result object record with the resolved
+                    # artifact once the link is verified.
+                    if (link_outcome["written"]
+                            and link_outcome.get("artifact_id")
+                            and "result_object_record" in result):
+                        conn.execute(
+                            "UPDATE operation_result_objects SET artifact_id = ? "
+                            "WHERE id = ?",
+                            (link_outcome["artifact_id"],
+                             result["result_object_record"]["id"]),
+                        )
+
+                    # A dedicated audit event for the source-link outcome.
+                    max_seq = conn.execute(
+                        "SELECT COALESCE(MAX(sequence), 0) as mx "
+                        "FROM operation_events WHERE operation_id = ?",
+                        (claimed["id"],),
+                    ).fetchone()["mx"]
+                    if link_outcome["written"]:
+                        link_msg = "trusted-build source link verified"
+                        link_details = {
+                            "linkId": link_outcome.get("link_id"),
+                            "artifactId": link_outcome.get("artifact_id"),
+                            "linkSource": "trusted-build-result",
+                            "linkStatus": "verified",
+                        }
+                    else:
+                        link_msg = (
+                            f"trusted-build source link not written: "
+                            f"{link_outcome.get('reason', 'missing_result_digest')}"
+                        )
+                        link_details = {
+                            "linkSource": "trusted-build-result",
+                            "linkStatus": "not_verified",
+                            "reason": link_outcome.get("reason"),
+                        }
+                    conn.execute(
+                        """INSERT INTO operation_events
+                           (operation_id, sequence, event_type, status, message,
+                            details_json, created_at)
+                           VALUES (?, ?, 'external_result', ?, ?, ?, ?)""",
+                        (claimed["id"], max_seq + 1, "succeeded",
+                         link_msg[:2048],
+                         json.dumps(link_details, ensure_ascii=False)[:65536],
+                         now),
+                    )
+
+                # Phase 3: upstream declaration + origin write.  The writer
+                # consumes ONLY the terminal-verified authoritative snapshot
+                # (proven identical to the pre-network execution snapshot) and
+                # the outcome from the actual network call; the append-only
+                # declaration + cross-class origin upsert run inside this
+                # transaction so the audit row, the origin projection and the
+                # operation terminal state are atomic (design §8.4).
+                if "upstream_origin" in result:
+                    from .operations.upstream_verifier import (
+                        record_upstream_origin,
+                    )
+                    from .imports import _upsert_data_quality_issue
+
+                    snapshot = result.get("upstream_snapshot")
+                    uo = result["upstream_origin"]
+                    dq_entries_up: list[dict[str, object]] = []
+                    origin_outcome = record_upstream_origin(
+                        conn,
+                        operation_id=claimed["id"],
+                        snapshot=snapshot,
+                        outcome=uo["outcome"],
+                        dq_entries=dq_entries_up,
+                        target_key=claimed["target_uri"] or claimed["id"],
+                    )
+
+                    now_up = utcnow()
+                    for dq in dq_entries_up:
+                        _upsert_data_quality_issue(conn, dq, now_up)
+
+                    max_seq = conn.execute(
+                        "SELECT COALESCE(MAX(sequence), 0) as mx "
+                        "FROM operation_events WHERE operation_id = ?",
+                        (claimed["id"],),
+                    ).fetchone()["mx"]
+                    conn.execute(
+                        """INSERT INTO operation_events
+                           (operation_id, sequence, event_type, status, message,
+                            details_json, created_at)
+                           VALUES (?, ?, 'external_result', 'succeeded', ?, ?, ?)""",
+                        (claimed["id"], max_seq + 1,
+                         f"upstream origin verification: "
+                         f"{origin_outcome['origin_status']}"[:2048],
+                         json.dumps(origin_outcome, ensure_ascii=False)[:65536],
+                         now_up),
+                    )
+
+                # v0.1 Slice 2: persist the authoritative managed-repository
+                # scope in the SAME terminal transaction as the Operation
+                # success.  Only the Worker reaches this branch (the request
+                # thread never writes), only a succeeded Operation writes, and a
+                # failure here fails the Operation closed instead of leaving a
+                # half-written inclusion.  The unique key ``repository_uri``
+                # makes a repeated selection idempotent (update, never a
+                # duplicate row).
+                if op_type == "sync-repository-selection" \
+                        and result.get("status") == "succeeded" \
+                        and isinstance(result.get("scope_persistence"), dict):
+                    from .scope_repositories import (
+                        ScopePersistenceError,
+                        record_managed_repositories,
+                        scope_repository_uri,
+                    )
+                    scope_payload = result["scope_persistence"]
+                    try:
+                        managed_entries = [
+                            (scope_repository_uri(
+                                scope_payload.get("registry_origin", ""),
+                                repository), application)
+                            for repository, application
+                            in scope_payload.get("entries", [])
+                        ]
+                        record_managed_repositories(
+                            conn,
+                            adapter_id=scope_payload.get("adapter_id", ""),
+                            entries=managed_entries,
+                            source_operation_id=claimed["id"],
+                            managed_at=utcnow(),
+                        )
+                    except ScopePersistenceError as exc:
+                        result = {
+                            "status": "failed",
+                            "error_code": exc.code,
+                            "error_message": (
+                                "repository scope persistence failed"),
+                            "result_json": result.get("result_json"),
+                            "event_message": (
+                                f"repository scope persistence failed: "
+                                f"{exc.code}"),
+                            "event_details_json": "{}",
+                        }
+
+                ok = finish_operation(
+                    conn,
+                    claimed["id"],
+                    claimed["lease_token"],
+                    result.get("status", "failed"),
+                    error_code=result.get("error_code"),
+                    error_message=result.get("error_message"),
+                    status_reason=result.get("status_reason"),
+                    result_json=result.get("result_json"),
+                    result_object_uri=result.get("result_object_uri"),
+                    result_object_sha256=result.get("result_object_sha256"),
+                    event_type=("blocked"
+                                if result.get("status") == "blocked"
+                                else "external_result"
+                                if op_type in ("verify-artifact",
+                                               "sign-evidence",
+                                               "scan-source",
+                                               "trusted-build",
+                                               "verify-upstream",
+                                               "attest-crl-observation",
+                                               )
+                                else "tool_finished"),
+                    event_message=result.get("event_message",
+                                             f"operation {result.get('status')}"),
+                    event_details_json=result.get("event_details_json"),
+                )
+                if not ok:
+                    # The lease was lost (or the operation is no longer running)
+                    # before the Operation terminal state could be written.  Any
+                    # projection/audit row written earlier in this transaction
+                    # (verification, dispatch, result object, evidence,
+                    # signature, source link, upstream declaration/origin,
+                    # managed project or policy config) must NEVER be committed
+                    # without its terminal state: roll the WHOLE transaction
+                    # back.  The Operation remains running and is recovered as
+                    # stale later; the retry starts from a clean slate, so a
+                    # previously ghosted declaration cannot collide on its
+                    # UNIQUE constraint.
+                    raise _LeaseLostRollback()
+                conn.commit()
+            except Exception:
+                conn.rollback()
+                # Operation remains running — will be picked up by stale recovery.
+                return 1
+
+        if result.get("status") == "succeeded":
+            self._succeeded_count += 1
+        elif result.get("status") == "blocked":
+            self._blocked_count += 1
+        else:
+            self._failed_count += 1
+            exit_code = 1
+
+        return exit_code
+
+    def _managed_scope_preflight(
+        self, claimed: dict[str, Any], op_type: str,
+    ) -> dict[str, Any] | None:
+        """Re-validate the current Artifact identity + effective managed scope
+        and the current Operation authorization before an OCI operation
+        executes.
+
+        The Worker never trusts the creation-time state: it reloads the
+        Artifact, Repository, Project and managed row from the database and
+        re-runs the exact identity + project-boundary + managed-scope checks
+        (shared with the Operation creation thread).  A revoked scope, an
+        artifact whose identity changed, an unmanaged Repository, a revoked
+        Operation type or a disabled feature gate blocks the operation with a
+        stable code before any handler runs.
+
+        Returns a ``blocked`` result dict or None when the operation may
+        proceed.
+        """
+        if op_type not in _OCI_OPERATION_TYPES:
+            return None
+        if claimed.get("target_kind") != "ociArtifact":
+            return None
+
+        # Current Operation type allowlist + applicable feature gates (G5-R2).
+        if op_type not in self._config.ops_allowed_operation_types:
+            return _runtime_blocked_result("operation_type_disabled")
+        if op_type in ("generate-artifact-sbom", "scan-artifact-vulnerabilities"):
+            if not self._config.ops_allow_tool_operations:
+                return _runtime_blocked_result("tool_operations_disabled")
+        elif op_type == "attest-crl-observation":
+            if not self._config.ops_signing_enabled:
+                return _runtime_blocked_result("signing_disabled")
+
+        artifact_id = claimed.get("target_id") or ""
+        target_uri = claimed.get("target_uri") or ""
+        target_digest = claimed.get("target_digest") or ""
+        if not target_digest.startswith("sha256:") or len(target_digest) != 71:
+            return _runtime_blocked_result("invalid_target")
+        digest_hex = target_digest[7:]
+
+        from .artifact_runtime import (
+            ArtifactRuntimeError,
+            revalidate_artifact_runtime,
+        )
+        with open_connection(self._db_path) as conn:
+            try:
+                revalidate_artifact_runtime(
+                    conn,
+                    artifact_id=artifact_id,
+                    claimed_repository_uri=target_uri,
+                    claimed_digest_algorithm="sha256",
+                    claimed_digest_hex=digest_hex,
+                )
+            except ArtifactRuntimeError as exc:
+                return _runtime_blocked_result(exc.code)
+        return None
+
+    def _managed_scope_recheck_in_tx(
+        self,
+        conn: Any,
+        claimed: dict[str, Any],
+        op_type: str,
+    ) -> str | None:
+        """Re-validate the Artifact identity + effective managed scope and the
+        current Operation authorization INSIDE the terminal transaction, using
+        the same connection, after the external handler has returned.
+
+        The handler may have spent a long time in Trivy / Signer / Verifier;
+        the Artifact, Project, managed row or config could have changed
+        meanwhile.  The authoritative Operation target columns are RE-READ from
+        ``operations`` on this transaction connection — never the pre-network
+        ``claimed`` cache — so a mid-request drift in the operation's own
+        target identity is validated against the CURRENT state.  Returning a
+        non-None code means the operation must be ``blocked`` and no trust
+        projection (verification_records, evidence_records,
+        operation_signature_records, source_artifact_links, result objects,
+        upstream origins) may be written.
+        """
+        if op_type not in _OCI_OPERATION_TYPES:
+            return None
+        row = conn.execute(
+            "SELECT operation_type, target_kind, target_id, target_uri, "
+            "target_digest FROM operations WHERE id = ?",
+            (claimed["id"],),
+        ).fetchone()
+        if row is None:
+            return "target_not_found"
+        if row["target_kind"] != "ociArtifact":
+            return None
+
+        if op_type not in self._config.ops_allowed_operation_types:
+            return "operation_type_disabled"
+
+        artifact_id = row["target_id"] or ""
+        target_uri = row["target_uri"] or ""
+        target_digest = row["target_digest"] or ""
+        if not target_digest.startswith("sha256:") or len(target_digest) != 71:
+            return "invalid_target"
+        digest_hex = target_digest[7:]
+
+        from .artifact_runtime import (
+            ArtifactRuntimeError,
+            revalidate_artifact_runtime,
+        )
+        try:
+            revalidate_artifact_runtime(
+                conn,
+                artifact_id=artifact_id,
+                claimed_repository_uri=target_uri,
+                claimed_digest_algorithm="sha256",
+                claimed_digest_hex=digest_hex,
+            )
+        except ArtifactRuntimeError as exc:
+            return exc.code
+        return None
+
+    def _load_config_request(self, claimed: dict[str, Any]) -> dict[str, Any]:
+        """Load and parse the canonical ``request`` payload of a config op."""
+        row = None
+        with open_connection(self._db_path) as conn:
+            row = conn.execute(
+                "SELECT request_json FROM operations WHERE id = ?",
+                (claimed["id"],),
+            ).fetchone()
+        if not row or not row["request_json"]:
+            return {}
+        try:
+            payload = json.loads(row["request_json"])
+        except (json.JSONDecodeError, TypeError):
+            return {}
+        r = payload.get("request")
+        return r if isinstance(r, dict) else {}
+
+    def _resolve_selection_credential_present(self, adapter: Any) -> bool:
+        """True only when every required registry credential selector of
+        *adapter* resolves from the process environment."""
+        credential = getattr(adapter, "registry_credential", None)
+        if credential is None:
+            return False
+        resolver = _EnvSecretResolver()
+        if credential.type == "none":
+            return True
+        if credential.type == "basic_env":
+            return bool(
+                resolver.resolve(credential.username_env or "")
+                and resolver.resolve(credential.password_env or "")
+            )
+        if credential.type == "bearer_env":
+            return bool(resolver.resolve(credential.token_env or ""))
+        return False
+
+    def _selection_target_key(
+        self, repository: str, taken_keys: set[str],
+    ) -> str:
+        base = "oci:" + repository.replace("/", "--")
+        key = base
+        suffix = 2
+        while key in taken_keys:
+            key = f"{base}-{suffix}"
+            suffix += 1
+        return key
+
+    def _handle_sync_repository_selection(
+        self, claimed: dict[str, Any],
+    ) -> dict[str, Any]:
+        """Run the existing generic OCI discovery engine for every requested
+        repository selection.
+
+        The request thread only enqueued the Operation; this handler is the
+        only writer.  It re-validates the strict request, the server-configured
+        collect adapter and its credential presence, synthesizes + re-validates
+        the target document from the startup raw config, then runs
+        ``run_generic_oci_single_source_discovery`` per target (the same
+        engine as the batch discovery path).  Idempotency is the engine's own
+        digest-addressed import; a repeat run does not duplicate rows.
+        """
+        import copy
+
+        from .operations.queue import (
+            SELECTION_TARGET_KIND,
+            SELECTION_TARGET_URI,
+            normalize_selection_request,
+        )
+
+        if claimed.get("target_kind") != SELECTION_TARGET_KIND \
+                or (claimed.get("target_uri") or "") != SELECTION_TARGET_URI:
+            return {
+                "status": "failed",
+                "error_code": "invalid_target",
+                "error_message": (
+                    "sync-repository-selection requires "
+                    "target.kind=ociRepository, target.uri=selection"
+                ),
+            }
+
+        raw_request = self._load_config_request(claimed)
+        try:
+            request = normalize_selection_request(raw_request)
+        except ValueError:
+            return {
+                "status": "failed",
+                "error_code": "invalid_request",
+                "error_message": "repository selection request is invalid",
+            }
+
+        doc = getattr(self._config, "scope_document", None)
+        raw_document = getattr(self._config, "raw_document", None)
+        if doc is None or not raw_document:
+            return {
+                "status": "failed",
+                "error_code": "selection_config_missing",
+                "error_message": (
+                    "the Worker has no validated v2 document to sync against"
+                ),
+            }
+
+        from .adapters.v2_capability_matrix import (
+            Capability,
+            v2_declares_capability,
+        )
+
+        adapter_id = request["adapterId"]
+        adapter = doc.adapter_by_id.get(adapter_id)
+        if adapter is None or adapter.kind != "oci" or not (
+            v2_declares_capability(
+                adapter.implementation, Capability.EVIDENCE_SOURCE_COLLECT)
+        ):
+            return {
+                "status": "failed",
+                "error_code": "invalid_request",
+                "error_message": (
+                    "adapterId is not a configured collect-capable OCI adapter"
+                ),
+            }
+        if not self._resolve_selection_credential_present(adapter):
+            return {
+                "status": "failed",
+                "error_code": "collection_secret_missing",
+                "error_message": (
+                    "the registry credential required by the adapter is not "
+                    "configured on the server"
+                ),
+            }
+
+        # Synthesize the selection targets and re-validate the WHOLE document
+        # through the frozen v2 validator before any network work.
+        raw = copy.deepcopy(raw_document)
+        existing_targets = raw.get("targets")
+        if not isinstance(existing_targets, list):
+            existing_targets = []
+        taken_keys = {
+            t.get("key") for t in existing_targets
+            if isinstance(t, dict) and isinstance(t.get("key"), str)
+        }
+        targeted: list[tuple[dict[str, Any], str]] = []
+        for entry in request["targets"]:
+            key = self._selection_target_key(entry["repository"], taken_keys)
+            taken_keys.add(key)
+            targeted.append((entry, key))
+        raw["targets"] = existing_targets + [
+            {
+                "key": key,
+                "kind": "oci_repository",
+                "application": entry["application"],
+                "adapter": adapter_id,
+                "locator": {
+                    "repository": entry["repository"],
+                    "tags": list(entry["tags"]),
+                    "digests": list(entry["digests"]),
+                    "include_index_children": False,
+                    "max_index_children": 16,
+                },
+                "evidence_sources": [{"adapter": adapter_id}],
+                "verification_bindings": [],
+            }
+            for entry, key in targeted
+        ]
+        from .config_v2 import ConfigV2Error, validate_and_build_config_v2
+
+        try:
+            selection_doc = validate_and_build_config_v2(raw)
+        except ConfigV2Error:
+            return {
+                "status": "failed",
+                "error_code": "invalid_request",
+                "error_message": (
+                    "the repository selection is not a valid v2 target set"
+                ),
+            }
+
+        from .legacy_022_single_source import (
+            run_generic_oci_single_source_discovery,
+        )
+        resolver = _EnvSecretResolver()
+        data_dir = getattr(self._config, "data_dir", ".")
+        objects_dir = getattr(
+            self._config, "objects_dir", os.path.join(data_dir, "objects"))
+        evidence_lock_dir = os.path.join(data_dir, "evidence")
+        try:
+            os.makedirs(evidence_lock_dir, exist_ok=True)
+        except OSError:
+            pass
+
+        summaries: list[dict[str, Any]] = []
+        for entry, key in targeted:
+            try:
+                engine = run_generic_oci_single_source_discovery(
+                    selection_doc, resolver,
+                    db_path=self._db_path,
+                    objects_dir=objects_dir,
+                    max_object_bytes=selection_doc.limits.max_response_bytes,
+                    evidence_lock_dir=evidence_lock_dir,
+                    target_key=key,
+                )
+            except Exception:
+                engine = {"status": "failed",
+                          "errorCode": _SELECTION_FALLBACK_CODE}
+            if not isinstance(engine, dict):
+                engine = {"status": "failed",
+                          "errorCode": _SELECTION_FALLBACK_CODE}
+            engine_status = engine.get("status")
+            if engine_status not in (
+                    "succeeded", "succeeded_with_warnings", "failed"):
+                engine_status = "failed"
+            code = _sanitize_selection_error_code(engine.get("errorCode"))
+            summaries.append({
+                "repository": entry["repository"],
+                "application": entry["application"],
+                "status": engine_status,
+                "errorCode": code,
+            })
+
+        failed = sum(1 for s in summaries if s["status"] == "failed")
+        warned = sum(
+            1 for s in summaries if s["status"] == "succeeded_with_warnings")
+        succeeded = len(summaries) - failed - warned
+        if failed and failed == len(summaries):
+            op_status = "failed"
+            logical_status = "failed"
+            op_error_code = (
+                _sanitize_selection_error_code(
+                    next((s["errorCode"] for s in summaries
+                          if s["status"] == "failed"), None))
+                or _SELECTION_FALLBACK_CODE)
+            op_error_message = "repository selection sync failed"
+        elif failed or warned:
+            # The Operation status vocabulary has no "succeeded_with_warnings";
+            # the honest logical status is carried in result_json / the event,
+            # exactly like the Harbor inventory handler.
+            op_status = "succeeded"
+            logical_status = "succeeded_with_warnings"
+            op_error_code = None
+            op_error_message = None
+        else:
+            op_status = "succeeded"
+            logical_status = "succeeded"
+            op_error_code = None
+            op_error_message = None
+
+        result_payload = {
+            "schema": _SELECTION_RESULT_SCHEMA,
+            "adapterId": adapter_id,
+            "status": logical_status,
+            "errorCode": op_error_code,
+            "succeeded": succeeded,
+            "warned": warned,
+            "failed": failed,
+            "targets": summaries[:_SELECTION_MAX_TARGETS_IN_RESULT],
+        }
+        result_json = _encode_selection_result(
+            result_payload, self._config.ops_max_result_json_bytes)
+        # F02: the terminal event ledger MUST carry the per-target outcomes so
+        # a partial failure is reconstructable from operation_events alone.
+        event_payload = {
+            "schema": _SELECTION_RESULT_SCHEMA,
+            "adapterId": adapter_id,
+            "status": logical_status,
+            "succeeded": succeeded,
+            "warned": warned,
+            "failed": failed,
+            "targetTotal": len(summaries),
+            "targets": summaries,
+        }
+        event_details_json = _encode_selection_event_details(
+            event_payload, self._config.ops_max_event_message_bytes)
+        # v0.1 Slice 2: hand the authoritative managed-scope candidates to the
+        # terminal transaction.  ``_execute`` persists them ONLY when the
+        # Operation itself ends ``succeeded`` (including the logical
+        # succeeded_with_warnings path); the request thread never touches
+        # scope_repositories and a failed Operation writes nothing.
+        scope_entries = [
+            (entry["repository"], entry["application"])
+            for entry in request["targets"]
+        ]
+        return {
+            "status": op_status,
+            "error_code": op_error_code,
+            "error_message": op_error_message,
+            "result_json": result_json,
+            "event_message": (
+                f"repository selection sync returned {logical_status} "
+                f"({succeeded} ok / {warned} warned / {failed} failed)"
+            ),
+            "event_details_json": event_details_json,
+            "scope_persistence": {
+                "adapter_id": adapter_id,
+                "registry_origin": adapter.registry_origin,
+                "entries": scope_entries,
+            },
+        }
+
+    # ----------------------------------------------------------------
+    # Handler: verify-artifact
+    # ----------------------------------------------------------------
+
+    def _handle_complete_artifact_evidence_batch(
+        self, claimed: dict[str, Any],
+    ) -> dict[str, Any]:
+        """Materialize an Artifact Evidence Batch and mark the parent
+        Operation succeeded (which only means the batch was materialised —
+        the Batch resource carries the overall progress, design §7.2)."""
+        import json as _json
+        from .artifact_evidence_batch_coordinator import (
+            BatchError,
+            materialize_batch,
+        )
+
+        if not self._config.ops_artifact_evidence_batches_allowed():
+            return {
+                "status": "blocked",
+                "error_code": "artifact_evidence_batches_disabled",
+                "error_message": (
+                    "artifact evidence batches are disabled in config"
+                ),
+                "status_reason": (
+                    "operations.artifact_evidence_batches is not enabled"
+                ),
+            }
+
+        target_uri = claimed.get("target_uri") or ""
+        if not target_uri.startswith("crl://artifact-evidence-batches/"):
+            return {
+                "status": "failed",
+                "error_code": "batch_coordinator_error",
+                "error_message": "the batch parent target is invalid",
+            }
+        batch_id = target_uri.rsplit("/", 1)[-1]
+        if not batch_id.startswith("aeb-") or len(batch_id) != 68:
+            return {
+                "status": "failed",
+                "error_code": "batch_coordinator_error",
+                "error_message": "the batch parent target is invalid",
+            }
+        try:
+            outcome = materialize_batch(
+                self._db_path, self._config, self._config.objects_dir,
+                batch_id,
+            )
+        except BatchError as exc:
+            return {
+                "status": "failed",
+                "error_code": exc.code or "batch_coordinator_error",
+                "error_message": "batch coordination failed",
+                "event_message": f"batch materialization failed: "
+                                 f"{exc.code or 'batch_coordinator_error'}",
+            }
+        except Exception:
+            return {
+                "status": "failed",
+                "error_code": "batch_coordinator_error",
+                "error_message": "batch coordination failed",
+            }
+
+        return {
+            "status": "succeeded",
+            "result_json": _json.dumps(outcome, ensure_ascii=False),
+            "event_message": "artifact evidence batch materialized",
+            "event_details_json": _json.dumps(
+                {"batchId": outcome.get("batchId"),
+                 "materialized": outcome.get("materialized", True)},
+                ensure_ascii=False,
+            ),
+        }
+
+    # ----------------------------------------------------------------
+    # Handler: verify-artifact
+    # ----------------------------------------------------------------
+
+    def _handle_verify_artifact(self, claimed: dict[str, Any]) -> dict[str, Any]:
+        """Call the Verifier for an artifact."""
+        from .verifier_client import VerifierClient
+
+        client = VerifierClient(
+            verifier_url=self._config.verifier_url,
+            verifier_token=self._config.verifier_token,
+            timeout_seconds=self._config.evidence_verifier_timeout_seconds,
+        )
+
+        # Build image_ref from target.
+        target_uri = claimed["target_uri"]
+        target_digest = claimed["target_digest"]
+        # target_uri is like oci://harbor.crl:5080/target-v3-cicd/target-v3-cicd
+        # Strip oci:// prefix and replace with the registry host:port.
+        if target_uri.startswith("oci://"):
+            # Build: harbor.crl:5080/target-v3-cicd/target-v3-cicd@sha256:<hex>
+            rest = target_uri[6:]  # Remove oci://
+            image_ref = f"{rest}@{target_digest}"
+        else:
+            image_ref = f"{target_uri}@{target_digest}"
+
+        result = client.verify(image_ref)
+
+        now = utcnow()
+
+        # Build verification_records entry.
+        from crl.shared import stable_id
+        import hashlib
+        import json as _json
+
+        ver_record = {
+            "id": stable_id(
+                "vr",
+                f"{claimed['target_id']}|{self._config.verifier_url}|{now}",
+            ),
+            "artifact_id": claimed["target_id"],
+            "verifier_id": "crl-verifier",
+            "verifier_url_origin": self._config.verifier_url,
+            "trust_policy_digest": result.get("trust_policy_digest") or "",
+            "verification_kind": "fixed-policy",
+            "trust_anchor_digest": result.get("trust_policy_digest") or "",
+            "status": result["status"],
+            "verified_at": now,
+            "evidence_id": None,
+            "error_code": result.get("error_code"),
+            "error_message": result.get("error_message"),
+            "details_json": _json.dumps(
+                result.get("details", {}), ensure_ascii=False,
+            )[:65536],
+        }
+
+        # Build verification record — caller writes it atomically in the
+        # same transaction as the Operation terminal state.
+        ver_record = {
+            "id": stable_id(
+                "vr",
+                f"{claimed['target_id']}|{self._config.verifier_url}|{now}",
+            ),
+            "artifact_id": claimed["target_id"],
+            "verifier_id": "crl-verifier",
+            "verifier_url_origin": self._config.verifier_url,
+            "trust_policy_digest": result.get("trust_policy_digest") or "",
+            "verification_kind": "fixed-policy",
+            "trust_anchor_digest": result.get("trust_policy_digest") or "",
+            "status": result["status"],
+            "verified_at": now,
+            "evidence_id": None,
+            "error_code": result.get("error_code"),
+            "error_message": result.get("error_message"),
+            "details_json": _json.dumps(
+                result.get("details", {}), ensure_ascii=False,
+            )[:65536],
+        }
+
+        if result["status"] == "verified":
+            op_status = "succeeded"
+            op_error_code = None
+            op_error_message = None
+        elif result["status"] == "rejected":
+            op_status = "failed"
+            op_error_code = "verifier_rejected"
+            op_error_message = self._verifier_rejected_message(
+                claimed["target_id"],
+                result,
+            )
+        else:
+            op_status = "failed"
+            op_error_code = result.get("error_code", "verifier_execution_error")
+            op_error_message = result.get("error_message",
+                                          "Verifier could not execute")[:1024]
+
+        return {
+            "status": op_status,
+            "error_code": op_error_code,
+            "error_message": op_error_message,
+            "result_json": _json.dumps({
+                "verificationStatus": result["status"],
+                "trustPolicyDigest": result.get("trust_policy_digest"),
+            }),
+            "event_message": f"Verifier returned {result['status']}",
+            "event_details_json": _json.dumps(
+                {"verificationStatus": result["status"],
+                 "trustPolicyDigest": result.get("trust_policy_digest")},
+                ensure_ascii=False,
+            ),
+            # Pass the verification record to the caller so it can be
+            # written atomically in the Operation terminal transaction.
+            "verification_record": ver_record,
+        }
+
+    # ----------------------------------------------------------------
+    # Handler: verify-upstream (Phase B + External-Origin Phase 3)
+    # ----------------------------------------------------------------
+
+    _UPSTREAM_REQUEST_ALLOWED_KEYS = frozenset({
+        "operationType", "target", "upstreamId", "repositoryPath",
+    })
+    _UPSTREAM_REQUEST_TARGET_KEYS = frozenset({
+        "kind", "artifactId", "repositoryUri", "digest",
+    })
+    _SHA256_FULL_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
+
+    def _parse_upstream_operation_request(
+        self, claimed: dict[str, Any], conn: Any = None,
+    ) -> tuple[dict[str, Any] | None, str | None]:
+        """Strictly parse a verify-upstream ``request_json``.
+
+        Only the canonical fields stored at creation are accepted
+        (``operationType`` / ``target`` / ``upstreamId`` / ``repositoryPath``).
+        Any unknown key, non-object payload, missing ``upstreamId``, a wrong
+        ``operationType``, or an injected digest / repository / artifact inside
+        ``target`` that disagrees with the authoritative operation columns is
+        an illegal historical payload and fails closed with a stable code —
+        the client can never affect the registry, URL, header, credential or
+        digest.
+
+        ``conn`` may be supplied to read ``request_json`` on the caller's
+        transaction connection (used by the terminal re-check); otherwise a
+        fresh connection is opened.
+
+        Returns ``(fields, None)`` or ``(None, stable_code)``.
+        """
+        if conn is not None:
+            row = conn.execute(
+                "SELECT request_json FROM operations WHERE id = ?",
+                (claimed["id"],),
+            ).fetchone()
+        else:
+            with open_connection(self._db_path) as conn2:
+                row = conn2.execute(
+                    "SELECT request_json FROM operations WHERE id = ?",
+                    (claimed["id"],),
+                ).fetchone()
+        if not row or not row["request_json"]:
+            return None, "upstream_invalid_request_payload"
+        try:
+            payload = json.loads(row["request_json"])
+        except (json.JSONDecodeError, TypeError):
+            return None, "upstream_invalid_request_payload"
+        return self._strict_upstream_payload(payload, claimed)
+
+    def _strict_upstream_payload(
+        self, payload: Any, target_identity: dict[str, Any],
+    ) -> tuple[dict[str, Any] | None, str | None]:
+        """Pure strict parse of a decoded verify-upstream request payload.
+
+        ``target_identity`` carries the authoritative Operation target fields
+        (``target_id`` / ``target_uri`` / ``target_digest``) — the pre-network
+        claim at handler time, or the freshly re-read current Operation row at
+        terminal re-check time.  Shared verbatim by the handler pre-flight and
+        the terminal re-check so neither can drift into a lenient parse.
+        Returns ``(fields, None)`` or ``(None, stable_code)``.
+        """
+        if not isinstance(payload, dict):
+            return None, "upstream_invalid_request_payload"
+        for key in payload:
+            if key not in self._UPSTREAM_REQUEST_ALLOWED_KEYS:
+                return None, "upstream_invalid_request_payload"
+        if payload.get("operationType") not in (None, "verify-upstream"):
+            return None, "upstream_invalid_request_payload"
+
+        upstream_id = payload.get("upstreamId")
+        if not isinstance(upstream_id, str) or not upstream_id:
+            return None, "upstream_invalid_request_payload"
+        repository_path = payload.get("repositoryPath")
+        if repository_path is not None and not isinstance(repository_path, str):
+            return None, "upstream_invalid_request_payload"
+
+        target = payload.get("target")
+        if target is not None:
+            if not isinstance(target, dict):
+                return None, "upstream_invalid_request_payload"
+            for key in target:
+                if key not in self._UPSTREAM_REQUEST_TARGET_KEYS:
+                    return None, "upstream_invalid_request_payload"
+            if target.get("kind") not in (None, "ociArtifact"):
+                return None, "upstream_invalid_request_payload"
+            injected_digest = target.get("digest")
+            if (injected_digest is not None
+                    and injected_digest != target_identity.get("target_digest")):
+                return None, "upstream_invalid_request_payload"
+            injected_uri = target.get("repositoryUri")
+            if (injected_uri is not None
+                    and injected_uri != target_identity.get("target_uri")):
+                return None, "upstream_invalid_request_payload"
+            injected_art = target.get("artifactId")
+            if (injected_art is not None
+                    and injected_art != target_identity.get("target_id")):
+                return None, "upstream_invalid_request_payload"
+
+        return {"upstreamId": upstream_id,
+                "repositoryPath": repository_path}, None
+
+    def _build_upstream_snapshot(
+        self, *,
+        operation_id: str,
+        operation_type: str,
+        target_kind: str,
+        artifact_id: str,
+        target_uri: str,
+        target_digest: str,
+        entry: dict[str, Any],
+        final_path: str,
+        declaration_method: str,
+        inference_method: str | None,
+    ) -> dict[str, Any]:
+        """Build the immutable execution snapshot for a verify-upstream run.
+
+        Captures every authoritative identity/config value used for the actual
+        network call: operation type + target kind/identity, upstream id,
+        registry, scheme, token realm, config fingerprint, final repository
+        path and the server-derived declaration method.  The terminal re-check
+        re-reads the CURRENT Operation row and rebuilds the same snapshot,
+        requiring byte-for-byte equality before any declaration/origin write —
+        a legal A→B drift (including the Operation's own target columns,
+        operation type or target kind) can never record A's network outcome
+        next to B's identity.
+        """
+        return {
+            "operation_id": operation_id,
+            "operation_type": operation_type,
+            "target_kind": target_kind,
+            "artifact_id": artifact_id,
+            "target_uri": target_uri,
+            "target_digest": target_digest,
+            "upstream_id": entry["id"],
+            "registry": entry["registry"],
+            "scheme": "http" if entry.get("allow_http") else "https",
+            "token_realm_origin": entry.get("token_realm_origin"),
+            "upstream_config_sha256": entry.get("upstream_config_sha256") or "",
+            "repository": final_path,
+            "declaration_method": declaration_method,
+            "inference_method": inference_method,
+        }
+
+    def _handle_verify_upstream(
+        self, claimed: dict[str, Any]
+    ) -> dict[str, Any]:
+        """Verify a managed artifact digest against a configured trusted
+        upstream (Phase 3).
+
+        Preflight (no external call):
+        1. strictly re-parse ``request_json`` (only ``upstreamId`` /
+           ``repositoryPath``);
+        2. re-validate the Artifact identity + current effective managed scope
+           (the caller's ``_managed_scope_preflight`` re-runs the exact same
+           shared checks);
+        3. re-resolve the upstream id from the CURRENT config — never a
+           creation-time cache — and fail closed on ID deletion, targets
+           narrowing, fixed-path drift, a user-declared missing/invalid path
+           or an illegal historical payload;
+        4. take the digest only from the Artifact; any other digest in
+           ``request_json`` is rejected.
+
+        Then a bounded OCI transport fetches the manifest by the exact digest.
+        ``verify_upstream_digest`` recomputes SHA-256 over the raw bytes and
+        classifies verified / rejected (404, digest mismatch) / execution_error
+        (401/403, network, protocol).  The terminal transaction writes the
+        append-only declaration and the digest-presence origin atomically with
+        the operation terminal state.
+        """
+        from .operations.upstream_verifier import (
+            verify_upstream_digest,
+            origin_status_for_outcome,
+        )
+        from .shared import (
+            UpstreamRepositoryPathError,
+            infer_upstream_repository_default,
+            validate_upstream_repository_path,
+        )
+        from .oci_transport import OciTransport, _VALID_MANIFEST_MEDIA_TYPES
+        import json as _json
+
+        target_uri = claimed["target_uri"]
+        target_digest = claimed["target_digest"]
+        artifact_id = claimed.get("target_id", "")
+
+        if not target_digest or not self._SHA256_FULL_RE.fullmatch(target_digest):
+            return _runtime_blocked_result("invalid_target")
+
+        # ---- 1. strict canonical payload --------------------------------
+        req, parse_err = self._parse_upstream_operation_request(claimed)
+        if parse_err is not None:
+            return _runtime_blocked_result(parse_err)
+        upstream_id = req["upstreamId"]
+        repository_path = req["repositoryPath"]
+
+        # ---- 2. resolve from the CURRENT config -------------------------
+        entry = self._config.trusted_upstream_by_id(upstream_id)
+        if entry is None:
+            return _runtime_blocked_result("upstream_not_configured")
+
+        # ---- 3. final canonical repository path + mode handling ---------
+        mode = entry.get("mode")
+        if mode == "fixed":
+            if repository_path is None:
+                # A legacy payload without a stored canonical path cannot
+                # prove which fixed repository it was created against — fail
+                # closed instead of guessing (design §8.1).
+                return _runtime_blocked_result("upstream_fixed_repository_mismatch")
+            if repository_path != entry["repository"]:
+                return _runtime_blocked_result("upstream_fixed_repository_mismatch")
+            final_path = entry["repository"]
+            declaration_method = "config-fixed"
+            inference_method: str | None = None
+        else:
+            if repository_path is None or repository_path == "":
+                return _runtime_blocked_result("repository_path_required")
+            try:
+                final_path = validate_upstream_repository_path(
+                    repository_path,
+                    configured_registry=entry["registry"],
+                )
+            except UpstreamRepositoryPathError as exc:
+                return _runtime_blocked_result(exc.code)
+            # declaration_method is server-derived, never client-reported
+            # (design §9.2).
+            suggestion = infer_upstream_repository_default(
+                target_uri, self._config.harbor_origin)
+            if (suggestion.get("status") == "suggested"
+                    and suggestion.get("defaultRepositoryPath") == final_path):
+                declaration_method = "user-accepted-inference"
+                inference_method = "strip-harbor-project"
+            else:
+                declaration_method = "user-entered"
+                inference_method = None
+
+        # ---- 4. optional targets are a pure range-narrower ---------------
+        targets = entry.get("allowed_target_repositories", [])
+        if targets and target_uri not in targets:
+            return _runtime_blocked_result("upstream_target_not_allowed")
+
+        # ---- 5. bounded OCI fetch by the Artifact digest only -------------
+        base_url = self._config.trusted_upstream_base_url(entry)
+        transport = OciTransport(
+            registry_base_url=base_url,
+            registry_origin=base_url,
+            repository=final_path,
+            timeout_seconds=self._config.request_timeout_seconds,
+            max_manifest_bytes=self._config.evidence_max_manifest_bytes,
+            user_agent="CRL-ControlPlane-Phase3/0.1",
+            allowed_token_realm_origins=(
+                (entry.get("token_realm_origin"),)
+                if entry.get("token_realm_origin")
+                else None
+            ),
+            # Strict OCI/Docker manifest Content-Type allowlist — a digest-
+            # matching ``text/plain`` / HTML / ``application/json`` body is a
+            # protocol error, never a verified manifest (design §8.2/§8.3).
+            allowed_manifest_media_types=_VALID_MANIFEST_MEDIA_TYPES,
+        )
+        # Immutable execution snapshot taken from the CURRENT config and the
+        # final canonical path BEFORE the network call.  The terminal re-check
+        # rebuilds it and requires exact equality before any write.
+        snapshot = self._build_upstream_snapshot(
+            operation_id=claimed["id"],
+            operation_type="verify-upstream",
+            target_kind="ociArtifact",
+            artifact_id=artifact_id,
+            target_uri=target_uri,
+            target_digest=target_digest,
+            entry=entry,
+            final_path=final_path,
+            declaration_method=declaration_method,
+            inference_method=inference_method,
+        )
+        outcome = verify_upstream_digest(transport, target_digest)
+        origin_status = origin_status_for_outcome(outcome)
+
+        if outcome["status"] == "verified":
+            op_status = "succeeded"
+            op_error_code: str | None = None
+            op_error_message: str | None = None
+        elif outcome["status"] == "rejected":
+            op_status = "failed"
+            op_error_code = outcome["error_code"]
+            op_error_message = outcome["error_message"]
+        else:
+            op_status = "failed"
+            op_error_code = outcome["error_code"]
+            op_error_message = (
+                outcome["error_message"]
+                or "upstream verification could not execute"
+            )
+
+        result_json = _json.dumps({
+            "verificationStatus": origin_status,
+            "sourceDigest": target_digest,
+            "trustedSourcePolicy": entry["id"],
+            "upstreamRegistry": entry["registry"],
+            "upstreamRepository": final_path,
+        }, ensure_ascii=False)
+
+        return {
+            "status": op_status,
+            "error_code": op_error_code,
+            "error_message": (op_error_message or "")[:1024],
+            "result_json": result_json,
+            "event_message": (
+                f"Upstream origin verification returned {origin_status}"
+            ),
+            "event_details_json": _json.dumps({
+                "verificationStatus": origin_status,
+                "trustedSourcePolicy": entry["id"],
+                "sourceDigest": target_digest,
+            }, ensure_ascii=False),
+            # The terminal transaction writes declaration + origin atomically,
+            # bound to the authoritative re-validated snapshot.
+            "upstream_snapshot": snapshot,
+            "upstream_origin": {
+                "outcome": outcome,
+            },
+        }
+
+    def _upstream_execution_snapshot(
+        self,
+        conn: Any,
+        claimed: dict[str, Any],
+    ) -> tuple[dict[str, Any] | None, str | None]:
+        """Build the authoritative execution snapshot from the CURRENT state.
+
+        Re-reads the authoritative ``operations`` row (operation type, target
+        kind and the target identity columns) AND ``request_json`` on the
+        caller's transaction connection — never the pre-network ``claimed``
+        cache — validates ``request_json.target`` against the freshly re-read
+        current target fields with the SAME strict parser as the handler
+        pre-flight, re-resolves the upstream id from the current config and
+        recomputes the canonical path, mode, fixed-repository equality,
+        targets, digest and server-derived declaration method.  Returns
+        ``(snapshot, None)`` on success or ``(None, stable_code)``.
+        """
+        from .shared import (
+            UpstreamRepositoryPathError,
+            infer_upstream_repository_default,
+            validate_upstream_repository_path,
+        )
+
+        row = conn.execute(
+            "SELECT operation_type, target_kind, target_id, target_uri, "
+            "target_digest, request_json FROM operations WHERE id = ?",
+            (claimed["id"],),
+        ).fetchone()
+        if row is None:
+            return None, "target_not_found"
+
+        # The snapshot carries the CURRENT operation type / target kind; a
+        # mid-request drift in either is caught by the exact comparison with
+        # the pre-network snapshot (upstream_snapshot_drift).
+        target_identity = {
+            "target_id": row["target_id"] or "",
+            "target_uri": row["target_uri"] or "",
+            "target_digest": row["target_digest"] or "",
+        }
+        target_uri = target_identity["target_uri"]
+        target_digest = target_identity["target_digest"]
+        artifact_id = target_identity["target_id"]
+        if not target_digest or not self._SHA256_FULL_RE.fullmatch(target_digest):
+            return None, "invalid_target"
+
+        if not row["request_json"]:
+            return None, "upstream_invalid_request_payload"
+        try:
+            payload = json.loads(row["request_json"])
+        except (json.JSONDecodeError, TypeError):
+            return None, "upstream_invalid_request_payload"
+        req, parse_err = self._strict_upstream_payload(payload, target_identity)
+        if parse_err is not None:
+            return None, parse_err
+        upstream_id = req["upstreamId"]
+        repository_path = req["repositoryPath"]
+
+        entry = self._config.trusted_upstream_by_id(upstream_id)
+        if entry is None:
+            return None, "upstream_not_configured"
+
+        mode = entry.get("mode")
+        if mode == "fixed":
+            if repository_path is None or repository_path != entry["repository"]:
+                return None, "upstream_fixed_repository_mismatch"
+            final_path = entry["repository"]
+            declaration_method = "config-fixed"
+            inference_method: str | None = None
+        else:
+            if repository_path is None or repository_path == "":
+                return None, "repository_path_required"
+            try:
+                final_path = validate_upstream_repository_path(
+                    repository_path,
+                    configured_registry=entry["registry"],
+                )
+            except UpstreamRepositoryPathError as exc:
+                return None, exc.code
+            suggestion = infer_upstream_repository_default(
+                target_uri, self._config.harbor_origin)
+            if (suggestion.get("status") == "suggested"
+                    and suggestion.get("defaultRepositoryPath") == final_path):
+                declaration_method = "user-accepted-inference"
+                inference_method = "strip-harbor-project"
+            else:
+                declaration_method = "user-entered"
+                inference_method = None
+
+        targets = entry.get("allowed_target_repositories", [])
+        if targets and target_uri not in targets:
+            return None, "upstream_target_not_allowed"
+
+        snapshot = self._build_upstream_snapshot(
+            operation_id=claimed["id"],
+            operation_type=row["operation_type"],
+            target_kind=row["target_kind"],
+            artifact_id=artifact_id,
+            target_uri=target_uri,
+            target_digest=target_digest,
+            entry=entry,
+            final_path=final_path,
+            declaration_method=declaration_method,
+            inference_method=inference_method,
+        )
+        return snapshot, None
+
+    def _upstream_verify_terminal_recheck(
+        self,
+        conn: Any,
+        claimed: dict[str, Any],
+        expected_snapshot: Any,
+    ) -> tuple[dict[str, Any] | None, str | None]:
+        """Re-validate the upstream config/path/mode/targets INSIDE the
+        terminal transaction, on the same connection that will write.
+
+        Runs after the external OCI fetch has returned and the managed-scope
+        re-check passed.  The authoritative snapshot is rebuilt from the
+        current state and must be byte-for-byte identical to
+        ``expected_snapshot`` (the immutable execution snapshot taken BEFORE
+        the network call); any legal A→B drift (upstream id, path, target,
+        registry/scheme/token-realm/fingerprint) returns
+        ``upstream_snapshot_drift`` so A's network outcome is never recorded
+        next to B's identity.
+
+        Returns ``(authoritative_snapshot, None)`` on success or
+        ``(None, stable_code)`` — a non-None code means the Operation must be
+        ``blocked`` and no declaration / origin / terminal projection may be
+        written.
+        """
+        snapshot, code = self._upstream_execution_snapshot(conn, claimed)
+        if code is not None:
+            return None, code
+        if snapshot != expected_snapshot:
+            return None, "upstream_snapshot_drift"
+        return snapshot, None
+
+    # ----------------------------------------------------------------
+    # Handler: sign-evidence (Slice 6)
+    # ----------------------------------------------------------------
+
+    def _handle_sign_evidence(
+        self, claimed: dict[str, Any]
+    ) -> dict[str, Any]:
+        """Sign evidence for an artifact — full Slice 6 flow:
+
+        1. Select complete verified evidence set.
+        2. Build and validate Signer request.
+        3. Call independent Signer.
+        4. Call independent Verifier (post-sign).
+        5. Return terminal state with signature record for atomic write.
+        """
+        from .operations.evidence_set import (
+            select_evidence_set, build_signer_request,
+            ERR_INCOMPLETE_EVIDENCE_SET, ERR_EVIDENCE_NOT_VERIFIED,
+        )
+        from .operations.signer_client import (
+            SignerClient, SIGNER_SIGNED, SIGNER_REJECTED, SIGNER_EXECUTION_ERROR,
+            ALREADY_SIGNED, SIGNER_BAD_REQUEST, SIGNER_UNAUTHORIZED,
+            SIGNER_TIMEOUT, SIGNER_NETWORK_ERROR, SIGNER_HTTP_ERROR,
+            SIGNER_MALFORMED_RESPONSE,
+        )
+        from .verifier_client import VerifierClient
+        from .object_store import ObjectStore
+        from crl.shared import stable_id as _stable_id, utcnow as _utcnow
+        import json as _json
+        import hashlib as _hashlib
+
+        target_uri = claimed["target_uri"]
+        target_digest = claimed["target_digest"]  # sha256:<64-hex>
+        artifact_id = claimed.get("target_id", "")
+
+        if not target_digest or not target_digest.startswith("sha256:"):
+            return {
+                "status": "failed",
+                "error_code": "invalid_target",
+                "error_message": "sign-evidence requires a sha256 digest",
+            }
+        digest_hex = target_digest[7:]
+
+        now = _utcnow()
+
+        # ---- Build image_ref from target ----
+        if target_uri.startswith("oci://"):
+            rest = target_uri[6:]
+            image_ref = f"{rest}@{target_digest}"
+        else:
+            image_ref = f"{target_uri}@{target_digest}"
+
+        # ---- 1. Select evidence set (preflight - Transaction A) ----
+        with open_connection(self._db_path) as conn:
+            store = ObjectStore(self._config.objects_dir)
+            evidence_set, err_code, failures = select_evidence_set(
+                conn,
+                store,
+                artifact_id=artifact_id,
+                repository_uri=target_uri,
+                digest_hex=digest_hex,
+                require_verified=self._config.ops_signing_require_verified_before_signing,
+            )
+
+            if evidence_set is None:
+                error_code = err_code or ERR_INCOMPLETE_EVIDENCE_SET
+                error_message = (
+                    "Evidence set is incomplete or not verified"
+                )
+                if failures:
+                    error_message = "; ".join(
+                        f.get("message", f.get("error", ""))
+                        for f in failures[:3]
+                    )
+
+                # Write preflight event.
+                max_seq = conn.execute(
+                    "SELECT COALESCE(MAX(sequence), 0) as mx "
+                    "FROM operation_events WHERE operation_id = ?",
+                    (claimed["id"],),
+                ).fetchone()["mx"]
+                conn.execute(
+                    """INSERT INTO operation_events
+                       (operation_id, sequence, event_type, status, message,
+                        details_json, created_at)
+                       VALUES (?, ?, 'signer_preflight', ?, ?, ?, ?)""",
+                    (
+                        claimed["id"], max_seq + 1,
+                        "blocked",
+                        f"Evidence set preflight failed: {error_code}",
+                        _json.dumps({
+                            "errorCode": error_code,
+                            "failures": [
+                                {"predicateType": f.get("predicateType"),
+                                 "error": f.get("error")}
+                                for f in failures[:10]
+                            ],
+                        }, ensure_ascii=False),
+                        now,
+                    ),
+                )
+                conn.commit()
+
+                return {
+                    "status": "blocked" if error_code == ERR_INCOMPLETE_EVIDENCE_SET
+                              else "failed",
+                    "error_code": error_code,
+                    "error_message": error_message[:1024],
+                    "status_reason": (
+                        "Complete verified evidence is required before signing"
+                        if error_code == ERR_INCOMPLETE_EVIDENCE_SET
+                        else None
+                    ),
+                    "event_message": f"Evidence set preflight failed: {error_code}",
+                    "event_details_json": _json.dumps(
+                        {"errorCode": error_code},
+                        ensure_ascii=False,
+                    ),
+                }
+
+        # ---- Check for existing successful signature (idempotency within evidence set) ----
+        evidence_set_sha256 = evidence_set.evidence_set_sha256
+        with open_connection(self._db_path) as check_conn:
+            existing = check_conn.execute(
+                """SELECT id, status, verifier_record_id
+                   FROM operation_signature_records
+                   WHERE artifact_id = ?
+                     AND signer_id = ?
+                     AND evidence_set_sha256 = ?
+                     AND status IN ('verified_after_sign', 'already_signed')
+                   ORDER BY updated_at DESC LIMIT 1""",
+                (
+                    artifact_id,
+                    self._config.ops_signing_signer_id,
+                    evidence_set_sha256,
+                ),
+            ).fetchone()
+
+        # ---- 2. Build signer request ----
+        request_body, request_sha256, evidence_manifest_sha256 = build_signer_request(
+            evidence_set,
+        )
+
+        if not evidence_manifest_sha256:
+            return {
+                "status": "failed",
+                "error_code": "evidence_manifest_digest_mismatch",
+                "error_message": "Cannot compute evidence manifest canonical SHA-256",
+            }
+
+        # ---- Write signer_request event and signing_requested record (Transaction B) ----
+        signer_url_origin = self._config.signer_url
+        sign_record_id = _stable_id(
+            "sr",
+            f"{claimed['id']}|{artifact_id}|{evidence_set_sha256}|{request_sha256}",
+        )
+
+        signer_record_status = "signing_requested"
+        signed_at: str | None = None
+
+        with open_connection(self._db_path) as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                # Write signer_request event.
+                max_seq = conn.execute(
+                    "SELECT COALESCE(MAX(sequence), 0) as mx "
+                    "FROM operation_events WHERE operation_id = ?",
+                    (claimed["id"],),
+                ).fetchone()["mx"]
+                conn.execute(
+                    """INSERT INTO operation_events
+                       (operation_id, sequence, event_type, status, message,
+                        details_json, created_at)
+                       VALUES (?, ?, 'signer_request', 'running',
+                               'Signer request prepared', ?, ?)""",
+                    (
+                        claimed["id"], max_seq + 1,
+                        _json.dumps({
+                            "evidenceSetSha256": evidence_set_sha256,
+                            "requestSha256": request_sha256,
+                            "signerId": self._config.ops_signing_signer_id,
+                        }, ensure_ascii=False),
+                        now,
+                    ),
+                )
+                # Insert signature record as signing_requested.
+                conn.execute(
+                    """INSERT OR REPLACE INTO operation_signature_records
+                       (id, operation_id, artifact_id, repository_uri,
+                        digest_hex, signer_id, signer_url_origin,
+                        evidence_set_sha256, evidence_manifest_sha256,
+                        request_sha256, status, signed_at,
+                        verifier_record_id, error_code, error_message,
+                        response_summary_json, created_at, updated_at)
+                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                    (
+                        sign_record_id, claimed["id"], artifact_id,
+                        target_uri, digest_hex,
+                        self._config.ops_signing_signer_id,
+                        signer_url_origin,
+                        evidence_set_sha256, evidence_manifest_sha256,
+                        request_sha256, signer_record_status,
+                        signed_at, None, None, None,
+                        "{}", now, now,
+                    ),
+                )
+                conn.commit()
+            except Exception:
+                conn.rollback()
+                raise
+
+        # ---- Reuse existing signature if already signed with same evidence set ----
+        if existing is not None:
+            # Skip Signer call, but re-verify with Verifier.
+            verifier_client = VerifierClient(
+                verifier_url=self._config.verifier_url,
+                verifier_token=self._config.verifier_token,
+                timeout_seconds=self._config.evidence_verifier_timeout_seconds,
+            )
+            verifier_result = verifier_client.verify(image_ref)
+
+            # Map back.
+            return self._build_sign_evidence_terminal(
+                claimed, artifact_id, target_uri, digest_hex,
+                sign_record_id, signer_url_origin,
+                evidence_set_sha256, evidence_manifest_sha256,
+                request_sha256,
+                {"status": "already_signed",
+                 "error_code": None, "error_message": None,
+                 "response_summary": {"status": "already_signed", "imageRef": image_ref}},
+                verifier_result,
+                is_already_signed=True,
+            )
+
+        # ---- 3. Call Signer (external side-effect, no rollback) ----
+        signer_client = SignerClient(
+            signer_url=self._config.signer_url,
+            signer_token=self._config.signer_token,
+            timeout_seconds=self._config.ops_signing_timeout_seconds,
+            max_request_bytes=self._config.ops_signing_max_request_bytes,
+            max_response_bytes=self._config.ops_signing_max_response_bytes,
+        )
+
+        sign_result = signer_client.sign(
+            image_ref=image_ref,
+            request_body=request_body,
+            request_sha256=request_sha256,
+        )
+
+        # ---- 4. Call Verifier after signer success ----
+        verifier_result: dict[str, Any] | None = None
+        if sign_result["status"] == SIGNER_SIGNED or sign_result["status"] == ALREADY_SIGNED:
+            verifier_client = VerifierClient(
+                verifier_url=self._config.verifier_url,
+                verifier_token=self._config.verifier_token,
+                timeout_seconds=self._config.evidence_verifier_timeout_seconds,
+            )
+            verifier_result = verifier_client.verify(image_ref)
+
+        # ---- 5. Build terminal result (Transaction C happens in _execute) ----
+        return self._build_sign_evidence_terminal(
+            claimed, artifact_id, target_uri, digest_hex,
+            sign_record_id, signer_url_origin,
+            evidence_set_sha256, evidence_manifest_sha256,
+            request_sha256,
+            sign_result,
+            verifier_result,
+            is_already_signed=(existing is not None),
+        )
+
+    # ----------------------------------------------------------------
+    # Handler: attest-crl-observation (Phase E)
+    # ----------------------------------------------------------------
+
+    def _handle_attest_crl_observation(
+        self, claimed: dict[str, Any]
+    ) -> dict[str, Any]:
+        """Attest the CRL Observation Evidence Manifest for an artifact.
+
+        Phase E flow (docs/design/third-party-image-evidence.md §5.3):
+
+        1. Preflight (Transaction A): select the Phase D CRL observation
+           evidence, build the CRL Observation Evidence Manifest.
+        2. If the required observations are missing, the operation is
+           ``blocked`` and the Signer is never called.
+        3. Reuse the Slice 6 signing pattern: write ``signing_requested``,
+           call the independent Signer, then the independent Verifier.
+        4. The terminal transaction (in ``_execute``) writes the signature
+           audit, verification record and operation terminal state atomically.
+
+        Phase D observations are unsigned/unverified by design, so preflight
+        does NOT require a verified status — it requires the raw observation
+        objects to exist and match their recorded SHA-256.
+        """
+        from .operations.crl_observation_manifest import (
+            select_crl_observation_evidence,
+            compute_crl_observation_evidence_set_sha256,
+            build_crl_observation_manifest,
+            build_crl_observation_signer_request,
+            ERR_INCOMPLETE_CRL_OBSERVATION_EVIDENCE,
+            ERR_CRL_OBSERVATION_OBJECT_MISSING,
+        )
+        from .operations.signer_client import (
+            SignerClient, SIGNER_SIGNED, ALREADY_SIGNED,
+        )
+        from .verifier_client import VerifierClient
+        from .object_store import ObjectStore
+        from crl.shared import stable_id as _stable_id, utcnow as _utcnow
+        import json as _json
+
+        target_uri = claimed["target_uri"]
+        target_digest = claimed["target_digest"]  # sha256:<64-hex>
+        artifact_id = claimed.get("target_id", "")
+
+        if not target_digest or not target_digest.startswith("sha256:"):
+            return {
+                "status": "failed",
+                "error_code": "invalid_target",
+                "error_message": (
+                    "attest-crl-observation requires a sha256 digest"
+                ),
+            }
+        digest_hex = target_digest[7:]
+
+        now = _utcnow()
+
+        # Build image_ref from target.
+        if target_uri.startswith("oci://"):
+            rest = target_uri[6:]
+            image_ref = f"{rest}@{target_digest}"
+        else:
+            image_ref = f"{target_uri}@{target_digest}"
+
+        # ---- 1. Preflight (Transaction A) ----
+        with open_connection(self._db_path) as conn:
+            store = ObjectStore(self._config.objects_dir)
+            items, err_code, failures = select_crl_observation_evidence(
+                conn,
+                store,
+                artifact_id=artifact_id,
+                repository_uri=target_uri,
+                digest_hex=digest_hex,
+            )
+
+            if items is None:
+                error_code = err_code or ERR_INCOMPLETE_CRL_OBSERVATION_EVIDENCE
+                error_message = "; ".join(
+                    f.get("message", f.get("error", ""))
+                    for f in failures[:3]
+                ) or "CRL observation evidence is incomplete or missing"
+
+                # Write preflight event.
+                max_seq = conn.execute(
+                    "SELECT COALESCE(MAX(sequence), 0) as mx "
+                    "FROM operation_events WHERE operation_id = ?",
+                    (claimed["id"],),
+                ).fetchone()["mx"]
+                conn.execute(
+                    """INSERT INTO operation_events
+                       (operation_id, sequence, event_type, status, message,
+                        details_json, created_at)
+                       VALUES (?, ?, 'signer_preflight', ?, ?, ?, ?)""",
+                    (
+                        claimed["id"], max_seq + 1,
+                        "blocked" if error_code == ERR_INCOMPLETE_CRL_OBSERVATION_EVIDENCE
+                        else "failed",
+                        f"CRL observation evidence preflight failed: {error_code}",
+                        _json.dumps({
+                            "errorCode": error_code,
+                            "failures": [
+                                {"predicateType": f.get("predicateType"),
+                                 "error": f.get("error")}
+                                for f in failures[:10]
+                            ],
+                        }, ensure_ascii=False),
+                        now,
+                    ),
+                )
+                conn.commit()
+
+                return {
+                    "status": "blocked"
+                    if error_code == ERR_INCOMPLETE_CRL_OBSERVATION_EVIDENCE
+                    else "failed",
+                    "error_code": error_code,
+                    "error_message": error_message[:1024],
+                    "status_reason": (
+                        "CRL observation evidence is required before attestation"
+                        if error_code == ERR_INCOMPLETE_CRL_OBSERVATION_EVIDENCE
+                        else None
+                    ),
+                    "event_message": (
+                        f"CRL observation evidence preflight failed: {error_code}"
+                    ),
+                    "event_details_json": _json.dumps(
+                        {"errorCode": error_code}, ensure_ascii=False,
+                    ),
+                }
+
+        # Build the manifest, evidence set digest, and signer request.
+        evidence_set_sha256 = compute_crl_observation_evidence_set_sha256(
+            artifact_id, target_uri, digest_hex, items,
+        )
+        config_digest = self._config.ops_observation_config_digest()
+        manifest = build_crl_observation_manifest(
+            artifact_id=artifact_id,
+            repository_uri=target_uri,
+            digest_hex=digest_hex,
+            items=items,
+            config_digest=config_digest,
+        )
+        request_body, request_sha256, evidence_manifest_sha256 = (
+            build_crl_observation_signer_request(
+                repository_uri=target_uri,
+                digest_hex=digest_hex,
+                manifest=manifest,
+            )
+        )
+
+        if not evidence_manifest_sha256:
+            return {
+                "status": "failed",
+                "error_code": ERR_CRL_OBSERVATION_OBJECT_MISSING,
+                "error_message": "Cannot compute CRL observation manifest SHA-256",
+            }
+
+        # ---- 2. Check for existing successful signature ----
+        # Phase E fix (P1): reuse must match BOTH the evidence set AND the
+        # exact manifest digest.  Even though the manifest is now fully
+        # deterministic for a given evidence set, requiring
+        # evidence_manifest_sha256 here guarantees a manifest that was never
+        # actually signed can never be reported as already_signed.
+        with open_connection(self._db_path) as check_conn:
+            existing = check_conn.execute(
+                """SELECT id, status, verifier_record_id
+                   FROM operation_signature_records
+                   WHERE artifact_id = ?
+                     AND signer_id = ?
+                     AND evidence_set_sha256 = ?
+                     AND evidence_manifest_sha256 = ?
+                     AND status IN ('verified_after_sign', 'already_signed')
+                   ORDER BY updated_at DESC LIMIT 1""",
+                (
+                    artifact_id,
+                    self._config.ops_signing_signer_id,
+                    evidence_set_sha256,
+                    evidence_manifest_sha256,
+                ),
+            ).fetchone()
+
+        # ---- 3. Write signer_request event + signing_requested record (Transaction B) ----
+        signer_url_origin = self._config.signer_url
+        sign_record_id = _stable_id(
+            "sr",
+            f"{claimed['id']}|{artifact_id}|{evidence_set_sha256}|{request_sha256}",
+        )
+
+        with open_connection(self._db_path) as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                max_seq = conn.execute(
+                    "SELECT COALESCE(MAX(sequence), 0) as mx "
+                    "FROM operation_events WHERE operation_id = ?",
+                    (claimed["id"],),
+                ).fetchone()["mx"]
+                conn.execute(
+                    """INSERT INTO operation_events
+                       (operation_id, sequence, event_type, status, message,
+                        details_json, created_at)
+                       VALUES (?, ?, 'signer_request', 'running',
+                               'CRL observation attestation request prepared', ?, ?)""",
+                    (
+                        claimed["id"], max_seq + 1,
+                        _json.dumps({
+                            "evidenceSetSha256": evidence_set_sha256,
+                            "requestSha256": request_sha256,
+                            "signerId": self._config.ops_signing_signer_id,
+                            "manifestPredicateType":
+                                "https://cyberresilience.local/attestations/"
+                                "crl-observation-manifest/v1",
+                        }, ensure_ascii=False),
+                        now,
+                    ),
+                )
+                conn.execute(
+                    """INSERT OR REPLACE INTO operation_signature_records
+                       (id, operation_id, artifact_id, repository_uri,
+                        digest_hex, signer_id, signer_url_origin,
+                        evidence_set_sha256, evidence_manifest_sha256,
+                        request_sha256, status, signed_at,
+                        verifier_record_id, error_code, error_message,
+                        response_summary_json, created_at, updated_at)
+                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                    (
+                        sign_record_id, claimed["id"], artifact_id,
+                        target_uri, digest_hex,
+                        self._config.ops_signing_signer_id,
+                        signer_url_origin,
+                        evidence_set_sha256, evidence_manifest_sha256,
+                        request_sha256, "signing_requested",
+                        None, None, None, None,
+                        "{}", now, now,
+                    ),
+                )
+                conn.commit()
+            except Exception:
+                conn.rollback()
+                raise
+
+        # ---- 4. Reuse existing successful signature if present ----
+        if existing is not None:
+            verifier_client = VerifierClient(
+                verifier_url=self._config.verifier_url,
+                verifier_token=self._config.verifier_token,
+                timeout_seconds=self._config.evidence_verifier_timeout_seconds,
+            )
+            verifier_result = verifier_client.verify(image_ref)
+            return self._build_sign_evidence_terminal(
+                claimed, artifact_id, target_uri, digest_hex,
+                sign_record_id, signer_url_origin,
+                evidence_set_sha256, evidence_manifest_sha256,
+                request_sha256,
+                {"status": "already_signed",
+                 "error_code": None, "error_message": None,
+                 "response_summary": {
+                     "status": "already_signed", "imageRef": image_ref}},
+                verifier_result,
+                is_already_signed=True,
+            )
+
+        # ---- 5. Call Signer (external side-effect, no rollback) ----
+        signer_client = SignerClient(
+            signer_url=self._config.signer_url,
+            signer_token=self._config.signer_token,
+            timeout_seconds=self._config.ops_signing_timeout_seconds,
+            max_request_bytes=self._config.ops_signing_max_request_bytes,
+            max_response_bytes=self._config.ops_signing_max_response_bytes,
+        )
+        sign_result = signer_client.sign(
+            image_ref=image_ref,
+            request_body=request_body,
+            request_sha256=request_sha256,
+        )
+
+        # ---- 6. Call Verifier after signer success ----
+        verifier_result: dict[str, Any] | None = None
+        if sign_result["status"] in (SIGNER_SIGNED, ALREADY_SIGNED):
+            verifier_client = VerifierClient(
+                verifier_url=self._config.verifier_url,
+                verifier_token=self._config.verifier_token,
+                timeout_seconds=self._config.evidence_verifier_timeout_seconds,
+            )
+            verifier_result = verifier_client.verify(image_ref)
+
+        # ---- 7. Build terminal result (Transaction C happens in _execute) ----
+        return self._build_sign_evidence_terminal(
+            claimed, artifact_id, target_uri, digest_hex,
+            sign_record_id, signer_url_origin,
+            evidence_set_sha256, evidence_manifest_sha256,
+            request_sha256,
+            sign_result,
+            verifier_result,
+            is_already_signed=(existing is not None),
+        )
+
+    def _build_sign_evidence_terminal(
+        self,
+        claimed: dict[str, Any],
+        artifact_id: str,
+        target_uri: str,
+        digest_hex: str,
+        sign_record_id: str,
+        signer_url_origin: str,
+        evidence_set_sha256: str,
+        evidence_manifest_sha256: str,
+        request_sha256: str,
+        sign_result: dict[str, Any],
+        verifier_result: dict[str, Any] | None,
+        is_already_signed: bool = False,
+    ) -> dict[str, Any]:
+        """Build the terminal result dict for sign-evidence.
+
+        This sets the signature record fields and returns the structure
+        expected by Worker._execute().
+        """
+        from .operations.signer_client import SIGNER_SIGNED, SIGNER_REJECTED, ALREADY_SIGNED
+        from crl.shared import stable_id as _stable_id, utcnow as _utcnow
+        import json as _json
+
+        now = _utcnow()
+        signer_status = sign_result["status"]
+
+        # Determine signature record status.
+        if is_already_signed:
+            # Phase E fix (P1): reuse is only "already_signed" when the
+            # verifier was re-run and re-verified.  A rejected / execution
+            # error on the reuse path must be recorded as a failed
+            # post-sign verification — never as a re-confirmation of a
+            # signature that was never (re-)verified.
+            if verifier_result is not None and verifier_result["status"] == "verified":
+                sig_status = "already_signed"
+            else:
+                sig_status = "verification_failed_after_sign"
+        elif signer_status == SIGNER_SIGNED or signer_status == ALREADY_SIGNED:
+            if verifier_result is None:
+                sig_status = "signed"
+            elif verifier_result["status"] == "verified":
+                sig_status = "verified_after_sign"
+            elif verifier_result["status"] == "rejected":
+                sig_status = "verification_failed_after_sign"
+            else:
+                sig_status = "verification_failed_after_sign"
+        elif signer_status == SIGNER_REJECTED:
+            sig_status = "rejected"
+        else:
+            sig_status = "execution_error"
+
+        # Determine operation status.
+        if is_already_signed:
+            if verifier_result is not None and verifier_result["status"] == "verified":
+                op_status = "succeeded"
+                op_error_code = None
+                op_error_message = None
+            elif verifier_result is not None and verifier_result["status"] == "rejected":
+                op_status = "failed"
+                op_error_code = "signer_verified_rejected"
+                op_error_message = "Signed, but " + self._verifier_rejected_message(
+                    artifact_id,
+                    verifier_result,
+                )
+            else:
+                op_status = "failed"
+                op_error_code = "signer_verifier_execution_error"
+                op_error_message = (
+                    verifier_result.get("error_message")
+                    if verifier_result
+                    else "Signed, but verifier could not execute"
+                )[:1024]
+        elif signer_status == SIGNER_SIGNED or signer_status == ALREADY_SIGNED:
+            if verifier_result is None:
+                op_status = "succeeded"
+                op_error_code = None
+                op_error_message = None
+            elif verifier_result["status"] == "verified":
+                op_status = "succeeded"
+                op_error_code = None
+                op_error_message = None
+            elif verifier_result["status"] == "rejected":
+                op_status = "failed"
+                op_error_code = "signer_verified_rejected"
+                op_error_message = "Signed, but " + self._verifier_rejected_message(
+                    artifact_id,
+                    verifier_result,
+                )
+            else:
+                op_status = "failed"
+                op_error_code = "signer_verifier_execution_error"
+                op_error_message = verifier_result.get("error_message",
+                    "Signed, but verifier could not execute")[:1024]
+        elif signer_status == SIGNER_REJECTED:
+            op_status = "failed"
+            op_error_code = sign_result.get("error_code", "signer_rejected")
+            op_error_message = sign_result.get("error_message",
+                "Rejected by the independent signer")[:1024]
+        else:
+            op_status = "failed"
+            op_error_code = sign_result.get("error_code", "signer_execution_error")
+            op_error_message = sign_result.get("error_message",
+                "Signer could not execute; no trust decision was made")[:1024]
+
+        # Build verifier record if we called it.
+        verifier_record_id: str | None = None
+        ver_record: dict[str, Any] | None = None
+        if verifier_result is not None:
+            verifier_record_id = _stable_id(
+                "vr",
+                f"{artifact_id}|{self._config.verifier_url}|{now}",
+            )
+            ver_record = {
+                "id": verifier_record_id,
+                "artifact_id": artifact_id,
+                "verifier_id": "crl-verifier",
+                "verifier_url_origin": self._config.verifier_url,
+                "trust_policy_digest": verifier_result.get("trust_policy_digest") or "",
+                "status": verifier_result["status"],
+                "verified_at": now,
+                "evidence_id": None,
+                "error_code": verifier_result.get("error_code"),
+                "error_message": verifier_result.get("error_message"),
+                "details_json": _json.dumps(
+                    verifier_result.get("details", {}), ensure_ascii=False,
+                )[:65536],
+            }
+
+        # Build signature record.  On the reuse path (is_already_signed) this
+        # operation performs NO fresh signing, so it must not claim a new
+        # signed_at; only a freshly signed / verified signature records a time.
+        if is_already_signed:
+            signed_at = None
+        else:
+            signed_at = now if sig_status in (
+                "signed", "verified_after_sign", "verification_failed_after_sign",
+            ) else None
+
+        response_summary = _json.dumps(
+            sign_result.get("response_summary", {}), ensure_ascii=False,
+        )[:65536]
+
+        error_code = sign_result.get("error_code") or op_error_code
+        error_message = sign_result.get("error_message") or op_error_message
+
+        signature_record = {
+            "id": sign_record_id,
+            "operation_id": claimed["id"],
+            "artifact_id": artifact_id,
+            "repository_uri": target_uri,
+            "digest_hex": digest_hex,
+            "signer_id": self._config.ops_signing_signer_id,
+            "signer_url_origin": signer_url_origin,
+            "evidence_set_sha256": evidence_set_sha256,
+            "evidence_manifest_sha256": evidence_manifest_sha256,
+            "request_sha256": request_sha256,
+            "status": sig_status,
+            "signed_at": signed_at,
+            "verifier_record_id": verifier_record_id,
+            "error_code": error_code,
+            "error_message": (error_message or "")[:1024],
+            "response_summary_json": response_summary,
+            "created_at": now,
+            "updated_at": now,
+        }
+
+        # Build result JSON.
+        result_json = _json.dumps({
+            "signatureStatus": sig_status,
+            "evidenceSetSha256": evidence_set_sha256,
+            "signerId": self._config.ops_signing_signer_id,
+            "verifierRecordId": verifier_record_id,
+        }, ensure_ascii=False)
+
+        # Build event message.
+        if sig_status == "verified_after_sign":
+            ev_msg = "Signed by the independent signer and verified by the fixed trust policy"
+        elif sig_status == "verification_failed_after_sign" and is_already_signed:
+            ev_msg = "Previously signed evidence was not re-verified by the trust policy"
+        elif sig_status == "verification_failed_after_sign":
+            ev_msg = "Signed, but verifier returned rejection or error"
+        elif sig_status == "already_signed":
+            ev_msg = "Evidence set already signed; verifier re-confirmed"
+        elif sig_status == "rejected":
+            ev_msg = "Rejected by the independent signer"
+        else:
+            ev_msg = "Signer could not execute; no trust decision was made"
+
+        result: dict[str, Any] = {
+            "status": op_status,
+            "error_code": op_error_code,
+            "error_message": (op_error_message or "")[:1024],
+            "result_json": result_json,
+            "event_message": ev_msg,
+            "event_details_json": _json.dumps(
+                {
+                    "signatureStatus": sig_status,
+                    "evidenceSetSha256": evidence_set_sha256,
+                    "signerId": self._config.ops_signing_signer_id,
+                },
+                ensure_ascii=False,
+            ),
+            "signature_record": signature_record,
+        }
+        if ver_record is not None:
+            result["verification_record"] = ver_record
+
+        return result
+
+    def _verifier_rejected_message(
+        self,
+        artifact_id: str | None,
+        verifier_result: dict[str, Any],
+    ) -> str:
+        """Build a compact, safe verifier rejection message."""
+        trust_policy_digest = (
+            verifier_result.get("trust_policy_digest")
+            or "unknown trust policy"
+        )
+        target = artifact_id or "unknown artifact"
+        message = f"rejected by trust policy {trust_policy_digest} for {target}"
+
+        details = verifier_result.get("details", {})
+        missing: list[str] = []
+        if isinstance(details, dict):
+            attestations = details.get("attestations")
+            if isinstance(attestations, list):
+                for attestation in attestations:
+                    if not isinstance(attestation, dict):
+                        continue
+                    count = attestation.get("count")
+                    predicate_type = attestation.get("predicateType")
+                    if count == 0 and isinstance(predicate_type, str):
+                        missing.append(predicate_type)
+            explicit_missing = details.get("missingPredicates")
+            if isinstance(explicit_missing, list):
+                for predicate_type in explicit_missing:
+                    if isinstance(predicate_type, str):
+                        missing.append(predicate_type)
+
+        if missing:
+            deduped = sorted(set(missing))
+            message = f"{message} (missing: {', '.join(deduped)})"
+        return message[:1024]
+
+    # ----------------------------------------------------------------
+    # Handler: Gitea Dispatch (scan-source / trusted-build)
+    # ----------------------------------------------------------------
+
+    def _handle_gitea_dispatch(
+        self, claimed: dict[str, Any], op_type: str
+    ) -> dict[str, Any]:
+        """Dispatch a Gitea workflow."""
+        from .operations.dispatch_client import GiteaDispatchClient
+        from .operations.queue import insert_dispatch_record
+
+        target_uri = claimed["target_uri"]
+        commit_sha = claimed["target_digest"]  # For sourceRevision, digest=commit_sha
+
+        # Find the matching dispatch config.
+        # Derive owner/repo from target_uri.
+        repo_path = target_uri.rstrip(".git").rstrip("/").split("/")
+        if len(repo_path) < 2:
+            return {
+                "status": "failed",
+                "error_code": "invalid_target",
+                "error_message": "cannot derive owner/repo from repository URI",
+            }
+        owner = repo_path[-2]
+        repo_name = repo_path[-1]
+
+        dispatch_repo = self._config.ops_gitea_dispatch_repo_for(owner, repo_name)
+        if dispatch_repo is None:
+            return {
+                "status": "blocked",
+                "error_code": "target_not_allowed",
+                "error_message": "repository not in gitea dispatch allowlist",
+                "status_reason": "Repository is not configured for Gitea dispatch",
+            }
+
+        if op_type == "scan-source":
+            workflow_file = dispatch_repo["source_security_workflow"]
+        else:
+            workflow_file = dispatch_repo["trusted_build_workflow"]
+
+        ref = dispatch_repo["ref"]
+        if dispatch_repo.get("use_revision_ref", False):
+            # Use the ref from the source_revision.
+            with open_connection(self._db_path) as ref_conn:
+                rev_row = ref_conn.execute(
+                    "SELECT ref FROM source_revisions WHERE id = ?",
+                    (claimed.get("target_id") or "",),
+                ).fetchone()
+                if rev_row and rev_row["ref"]:
+                    ref = rev_row["ref"]
+
+        inputs = {
+            "commit_sha": commit_sha,
+            "repository_uri": target_uri,
+            "operation_id": claimed["id"],
+        }
+
+        # Compute repository_id from DB.
+        with open_connection(self._db_path) as repo_conn:
+            repo_row = repo_conn.execute(
+                "SELECT id FROM repositories WHERE canonical_uri = ?",
+                (target_uri,),
+            ).fetchone()
+
+        repository_id = repo_row["id"] if repo_row else ""
+
+        # Dispatch.
+        client = GiteaDispatchClient(
+            gitea_base_url=self._config.gitea_base_url,
+            dispatch_token=self._config.gitea_dispatch_token,
+            timeout_seconds=self._config.ops_gitea_dispatch_timeout_seconds,
+        )
+
+        import json as _json
+        import hashlib as _hashlib
+        request_body = _json.dumps({"ref": ref, "inputs": inputs})
+        request_sha256 = _hashlib.sha256(request_body.encode("utf-8")).hexdigest()
+        dispatch_result = client.dispatch(
+            owner=owner,
+            repo=repo_name,
+            workflow_file=workflow_file,
+            ref=ref,
+            inputs=inputs,
+        )
+
+        from crl.shared import stable_id as _stable_id, utcnow as _utcnow
+        dispatch_record_id = _stable_id(
+            "dsp",
+            f"{claimed['id']}|gitea|{workflow_file}|{request_sha256}",
+        )
+        dispatch_now = _utcnow()
+
+        # Build dispatch record data — caller writes it in a single
+        # transaction together with the Operation terminal state.
+        dispatch_record = {
+            "id": dispatch_record_id,
+            "operation_id": claimed["id"],
+            "repository_id": repository_id,
+            "workflow_id": workflow_file,
+            "ref": ref,
+            "commit_sha": commit_sha,
+            "request_sha256": request_sha256,
+            "status": dispatch_result["status"],
+            "external_run_id": dispatch_result.get("external_run_id"),
+            "external_url": dispatch_result.get("external_url"),
+            "dispatched_at": dispatch_now,
+            "error_code": dispatch_result.get("error_code"),
+            "error_message": dispatch_result.get("error_message"),
+            "response_summary_json": _json.dumps(
+                dispatch_result.get("response_summary", {}),
+                ensure_ascii=False,
+            ),
+        }
+
+        # Map to operation status.
+        _map = {
+            "dispatched": "succeeded",
+            "capability_missing": "blocked",
+            "rejected": "failed",
+            "execution_error": "failed",
+        }
+        op_status = _map.get(dispatch_result["status"], "failed")
+
+        # Link-D: for a successfully dispatched trusted-build operation, read
+        # and validate the structured result object referenced by the request.
+        # The terminal transaction only writes a verified source link when the
+        # candidate passes every DB/config cross-check there.
+        extra: dict[str, Any] = {}
+        if op_type == "trusted-build" and dispatch_result["status"] == "dispatched":
+            extra = self._handle_trusted_build_result(claimed)
+
+        event_msg = f"Gitea dispatch {dispatch_result['status']}"
+        if "source_link_issue" in extra:
+            issue_code, _ = extra["source_link_issue"]
+            event_msg = (
+                f"Gitea dispatch {dispatch_result['status']}; "
+                f"trusted-build result not verified ({issue_code})"
+            )
+        elif "source_link_candidate" in extra:
+            event_msg = (
+                f"Gitea dispatch {dispatch_result['status']}; "
+                f"trusted-build result object validated"
+            )
+
+        result: dict[str, Any] = {
+            "status": op_status,
+            "error_code": dispatch_result.get("error_code"),
+            "error_message": dispatch_result.get("error_message"),
+            "event_message": event_msg,
+            "event_details_json": _json.dumps(
+                {"dispatchStatus": dispatch_result["status"],
+                 "dispatchId": dispatch_record_id,
+                 "externalRunId": dispatch_result.get("external_run_id")},
+                ensure_ascii=False,
+            ),
+            # Pass the dispatch record for atomic write in the finish transaction.
+            "dispatch_record": dispatch_record,
+        }
+        result.update(extra)
+        return result
+
+    def _handle_trusted_build_result(self, claimed: dict[str, Any]) -> dict[str, Any]:
+        """Read and validate the trusted-build result object (Link-D).
+
+        The result object digest is fixed by ``request_json.resultObjectSha256``
+        — the Worker never guesses, fabricates, or polls for it.  The object is
+        read through ``ObjectStore.get`` (strict SHA-256 verification) and parsed
+        against the controlled contract.  The terminal transaction performs the
+        authoritative DB cross-checks and writes the verified source link only
+        when every field matches.
+
+        Returns worker-result additions:
+        - ``source_link_candidate`` + ``result_object_record`` on a parsed object;
+        - ``source_link_issue`` ``(code, message)`` when the object is missing,
+          corrupt, or does not satisfy the contract (no verified link).
+        """
+        from .operations.trusted_build_result import (
+            parse_trusted_build_result,
+            TRUSTED_BUILD_RESULT_KIND,
+        )
+        from .object_store import ObjectStore
+        from crl.shared import stable_id as _stable_id, utcnow as _utcnow
+
+        # 1. Find the referenced result object digest in the operation request.
+        result_object_sha256: str | None = None
+        with open_connection(self._db_path) as conn:
+            row = conn.execute(
+                "SELECT request_json FROM operations WHERE id = ?",
+                (claimed["id"],),
+            ).fetchone()
+        if row and row["request_json"]:
+            try:
+                req = json.loads(row["request_json"])
+            except (json.JSONDecodeError, TypeError):
+                req = {}
+            ros = req.get("resultObjectSha256")
+            if isinstance(ros, str) and ros:
+                result_object_sha256 = ros
+
+        if not result_object_sha256:
+            return {
+                "source_link_issue": (
+                    "missing_result_digest",
+                    "trusted-build operation has no resultObjectSha256 in its request",
+                ),
+            }
+
+        # 2. Read the object (strict SHA-256 verification inside ObjectStore).
+        store = ObjectStore(self._config.objects_dir)
+        try:
+            data = store.get(result_object_sha256)
+        except ValueError as exc:
+            return {
+                "source_link_issue": ("result_object_corrupt", str(exc)[:256]),
+            }
+        if data is None:
+            return {
+                "source_link_issue": (
+                    "missing_result_object",
+                    "referenced trusted-build result object not found in object store",
+                ),
+            }
+
+        # 3. Parse against the controlled contract (pure validation).
+        candidate, errors = parse_trusted_build_result(data)
+        if candidate is None:
+            issue_codes = ",".join(code for code, _ in errors)
+            return {
+                "source_link_issue": (
+                    "invalid_result_object",
+                    f"trusted-build result object validation failed: {issue_codes}",
+                ),
+            }
+
+        now = _utcnow()
+        return {
+            "source_link_candidate": candidate,
+            "result_object_record": {
+                "id": _stable_id(
+                    "ro",
+                    f"{claimed['id']}|{TRUSTED_BUILD_RESULT_KIND}|{result_object_sha256}",
+                ),
+                "operation_id": claimed["id"],
+                "artifact_id": None,
+                "result_kind": TRUSTED_BUILD_RESULT_KIND,
+                "media_type": "application/json",
+                "sha256_hex": result_object_sha256,
+                "size_bytes": len(data),
+                "storage_uri": f"objects://sha256/{result_object_sha256}",
+                "created_at": now,
+                "summary_json": json.dumps({
+                    "linkSource": "trusted-build-result",
+                    "commitSha": candidate["commit_sha"],
+                    "digestHex": candidate["digest_hex"],
+                    "sourceRepositoryUri": candidate["source_repository_uri"],
+                }, ensure_ascii=False)[:65536],
+            },
+        }
+
+    # ----------------------------------------------------------------
+    # Handler: scan-image (Trivy)
+    # ----------------------------------------------------------------
+
+    def _handle_scan_image(self, claimed: dict[str, Any]) -> dict[str, Any]:
+        """Run Trivy image scan."""
+        if not self._config.ops_allow_tool_operations:
+            return {
+                "status": "blocked",
+                "error_code": "tool_operations_disabled",
+                "error_message": "Local tool operations are disabled in config",
+                "status_reason": "allow_tool_operations is not enabled",
+            }
+
+        from .operations.tool_handlers import run_trivy_image
+        from .object_store import ObjectStore
+        from crl.shared import stable_id as _stable_id, utcnow as _utcnow
+        import json as _json
+
+        target_uri = claimed["target_uri"]
+        target_digest = claimed["target_digest"]
+
+        # Build image ref: harbor.crl:5080/repo@sha256:<hex>
+        if target_uri.startswith("oci://"):
+            rest = target_uri[6:]
+            image_ref = f"{rest}@{target_digest}"
+        else:
+            image_ref = f"{target_uri}@{target_digest}"
+
+        scan_platform = self._resolve_scan_platform(target_uri, target_digest)
+
+        ops_tmp = Path(self._config.data_dir) / "operations" / "tmp" / claimed["id"]
+        ops_tmp.mkdir(parents=True, exist_ok=True)
+
+        extra_env: dict[str, str] = {}
+        # Registry auth.
+        if self._config.harbor_username:
+            extra_env["HARBOR_USERNAME"] = self._config.harbor_username
+            extra_env["TRIVY_USERNAME"] = self._config.harbor_username
+        if self._config.harbor_password:
+            extra_env["HARBOR_PASSWORD"] = self._config.harbor_password
+            extra_env["TRIVY_PASSWORD"] = self._config.harbor_password
+        if self._config.trivy_server_token:
+            extra_env["TRIVY_TOKEN"] = self._config.trivy_server_token
+        if self._config.harbor_base_url.startswith("http://"):
+            extra_env["TRIVY_INSECURE"] = "true"
+
+        result = run_trivy_image(
+            image_ref=image_ref,
+            trivy_server_url=self._config.trivy_server_url,
+            output_dir=str(ops_tmp),
+            timeout_seconds=self._config.ops_tool_timeout_seconds,
+            tool_output_max_bytes=self._config.ops_tool_output_max_bytes,
+            extra_env=extra_env,
+            platform=scan_platform,
+        )
+
+        if not result.success:
+            return {
+                "status": "failed",
+                "error_code": result.error_code,
+                "error_message": result.error_message,
+                "event_message": f"Trivy scan failed: {result.error_code}",
+            }
+
+        # Store result in object store.
+        store = ObjectStore(self._config.objects_dir)
+        output_path = ops_tmp / "trivy-image.json"
+        output_data = output_path.read_bytes()
+        storage_uri = f"objects://sha256/{result.result_object_sha256}"
+
+        try:
+            store.put(output_data, result.result_object_sha256)
+        except Exception as exc:
+            return {
+                "status": "failed",
+                "error_code": "object_store_write_failed",
+                "error_message": str(exc)[:1024],
+            }
+
+        # Build summary for result_json.
+        summary = {
+            "tool": "trivy",
+            "version": "0.72.0",
+            "target": image_ref,
+            "resultObject": storage_uri,
+            "sha256": result.result_object_sha256,
+            "sizeBytes": result.result_size_bytes,
+            "platform": scan_platform,
+            "summary": result.result_summary,
+        }
+
+        return {
+            "status": "succeeded",
+            "result_json": _json.dumps(summary, ensure_ascii=False),
+            "result_object_uri": storage_uri,
+            "result_object_sha256": result.result_object_sha256,
+            "event_message": f"Trivy scan completed",
+            "event_details_json": _json.dumps(
+                {"tool": "trivy", "resultObject": storage_uri},
+                ensure_ascii=False,
+            ),
+            # Pass the result object record for atomic write.
+            "result_object_record": {
+                "id": _stable_id(
+                    "ro",
+                    f"{claimed['id']}|trivy-image-json|{result.result_object_sha256}",
+                ),
+                "operation_id": claimed["id"],
+                "artifact_id": claimed.get("target_id"),
+                "result_kind": "trivy-image-json",
+                "media_type": "application/json",
+                "sha256_hex": result.result_object_sha256,
+                "size_bytes": result.result_size_bytes,
+                "storage_uri": storage_uri,
+                "created_at": _utcnow(),
+                "summary_json": _json.dumps(
+                    {**result.result_summary, "platform": scan_platform},
+                    ensure_ascii=False,
+                ),
+            },
+        }
+
+    # ----------------------------------------------------------------
+    # Handler: generate-image-sbom (Syft)
+    # ----------------------------------------------------------------
+
+    def _build_syft_registry_env(self) -> tuple[dict[str, str], str | None]:
+        """Build the fixed ``SYFT_REGISTRY_*`` environment from the server
+        fixed ``evidence.harbor_registry`` template (CRL-SYFT-01).
+
+        Credentials are resolved ONLY through ``Config.resolve_oci_credentials``
+        and injected ONLY into the subprocess environment — never argv, logs,
+        Operation result/error, events or DQ messages.  The registry authority
+        is not taken from the caller: the image ref is already constrained to
+        the fixed Harbor authority by the managed-scope preflight.  A missing
+        required credential fails closed with a stable error code.
+        """
+        template = getattr(self._config, "evidence_harbor_registry", None)
+        if not isinstance(template, dict) or not template.get("auth_type"):
+            return {}, "syft_registry_credentials_missing"
+        try:
+            username, password, bearer = self._config.resolve_oci_credentials(
+                template)
+        except Exception:
+            return {}, "syft_registry_credentials_missing"
+        from .operations.tool_handlers import (
+            ToolEnvError,
+            build_syft_registry_env,
+            derive_syft_registry_authority,
+        )
+        try:
+            # CRL-SYFT-SR-01: the Syft registry authority comes ONLY from the
+            # validated template origin, re-checked against the fixed Harbor
+            # origin — never from a request or image ref.
+            authority = derive_syft_registry_authority(
+                template.get("registry_origin", ""),
+                self._config.harbor_origin,
+            )
+            env = build_syft_registry_env(
+                allow_http=bool(template.get("allow_http", False)),
+                auth_type=template.get("auth_type", "none"),
+                username=username,
+                password=password,
+                bearer=bearer,
+                authority=authority,
+            )
+        except ToolEnvError as exc:
+            return {}, getattr(exc, "code", "syft_registry_credentials_missing")
+        return env, None
+
+    def _run_syft_sbom_and_store(
+        self,
+        claimed: dict[str, Any],
+        image_ref: str,
+        scan_platform: str | None,
+    ) -> dict[str, Any]:
+        """Run Syft, fail-closed validate the CycloneDX output, cross-check the
+        controlled output bytes against the handler metadata and store the
+        object (CRL-SYFT-02/03).
+
+        Returns a full handler result dict: either ``succeeded`` (with
+        ``result_object_record`` and the raw bytes/summary needed by the Phase D
+        caller) or ``failed`` (stable error code; NEVER an evidence entry or
+        result object record on failure).
+        """
+        from .operations.tool_handlers import run_syft_sbom
+        from .object_store import ObjectStore
+        from crl.shared import stable_id as _stable_id, utcnow as _utcnow
+        import json as _json
+        import hashlib as _hashlib
+
+        env, env_error = self._build_syft_registry_env()
+        if env_error is not None:
+            return {
+                "status": "failed",
+                "error_code": env_error,
+                "error_message": "syft registry credentials are not configured",
+                "event_message": f"Syft SBOM generation failed: {env_error}",
+            }
+
+        ops_tmp = Path(self._config.data_dir) / "operations" / "tmp" / claimed["id"]
+        ops_tmp.mkdir(parents=True, exist_ok=True)
+
+        # Record the scan start time BEFORE invoking the tool so the audit
+        # window covers the actual Syft run.
+        crl_started_at = _utcnow()
+
+        result = run_syft_sbom(
+            image_ref=image_ref,
+            output_dir=str(ops_tmp),
+            timeout_seconds=self._config.ops_tool_timeout_seconds,
+            tool_output_max_bytes=self._config.ops_tool_output_max_bytes,
+            extra_env=env,
+            platform=scan_platform,
+        )
+        if not result.success:
+            return {
+                "status": "failed",
+                "error_code": result.error_code,
+                "error_message": result.error_message,
+                "event_message": f"Syft SBOM generation failed: {result.error_code}",
+            }
+
+        # CRL-SYFT-03: cross-check the actual controlled output bytes against
+        # the handler metadata before ANY object write.
+        output_path = ops_tmp / "sbom.cdx.json"
+        try:
+            output_data = output_path.read_bytes()
+        except OSError:
+            return {
+                "status": "failed",
+                "error_code": "tool_output_missing",
+                "error_message": "syft output file is not readable",
+            }
+        actual_sha = _hashlib.sha256(output_data).hexdigest()
+        if (actual_sha != result.result_object_sha256
+                or len(output_data) != result.result_size_bytes):
+            return {
+                "status": "failed",
+                "error_code": "invalid_tool_output",
+                "error_message": "syft output digest or size does not match",
+            }
+
+        store = ObjectStore(self._config.objects_dir)
+        try:
+            store.put(output_data, result.result_object_sha256)
+        except Exception:
+            return {
+                "status": "failed",
+                "error_code": "object_store_write_failed",
+                "error_message": "could not write the syft output object",
+            }
+
+        storage_uri = f"objects://sha256/{result.result_object_sha256}"
+        rel = result.result_object_sha256
+        evidence_storage_uri = f"objects://sha256/{rel[:2]}/{rel[2:]}"
+        crl_finished_at = _utcnow()
+
+        summary = {
+            "tool": "syft",
+            "target": image_ref,
+            "resultObject": storage_uri,
+            "sha256": result.result_object_sha256,
+            "sizeBytes": result.result_size_bytes,
+            "platform": scan_platform,
+            "summary": result.result_summary,
+        }
+        return {
+            "status": "succeeded",
+            "result_json": _json.dumps(summary, ensure_ascii=False),
+            "result_object_uri": storage_uri,
+            "result_object_sha256": result.result_object_sha256,
+            "event_message": "Syft SBOM generation completed",
+            "event_details_json": _json.dumps(
+                {"tool": "syft", "resultObject": storage_uri},
+                ensure_ascii=False,
+            ),
+            "result_object_record": {
+                "id": _stable_id(
+                    "ro",
+                    f"{claimed['id']}|cyclonedx-sbom-json|"
+                    f"{result.result_object_sha256}",
+                ),
+                "operation_id": claimed["id"],
+                "artifact_id": claimed.get("target_id"),
+                "result_kind": "cyclonedx-sbom-json",
+                "media_type": "application/vnd.cyclonedx+json",
+                "sha256_hex": result.result_object_sha256,
+                "size_bytes": result.result_size_bytes,
+                "storage_uri": storage_uri,
+                "created_at": _utcnow(),
+                "summary_json": _json.dumps(
+                    {**result.result_summary, "platform": scan_platform},
+                    ensure_ascii=False,
+                ),
+            },
+            # Internal fields for the Phase D caller (not serialized to the
+            # Operation result).
+            "_output_data": output_data,
+            "_storage_uri": storage_uri,
+            "_evidence_storage_uri": evidence_storage_uri,
+            "_scan_platform": scan_platform,
+            "_result_summary": result.result_summary,
+            "_result_size_bytes": result.result_size_bytes,
+            "_crl_started_at": crl_started_at,
+            "_crl_finished_at": crl_finished_at,
+            "_tool_version": result.tool_version,
+        }
+
+    def _handle_generate_image_sbom(self, claimed: dict[str, Any]) -> dict[str, Any]:
+        """Generate CycloneDX SBOM with Syft."""
+        if not self._config.ops_allow_tool_operations:
+            return {
+                "status": "blocked",
+                "error_code": "tool_operations_disabled",
+                "error_message": "Local tool operations are disabled in config",
+                "status_reason": "allow_tool_operations is not enabled",
+            }
+
+        from .operations.tool_handlers import run_syft_sbom
+        from .object_store import ObjectStore
+        from crl.shared import stable_id as _stable_id, utcnow as _utcnow
+        import json as _json
+
+        target_uri = claimed["target_uri"]
+        target_digest = claimed["target_digest"]
+
+        if target_uri.startswith("oci://"):
+            rest = target_uri[6:]
+            image_ref = f"{rest}@{target_digest}"
+        else:
+            image_ref = f"{target_uri}@{target_digest}"
+
+        scan_platform = self._resolve_scan_platform(target_uri, target_digest)
+
+        outcome = self._run_syft_sbom_and_store(
+            claimed, image_ref, scan_platform)
+        if outcome.get("status") != "succeeded":
+            return outcome
+        # Drop internal fields before returning to the worker terminal writer.
+        return {
+            key: value for key, value in outcome.items()
+            if not key.startswith("_")
+        }
+
+    # ----------------------------------------------------------------
+    # Handler: generate-artifact-sbom (Phase D: encoded with evidence)
+    # ----------------------------------------------------------------
+
+    def _handle_generate_artifact_sbom(self, claimed: dict[str, Any]) -> dict[str, Any]:
+        """Generate a CycloneDX SBOM for an immutable digest and import it.
+
+        Like generate-image-sbom (Slice 5) but, for Phase D, this also
+        creates an evidence_records item with producer ``crl-observation``
+        (discovery_method ``crl_observation``), preserving the tool version and
+        config digest for independent auditability.  On success it also
+        schedules the controlled isolation of any older CRL CycloneDX Evidence
+        rows that no longer validate (CRL-SYFT-05); the Worker terminal
+        transaction marks them ``execution_error`` and writes a fixed DQ issue
+        (GET never writes DQ).
+        """
+        if not self._config.ops_allow_tool_operations:
+            return {
+                "status": "blocked",
+                "error_code": "tool_operations_disabled",
+                "error_message": "Local tool operations are disabled in config",
+                "status_reason": "allow_tool_operations is not enabled",
+            }
+
+        from .evidence_importer import build_crl_observation_entry
+        import json as _json
+
+        target_uri = claimed["target_uri"]
+        target_digest = claimed["target_digest"]
+
+        if target_uri.startswith("oci://"):
+            rest = target_uri[6:]
+            image_ref = f"{rest}@{target_digest}"
+        else:
+            image_ref = f"{target_uri}@{target_digest}"
+
+        scan_platform = self._resolve_scan_platform(target_uri, target_digest)
+
+        outcome = self._run_syft_sbom_and_store(
+            claimed, image_ref, scan_platform)
+        if outcome.get("status") != "succeeded":
+            return outcome
+
+        # Build the CRL Observation evidence entry from the stored bytes.
+        artifact_id = claimed.get("target_id")
+        statement_media_type = "application/vnd.cyclonedx+json"
+        storage_uri = outcome["_storage_uri"]
+        evidence_storage_uri = outcome["_evidence_storage_uri"]
+        sha256_hex = outcome["result_object_sha256"]
+        size_bytes = outcome["_result_size_bytes"]
+        result_summary = outcome["_result_summary"]
+        observation_summary = {
+            **result_summary, "platform": outcome["_scan_platform"],
+        }
+        evidence = build_crl_observation_entry(
+            artifact_id=artifact_id,
+            application_id=None,
+            repository_uri=target_uri,
+            digest_hex=target_digest[7:],
+            predicate_type="https://cyclonedx.org/bom",
+            statement_media_type=statement_media_type,
+            envelope_storage_uri=evidence_storage_uri,
+            statement_storage_uri=evidence_storage_uri,
+            envelope_sha256=sha256_hex,
+            statement_sha256=sha256_hex,
+            envelope_size_bytes=size_bytes,
+            statement_size_bytes=size_bytes,
+            summary_json=_json.dumps(observation_summary, ensure_ascii=False),
+            crl_tool_name="syft",
+            crl_tool_version=outcome["_tool_version"],
+            crl_vuln_db_version=None,
+            crl_scan_db_ref=None,
+        )
+        evidence["crl_config_digest"] = self._config.ops_observation_config_digest()
+        evidence["crl_started_at"] = outcome["_crl_started_at"]
+        evidence["crl_finished_at"] = outcome["_crl_finished_at"]
+
+        # CRL-SYFT-05: detect older CRL CycloneDX evidence rows for this
+        # artifact that no longer validate; the Worker terminal transaction
+        # marks them execution_error and writes a fixed DQ issue (GET never
+        # writes DQ).
+        isolation = self._collect_corrupt_sbom_evidence(artifact_id, sha256_hex)
+
+        result = {
+            "status": "succeeded",
+            "result_json": outcome["result_json"],
+            "result_object_uri": storage_uri,
+            "result_object_sha256": sha256_hex,
+            "event_message": "CRL SBOM observation generated",
+            "event_details_json": outcome["event_details_json"],
+            "result_object_record": outcome["result_object_record"],
+            "evidence_entry": evidence,
+        }
+        if isolation:
+            result["sbom_evidence_isolation"] = isolation
+        return result
+
+    def _collect_corrupt_sbom_evidence(
+        self, artifact_id: str | None, new_sha256: str,
+    ) -> list[dict[str, Any]]:
+        """Return the isolation descriptors of older CRL CycloneDX evidence
+        rows for *artifact_id* whose statement no longer passes the shared
+        deterministic validator (CRL-SYFT-05).  Called only from the Worker
+        terminal path — the read-only Phase 2 API never writes DQ."""
+        if not artifact_id:
+            return []
+        from .object_store import ObjectStore
+        from .sbom_validator import validate_evidence_row
+
+        store = ObjectStore(self._config.objects_dir)
+        with open_connection(self._db_path) as conn:
+            rows = conn.execute(
+                "SELECT id, artifact_id, producer_id, producer_name, "
+                "producer_version, observed_at, status, discovery_method, "
+                "statement_storage_uri, statement_sha256, "
+                "statement_size_bytes "
+                "FROM evidence_records "
+                "WHERE artifact_id = ? AND predicate_type = ? "
+                "  AND statement_sha256 <> ? "
+                "  AND status <> 'execution_error' "
+                "ORDER BY last_seen_at DESC, id DESC LIMIT 50",
+                (artifact_id, "https://cyclonedx.org/bom", new_sha256),
+            ).fetchall()
+        corrupt: list[dict[str, Any]] = []
+        for row in rows:
+            row_dict = dict(row)
+            _root, err = validate_evidence_row(store, row_dict)
+            if err == "invalid":
+                # Deterministic corruption only — never isolate on a transient
+                # store availability error (CRL-SYFT-SR-02).  ``unavailable``
+                # rows are left untouched (no status change, no DQ) so a valid
+                # older Evidence cannot be isolated because of a temporary
+                # mount/permission/I/O failure.
+                corrupt.append({
+                    "evidence_id": row["id"],
+                    "artifact_id": artifact_id,
+                    "collector": "crl_observation",
+                    "target_key": artifact_id,
+                    "resource_kind": "evidence_record",
+                    "external_ref": row["id"],
+                    "issue_code": "invalid_cyclonedx_evidence",
+                    "message": (
+                        "an older CRL CycloneDX SBOM evidence row failed "
+                        "deterministic validation and was isolated"
+                    ),
+                })
+        return corrupt
+
+    # ----------------------------------------------------------------
+    # Handler: scan-artifact-vulnerabilities (Phase D: encoded evidence)
+    # ----------------------------------------------------------------
+
+    def _handle_scan_artifact_vulnerabilities(
+        self, claimed: dict[str, Any]
+    ) -> dict[str, Any]:
+        """Run a Trivy vulnerability scan and record it as a CRL Observation."""
+        if not self._config.ops_allow_tool_operations:
+            return {
+                "status": "blocked",
+                "error_code": "tool_operations_disabled",
+                "error_message": "Local tool operations are disabled in config",
+                "status_reason": "allow_tool_operations is not enabled",
+            }
+
+        from .operations.tool_handlers import run_trivy_image
+        from .object_store import ObjectStore
+        from .evidence_importer import build_crl_observation_entry
+        from crl.shared import stable_id as _stable_id, utcnow as _utcnow
+        import json as _json
+
+        target_uri = claimed["target_uri"]
+        target_digest = claimed["target_digest"]
+
+        if target_uri.startswith("oci://"):
+            rest = target_uri[6:]
+            image_ref = f"{rest}@{target_digest}"
+        else:
+            image_ref = f"{target_uri}@{target_digest}"
+
+        scan_platform = self._resolve_scan_platform(target_uri, target_digest)
+
+        ops_tmp = Path(self._config.data_dir) / "operations" / "tmp" / claimed["id"]
+        ops_tmp.mkdir(parents=True, exist_ok=True)
+
+        extra_env: dict[str, str] = {}
+        if self._config.harbor_username:
+            extra_env["HARBOR_USERNAME"] = self._config.harbor_username
+            extra_env["TRIVY_USERNAME"] = self._config.harbor_username
+        if self._config.harbor_password:
+            extra_env["HARBOR_PASSWORD"] = self._config.harbor_password
+            extra_env["TRIVY_PASSWORD"] = self._config.harbor_password
+        if self._config.trivy_server_token:
+            extra_env["TRIVY_TOKEN"] = self._config.trivy_server_token
+        if self._config.harbor_base_url.startswith("http://"):
+            extra_env["TRIVY_INSECURE"] = "true"
+
+        # Record the scan start time BEFORE invoking the tool so the audit
+        # window covers the actual Trivy run (Phase D exit criteria).  On the
+        # failure paths below no evidence record is written, so the started
+        # timestamp never reaches the database for a failed operation.
+        crl_started_at = _utcnow()
+
+        result = run_trivy_image(
+            image_ref=image_ref,
+            trivy_server_url=self._config.trivy_server_url,
+            output_dir=str(ops_tmp),
+            timeout_seconds=self._config.ops_tool_timeout_seconds,
+            tool_output_max_bytes=self._config.ops_tool_output_max_bytes,
+            extra_env=extra_env,
+            platform=scan_platform,
+        )
+
+        if not result.success:
+            return {
+                "status": "failed",
+                "error_code": result.error_code,
+                "error_message": result.error_message,
+                "event_message": f"Trivy scan failed: {result.error_code}",
+            }
+
+        store = ObjectStore(self._config.objects_dir)
+        output_path = ops_tmp / "trivy-image.json"
+        output_data = output_path.read_bytes()
+        storage_uri = f"objects://sha256/{result.result_object_sha256}"
+
+        try:
+            store.put(output_data, result.result_object_sha256)
+        except Exception as exc:
+            return {
+                "status": "failed",
+                "error_code": "object_store_write_failed",
+                "error_message": str(exc)[:1024],
+            }
+
+        # Canonical evidence storage URI (objects://sha256/<2>/<62>), matching
+        # the format the OCI evidence importer writes and the API reader
+        # expects for statement/envelope objects.
+        rel = result.result_object_sha256
+        evidence_storage_uri = f"objects://sha256/{rel[:2]}/{rel[2:]}"
+
+        # Tool succeeded and the raw object is persisted — record the end of
+        # the scan window now.  It is captured after the object write so it
+        # is never an identical back-to-back timestamp with crl_started_at.
+        crl_finished_at = _utcnow()
+
+        summary = {
+            "tool": "trivy",
+            "target": image_ref,
+            "resultObject": storage_uri,
+            "sha256": result.result_object_sha256,
+            "sizeBytes": result.result_size_bytes,
+            "platform": scan_platform,
+            "summary": result.result_summary,
+        }
+        statement_sha256 = result.result_object_sha256
+        observation_summary = {**result.result_summary, "platform": scan_platform}
+        evidence = build_crl_observation_entry(
+            artifact_id=claimed.get("target_id"),
+            application_id=None,
+            repository_uri=target_uri,
+            digest_hex=target_digest[7:],
+            predicate_type="https://cosign.sigstore.dev/attestation/vuln/v1",
+            statement_media_type="application/json",
+            envelope_storage_uri=evidence_storage_uri,
+            statement_storage_uri=evidence_storage_uri,
+            envelope_sha256=statement_sha256,
+            statement_sha256=statement_sha256,
+            envelope_size_bytes=result.result_size_bytes,
+            statement_size_bytes=result.result_size_bytes,
+            summary_json=_json.dumps(observation_summary, ensure_ascii=False),
+            crl_tool_name="trivy",
+            crl_tool_version=result.tool_version,
+            crl_vuln_db_version=result.vuln_db_version,
+            crl_scan_db_ref=None,
+        )
+        evidence["crl_config_digest"] = self._config.ops_observation_config_digest()
+        evidence["crl_started_at"] = crl_started_at
+        evidence["crl_finished_at"] = crl_finished_at
+
+        return {
+            "status": "succeeded",
+            "result_json": _json.dumps(summary, ensure_ascii=False),
+            "result_object_uri": storage_uri,
+            "result_object_sha256": result.result_object_sha256,
+            "event_message": "CRL vulnerability observation generated",
+            "event_details_json": _json.dumps(
+                {"tool": "trivy", "resultObject": storage_uri},
+                ensure_ascii=False,
+            ),
+            "result_object_record": {
+                "id": _stable_id(
+                    "ro",
+                    f"{claimed['id']}|trivy-image-json|{result.result_object_sha256}",
+                ),
+                "operation_id": claimed["id"],
+                "artifact_id": claimed.get("target_id"),
+                "result_kind": "trivy-image-json",
+                "media_type": "application/json",
+                "sha256_hex": result.result_object_sha256,
+                "size_bytes": result.result_size_bytes,
+                "storage_uri": storage_uri,
+                "created_at": _utcnow(),
+                "summary_json": _json.dumps(observation_summary, ensure_ascii=False),
+            },
+            "evidence_entry": evidence,
+        }
+
+    # ----------------------------------------------------------------
+    # Helpers
+    # ----------------------------------------------------------------
+
+    def _resolve_scan_platform(
+        self, repository_uri: str, target_digest: str,
+    ) -> str | None:
+        """Resolve the ``<os>/<arch>`` platform to scan for a multi-platform image.
+
+        Returns ``None`` when the target is a single-manifest image (no child
+        platforms), when Harbor auth is not configured, or on any resolution
+        error; in those cases the tool scans with its default platform
+        (historic behaviour).  A resolved value pins the exact child platform
+        so an index whose children do not match the worker runtime can still be
+        scanned (see docs/design/worker-multi-platform-image-scan.md).
+        """
+        digest_hex = (
+            target_digest[7:]
+            if target_digest.startswith("sha256:")
+            else target_digest
+        )
+        from .operations.scan_resolver import resolve_scan_platform as _resolve
+        return _resolve(
+            repository_uri,
+            digest_hex,
+            harbor_base_url=self._config.harbor_base_url,
+            harbor_username=self._config.harbor_username,
+            harbor_password=self._config.harbor_password,
+            timeout_seconds=self._config.request_timeout_seconds,
+            max_response_bytes=self._config.sync_max_response_bytes,
+        )
+
+    def _reconcile_artifact_evidence_batches(self) -> None:
+        """Best-effort Artifact Evidence Batch coordinator tick.
+
+        Runs only from the Worker main loop (never the HTTP request thread).
+        The coordinator persists only stable error codes and fixed messages;
+        any unexpected failure is dropped here so it can never crash the
+        Worker or leak raw exception text.
+        """
+        try:
+            from .artifact_evidence_batch_coordinator import coordinator_tick
+            coordinator_tick(
+                self._db_path, self._config, self._config.objects_dir,
+            )
+        except Exception:
+            pass
+
+    def _has_queued_tasks(self) -> bool:
+        """Check if there are queued operations."""
+        with open_connection(self._db_path) as conn:
+            row = conn.execute(
+                "SELECT COUNT(*) as n FROM operations WHERE status = 'queued'",
+            ).fetchone()
+            return row["n"] > 0 if row else False
+
+    def _setup_signal_handlers(self) -> None:
+        """Register SIGINT/SIGTERM handlers for clean shutdown."""
+
+        def _handler(signum, frame):
+            self._running = False
+            # Re-raise KeyboardInterrupt so the main loop can catch it.
+            raise KeyboardInterrupt()
+
+        signal.signal(signal.SIGINT, _handler)
+        signal.signal(signal.SIGTERM, _handler)
+
+
+# ---------------------------------------------------------------------------
+# CLI entry point
+# ---------------------------------------------------------------------------
+
+
+_MAX_STARTUP_CONFIG_BYTES = 134217728
+
+
+def _load_startup_config(path: str | None) -> tuple[Any, str]:
+    """Read the config file exactly once, bounded, and classify it.
+
+    Returns ``(config, raw_config_sha256)`` where ``config`` is either the
+    legacy :class:`~crl.config.Config` or an immutable
+    :class:`~crl.config_v2.ValidatedConfigDocument``.  The SHA-256 is over
+    exactly the bytes read and is the DSR-2 bootstrap raw-config witness for
+    configuration v2 documents.
+    """
+    from .config_v2 import (
+        ConfigV2Error,
+        detect_config_version,
+        validate_and_build_config_v2,
+    )
+
+    if path is None:
+        path = os.environ.get("CRL_CONFIG", "config.json")
+    try:
+        with open(path, "rb") as fh:
+            data = fh.read(_MAX_STARTUP_CONFIG_BYTES + 1)
+    except OSError:
+        raise ConfigError("config file not found or unreadable") from None
+    if len(data) > _MAX_STARTUP_CONFIG_BYTES:
+        raise ConfigError("config file exceeds the startup size bound")
+    raw_sha = hashlib.sha256(data).hexdigest()
+    try:
+        text = data.decode("utf-8")
+        raw = json.loads(text)
+    except (UnicodeDecodeError, ValueError):
+        raise ConfigError("config is not valid UTF-8 JSON") from None
+    try:
+        kind = detect_config_version(raw)
+    except ConfigV2Error as exc:
+        raise ConfigError(str(exc)) from None
+    if kind == "v2":
+        try:
+            doc = validate_and_build_config_v2(raw)
+        except ConfigV2Error as exc:
+            raise ConfigError(str(exc)) from None
+        return doc, raw_sha
+    from .config import Config
+
+    return Config.from_raw_document(path, raw), raw_sha
+
+
+def _read_raw_config_document(path: str | None) -> dict[str, Any] | None:
+    """Re-read the startup document as the raw target-synthesis base.
+
+    Bounded exactly like :func:`_load_startup_config`; returns ``None`` on any
+    read/parse failure so the Worker simply cannot run a selection sync without
+    its own base document.  No secret value is ever read: the document carries
+    selector names only.
+    """
+    if path is None:
+        path = os.environ.get("CRL_CONFIG", "config.json")
+    try:
+        with open(path, "rb") as fh:
+            data = fh.read(_MAX_STARTUP_CONFIG_BYTES + 1)
+    except OSError:
+        return None
+    if len(data) > _MAX_STARTUP_CONFIG_BYTES:
+        return None
+    try:
+        raw = json.loads(data.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError):
+        return None
+    return raw if isinstance(raw, dict) else None
+
+
+class _V2WorkerConfig:
+    """crl-core v2 Worker runtime facade.
+
+    Exposes exactly the attributes the serial Worker requires for the
+    repository-selection inclusion Operation and the Tier 2 completion
+    Operations, with no DSR / Phase G runtime surface.  Provider/Worker tool
+    and signing features stay disabled here; enabling them requires the
+    corresponding server-side selectors and tokens.
+    """
+
+    def __init__(
+        self,
+        doc: Any,
+        *,
+        data_dir: str,
+        admin_token: str,
+        raw_config_sha256: str,
+        raw_document: dict[str, Any] | None = None,
+    ):
+        from .operations.queue import (
+            SELECTION_OPERATION_TYPES,
+        )
+
+        self._doc = doc
+        self.data_dir = data_dir
+        self.db_path = os.path.join(data_dir, "crl.db")
+        self.objects_dir = os.path.join(data_dir, "objects")
+        self.worker_lock_path = os.path.join(data_dir, "worker.lock")
+        self.ops_enabled = True
+        self.ops_allowed_operation_types = sorted(
+            SELECTION_OPERATION_TYPES | {
+                "complete-artifact-evidence-batch",
+                "generate-artifact-sbom",
+                "scan-artifact-vulnerabilities",
+                "scan-image",
+                "generate-image-sbom",
+                "verify-artifact",
+                "verify-upstream",
+                "scan-source",
+                "trusted-build",
+            })
+        self.ops_worker_id = "crl-core-worker-v1"
+        self.ops_lease_seconds = 300
+        self.ops_heartbeat_interval_seconds = 30
+        self.ops_stale_running_after_seconds = 600
+        self.ops_max_events_per_operation = 100
+        self.ops_max_result_json_bytes = 65536
+        self.ops_max_event_message_bytes = 2048
+        self.ops_gitea_dispatch_enabled = False
+        self.ops_allow_tool_operations = False
+        self.ops_signing_enabled = False
+        self.verifier_token = None
+        self.gitea_dispatch_token = None
+        self.signer_token = None
+        self.trusted_vendors: list = []
+        self.raw_config_sha256 = raw_config_sha256
+        self.admin_token = admin_token
+        # The validated v2 document the repository-selection handler
+        # re-validates its synthesized target set against.
+        self.scope_document = doc
+        # v0.1 Slice 1: the exact raw config read at startup, used to
+        # synthesize + re-validate the repository-selection target document.
+        # Selector names only — never a secret value.
+        self.raw_document = raw_document if isinstance(raw_document, dict) else {}
+
+
+def main() -> None:
+    import argparse
+
+    parser = argparse.ArgumentParser(
+        description="CRL Operation Worker — Slice 6"
+    )
+    parser.add_argument(
+        "--config", default=None,
+        help="Path to config JSON file",
+    )
+    parser.add_argument(
+        "--run-once", action="store_true",
+        help="Claim and execute one operation, then exit",
+    )
+    parser.add_argument(
+        "--loop", action="store_true",
+        help="Continuously claim and execute operations",
+    )
+    parser.add_argument(
+        "--recover-stale", action="store_true",
+        help="Only recover stale operations, then exit",
+    )
+    parser.add_argument(
+        "--operation-id", default=None,
+        help="Claim only this specific operation ID",
+    )
+    args = parser.parse_args()
+
+    # Load config with the shared single-read auto-classification seam.
+    try:
+        loaded, raw_sha = _load_startup_config(args.config)
+    except ConfigError as exc:
+        print(json.dumps({"error": "config_error",
+                          "message": str(exc)}), file=sys.stderr)
+        sys.exit(2)
+
+    from .config_v2 import ValidatedConfigDocument
+
+    if isinstance(loaded, ValidatedConfigDocument):
+        ops_enabled = os.environ.get(
+            "CRL_REPOSITORY_SCOPE_OPERATIONS_ENABLED") == "1"
+        if not ops_enabled:
+            print(json.dumps({"error": "config_error",
+                              "message": "repository scope operations are "
+                                         "not enabled"}), file=sys.stderr)
+            sys.exit(2)
+        admin_token = os.environ.get("CRL_ADMIN_TOKEN", "")
+        if not admin_token:
+            print(json.dumps({"error": "config_error",
+                              "message": "CRL_ADMIN_TOKEN is required for "
+                                         "repository scope operations"}),
+                  file=sys.stderr)
+            sys.exit(2)
+        data_dir = os.environ.get("CRL_DATA_DIR", None) \
+            or loaded.runtime.data_dir
+        config = _V2WorkerConfig(
+            loaded, data_dir=data_dir, admin_token=admin_token,
+            raw_config_sha256=raw_sha,
+            raw_document=_read_raw_config_document(args.config),
+        )
+    else:
+        config = loaded
+
+    # Apply migrations.
+    db_conn = connect(config.db_path)
+    try:
+        applied = migrate(db_conn)
+    except Exception as exc:
+        db_conn.close()
+        print(json.dumps({"error": "migration_error",
+                          "message": str(exc)}), file=sys.stderr)
+        sys.exit(4)
+    finally:
+        db_conn.close()
+
+    # Acquire file lock.
+    lock_fd = _acquire_file_lock(config.worker_lock_path)
+    if lock_fd is None:
+        print(json.dumps({"error": "worker_lock_held",
+                          "message": "another worker is already running"}),
+              file=sys.stderr)
+        sys.exit(3)
+
+    exit_code = 0
+
+    # Worker construction raises ConfigError when a required token is
+    # missing; it must live inside the try so the lock is always released.
+    try:
+        worker = Worker(config)
+        if args.recover_stale:
+            exit_code = worker.recover_stale()
+        elif args.run_once:
+            exit_code = worker.run_once(operation_id=args.operation_id)
+        elif args.loop:
+            try:
+                exit_code = worker.run_loop()
+            except KeyboardInterrupt:
+                exit_code = 0
+        else:
+            # Default: run once.
+            exit_code = worker.run_once(operation_id=args.operation_id)
+    finally:
+        _release_file_lock(config.worker_lock_path, lock_fd)
+
+    sys.exit(exit_code)
+
+
+if __name__ == "__main__":
+    main()

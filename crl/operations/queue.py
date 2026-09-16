@@ -1,0 +1,1606 @@
+"""
+Operation Queue — database access functions for Slice 5.
+
+Provides:
+- create_operation: single-transaction idempotent creation
+- claim_next: atomic claim of the earliest queued operation
+- heartbeat: extend lease on a running operation
+- finish_operation: terminal state transition with results
+- cancel_operation: cancel a queued operation
+- recover_stale: mark expired running operations as failed
+
+All functions use independent connections and parameterized SQL.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import re
+import secrets
+import sqlite3
+from typing import Any
+
+from ..shared import (
+    UpstreamRepositoryPathError,
+    json_str,
+    stable_id,
+    utcnow,
+    validate_upstream_repository_path,
+)
+from ..project_scope import (
+    ERR_HARBOR_PROJECT_NOT_FOUND,
+    ERR_HARBOR_PROJECT_NOT_VISIBLE,
+    ERR_APPLICATION_NOT_FOUND,
+    ERR_MANAGED_PROJECT_REQUIRED,
+    ERR_PROJECT_PREFIX_MISMATCH,
+    ERR_MANAGED_PROJECT_APPLICATION_CONFLICT,
+)
+from ..validation import (
+    validate_sha256_digest,
+    validate_sha256_digest_hex,
+    validate_commit_sha,
+    validate_non_empty_identifier,
+)
+
+# ---------------------------------------------------------------------------
+# Stable ID prefixes
+# ---------------------------------------------------------------------------
+
+_OP_PREFIX = "op"
+_EVENT_PREFIX = "evt"  # auto-increment; not usually called from outside
+_DISPATCH_PREFIX = "dsp"
+_RESULT_OBJ_PREFIX = "ro"
+_WORKER_RUN_PREFIX = "wr"
+
+# ---------------------------------------------------------------------------
+# Operation type / target kind validation
+# ---------------------------------------------------------------------------
+
+_VALID_OPERATION_TYPES = frozenset({
+    "verify-artifact", "scan-source", "trusted-build",
+    "scan-image", "generate-image-sbom", "sign-evidence",
+    "verify-upstream",
+    # CRL Observation Evidence generation.
+    "generate-artifact-sbom", "scan-artifact-vulnerabilities",
+    # CRL Observation Attestation.
+    "attest-crl-observation",
+    # Artifact Evidence Batch Completion — parent batch Operation created by
+    # the batch API; the Worker coordinator materialises and windows the child
+    # Operations.
+    "complete-artifact-evidence-batch",
+    # v0.1 Slice 1 — enqueue a user repository selection for the Worker to
+    # sync through the existing generic OCI discovery engine.
+    "sync-repository-selection",
+})
+
+_VALID_TARGET_KINDS = frozenset({
+    "ociArtifact", "sourceRevision", "ociRepository", "artifactSelection",
+})
+
+# v0.1 Slice 1 — repository-selection sync Operation family.
+SELECTION_OPERATION_TYPES: frozenset[str] = frozenset({
+    "sync-repository-selection",
+})
+SELECTION_OPERATION_TYPE = "sync-repository-selection"
+SELECTION_TARGET_KIND = "ociRepository"
+SELECTION_TARGET_URI = "selection"
+SELECTION_REQUEST_SCHEMA = "crl-repository-selection-sync-v1"
+
+# Frozen request bounds (v0.1 Slice 1 §4).  Exact field sets only; no
+# credential/origin/url/header field is ever accepted.
+SELECTION_TARGETS_MAX = 256
+SELECTION_TAGS_PER_TARGET_MAX = 200
+SELECTION_DIGESTS_PER_TARGET_MAX = 64
+SELECTION_REPOSITORY_MAX_LEN = 512
+SELECTION_ADAPTER_ID_MAX_LEN = 128
+SELECTION_APPLICATION_MAX_LEN = 128
+SELECTION_REQUEST_MAX_BYTES = 262144
+
+# Stable Repository ID: ``hr-<64 hex>`` (Phase G1).
+_REPOSITORY_ID_RE = re.compile(r"^hr-[0-9a-f]{64}$")
+
+# ---------------------------------------------------------------------------
+# Error codes
+# ---------------------------------------------------------------------------
+
+ERR_OPERATIONS_DISABLED = "operations_disabled"
+ERR_OPERATION_TYPE_DISABLED = "operation_type_disabled"
+ERR_INVALID_IDEMPOTENCY_KEY = "invalid_idempotency_key"
+ERR_INVALID_TARGET = "invalid_target"
+# v0.1 Slice 1 F01 — the selection adapter must exist in the validated server
+# document and declare EVIDENCE_SOURCE_COLLECT at creation time.
+ERR_INVALID_SELECTION_ADAPTER = "invalid_selection_adapter"
+ERR_TARGET_NOT_ALLOWED = "target_not_allowed"
+ERR_TARGET_NOT_FOUND = "target_not_found"
+ERR_IDEMPOTENCY_CONFLICT = "idempotency_conflict"
+ERR_OPERATION_ALREADY_RUNNING = "operation_already_running"
+ERR_OPERATION_ALREADY_FINISHED = "operation_already_finished"
+ERR_OPERATION_NOT_FOUND = "operation_not_found"
+ERR_REQUEST_TOO_LARGE = "request_too_large"
+ERR_UNSUPPORTED_MEDIA_TYPE = "unsupported_media_type"
+ERR_ADMIN_TOKEN_REQUIRED = "admin_token_required"
+ERR_ADMIN_TOKEN_INVALID = "admin_token_invalid"
+ERR_SIGNING_DISABLED = "signing_disabled"
+ERR_SIGNER_NOT_CONFIGURED = "signer_not_configured"
+ERR_INCOMPLETE_EVIDENCE_SET = "incomplete_evidence_set"
+ERR_EVIDENCE_NOT_VERIFIED = "evidence_not_verified"
+ERR_UPSTREAM_NOT_CONFIGURED = "upstream_not_configured"
+ERR_UPSTREAM_TARGET_NOT_ALLOWED = "upstream_target_not_allowed"
+# Phase 1: a registry-level (user-declared) upstream entry is config-normalized
+# but the client-declared path contract is opened only by Phase 2/3.  Selecting
+# such an entry with only the legacy upstreamId must fail closed.
+ERR_UPSTREAM_DECLARED_MODE_DISABLED = "upstream_declared_mode_disabled"
+# Phase 2: a client-supplied repositoryPath that overrides a fixed entry's
+# configured repository (or a path that drifts from it at creation).
+ERR_UPSTREAM_FIXED_REPOSITORY_MISMATCH = "upstream_fixed_repository_mismatch"
+ERR_EVIDENCE_SUBJECT_MISMATCH = "evidence_subject_mismatch"
+# Phase G2 — managed Harbor project scope.
+ERR_HARBOR_PROJECT_NOT_FOUND = "harbor_project_not_found"
+ERR_HARBOR_PROJECT_NOT_VISIBLE = "harbor_project_not_visible"
+ERR_HARBOR_REPOSITORY_NOT_FOUND = "harbor_repository_not_found"
+ERR_HARBOR_REPOSITORY_NOT_VISIBLE = "harbor_repository_not_visible"
+ERR_APPLICATION_NOT_FOUND = "application_not_found"
+ERR_MANAGED_PROJECT_REQUIRED = "managed_project_required"
+ERR_MANAGED_PROJECT_SCOPE_REVOKED = "managed_project_scope_revoked"
+ERR_PROJECT_PREFIX_MISMATCH = "project_prefix_mismatch"
+ERR_POLICY_CONFIG_CONFLICT = "policy_config_conflict"
+ERR_MANAGED_PROJECT_APPLICATION_CONFLICT = "managed_project_application_conflict"
+# Phase G3 — Project Profile / Repository Override configuration.
+ERR_POLICY_CONFIGURATION_INVALID = "policy_configuration_invalid"
+ERR_POLICY_PROFILE_UNCONFIGURED = "policy_profile_unconfigured"
+ERR_POLICY_OVERRIDE_ORPHANED = "policy_override_orphaned"
+ERR_POLICY_OVERRIDE_NOT_FOUND = "policy_override_not_found"
+# Phase G4 — inventory refresh Operation.
+ERR_HARBOR_INVENTORY_DISABLED = "harbor_inventory_disabled"
+ERR_HARBOR_INVENTORY_BUSY = "harbor_inventory_busy"
+
+# Maximum idempotency key length.
+_MAX_IDEMPOTENCY_KEY_LEN = 256
+
+# SHA-256 hex digest definition.
+_SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
+_DIGEST_PREFIX_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
+
+
+# ---------------------------------------------------------------------------
+# Operation creation
+# ---------------------------------------------------------------------------
+
+def _validate_idempotency_key(key: str) -> str:
+    """Validate an idempotency key: non-empty, max 256 chars, no control chars."""
+    if not isinstance(key, str):
+        raise ValueError(ERR_INVALID_IDEMPOTENCY_KEY + ": must be a string")
+    stripped = key.strip()
+    if not stripped:
+        raise ValueError(ERR_INVALID_IDEMPOTENCY_KEY + ": must not be empty")
+    if len(stripped) > _MAX_IDEMPOTENCY_KEY_LEN:
+        raise ValueError(
+            ERR_INVALID_IDEMPOTENCY_KEY
+            + f": exceeds maximum length of {_MAX_IDEMPOTENCY_KEY_LEN}"
+        )
+    for ch in stripped:
+        if ord(ch) < 0x20:
+            raise ValueError(
+                ERR_INVALID_IDEMPOTENCY_KEY + ": contains control characters"
+            )
+    return stripped
+
+
+def _compose_idempotency_key(
+    operation_type: str, target_kind: str, target_uri: str,
+    target_digest: str | None, user_key: str | None,
+    seed_extra: str | None = None,
+) -> str:
+    """Compose the effective idempotency key.
+
+    If user_key is provided, it is used directly.  Otherwise, a content-based
+    key is derived from the request fields.  *seed_extra* (Phase 2: the
+    upstream selector + final repository path) is folded into the content key
+    so two auto-keyed verify-upstream requests for different selectors or
+    paths never spuriously collide on the same identity.
+    """
+    if user_key is not None:
+        return _validate_idempotency_key(user_key)
+    seed = f"{operation_type}|{target_kind}|{target_uri}|{target_digest or ''}"
+    if seed_extra:
+        seed += f"|{seed_extra}"
+    digest = hashlib.sha256(seed.encode("utf-8")).hexdigest()
+    return f"auto-{digest[:32]}"
+
+
+def _validate_target(
+    conn: sqlite3.Connection,
+    operation_type: str,
+    target_kind: str,
+    target: dict[str, Any],
+    sync_gitea_targets: set[str],
+) -> dict[str, Any]:
+    """Validate a target against the database and configuration.
+
+    Returns a dict with validated fields for writing to operations.
+    Raises ValueError on validation failure.
+    """
+    if target_kind not in _VALID_TARGET_KINDS:
+        raise ValueError(f"{ERR_INVALID_TARGET}: unknown target kind '{target_kind}'")
+
+    if operation_type in ("verify-artifact", "scan-image", "generate-image-sbom",
+                          "sign-evidence", "verify-upstream",
+                          "generate-artifact-sbom", "scan-artifact-vulnerabilities",
+                          "attest-crl-observation"):
+        if target_kind != "ociArtifact":
+            raise ValueError(
+                f"{ERR_INVALID_TARGET}: {operation_type} requires target.kind=ociArtifact"
+            )
+
+        artifact_id = target.get("artifactId", "")
+        if not isinstance(artifact_id, str) or not artifact_id.strip():
+            raise ValueError(f"{ERR_INVALID_TARGET}: artifactId is required")
+        artifact_id = artifact_id.strip()
+
+        repository_uri = target.get("repositoryUri", "")
+        if not isinstance(repository_uri, str) or not repository_uri.strip():
+            raise ValueError(f"{ERR_INVALID_TARGET}: repositoryUri is required")
+        repository_uri = repository_uri.strip()
+
+        digest = target.get("digest", "")
+        if not isinstance(digest, str) or not digest.strip():
+            raise ValueError(f"{ERR_INVALID_TARGET}: digest is required")
+        digest = digest.strip()
+
+        try:
+            validate_sha256_digest(digest)
+        except ValueError as exc:
+            raise ValueError(f"{ERR_INVALID_TARGET}: {exc}")
+
+        digest_hex = digest[7:]
+
+        # Verify Artifact identity + current scope using the shared read-only
+        # runtime preflight (W3).  The Artifact must exist, its stable ID /
+        # canonical Repository URI / ``sha256`` digest must match the claimed
+        # target EXACTLY (no substring/prefix), and its canonical Repository
+        # URI must be a member of ``scope_repositories`` — otherwise
+        # ``target_not_allowed`` and no Operation is created.
+        from ..artifact_runtime import (
+            ERR_INVALID_ARTIFACT_PROJECTION,
+            ERR_TARGET_NOT_ALLOWED,
+            ERR_TARGET_NOT_FOUND,
+            ArtifactRuntimeError,
+            revalidate_artifact_runtime,
+        )
+        try:
+            revalidate_artifact_runtime(
+                conn,
+                artifact_id=artifact_id,
+                claimed_repository_uri=repository_uri,
+                claimed_digest_algorithm="sha256",
+                claimed_digest_hex=digest_hex,
+            )
+        except ArtifactRuntimeError as exc:
+            code = exc.code
+            if code == ERR_TARGET_NOT_FOUND:
+                raise ValueError(
+                    f"{ERR_TARGET_NOT_FOUND}: artifact not found or does not "
+                    f"match the claimed identity") from None
+            if code == ERR_INVALID_ARTIFACT_PROJECTION:
+                raise ValueError(
+                    f"{ERR_INVALID_ARTIFACT_PROJECTION}: artifact identity is "
+                    f"not canonical") from None
+            if code == ERR_TARGET_NOT_ALLOWED:
+                raise ValueError(
+                    f"{ERR_TARGET_NOT_ALLOWED}: repository is not in the "
+                    f"authoritative scope_repositories") from None
+            raise ValueError(
+                f"{code}: operation target is not currently allowed") from None
+
+        return {
+            "target_kind": target_kind,
+            "target_uri": repository_uri,
+            "target_digest": digest,
+            "target_id": artifact_id,
+        }
+
+    elif operation_type in ("scan-source", "trusted-build"):
+        if target_kind != "sourceRevision":
+            raise ValueError(
+                f"{ERR_INVALID_TARGET}: {operation_type} requires target.kind=sourceRevision"
+            )
+
+        revision_id = target.get("revisionId", "")
+        if not isinstance(revision_id, str) or not revision_id.strip():
+            raise ValueError(f"{ERR_INVALID_TARGET}: revisionId is required")
+        revision_id = revision_id.strip()
+
+        repository_uri = target.get("repositoryUri", "")
+        if not isinstance(repository_uri, str) or not repository_uri.strip():
+            raise ValueError(f"{ERR_INVALID_TARGET}: repositoryUri is required")
+        repository_uri = repository_uri.strip()
+
+        commit_sha = target.get("commitSha", "")
+        if not isinstance(commit_sha, str) or not commit_sha.strip():
+            raise ValueError(f"{ERR_INVALID_TARGET}: commitSha is required")
+        commit_sha = commit_sha.strip()
+
+        try:
+            validate_commit_sha(commit_sha)
+        except ValueError as exc:
+            raise ValueError(f"{ERR_INVALID_TARGET}: {exc}")
+
+        # Verify revision exists and matches.
+        row = conn.execute(
+            "SELECT sr.id, sr.commit_sha, r.canonical_uri "
+            "FROM source_revisions sr "
+            "JOIN repositories r ON r.id = sr.repository_id "
+            "WHERE sr.id = ?",
+            (revision_id,),
+        ).fetchone()
+
+        if row is None:
+            raise ValueError(
+                f"{ERR_TARGET_NOT_FOUND}: revision {revision_id} not found"
+            )
+        if row["commit_sha"] != commit_sha:
+            raise ValueError(
+                f"{ERR_INVALID_TARGET}: commitSha does not match revision"
+            )
+        if row["canonical_uri"] != repository_uri:
+            raise ValueError(
+                f"{ERR_INVALID_TARGET}: repositoryUri does not match revision"
+            )
+
+        # Build (owner, repo) key for dispatch lookup.
+        # The repository_uri is like 'http://gitea.example/admin/target-v3-cicd.git'
+        path_parts = repository_uri.rstrip(".git").rstrip("/").split("/")
+        if len(path_parts) < 2:
+            raise ValueError(
+                f"{ERR_INVALID_TARGET}: cannot derive owner/repo from repository URI"
+            )
+        owner = path_parts[-2]
+        repo_name = path_parts[-1]
+        gitea_key = f"gitea:{owner}/{repo_name}"
+        if gitea_key not in sync_gitea_targets:
+            raise ValueError(
+                f"{ERR_TARGET_NOT_ALLOWED}: repository not in sync gitea targets"
+            )
+
+        return {
+            "target_kind": target_kind,
+            "target_uri": repository_uri,
+            "target_digest": commit_sha,
+            "target_id": None,  # sourceRevision uses None target_id
+        }
+
+    raise ValueError(f"{ERR_INVALID_TARGET}: unsupported combination")
+
+
+# ---------------------------------------------------------------------------
+# v0.1 Slice 1 — repository-selection request validation
+# ---------------------------------------------------------------------------
+
+def is_repository_stable_id(repository_id: str) -> bool:
+    """True when *repository_id* matches the canonical Repository ID."""
+    return isinstance(repository_id, str) and bool(
+        _REPOSITORY_ID_RE.match(repository_id)
+    )
+
+
+def _normalize_selection_repository(repository: Any) -> str:
+    """Validate one repository path for a repository-selection request.
+
+    Mirrors the frozen config-v2 segment rules; the Worker re-validates the
+    same shape before any network work.
+    """
+    if not isinstance(repository, str) or not repository \
+            or len(repository) > SELECTION_REPOSITORY_MAX_LEN:
+        raise ValueError(
+            f"{ERR_INVALID_TARGET}: repository must be a "
+            f"1..{SELECTION_REPOSITORY_MAX_LEN}-char string"
+        )
+    segments = repository.split("/")
+    if not 1 <= len(segments) <= 8:
+        raise ValueError(
+            f"{ERR_INVALID_TARGET}: repository must have 1..8 segments")
+    for segment in segments:
+        if not _SELECTION_SEGMENT_RE.match(segment):
+            raise ValueError(
+                f"{ERR_INVALID_TARGET}: repository segment is invalid")
+        if any(part in ("", ".", "..") for part in segment.split(".")):
+            raise ValueError(
+                f"{ERR_INVALID_TARGET}: repository segment is invalid")
+    return repository
+
+
+def _normalize_selection_tag(tag: Any) -> str:
+    if not isinstance(tag, str) or not _SELECTION_TAG_RE.match(tag):
+        raise ValueError(f"{ERR_INVALID_TARGET}: tag is invalid")
+    return tag
+
+
+def _normalize_selection_application(application: Any) -> str:
+    if not isinstance(application, str) \
+            or not _SELECTION_TAG_RE.match(application) \
+            or len(application) > SELECTION_APPLICATION_MAX_LEN:
+        raise ValueError(f"{ERR_INVALID_TARGET}: application is invalid")
+    return application
+
+
+def _normalize_selection_adapter_id(adapter_id: Any) -> str:
+    if not isinstance(adapter_id, str) or not adapter_id \
+            or len(adapter_id) > SELECTION_ADAPTER_ID_MAX_LEN \
+            or not _SELECTION_IDENTIFIER_RE.match(adapter_id):
+        raise ValueError(f"{ERR_INVALID_TARGET}: adapterId is invalid")
+    return adapter_id
+
+
+def _pure_normalize_selection_request(request: Any) -> dict[str, Any]:
+    """Pure structural normalization of a repository-selection request.
+
+    The typed request (v0.1 Slice 1 §4) is exactly
+    ``{schema, adapterId, targets:[{repository,tags,digests,application}]}``.
+    Unknown fields, a wrong schema, empty/over-limit selectors and any
+    credential/origin/url/header field are rejected.  Returns the canonical
+    (sorted, deduplicated) form used for the idempotency identity and stored
+    ``request_json``.  The adapter's existence/collectability is checked
+    against server config by the creation caller and re-checked by the Worker.
+    """
+    if not isinstance(request, dict):
+        raise ValueError(
+            f"{ERR_INVALID_TARGET}: request must be an object for "
+            f"{SELECTION_OPERATION_TYPE}")
+    for key in request:
+        if key not in ("schema", "adapterId", "targets"):
+            raise ValueError(
+                f"{ERR_INVALID_TARGET}: unknown request field '{key}'")
+    if request.get("schema") != SELECTION_REQUEST_SCHEMA:
+        raise ValueError(f"{ERR_INVALID_TARGET}: invalid request schema")
+    adapter_id = _normalize_selection_adapter_id(request.get("adapterId"))
+    raw_targets = request.get("targets")
+    if not isinstance(raw_targets, list) or not raw_targets:
+        raise ValueError(
+            f"{ERR_INVALID_TARGET}: targets must be a non-empty list")
+    if len(raw_targets) > SELECTION_TARGETS_MAX:
+        raise ValueError(
+            f"{ERR_INVALID_TARGET}: too many targets "
+            f"(max {SELECTION_TARGETS_MAX})")
+    canonical_targets: list[dict[str, Any]] = []
+    seen: set[tuple[str, str, tuple, tuple]] = set()
+    for entry in raw_targets:
+        if not isinstance(entry, dict):
+            raise ValueError(f"{ERR_INVALID_TARGET}: target must be an object")
+        for key in entry:
+            if key not in ("repository", "tags", "digests", "application"):
+                raise ValueError(
+                    f"{ERR_INVALID_TARGET}: unknown target field '{key}'")
+        repository = _normalize_selection_repository(entry.get("repository"))
+        tags_raw = entry.get("tags", [])
+        digests_raw = entry.get("digests", [])
+        if not isinstance(tags_raw, list) or not isinstance(digests_raw, list):
+            raise ValueError(
+                f"{ERR_INVALID_TARGET}: tags/digests must be lists")
+        if len(tags_raw) > SELECTION_TAGS_PER_TARGET_MAX \
+                or len(digests_raw) > SELECTION_DIGESTS_PER_TARGET_MAX:
+            raise ValueError(
+                f"{ERR_INVALID_TARGET}: too many tags/digests per target")
+        tags = tuple(sorted({_normalize_selection_tag(t) for t in tags_raw}))
+        digests_list: list[str] = []
+        for raw_digest in digests_raw:
+            try:
+                digests_list.append(validate_sha256_digest(raw_digest))
+            except ValueError:
+                raise ValueError(
+                    f"{ERR_INVALID_TARGET}: digest is invalid") from None
+        digests = tuple(sorted(set(digests_list)))
+        if not tags and not digests:
+            raise ValueError(
+                f"{ERR_INVALID_TARGET}: a target must select a tag or digest")
+        application = _normalize_selection_application(
+            entry.get("application"))
+        identity = (repository, application, tags, digests)
+        if identity in seen:
+            raise ValueError(f"{ERR_INVALID_TARGET}: duplicate target")
+        seen.add(identity)
+        canonical_targets.append({
+            "repository": repository,
+            "tags": list(tags),
+            "digests": list(digests),
+            "application": application,
+        })
+    canonical_targets.sort(
+        key=lambda t: (t["repository"], t["application"]))
+    canonical = {
+        "schema": SELECTION_REQUEST_SCHEMA,
+        "adapterId": adapter_id,
+        "targets": canonical_targets,
+    }
+    if len(json.dumps(canonical, sort_keys=True).encode("utf-8")) \
+            > SELECTION_REQUEST_MAX_BYTES:
+        raise ValueError(f"{ERR_INVALID_TARGET}: request exceeds size limit")
+    return canonical
+
+
+def normalize_selection_request(request: Any) -> dict[str, Any]:
+    """Public wrapper for the pure repository-selection request normalizer.
+
+    The Worker re-validates the stored request through exactly this function
+    before any network work, so the creation and execution contracts cannot
+    drift.
+    """
+    return _pure_normalize_selection_request(request)
+
+
+def require_collectable_selection_adapter(
+    selection_document: Any, adapter_id: str,
+) -> None:
+    """Fail closed unless *adapter_id* is a configured collect OCI adapter.
+
+    The selection Operation is created only against the immutable validated
+    server document: the adapter must exist, be an OCI adapter and declare
+    ``EVIDENCE_SOURCE_COLLECT``.  No credential/origin/url/header input is
+    consulted — the document carries selector names only.  A missing document
+    is itself a fail-closed rejection, so no caller can enqueue a selection
+    Operation without server-configured adapter facts.
+    """
+    if selection_document is None:
+        raise ValueError(
+            f"{ERR_INVALID_SELECTION_ADAPTER}: validated server "
+            f"configuration is required to authorise the selection adapter")
+    adapters = getattr(selection_document, "adapter_by_id", None)
+    adapter = adapters.get(adapter_id) if adapters is not None else None
+    if adapter is None or getattr(adapter, "kind", None) != "oci":
+        raise ValueError(
+            f"{ERR_INVALID_SELECTION_ADAPTER}: adapterId is not a configured "
+            f"OCI adapter")
+    from ..adapters.v2_capability_matrix import (
+        Capability,
+        v2_declares_capability,
+    )
+
+    if not v2_declares_capability(
+            adapter.implementation, Capability.EVIDENCE_SOURCE_COLLECT):
+        raise ValueError(
+            f"{ERR_INVALID_SELECTION_ADAPTER}: adapterId does not declare "
+            f"evidence_source_collect")
+
+
+def _validate_selection_target(
+    operation_type: str,
+    target_kind: str,
+    target: dict[str, Any],
+    canonical_request: dict[str, Any],
+) -> dict[str, Any]:
+    """Validate the fixed target tuple of a repository-selection Operation."""
+    if operation_type != SELECTION_OPERATION_TYPE:
+        raise ValueError(
+            f"{ERR_INVALID_TARGET}: unsupported selection target")
+    if target_kind != SELECTION_TARGET_KIND:
+        raise ValueError(
+            f"{ERR_INVALID_TARGET}: {SELECTION_OPERATION_TYPE} requires "
+            f"target.kind={SELECTION_TARGET_KIND}")
+    if set(target) != {"kind", "uri"}:
+        raise ValueError(f"{ERR_INVALID_TARGET}: invalid selection target")
+    if target.get("uri") != SELECTION_TARGET_URI:
+        raise ValueError(
+            f"{ERR_INVALID_TARGET}: {SELECTION_OPERATION_TYPE} requires "
+            f"target.uri={SELECTION_TARGET_URI}")
+    return {
+        "target_kind": SELECTION_TARGET_KIND,
+        "target_uri": SELECTION_TARGET_URI,
+        "target_digest": None,
+        "target_id": None,
+        "request": canonical_request,
+    }
+
+
+def create_operation(
+    conn: sqlite3.Connection,
+    *,
+    operation_type: str,
+    target: dict[str, Any],
+    requested_by: str,
+    idempotency_key: str | None,
+    ops_config: dict[str, Any],
+    result_object_sha256: str | None = None,
+    upstream_id: str | None = None,
+    repository_path: str | None = None,
+    management_request: dict[str, Any] | None = None,
+    policy_request: dict[str, Any] | None = None,
+    inventory_request: dict[str, Any] | None = None,
+    scope_request: dict[str, Any] | None = None,
+    scope_limits: Any = None,
+    selection_request: dict[str, Any] | None = None,
+    selection_document: Any = None,
+) -> dict[str, Any]:
+    """Create an idempotent Operation in a single transaction.
+
+    Args:
+        conn: An open SQLite connection (caller manages transaction).
+        operation_type: One of the valid operation types.
+        target: The target dict with kind, artifactId/revisionId, etc.
+        requested_by: Human-readable requester identifier.
+        idempotency_key: Client-supplied key, or None to auto-derive.
+        ops_config: The operations config dict from the Config object.
+        result_object_sha256: Optional trusted-build result object digest
+            (64 lowercase hex).  Stored in request_json so the Worker can
+            read the exact object it must validate before writing a
+            source_artifact_links row.  Never a trust anchor by itself.
+        upstream_id: Optional trusted-upstream policy id (Phase B).  Stored
+            in request_json so the Worker resolves the exact server-fixed
+            upstream identity; it is a config selector, never an arbitrary URL.
+        repository_path: Phase 2 — the client-declared upstream repository
+            path (``verify-upstream`` only).  For a ``user-declared`` entry it
+            is required and passes the shared repository validator with the
+            entry's configured registry; for a ``fixed`` entry it must be
+            absent or exactly equal to the configured repository.  The final
+            canonical path is stored in ``request_json`` and participates in
+            the idempotency body identity.
+        selection_request: v0.1 Slice 1 — the typed ``request`` object of a
+            sync-repository-selection operation (schema / adapterId / targets,
+            no credential/origin/url/header).  Normalised purely BEFORE the
+            idempotency lookup; the Worker re-validates it against current
+            server config before running the generic OCI discovery engine.
+        selection_document: v0.1 Slice 1 — the immutable validated v2 server
+            document used to authorise ``selection_request.adapterId``.  It is
+            REQUIRED for a sync-repository-selection operation: a missing
+            document, an unknown adapter, a non-OCI adapter or an adapter that
+            does not declare ``EVIDENCE_SOURCE_COLLECT`` fails closed before the
+            idempotency lookup / INSERT with zero Operation writes.
+
+    Returns:
+        Dict with the operation record and whether it was created or
+        already existed.
+    """
+    # Validate operation type.
+    if operation_type not in _VALID_OPERATION_TYPES:
+        raise ValueError(f"unknown operation type: {operation_type}")
+
+    del management_request, policy_request, inventory_request
+    del scope_request, scope_limits
+
+    # The repository-selection sync Operation requires its typed request.
+    if operation_type == SELECTION_OPERATION_TYPE:
+        if selection_request is None:
+            raise ValueError(
+                f"{ERR_INVALID_TARGET}: request is required for "
+                f"{SELECTION_OPERATION_TYPE}"
+            )
+
+    # v0.1 Slice 1: the selection request is normalised purely (no DB state)
+    # and the adapter is validated against the immutable server document
+    # BEFORE the idempotency lookup / INSERT (F01).  The Worker re-checks it as
+    # defense in depth.
+    canonical_selection_request: dict[str, Any] | None = None
+    if operation_type == SELECTION_OPERATION_TYPE:
+        canonical_selection_request = _pure_normalize_selection_request(
+            selection_request)
+        require_collectable_selection_adapter(
+            selection_document, canonical_selection_request["adapterId"])
+
+    # Validate optional trusted-build result object digest.
+    if result_object_sha256 is not None:
+        try:
+            validate_sha256_digest_hex(result_object_sha256)
+        except ValueError as exc:
+            raise ValueError(f"{ERR_INVALID_TARGET}: {exc}")
+
+    # Validate optional trusted-upstream policy id.
+    if upstream_id is not None:
+        if not isinstance(upstream_id, str):
+            raise ValueError(f"{ERR_INVALID_TARGET}: upstreamId must be a string")
+        stripped_upstream = upstream_id.strip()
+        if not stripped_upstream:
+            raise ValueError(f"{ERR_INVALID_TARGET}: upstreamId must not be empty")
+        if len(stripped_upstream) > 128:
+            raise ValueError(
+                f"{ERR_INVALID_TARGET}: upstreamId exceeds maximum length of 128"
+            )
+        for ch in stripped_upstream:
+            if ord(ch) < 0x20:
+                raise ValueError(
+                    f"{ERR_INVALID_TARGET}: upstreamId contains control characters"
+                )
+        upstream_id = stripped_upstream
+    else:
+        if operation_type == "verify-upstream":
+            raise ValueError(
+                f"{ERR_INVALID_TARGET}: verify-upstream requires upstreamId"
+            )
+
+    # Phase 2: repositoryPath is a verify-upstream-only selector.  Reject it
+    # for every other operation type so a stray field can never be smuggled
+    # into a different request body.
+    if repository_path is not None and operation_type != "verify-upstream":
+        raise ValueError(
+            f"{ERR_INVALID_TARGET}: repositoryPath is only accepted for "
+            f"verify-upstream"
+        )
+
+    # Phase 2 (design §7.2): resolve the trusted upstream entry and compute
+    # the final canonical repository path BEFORE the idempotency identity so
+    # the auto key and the conflict comparison both include upstreamId +
+    # repositoryPath.  The registry is only ever resolved from server config;
+    # the client path can never change the registry, scheme, token realm,
+    # header or credential.
+    upstream_entry: dict[str, Any] | None = None
+    final_repository_path: str | None = None
+    if operation_type == "verify-upstream":
+        trusted_upstreams = ops_config.get("trusted_upstreams", [])
+        for entry in trusted_upstreams:
+            if entry.get("id") == upstream_id:
+                upstream_entry = entry
+                break
+        if upstream_entry is None:
+            raise ValueError(
+                f"{ERR_UPSTREAM_NOT_CONFIGURED}: trusted upstream "
+                f"'{upstream_id}' is not configured"
+            )
+        declared_gate = bool(
+            ops_config.get("user_declared_upstreams_enabled", False))
+        if upstream_entry.get("mode") == "user-declared" and not declared_gate:
+            raise ValueError(
+                f"{ERR_UPSTREAM_DECLARED_MODE_DISABLED}: trusted upstream "
+                f"'{upstream_id}' is a registry-level user-declared entry "
+                f"whose client path is not enabled yet"
+            )
+        if upstream_entry.get("mode") == "user-declared":
+            if repository_path is None or repository_path == "":
+                raise ValueError(
+                    "repository_path_required: verify-upstream requires a "
+                    "repositoryPath for a user-declared upstream"
+                )
+            try:
+                final_repository_path = validate_upstream_repository_path(
+                    repository_path,
+                    configured_registry=upstream_entry["registry"],
+                )
+            except UpstreamRepositoryPathError as exc:
+                raise ValueError(f"{exc.code}: {exc}") from None
+        else:
+            configured = upstream_entry.get("repository")
+            # Only ``None`` means "field absent" (design §7.2): any provided
+            # string — including an explicit ``""`` — must equal the
+            # configured path RAW.  An empty string is never silently repaired
+            # into the configured path.
+            if repository_path is not None:
+                if repository_path != configured:
+                    raise ValueError(
+                        f"{ERR_UPSTREAM_FIXED_REPOSITORY_MISMATCH}: "
+                        f"repositoryPath must exactly equal the configured "
+                        f"fixed repository"
+                    )
+            final_repository_path = configured
+
+    target_kind = target.get("kind", "")
+    if target_kind not in _VALID_TARGET_KINDS:
+        raise ValueError(f"{ERR_INVALID_TARGET}: unknown target kind '{target_kind}'")
+
+    # Phase G2/G3: canonicalize the target FIRST so the idempotency identity,
+    # the conflict comparison and the stored request_json all use the canonical
+    # payload (never the raw client spelling, e.g. host case or percent-encoding
+    # variants).  Two spellings that normalise to the same identity are the same
+    # idempotent request.
+    canonical_target = target
+    if operation_type == SELECTION_OPERATION_TYPE:
+        # v0.1 Slice 1: the selection target is a fixed sentinel tuple, never
+        # an OCI repository URI, so it bypasses the URI parser entirely.  The
+        # RAW client tuple is validated before it is canonicalised (a stray
+        # kind/uri can never be silently repaired).
+        if set(target) != {"kind", "uri"} \
+                or target.get("kind") != SELECTION_TARGET_KIND \
+                or target.get("uri") != SELECTION_TARGET_URI:
+            raise ValueError(
+                f"{ERR_INVALID_TARGET}: invalid selection target tuple")
+        canonical_target = {"kind": SELECTION_TARGET_KIND,
+                            "uri": SELECTION_TARGET_URI}
+    elif target_kind == "ociRepository":
+        for key in target:
+            if key not in ("kind", "uri"):
+                raise ValueError(
+                    f"{ERR_INVALID_TARGET}: unknown target field '{key}'"
+                )
+        from ..shared import parse_canonical_oci_repository_uri
+        try:
+            canonical_uri = parse_canonical_oci_repository_uri(
+                target.get("uri", "")
+            )
+        except ValueError as exc:
+            raise ValueError(
+                f"{ERR_INVALID_TARGET}: invalid repository uri: {exc}")
+        canonical_target = {"kind": "ociRepository", "uri": canonical_uri}
+    # Build the idempotency key first (before target validation so we
+    # can check for conflicts).  For the selection sentinel the identity is
+    # the canonical URI in target.uri.
+    if target_kind in ("ociRepository",):
+        key_uri = canonical_target["uri"]
+        key_digest: str | None = None
+    else:
+        key_uri = canonical_target.get("repositoryUri",
+                                        canonical_target.get("artifactId",
+                                            canonical_target.get("revisionId", "")))
+        key_digest = canonical_target.get("digest",
+                                          canonical_target.get("commitSha"))
+    # Phase 2: the auto idempotency identity for verify-upstream includes the
+    # upstream selector and the final repository path so two different
+    # selectors/paths never share an auto key (design §7.2).
+    seed_extra = None
+    if operation_type == "verify-upstream" and final_repository_path is not None:
+        seed_extra = f"{upstream_id}|{final_repository_path}"
+    effective_key = _compose_idempotency_key(
+        operation_type, target_kind, key_uri, key_digest,
+        idempotency_key, seed_extra=seed_extra,
+    )
+
+    # Check if this idempotency key already exists.
+    existing = conn.execute(
+        "SELECT id, operation_type, target_kind, target_uri, target_digest, "
+        "status, created_at, updated_at, request_json "
+        "FROM operations WHERE idempotency_key = ?",
+        (effective_key,),
+    ).fetchone()
+
+    if existing is not None:
+        # Verify the request matches what was already stored.
+        try:
+            stored_request = json.loads(existing["request_json"])
+        except (json.JSONDecodeError, TypeError):
+            stored_request = {}
+
+        stored_target = stored_request.get("target", {})
+        new_target_uri = canonical_target.get("repositoryUri", "")
+        new_target_digest = canonical_target.get("digest",
+                                                 canonical_target.get("commitSha", ""))
+        if target_kind in ("ociRepository",):
+            new_target_uri = canonical_target["uri"]
+            new_target_digest = None
+
+        # Phase G3/G4: the canonical (pure-normalised) request payload is what
+        # is compared — never the raw client spelling.
+        new_request = (
+            canonical_selection_request
+            if operation_type == SELECTION_OPERATION_TYPE
+            else None
+        )
+
+        # Compare every key field so that the same idempotency key with
+        # a different digest or artifactId returns 409 instead of silently
+        # returning the old operation.
+        # Phase 2: the stored upstream selector AND the final repository path
+        # are part of the body identity — the same key with a different
+        # upstream or path is a 409.  A legacy Phase 1 operation stored no
+        # repositoryPath; the current (mutable) config must NEVER be used to
+        # guess what path that history actually used — the fixed repository may
+        # have drifted since.  Such a row therefore cannot prove the same Phase
+        # 2 body identity and always conflicts: fail closed, never reuse.
+        stored_upstream_path = stored_request.get("repositoryPath")
+        if (stored_request.get("operationType") != operation_type
+                or stored_target.get("kind") != target_kind
+                or stored_target.get("repositoryUri",
+                    stored_target.get("artifactId",
+                        stored_target.get("revisionId", ""))) != canonical_target.get("repositoryUri",
+                            canonical_target.get("artifactId",
+                                canonical_target.get("revisionId", "")))
+                or stored_target.get("uri") != canonical_target.get("uri")
+                or stored_target.get("digest") != canonical_target.get("digest")
+                or stored_target.get("artifactId") != canonical_target.get("artifactId")
+                or stored_target.get("commitSha") != canonical_target.get("commitSha")
+                or stored_target.get("revisionId") != canonical_target.get("revisionId")
+                or stored_request.get("resultObjectSha256") != result_object_sha256
+                or stored_request.get("upstreamId") != upstream_id
+                or (operation_type == "verify-upstream"
+                    and stored_upstream_path != final_repository_path)
+                or stored_request.get("request") != new_request):
+            raise ValueError(
+                f"{ERR_IDEMPOTENCY_CONFLICT}: different request body for "
+                f"the same idempotency key"
+            )
+
+        return {
+            "operation": {
+                "id": existing["id"],
+                "operationType": existing["operation_type"],
+                "targetKind": existing["target_kind"],
+                "targetUri": existing["target_uri"],
+                "targetDigest": existing["target_digest"],
+                "status": existing["status"],
+                "createdAt": existing["created_at"],
+                "updatedAt": existing["updated_at"],
+                "links": {"self": f"/api/v1/operations/{existing['id']}"},
+            },
+            "created": False,
+        }
+
+    # Validate target.
+    gitea_targets: set[str] = set()
+    for app in ops_config.get("sync_applications", []):
+        for gr in app.get("gitea_repositories", []):
+            gitea_targets.add(f"gitea:{gr['owner']}/{gr['repository']}")
+
+    if operation_type == SELECTION_OPERATION_TYPE:
+        validated = _validate_selection_target(
+            operation_type, target_kind, canonical_target,
+            canonical_selection_request,
+        )
+    else:
+        validated = _validate_target(
+            conn, operation_type, target_kind, canonical_target,
+            gitea_targets,
+        )
+
+    # Phase B/2: verify-upstream requires the configured trusted upstream to
+    # explicitly allow the target repository (the optional targets list is a
+    # pure range-narrower — empty for user-declared means "any managed
+    # Artifact", non-empty requires an exact hit).  The upstream entry and the
+    # final repository path were resolved earlier, before the idempotency
+    # identity; only the target binding is re-checked here against the
+    # validated Artifact URI.
+    if operation_type == "verify-upstream":
+        if upstream_entry.get("mode") == "fixed":
+            if validated["target_uri"] not in upstream_entry.get(
+                "allowed_target_repositories", []
+            ):
+                raise ValueError(
+                    f"{ERR_UPSTREAM_TARGET_NOT_ALLOWED}: repository "
+                    f"{validated['target_uri']} is not allowed for upstream "
+                    f"'{upstream_id}'"
+                )
+        else:
+            targets = upstream_entry.get("allowed_target_repositories", [])
+            if targets and validated["target_uri"] not in targets:
+                raise ValueError(
+                    f"{ERR_UPSTREAM_TARGET_NOT_ALLOWED}: repository "
+                    f"{validated['target_uri']} is not allowed for upstream "
+                    f"'{upstream_id}'"
+                )
+
+    # Phase 2 (design §7.2/§11): the G5 active-operation gate must hold inside
+    # the creation transaction — a second verify-upstream for the same
+    # Artifact must not be queued while one is already queued/running.  The
+    # same-key replay path above already returned the original Operation, so
+    # any request reaching here is a genuinely different key/payload and must
+    # not create an overlapping row.  This check runs on the same write
+    # connection/lock as the INSERT below; an eligibility snapshot or UI guard
+    # is never a substitute.
+    if operation_type == "verify-upstream":
+        active = conn.execute(
+            "SELECT id FROM operations "
+            "WHERE operation_type = ? AND target_id = ? "
+            "AND status IN ('queued', 'running') LIMIT 1",
+            (operation_type, validated["target_id"]),
+        ).fetchone()
+        if active is not None:
+            raise ValueError(
+                f"{ERR_OPERATION_ALREADY_RUNNING}: a verify-upstream "
+                f"operation for this artifact is already queued or running"
+            )
+
+    # Generate operation ID.
+    now = utcnow()
+    op_seed = f"{effective_key}|{now}"
+    op_id = stable_id(_OP_PREFIX, op_seed)
+
+    # Build request_json (without secrets).  The canonical target is stored so
+    # the idempotency comparison and the Worker see the same normalized URI.
+    request_payload: dict[str, Any] = {
+        "operationType": operation_type,
+        "target": canonical_target,
+    }
+    if result_object_sha256 is not None:
+        request_payload["resultObjectSha256"] = result_object_sha256
+    if upstream_id is not None:
+        request_payload["upstreamId"] = upstream_id
+    if operation_type == "verify-upstream" and final_repository_path is not None:
+        # The final canonical path — the Worker's Phase 3 contract reads
+        # exactly this value and never re-derives it from client input.
+        request_payload["repositoryPath"] = final_repository_path
+    if operation_type == SELECTION_OPERATION_TYPE:
+        # The canonical, non-secret repository-selection request.
+        request_payload["request"] = validated["request"]
+    request_json = json.dumps(request_payload, ensure_ascii=False, sort_keys=True)
+
+    # Insert operation.
+    conn.execute(
+        """
+        INSERT INTO operations (
+            id, operation_type, target_kind, target_uri, target_digest,
+            target_id, request_json, requested_by, idempotency_key,
+            status, attempt_count, max_attempts,
+            created_at, queued_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'queued', 0, 1, ?, ?, ?)
+        """,
+        (
+            op_id, operation_type, validated["target_kind"],
+            validated["target_uri"], validated["target_digest"],
+            validated["target_id"], request_json, requested_by,
+            effective_key, now, now, now,
+        ),
+    )
+
+    # Insert initial event (sequence=1).
+    conn.execute(
+        """
+        INSERT INTO operation_events (
+            operation_id, sequence, event_type, status, message,
+            details_json, created_at
+        ) VALUES (?, 1, 'created', 'queued', 'operation created', '{}', ?)
+        """,
+        (op_id, now),
+    )
+
+    return {
+        "operation": {
+            "id": op_id,
+            "operationType": operation_type,
+            "targetKind": validated["target_kind"],
+            "targetUri": validated["target_uri"],
+            "targetDigest": validated["target_digest"],
+            "status": "queued",
+            "createdAt": now,
+            "updatedAt": now,
+            "links": {"self": f"/api/v1/operations/{op_id}"},
+        },
+        "created": True,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Claim
+# ---------------------------------------------------------------------------
+
+def _family_predicate(family: str) -> tuple[str, tuple]:
+    """Return the closed operation-family SQL predicate and its parameters.
+
+    crl-core has a single Worker family: every valid Operation type is
+    claimable.  The predicate is closed (no caller can supply an arbitrary
+    SQL fragment).
+    """
+    if family not in ("legacy",):
+        raise ValueError("invalid worker family")
+    return "1 = 1", ()
+
+
+def claim_next(
+    conn: sqlite3.Connection,
+    worker_id: str,
+    lease_seconds: int,
+    operation_id: str | None = None,
+    family: str = "legacy",
+) -> dict[str, Any] | None:
+    """Atomically claim the earliest queued (or a specific) operation.
+
+    Uses a conditional UPDATE to avoid the TOCTOU gap.  SQLite does not
+    support SELECT FOR UPDATE, so we use a single UPDATE with WHERE and
+    check rowcount.
+
+    Args:
+        conn: Open SQLite connection.
+        worker_id: The worker claiming the operation.
+        lease_seconds: Lease duration in seconds.
+        operation_id: If not None, only claim this specific operation.
+        family: Closed worker-family selector (only ``legacy``).
+
+    Returns:
+        Dict with operation and lease_token, or None if no claimable
+        operation was found.
+    """
+    predicate, predicate_params = _family_predicate(family)
+    now = utcnow()
+    lease_token = secrets.token_hex(32)
+    # Compute lease expiry in SQL (UTC ISO 8601).
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        if operation_id is not None:
+            row = conn.execute(
+                f"SELECT id, operation_type FROM operations "
+                f"WHERE id = ? AND status = 'queued' AND {predicate}",
+                (operation_id, *predicate_params),
+            ).fetchone()
+            if row is None:
+                conn.rollback()
+                return None
+            target_id = row["id"]
+            target_type = row["operation_type"]
+        else:
+            row = conn.execute(
+                f"SELECT id, operation_type FROM operations "
+                f"WHERE status = 'queued' AND {predicate} "
+                f"ORDER BY created_at ASC, id ASC LIMIT 1",
+                predicate_params,
+            ).fetchone()
+            if row is None:
+                conn.rollback()
+                return None
+            target_id = row["id"]
+            target_type = row["operation_type"]
+
+        # Compute lease_expires_at in SQL using datetime() function.
+        result = conn.execute(
+            """
+            UPDATE operations
+            SET status = 'running',
+                attempt_count = attempt_count + 1,
+                worker_id = ?,
+                lease_token = ?,
+                lease_expires_at = datetime(?, '+' || ? || ' seconds'),
+                heartbeat_at = ?,
+                started_at = COALESCE(started_at, ?),
+                updated_at = ?
+            WHERE id = ? AND status = 'queued'
+            """,
+            (worker_id, lease_token, now, lease_seconds, now, now, now, target_id),
+        )
+
+        if result.rowcount != 1:
+            conn.rollback()
+            return None
+
+        # Read back the lease_expires_at.
+        updated = conn.execute(
+            "SELECT id, operation_type, target_kind, target_uri, "
+            "target_digest, target_id, attempt_count, lease_expires_at, "
+            "started_at FROM operations WHERE id = ?",
+            (target_id,),
+        ).fetchone()
+
+        # Compute next sequence.
+        max_seq = conn.execute(
+            "SELECT COALESCE(MAX(sequence), 0) as mx "
+            "FROM operation_events WHERE operation_id = ?",
+            (target_id,),
+        ).fetchone()["mx"]
+        next_seq = max_seq + 1
+
+        claimed_details = json.dumps({"worker_id": worker_id})
+        conn.execute(
+            """INSERT INTO operation_events
+               (operation_id, sequence, event_type, status, message,
+                details_json, created_at)
+               VALUES (?, ?, 'claimed', 'running', 'operation claimed by worker',
+                       ?, ?)""",
+            (target_id, next_seq, claimed_details, now),
+        )
+
+        conn.commit()
+        return {
+            "id": updated["id"],
+            "operation_type": updated["operation_type"],
+            "target_kind": updated["target_kind"],
+            "target_uri": updated["target_uri"],
+            "target_digest": updated["target_digest"],
+            "target_id": updated["target_id"],
+            "attempt_count": updated["attempt_count"],
+            "lease_token": lease_token,
+            "lease_expires_at": updated["lease_expires_at"],
+            "started_at": updated["started_at"],
+        }
+    except Exception:
+        conn.rollback()
+        raise
+
+
+# ---------------------------------------------------------------------------
+# Heartbeat
+# ---------------------------------------------------------------------------
+
+def heartbeat(
+    conn: sqlite3.Connection,
+    operation_id: str,
+    lease_token: str,
+    lease_seconds: int,
+) -> bool:
+    """Extend the lease on a running operation.
+
+    Returns True if the heartbeat succeeded (rowcount == 1).
+    Returns False if the lease is stale or operation is not running.
+    """
+    now = utcnow()
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        result = conn.execute(
+            """
+            UPDATE operations
+            SET heartbeat_at = ?,
+                lease_expires_at = datetime(?, '+' || ? || ' seconds'),
+                updated_at = ?
+            WHERE id = ? AND lease_token = ? AND status = 'running'
+            """,
+            (now, now, lease_seconds, now, operation_id, lease_token),
+        )
+        ok = result.rowcount == 1
+        if ok:
+            # Add a heartbeat event (sequence).
+            max_seq = conn.execute(
+                "SELECT COALESCE(MAX(sequence), 0) as mx "
+                "FROM operation_events WHERE operation_id = ?",
+                (operation_id,),
+            ).fetchone()["mx"]
+            conn.execute(
+                """INSERT INTO operation_events
+                   (operation_id, sequence, event_type, status, message,
+                    details_json, created_at)
+                   VALUES (?, ?, 'heartbeat', 'running', 'worker heartbeat',
+                           '{}', ?)""",
+                (operation_id, max_seq + 1, now),
+            )
+            conn.commit()
+        else:
+            conn.rollback()
+        return ok
+    except Exception:
+        conn.rollback()
+        raise
+
+
+# ---------------------------------------------------------------------------
+# Finish (terminal state)
+# ---------------------------------------------------------------------------
+
+def finish_operation(
+    conn: sqlite3.Connection,
+    operation_id: str,
+    lease_token: str,
+    status: str,
+    *,
+    error_code: str | None = None,
+    error_message: str | None = None,
+    status_reason: str | None = None,
+    result_json: str | None = None,
+    result_object_uri: str | None = None,
+    result_object_sha256: str | None = None,
+    event_type: str = "status_changed",
+    event_message: str = "",
+    event_details_json: str | None = None,
+) -> bool:
+    """Transition an operation to a terminal state.
+
+    Valid terminal states: succeeded, failed, blocked.
+
+    This MUST be done in a transaction together with any
+    verification_records, operation_dispatch_records, or
+    operation_result_objects writes.  The caller manages the transaction.
+
+    Returns True on success, False if lease check failed.
+    """
+    now = utcnow()
+
+    result = conn.execute(
+        """
+        UPDATE operations
+        SET status = ?,
+            status_reason = ?,
+            error_code = ?,
+            error_message = ?,
+            result_json = ?,
+            result_object_uri = ?,
+            result_object_sha256 = ?,
+            finished_at = ?,
+            updated_at = ?,
+            lease_token = NULL,
+            lease_expires_at = NULL
+        WHERE id = ? AND lease_token = ? AND status = 'running'
+        """,
+        (
+            status, status_reason, error_code, error_message,
+            result_json, result_object_uri, result_object_sha256,
+            now, now, operation_id, lease_token,
+        ),
+    )
+
+    if result.rowcount != 1:
+        return False
+
+    # Add terminal event.
+    max_seq = conn.execute(
+        "SELECT COALESCE(MAX(sequence), 0) as mx "
+        "FROM operation_events WHERE operation_id = ?",
+        (operation_id,),
+    ).fetchone()["mx"]
+    next_seq = max_seq + 1
+
+    event_details = event_details_json or "{}"
+
+    conn.execute(
+        """INSERT INTO operation_events
+           (operation_id, sequence, event_type, status, message,
+            details_json, created_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?)""",
+        (operation_id, next_seq, event_type, status,
+         event_message[:2048], event_details, now),
+    )
+
+    # Add a status_changed event.
+    conn.execute(
+        """INSERT INTO operation_events
+           (operation_id, sequence, event_type, status, message,
+            details_json, created_at)
+           VALUES (?, ?, 'status_changed', ?, ?, '{}', ?)""",
+        (operation_id, next_seq + 1, status,
+         f"operation transitioned to {status}", now),
+    )
+
+    return True
+
+
+# ---------------------------------------------------------------------------
+# Cancel
+# ---------------------------------------------------------------------------
+
+def cancel_operation(conn: sqlite3.Connection, operation_id: str) -> dict[str, Any]:
+    """Cancel a queued operation.
+
+    Returns (success, error_code, error_message).
+    """
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        row = conn.execute(
+            "SELECT status FROM operations WHERE id = ?",
+            (operation_id,),
+        ).fetchone()
+
+        if row is None:
+            conn.rollback()
+            return {"success": False, "code": ERR_OPERATION_NOT_FOUND,
+                    "message": "operation not found"}
+
+        if row["status"] == "running":
+            conn.rollback()
+            return {"success": False, "code": ERR_OPERATION_ALREADY_RUNNING,
+                    "message": "operation is already running"}
+        if row["status"] in ("succeeded", "failed", "cancelled", "blocked"):
+            conn.rollback()
+            return {"success": False, "code": ERR_OPERATION_ALREADY_FINISHED,
+                    "message": "operation is already in a terminal state"}
+
+        now = utcnow()
+        result = conn.execute(
+            """UPDATE operations
+               SET status = 'cancelled',
+                   status_reason = 'cancelled_by_admin',
+                   finished_at = ?, updated_at = ?
+               WHERE id = ? AND status = 'queued'""",
+            (now, now, operation_id),
+        )
+        if result.rowcount != 1:
+            conn.rollback()
+            return {"success": False, "code": ERR_OPERATION_ALREADY_RUNNING,
+                    "message": "operation was claimed between read and cancel"}
+
+        # Add cancel event.
+        max_seq = conn.execute(
+            "SELECT COALESCE(MAX(sequence), 0) as mx "
+            "FROM operation_events WHERE operation_id = ?",
+            (operation_id,),
+        ).fetchone()["mx"]
+
+        conn.execute(
+            """INSERT INTO operation_events
+               (operation_id, sequence, event_type, status, message,
+                details_json, created_at)
+               VALUES (?, ?, 'cancelled', 'cancelled', 'operation cancelled by user',
+                       '{}', ?)""",
+            (operation_id, max_seq + 1, now),
+        )
+        conn.execute(
+            """INSERT INTO operation_events
+               (operation_id, sequence, event_type, status, message,
+                details_json, created_at)
+               VALUES (?, ?, 'status_changed', 'cancelled', 'operation transitioned to cancelled',
+                       '{}', ?)""",
+            (operation_id, max_seq + 2, now),
+        )
+
+        conn.commit()
+        return {"success": True, "code": None, "message": "operation cancelled"}
+    except Exception:
+        conn.rollback()
+        raise
+
+
+# ---------------------------------------------------------------------------
+# Stale recovery
+# ---------------------------------------------------------------------------
+
+def recover_stale(conn: sqlite3.Connection, stale_running_after_seconds: int) -> list[str]:
+    """Mark expired running operations as failed.
+
+    Recovers running operations whose lease has expired.
+    The *stale_running_after_seconds* parameter acts as a safety margin:
+    operations whose lease has been expired for longer than this value
+    are recovered.  Because the lease itself has the intended duration,
+    the recovery window only starts after the lease is already expired.
+
+    Returns the list of operation IDs that were recovered.
+    """
+    now = utcnow()
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        # Recover operations whose lease has expired.  The
+        # stale_running_after_seconds is an additional grace period
+        # beyond the lease expiry to avoid recovering operations
+        # during a transient clock skew or network blip.
+        rows = conn.execute(
+            """
+            SELECT id FROM operations
+            WHERE status = 'running'
+              AND lease_expires_at < datetime(?, '-' || ? || ' seconds')
+            """,
+            (now, stale_running_after_seconds),
+        ).fetchall()
+
+        recovered_ids = [r["id"] for r in rows]
+
+        if recovered_ids:
+            placeholders = ",".join("?" for _ in recovered_ids)
+            # No rollback after this — the UPDATE already ran.
+            conn.execute(
+                f"""UPDATE operations
+                    SET status = 'failed',
+                        error_code = 'worker_lease_expired',
+                        error_message = 'operation worker lease expired',
+                        finished_at = ?,
+                        updated_at = ?,
+                        lease_token = NULL,
+                        lease_expires_at = NULL
+                    WHERE id IN ({placeholders})
+                      AND status = 'running'""",
+                (now, now, *recovered_ids),
+            )
+
+            for op_id in recovered_ids:
+                max_seq = conn.execute(
+                    "SELECT COALESCE(MAX(sequence), 0) as mx "
+                    "FROM operation_events WHERE operation_id = ?",
+                    (op_id,),
+                ).fetchone()["mx"]
+                conn.execute(
+                    """INSERT INTO operation_events
+                       (operation_id, sequence, event_type, status, message,
+                        details_json, created_at)
+                       VALUES (?, ?, 'failed', 'failed',
+                               'operation worker lease expired', '{}', ?)""",
+                    (op_id, max_seq + 1, now),
+                )
+
+        conn.commit()
+        return recovered_ids
+    except Exception:
+        conn.rollback()
+        raise
+
+
+# ---------------------------------------------------------------------------
+# Worker run
+# ---------------------------------------------------------------------------
+
+def start_worker_run(
+    conn: sqlite3.Connection, worker_id: str,
+) -> str:
+    """Record the start of a worker run. Returns the worker_run id."""
+    now = utcnow()
+    run_id = stable_id(_WORKER_RUN_PREFIX, f"{worker_id}|{now}")
+    conn.execute(
+        """INSERT INTO worker_runs (id, worker_id, started_at, status)
+           VALUES (?, ?, ?, 'running')""",
+        (run_id, worker_id, now),
+    )
+    return run_id
+
+
+def stop_worker_run(
+    conn: sqlite3.Connection,
+    run_id: str,
+    status: str = "stopped",
+    error_code: str | None = None,
+    error_message: str | None = None,
+    claimed: int = 0,
+    succeeded: int = 0,
+    failed: int = 0,
+    blocked: int = 0,
+) -> None:
+    """Stop a worker run with final counts."""
+    now = utcnow()
+    conn.execute(
+        """UPDATE worker_runs
+           SET stopped_at = ?, status = ?, error_code = ?, error_message = ?,
+               claimed_count = ?, succeeded_count = ?, failed_count = ?,
+               blocked_count = ?
+           WHERE id = ?""",
+        (now, status, error_code, error_message, claimed, succeeded,
+         failed, blocked, run_id),
+    )
+
+
+# ---------------------------------------------------------------------------
+# Insert dispatch record
+# ---------------------------------------------------------------------------
+
+def insert_dispatch_record(
+    conn: sqlite3.Connection,
+    *,
+    operation_id: str,
+    repository_id: str,
+    workflow_id: str,
+    ref: str,
+    commit_sha: str,
+    request_json: str,
+    status: str,
+    external_run_id: str | None = None,
+    external_url: str | None = None,
+    error_code: str | None = None,
+    error_message: str | None = None,
+    response_summary_json: str = "{}",
+) -> str:
+    """Insert an operation_dispatch_record.
+
+    Uses a stable ID derived from operation_id, provider, workflow_id,
+    and request_sha256 so it's idempotent.
+    """
+    now = utcnow()
+    request_sha256 = hashlib.sha256(request_json.encode("utf-8")).hexdigest()
+    dispatch_id = stable_id(
+        _DISPATCH_PREFIX,
+        f"{operation_id}|gitea|{workflow_id}|{request_sha256}",
+    )
+
+    conn.execute(
+        """INSERT OR IGNORE INTO operation_dispatch_records
+           (id, operation_id, provider, repository_id, workflow_id, ref,
+            commit_sha, request_sha256, status, external_run_id,
+            external_url, dispatched_at, error_code, error_message,
+            response_summary_json)
+           VALUES (?, ?, 'gitea', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+        (
+            dispatch_id, operation_id, repository_id, workflow_id, ref,
+            commit_sha, request_sha256, status, external_run_id,
+            external_url, now, error_code, error_message,
+            response_summary_json,
+        ),
+    )
+    return dispatch_id
+
+
+# ---------------------------------------------------------------------------
+# Insert result object
+# ---------------------------------------------------------------------------
+
+def insert_result_object(
+    conn: sqlite3.Connection,
+    *,
+    operation_id: str,
+    artifact_id: str | None,
+    result_kind: str,
+    media_type: str,
+    sha256_hex: str,
+    size_bytes: int,
+    storage_uri: str,
+    summary_json: str,
+) -> str:
+    """Insert an operation_result_object."""
+    now = utcnow()
+    ro_id = stable_id(
+        _RESULT_OBJ_PREFIX,
+        f"{operation_id}|{result_kind}|{sha256_hex}",
+    )
+    conn.execute(
+        """INSERT OR IGNORE INTO operation_result_objects
+           (id, operation_id, artifact_id, result_kind, media_type,
+            sha256, size_bytes, storage_uri, created_at, summary_json)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+        (
+            ro_id, operation_id, artifact_id, result_kind, media_type,
+            sha256_hex, size_bytes, storage_uri, now, summary_json,
+        ),
+    )
+    return ro_id
+
+
+# ---------------------------------------------------------------------------
+# Event count check
+# ---------------------------------------------------------------------------
+
+def get_event_count(conn: sqlite3.Connection, operation_id: str) -> int:
+    """Return the current event count for an operation."""
+    row = conn.execute(
+        "SELECT COUNT(*) as n FROM operation_events WHERE operation_id = ?",
+        (operation_id,),
+    ).fetchone()
+    return row["n"] if row else 0
