@@ -28,7 +28,6 @@
   var viewEvidence = document.getElementById("view-evidence");
   var viewTrust = document.getElementById("view-trust");
   var viewSourceLinks = document.getElementById("view-source-links");
-  var viewHarborProjects = document.getElementById("view-harbor-projects");
   var viewPolicy = document.getElementById("view-policy");
   var viewTrustedVendors = document.getElementById("view-trusted-vendors");
 
@@ -44,14 +43,6 @@
   var evidenceList = document.getElementById("evidence-list");
   var trustList = document.getElementById("trust-list");
   var sourceLinksList = document.getElementById("source-links-list");
-  var harborProjectsList = document.getElementById("harbor-projects-list");
-  var harborRepositoriesPanel = document.getElementById("harbor-repositories-panel");
-  var harborRepositoriesTitle = document.getElementById("harbor-repositories-title");
-  var harborRepositoriesList = document.getElementById("harbor-repositories-list");
-  var harborRepoBack = document.getElementById("harbor-repo-back");
-  var harborRepositoryDetailPanel = document.getElementById("harbor-repository-detail-panel");
-  var harborRepositoryDetailBack = document.getElementById("harbor-repository-detail-back");
-  var harborRepositoryDetail = document.getElementById("harbor-repository-detail");
   var policyMeta = document.getElementById("policy-meta");
   var policyList = document.getElementById("policy-list");
   var trustedVendorsList = document.getElementById("trusted-vendors-list");
@@ -81,7 +72,6 @@
   var evidenceSearch = document.getElementById("evidence-search");
   var trustSearch = document.getElementById("trust-search");
   var sourceLinksSearch = document.getElementById("source-links-search");
-  var harborProjectSearch = document.getElementById("harbor-project-search");
   var policySearch = document.getElementById("policy-search");
 
   // Phase G4: admin token bar + management panels.
@@ -90,51 +80,9 @@
   var adminTokenSetButton = document.getElementById("admin-token-set");
   var adminTokenClearButton = document.getElementById("admin-token-clear");
   var adminTokenStatus = document.getElementById("admin-token-status");
-  var harborProjectFilter = document.getElementById("harbor-project-filter");
-  var harborInventoryRefresh = document.getElementById("harbor-inventory-refresh");
-  var harborInventoryOperationStatus = document.getElementById("harbor-inventory-operation-status");
 
-  var harborManagementPanel = document.getElementById("harbor-project-management-panel");
-  var harborManagementBack = document.getElementById("harbor-management-back");
-  var harborManagementTitle = document.getElementById("harbor-management-title");
-  var harborManagementFacts = document.getElementById("harbor-management-facts");
-  var harborManagementApplication = document.getElementById("harbor-management-application");
-  var harborManagementPrefix = document.getElementById("harbor-management-prefix");
-  var harborManagementPrefixConfirm = document.getElementById("harbor-management-prefix-confirm");
-  var harborManagementEnable = document.getElementById("harbor-management-enable");
-  var harborManagementDisable = document.getElementById("harbor-management-disable");
-  var harborManagementDisableConfirm = document.getElementById("harbor-management-disable-confirm");
-  var harborManagementOperationStatus = document.getElementById("harbor-management-operation-status");
 
-  var harborProfileEditorPanel = document.getElementById("harbor-profile-editor-panel");
-  var harborProfileEditorBack = document.getElementById("harbor-profile-editor-back");
-  var harborProfileEditorTitle = document.getElementById("harbor-profile-editor-title");
-  var harborProfileEditorFacts = document.getElementById("harbor-profile-editor-facts");
-  var harborProfileBundleId = document.getElementById("harbor-profile-bundle-id");
-  var harborProfileMode = document.getElementById("harbor-profile-mode");
-  var harborProfileModeWarning = document.getElementById("harbor-profile-mode-warning");
-  var harborProfileRulesBuilder = document.getElementById("harbor-profile-rules-builder");
-  var harborProfileAddRule = document.getElementById("harbor-profile-add-rule");
-  var harborProfileSave = document.getElementById("harbor-profile-save");
-  var harborProfileValidation = document.getElementById("harbor-profile-validation");
-  var harborProfileDependencyWarning = document.getElementById("harbor-profile-dependency-warning");
-  var harborProfileOperationStatus = document.getElementById("harbor-profile-operation-status");
 
-  var harborRepositoryOverridePanel = document.getElementById("harbor-repository-override-panel");
-  var harborRepositoryOverrideBack = document.getElementById("harbor-repository-override-back");
-  var harborRepositoryOverrideTitle = document.getElementById("harbor-repository-override-title");
-  var harborRepositoryOverrideBase = document.getElementById("harbor-repository-override-base");
-  var harborRepositoryOverrideOverride = document.getElementById("harbor-repository-override-override");
-  var harborRepositoryOverrideEffective = document.getElementById("harbor-repository-override-effective");
-  var harborOverrideReason = document.getElementById("harbor-override-reason");
-  var harborOverrideReplacementsBuilder = document.getElementById("harbor-override-replacements-builder");
-  var harborOverrideAdditionalBuilder = document.getElementById("harbor-override-additional-builder");
-  var harborOverrideAddAdditional = document.getElementById("harbor-override-add-additional");
-  var harborOverrideSave = document.getElementById("harbor-override-save");
-  var harborOverrideDelete = document.getElementById("harbor-override-delete");
-  var harborOverrideDeleteNote = document.getElementById("harbor-override-delete-note");
-  var harborOverrideValidation = document.getElementById("harbor-override-validation");
-  var harborRepositoryOverrideOperationStatus = document.getElementById("harbor-repository-override-operation-status");
 
   // ---- fetch helpers ----------------------------------------------------
 
@@ -332,8 +280,6 @@
         "The target does not match the fixed project identity.",
       application_not_found:
         "The selected application no longer exists.",
-      harbor_project_not_visible:
-        "The project is not currently visible to the Harbor credential.",
       managed_project_required:
         "The project must be managed before this action.",
       policy_profile_unconfigured:
@@ -861,7 +807,6 @@
     evidence: document.querySelector(".nav-evidence"),
     trust: document.querySelector(".nav-trust"),
     sourceLinks: document.querySelector(".nav-source-links"),
-    harborProjects: document.querySelector(".nav-harbor-projects"),
     policy: document.querySelector(".nav-policy"),
     trustedVendors: document.querySelector(".nav-trusted-vendors"),
   };
@@ -886,7 +831,6 @@
     if (vid === "view-evidence" && navLinks.evidence) navLinks.evidence.classList.add("active");
     if (vid === "view-trust" && navLinks.trust) navLinks.trust.classList.add("active");
     if (vid === "view-source-links" && navLinks.sourceLinks) navLinks.sourceLinks.classList.add("active");
-    if (vid === "view-harbor-projects" && navLinks.harborProjects) navLinks.harborProjects.classList.add("active");
     if (vid === "view-policy" && navLinks.policy) navLinks.policy.classList.add("active");
     if (vid === "view-trusted-vendors" && navLinks.trustedVendors) navLinks.trustedVendors.classList.add("active");
 
@@ -951,11 +895,6 @@
   if (navLinks.sourceLinks) {
     navLinks.sourceLinks.addEventListener("click", function (e) {
       e.preventDefault(); showView(viewSourceLinks); loadSourceLinks();
-    });
-  }
-  if (navLinks.harborProjects) {
-    navLinks.harborProjects.addEventListener("click", function (e) {
-      e.preventDefault(); showView(viewHarborProjects); loadHarborProjects();
     });
   }
   if (navLinks.policy) {
@@ -3140,7 +3079,6 @@
 
   var revisionTimer, artifactTimer, buildTimer, dqTimer, evidenceTimer, trustTimer;
   var sourceLinksTimer;
-  var harborProjectTimer;
   var policyTimer;
   if (revisionSearch) {
     revisionSearch.addEventListener("input", function () {
@@ -3205,14 +3143,6 @@
       }, 300);
     });
   }
-  if (harborProjectSearch) {
-    harborProjectSearch.addEventListener("input", function () {
-      clearTimeout(harborProjectTimer);
-      harborProjectTimer = setTimeout(function () {
-        loadHarborProjects(harborProjectSearch.value.trim() || null);
-      }, 300);
-    });
-  }
 
   // Harbor repository drill-down (G1-R7).
   function drillDownClosest(el, container, attr) {
@@ -3226,17 +3156,9 @@
   }
 
   // Phase G4: event delegation may only consume strictly-validated stable IDs.
-  var HARBOR_PROJECT_ID_RE = /^hp-[0-9a-f]{64}$/;
-  var HARBOR_REPOSITORY_ID_RE = /^hr-[0-9a-f]{64}$/;
   var OPERATION_ID_RE = /^op-[0-9a-f]{64}$/;
 
-  function isValidHarborProjectId(id) {
-    return typeof id === "string" && HARBOR_PROJECT_ID_RE.test(id);
-  }
 
-  function isValidHarborRepositoryId(id) {
-    return typeof id === "string" && HARBOR_REPOSITORY_ID_RE.test(id);
-  }
 
   function isValidOperationId(id) {
     return typeof id === "string" && OPERATION_ID_RE.test(id);
@@ -3255,58 +3177,6 @@
 
   function isCurrentGeneration(gen) {
     return gen === _uiGeneration;
-  }
-  if (harborProjectsList && harborProjectsList.addEventListener) {
-    harborProjectsList.addEventListener("click", function (e) {
-      var t = e.target;
-      var viewBtn = drillDownClosest(t, harborProjectsList, "data-harbor-project-id");
-      if (viewBtn) {
-        loadHarborRepositories(viewBtn.getAttribute("data-harbor-project-id"),
-                               viewBtn.getAttribute("data-harbor-project-name"));
-        return;
-      }
-      var manageBtn = drillDownClosest(t, harborProjectsList, "data-harbor-manage-id");
-      if (manageBtn && isValidHarborProjectId(manageBtn.getAttribute("data-harbor-manage-id"))) {
-        openHarborProjectManagement(manageBtn.getAttribute("data-harbor-manage-id"),
-                                    manageBtn.getAttribute("data-harbor-manage-name"));
-        return;
-      }
-      var profileBtn = drillDownClosest(t, harborProjectsList, "data-harbor-profile-id");
-      if (profileBtn && isValidHarborProjectId(profileBtn.getAttribute("data-harbor-profile-id"))) {
-        openHarborProfileEditor(profileBtn.getAttribute("data-harbor-profile-id"),
-                                profileBtn.getAttribute("data-harbor-profile-name"));
-      }
-    });
-  }
-  if (harborRepositoriesList && harborRepositoriesList.addEventListener) {
-    harborRepositoriesList.addEventListener("click", function (e) {
-      var t = e.target;
-      var btn = drillDownClosest(t, harborRepositoriesList, "data-harbor-repository-id");
-      if (btn) {
-        loadHarborRepositoryDetail(btn.getAttribute("data-harbor-repository-id"));
-      }
-    });
-  }
-  if (harborRepositoryDetail && harborRepositoryDetail.addEventListener) {
-    harborRepositoryDetail.addEventListener("click", function (e) {
-      var t = e.target;
-      var btn = drillDownClosest(t, harborRepositoryDetail, "data-harbor-repository-override-id");
-      if (btn && isValidHarborRepositoryId(btn.getAttribute("data-harbor-repository-override-id"))) {
-        openRepositoryOverrideEditor(btn.getAttribute("data-harbor-repository-override-id"),
-                                     btn.getAttribute("data-harbor-repository-override-uri"));
-      }
-    });
-  }
-  if (harborRepoBack && harborRepoBack.addEventListener) {
-    harborRepoBack.addEventListener("click", function () {
-      showHarborProjectsList();
-    });
-  }
-  if (harborRepositoryDetailBack && harborRepositoryDetailBack.addEventListener) {
-    harborRepositoryDetailBack.addEventListener("click", function () {
-      if (harborRepositoryDetailPanel) harborRepositoryDetailPanel.className = "hidden";
-      if (harborRepositoriesPanel) harborRepositoriesPanel.className = "";
-    });
   }
 
   // ---- Phase G4 event bindings ------------------------------------------
@@ -3343,226 +3213,9 @@
       refreshEvidenceAdminState();
     });
   }
-  if (harborProjectFilter && harborProjectFilter.addEventListener) {
-    harborProjectFilter.addEventListener("change", function () {
-      harborVisibilityFilter = harborProjectFilter.value || "all";
-      loadHarborProjects(harborProjectSearch ? harborProjectSearch.value.trim() : null);
-    });
-  }
-  if (harborInventoryRefresh && harborInventoryRefresh.addEventListener) {
-    harborInventoryRefresh.addEventListener("click", function () {
-      refreshHarborInventory();
-    });
-  }
 
-  if (harborManagementBack && harborManagementBack.addEventListener) {
-    harborManagementBack.addEventListener("click", showHarborProjectsList);
-  }
-  if (harborManagementEnable && harborManagementEnable.addEventListener) {
-    harborManagementEnable.addEventListener("click", function () {
-      submitHarborManagement(true);
-    });
-  }
-  if (harborManagementDisable && harborManagementDisable.addEventListener) {
-    harborManagementDisable.addEventListener("click", function () {
-      submitHarborManagement(false);
-    });
-  }
-  if (harborManagementApplication && harborManagementApplication.addEventListener) {
-    harborManagementApplication.addEventListener("change", function () {
-      managementDraft.applicationId = harborManagementApplication.value || null;
-      updateManagementButtonsEnabled();
-    });
-  }
-  if (harborManagementPrefixConfirm && harborManagementPrefixConfirm.addEventListener) {
-    harborManagementPrefixConfirm.addEventListener("change", function () {
-      updateManagementButtonsEnabled();
-    });
-  }
-  if (harborManagementDisableConfirm && harborManagementDisableConfirm.addEventListener) {
-    harborManagementDisableConfirm.addEventListener("change", function () {
-      updateManagementButtonsEnabled();
-    });
-  }
 
-  if (harborProfileEditorBack && harborProfileEditorBack.addEventListener) {
-    harborProfileEditorBack.addEventListener("click", showHarborProjectsList);
-  }
-  if (harborProfileAddRule && harborProfileAddRule.addEventListener) {
-    harborProfileAddRule.addEventListener("click", function () {
-      profileReadRulesFromDom();
-      profileDraft.rules.push(emptyRuleForKind("predicate"));
-      profileDraft.idempotencyKey = null;
-      renderProfileRulesBuilder();
-      renderProfileValidation();
-    });
-  }
-  if (harborProfileSave && harborProfileSave.addEventListener) {
-    harborProfileSave.addEventListener("click", saveProfile);
-  }
-  if (harborProfileBundleId && harborProfileBundleId.addEventListener) {
-    harborProfileBundleId.addEventListener("input", function () {
-      profileDraft.bundleId = harborProfileBundleId.value;
-      profileMarkChanged();
-    });
-  }
-  if (harborProfileMode && harborProfileMode.addEventListener) {
-    harborProfileMode.addEventListener("change", function () {
-      profileDraft.mode = harborProfileMode.value;
-      if (harborProfileModeWarning) {
-        harborProfileModeWarning.className = profileDraft.mode === "enforce"
-          ? "obs-note" : "obs-note hidden";
-      }
-      profileMarkChanged();
-    });
-  }
-  if (harborProfileRulesBuilder && harborProfileRulesBuilder.addEventListener) {
-    harborProfileRulesBuilder.addEventListener("change", function (e) {
-      var t = e.target;
-      if (t && t.getAttribute && t.getAttribute("data-rule-kind") !== null &&
-          t.getAttribute("data-rule-kind") !== undefined) {
-        // Kind switch: rebuild the card so fields not belonging to the new
-        // kind are cleared and never silently submitted.
-        var idx = parseInt(t.getAttribute("data-rule-kind"), 10);
-        profileReadRulesFromDom();
-        if (idx >= 0 && idx < profileDraft.rules.length) {
-          profileDraft.rules[idx] = emptyRuleForKind(t.value);
-        }
-        renderProfileRulesBuilder();
-        renderProfileValidation();
-        profileDraft.idempotencyKey = null;
-        return;
-      }
-      profileReadRulesFromDom();
-      profileMarkChanged();
-    });
-    harborProfileRulesBuilder.addEventListener("click", function (e) {
-      var t = e.target;
-      var btn = drillDownClosest(t, harborProfileRulesBuilder, "data-rule-remove");
-      if (btn) {
-        var idx = parseInt(btn.getAttribute("data-rule-remove"), 10);
-        profileReadRulesFromDom();
-        if (idx >= 0 && idx < profileDraft.rules.length) {
-          profileDraft.rules.splice(idx, 1);
-        }
-        renderProfileRulesBuilder();
-        renderProfileValidation();
-        profileDraft.idempotencyKey = null;
-      }
-    });
-  }
 
-  if (harborRepositoryOverrideBack && harborRepositoryOverrideBack.addEventListener) {
-    harborRepositoryOverrideBack.addEventListener("click", function () {
-      resetOverrideDeleteConfirmation();
-      if (harborRepositoryOverridePanel) harborRepositoryOverridePanel.className = "hidden";
-      if (harborRepositoryDetailPanel) harborRepositoryDetailPanel.className = "";
-    });
-  }
-  if (harborOverrideReason && harborOverrideReason.addEventListener) {
-    harborOverrideReason.addEventListener("input", function () {
-      overrideDraft.reason = harborOverrideReason.value;
-      overrideMarkChanged();
-    });
-  }
-  if (harborOverrideSave && harborOverrideSave.addEventListener) {
-    harborOverrideSave.addEventListener("click", saveOverride);
-  }
-  if (harborOverrideDelete && harborOverrideDelete.addEventListener) {
-    harborOverrideDelete.addEventListener("click", deleteOverride);
-  }
-  if (harborOverrideAddAdditional && harborOverrideAddAdditional.addEventListener) {
-    harborOverrideAddAdditional.addEventListener("click", function () {
-      overrideReadFromDom();
-      overrideDraft.additionalRules.push(emptyRuleForKind("predicate"));
-      overrideDraft.idempotencyKey = null;
-      renderOverrideBuilders();
-      renderOverrideValidation();
-    });
-  }
-  if (harborOverrideReplacementsBuilder && harborOverrideReplacementsBuilder.addEventListener) {
-    harborOverrideReplacementsBuilder.addEventListener("click", function (e) {
-      var t = e.target;
-      var addBtn = t.id === "harbor-override-add-replacement-btn" ? t : null;
-      if (addBtn) {
-        var sel = harborOverrideReplacementsBuilder.querySelector("#harbor-override-add-replacement");
-        if (sel && sel.value) {
-          overrideReadFromDom();
-          var base = findBaseRule(sel.value);
-          var rule = normalizeRuleForForm(base || { id: sel.value, kind: "predicate" });
-          rule.id = sel.value;
-          overrideDraft.ruleOverrides.push({ ruleId: sel.value, rule: rule, baseRule: base });
-          overrideDraft.idempotencyKey = null;
-          renderOverrideBuilders();
-          renderOverrideValidation();
-        }
-        return;
-      }
-      var rm = drillDownClosest(t, harborOverrideReplacementsBuilder, "data-rule-remove");
-      if (rm) {
-        var idx = parseInt(rm.getAttribute("data-rule-remove"), 10);
-        overrideReadFromDom();
-        if (idx >= 0 && idx < overrideDraft.ruleOverrides.length) {
-          overrideDraft.ruleOverrides.splice(idx, 1);
-        }
-        overrideDraft.idempotencyKey = null;
-        renderOverrideBuilders();
-        renderOverrideValidation();
-      }
-    });
-    harborOverrideReplacementsBuilder.addEventListener("change", function (e) {
-      var t = e.target;
-      if (t && t.getAttribute && t.getAttribute("data-rule-kind") !== null &&
-          t.getAttribute("data-rule-kind") !== undefined) {
-        var idx = parseInt(t.getAttribute("data-rule-kind"), 10);
-        overrideReadFromDom();
-        if (idx >= 0 && idx < overrideDraft.ruleOverrides.length) {
-          // Replacement rule keeps the fixed base rule ID.
-          overrideDraft.ruleOverrides[idx].rule = emptyRuleForKind(t.value);
-          overrideDraft.ruleOverrides[idx].rule.id = overrideDraft.ruleOverrides[idx].ruleId;
-        }
-        renderOverrideBuilders();
-        renderOverrideValidation();
-        overrideDraft.idempotencyKey = null;
-        return;
-      }
-      overrideReadFromDom();
-      overrideMarkChanged();
-    });
-  }
-  if (harborOverrideAdditionalBuilder && harborOverrideAdditionalBuilder.addEventListener) {
-    harborOverrideAdditionalBuilder.addEventListener("change", function (e) {
-      var t = e.target;
-      if (t && t.getAttribute && t.getAttribute("data-rule-kind") !== null &&
-          t.getAttribute("data-rule-kind") !== undefined) {
-        var idx = parseInt(t.getAttribute("data-rule-kind"), 10);
-        overrideReadFromDom();
-        if (idx >= 0 && idx < overrideDraft.additionalRules.length) {
-          overrideDraft.additionalRules[idx] = emptyRuleForKind(t.value);
-        }
-        renderOverrideBuilders();
-        renderOverrideValidation();
-        overrideDraft.idempotencyKey = null;
-        return;
-      }
-      overrideReadFromDom();
-      overrideMarkChanged();
-    });
-    harborOverrideAdditionalBuilder.addEventListener("click", function (e) {
-      var t = e.target;
-      var btn = drillDownClosest(t, harborOverrideAdditionalBuilder, "data-rule-remove");
-      if (btn) {
-        var idx = parseInt(btn.getAttribute("data-rule-remove"), 10);
-        overrideReadFromDom();
-        if (idx >= 0 && idx < overrideDraft.additionalRules.length) {
-          overrideDraft.additionalRules.splice(idx, 1);
-        }
-        overrideDraft.idempotencyKey = null;
-        renderOverrideBuilders();
-        renderOverrideValidation();
-      }
-    });
-  }
 
   if (policySearch) {
     policySearch.addEventListener("input", function () {
@@ -3964,49 +3617,8 @@
 
   // ---- harbor projects page (Phase G1) ------------------------------------
 
-  function harborVisibilityBadge(status) {
-    var cls = "default";
-    if (status === "visible") cls = "success";
-    if (status === "not_visible") cls = "warning";
-    if (status === "unknown") cls = "info";
-    return badge(status, cls);
-  }
 
-  function harborLastSyncBadge(status) {
-    var cls = "default";
-    if (status === "succeeded") cls = "success";
-    if (status === "succeeded_with_warnings") cls = "warning";
-    if (status === "failed") cls = "danger";
-    return badge(status, cls);
-  }
 
-  function renderHarborLastSync(lastSync) {
-    // lastSync is the shared server-side serialization; every field that can
-    // carry provider data passes through the production escHtml().
-    if (!lastSync) {
-      return '<dd><span class="provider-badge badge-default">Never synced</span></dd>';
-    }
-    var html = "<dd>" + harborLastSyncBadge(lastSync.status) + " ";
-    html += badge(
-      lastSync.authoritative ? "authoritative" : "non-authoritative",
-      lastSync.authoritative ? "info" : "default"
-    ) + "</dd>";
-    html += "<dt>Repositories Seen</dt><dd>" +
-            escHtml(String(lastSync.repositoriesSeen == null ? "—" : lastSync.repositoriesSeen)) + "</dd>";
-    html += "<dt>Records Quarantined</dt><dd>" +
-            escHtml(String(lastSync.recordsQuarantined == null ? "—" : lastSync.recordsQuarantined)) + "</dd>";
-    if (lastSync.errorCode) {
-      html += "<dt>Error</dt><dd><code>" + escHtml(lastSync.errorCode) + "</code>";
-      if (lastSync.errorMessage) {
-        html += ": " + escHtml(lastSync.errorMessage);
-      }
-      html += "</dd>";
-    }
-    if (lastSync.runId) {
-      html += "<dt>Sync Run</dt><dd><code>" + escHtml(lastSync.runId) + "</code></dd>";
-    }
-    return html;
-  }
 
   // ---- Phase G4: inventory refresh capability metadata -------------------
   //
@@ -4015,249 +3627,26 @@
   // a DOM attribute).  The refresh button is disabled until the metadata has
   // been loaded and validated, and fails closed on any invalid/missing value.
 
-  var HARBOR_ORIGIN_RE = /^https?:\/\/[A-Za-z0-9._-]+(?::[0-9]{1,5})?$/;
 
-  function isValidHarborOrigin(origin) {
-    return typeof origin === "string" && HARBOR_ORIGIN_RE.test(origin);
-  }
 
   // Strict-enough client shape check for a canonical Project Prefix; the
   // server's parse_project_prefix remains the authoritative validator.
-  var HARBOR_PROJECT_PREFIX_RE = /^oci:\/\/[A-Za-z0-9._:-]+(?::[0-9]{1,5})?\/[A-Za-z0-9._-]+\/$/;
 
-  function isValidHarborProjectPrefix(prefix) {
-    return typeof prefix === "string" && HARBOR_PROJECT_PREFIX_RE.test(prefix);
-  }
 
-  var harborInventoryMeta = { harborOrigin: null, inventoryRefreshEnabled: false };
-  var harborInventoryDraft = { idempotencyKey: null };
 
-  function updateHarborInventoryRefreshButton() {
-    if (!harborInventoryRefresh) return;
-    var ready = harborInventoryMeta.inventoryRefreshEnabled &&
-      isValidHarborOrigin(harborInventoryMeta.harborOrigin);
-    harborInventoryRefresh.disabled = !ready;
-  }
 
-  function loadHarborProjects(query) {
-    if (!harborProjectsList) return;
-    var url = "/api/v1/harbor/projects";
-    if (query) {
-      url += "?nameContains=" + encodeURIComponent(query);
-    }
-    harborProjectsList.innerHTML = '<div class="empty-state"><p>Loading&hellip;</p></div>';
-    fetchJSON(url)
-      .then(function (data) {
-        var origin = (typeof data.harborOrigin === "string" &&
-                      isValidHarborOrigin(data.harborOrigin))
-          ? data.harborOrigin : null;
-        harborInventoryMeta = {
-          harborOrigin: origin,
-          inventoryRefreshEnabled: data.inventoryRefreshEnabled === true,
-        };
-        updateHarborInventoryRefreshButton();
-        var items = data.items || [];
-        var filter = harborVisibilityFilter || "all";
-        if (filter !== "all") {
-          items = items.filter(function (p) {
-            return p.visibilityStatus === filter;
-          });
-        }
-        renderHarborProjects(items);
-      })
-      .catch(function (err) {
-        harborInventoryMeta = { harborOrigin: null, inventoryRefreshEnabled: false };
-        updateHarborInventoryRefreshButton();
-        harborProjectsList.innerHTML =
-          '<div class="error-state"><p>Failed to load: ' + escHtml(err.message) + "</p></div>";
-      });
-  }
 
-  function renderHarborProjects(items) {
-    if (!harborProjectsList) return;
-    if (!items.length) {
-      harborProjectsList.innerHTML =
-        '<div class="empty-state"><h3>No Harbor Projects</h3><p>Run the harbor-inventory sync to populate this page.</p></div>';
-      return;
-    }
 
-    var html = "";
-    items.forEach(function (p) {
-      html += '<div class="detail-card">';
-      html += '<h3>' + escHtml(p.name) + " " + harborVisibilityBadge(p.visibilityStatus) + "</h3>";
-      html += "<dl>";
-      html += "<dt>Project Prefix</dt><dd><code>" + escHtml(p.projectPrefix) + "</code></dd>";
-      html += "<dt>Registry Origin</dt><dd><code>" + escHtml(p.registryOrigin) + "</code></dd>";
-      html += "<dt>Public</dt><dd>" + (p.public === 1 ? "Yes" : p.public === 0 ? "No" : "Unknown") + "</dd>";
-      html += "<dt>Repository Count</dt><dd>" + escHtml(String(p.repositoryCount == null ? "—" : p.repositoryCount)) + "</dd>";
-      html += "<dt>First Seen</dt><dd>" + escHtml(p.firstSeenAt) + "</dd>";
-      html += "<dt>Last Seen</dt><dd>" + escHtml(p.lastSeenAt) + "</dd>";
-      html += "<dt>Last Inventory Sync</dt>" + renderHarborLastSync(p.lastSync);
-      html += "<dt>Management</dt>" + renderHarborManagementSummary(p.management);
-      html += "<dt>Policy</dt>" + renderHarborPolicySummary(p.policySummary);
-      html += "<dt>Platform ID</dt><dd><code>" + escHtml(p.id) + "</code></dd>";
-      if (p.providerExternalRef) {
-        html += "<dt>Provider Reference</dt><dd><code>" + escHtml(p.providerExternalRef) + "</code></dd>";
-      }
-      html += '<dt></dt><dd class="card-actions">';
-      html += '<button type="button" class="btn" data-harbor-project-id="' +
-              escHtml(String(p.id)) + '" data-harbor-project-name="' +
-              escHtml(p.name) + '">View repositories</button>';
-      html += '<button type="button" class="btn" data-harbor-manage-id="' +
-              escHtml(String(p.id)) + '" data-harbor-manage-name="' +
-              escHtml(p.name) + '">Manage project</button>';
-      html += '<button type="button" class="btn" data-harbor-profile-id="' +
-              escHtml(String(p.id)) + '" data-harbor-profile-name="' +
-              escHtml(p.name) + '">Edit profile</button>';
-      html += "</dd>";
-      html += "</dl>";
-      html += "</div>";
-    });
 
-    harborProjectsList.innerHTML = html;
-  }
-
-  function renderHarborManagementSummary(management) {
-    if (!management || !management.configured) {
-      return '<dd><span class="provider-badge badge-default">Not configured</span></dd>';
-    }
-    var html = "<dd>";
-    html += badge(management.enabled ? "configured + enabled" : "configured + disabled",
-                  management.enabled ? "info" : "default");
-    html += " " + badge(management.effective ? "effective" : "not effective",
-                        management.effective ? "success" : "warning");
-    html += "</dd>";
-    if (management.application && management.application.slug) {
-      html += "<dt>Application</dt><dd>" + escHtml(management.application.slug) +
-        " (v" + escHtml(String(management.configVersion == null ? "—" : management.configVersion)) + ")</dd>";
-    }
-    return html;
-  }
-
-  function renderHarborPolicySummary(policySummary) {
-    if (!policySummary) {
-      return '<dd><span class="provider-badge badge-default">No profile</span></dd>';
-    }
-    var html = "<dd>" + badge(policySummary.mode || "unknown",
-                              policySummary.mode === "enforce" ? "warning" : "info") +
-      " " + escHtml(String(policySummary.rulesCount == null ? 0 : policySummary.rulesCount)) + " rules";
-    html += "</dd>";
-    if (policySummary.bundleId) {
-      html += "<dt>Bundle</dt><dd><code>" + escHtml(policySummary.bundleId) + "</code>";
-      if (policySummary.configVersion != null) {
-        html += " (v" + escHtml(String(policySummary.configVersion)) + ")";
-      }
-      html += "</dd>";
-    }
-    if (policySummary.digest) {
-      html += "<dt>Bundle Digest</dt><dd><code>" + escHtml(policySummary.digest) + "</code></dd>";
-    }
-    return html;
-  }
 
   // ---- harbor repository drill-down (G1-R7) -----------------------------
 
-  var harborVisibilityFilter = "all";
 
-  function hideHarborSubPanels() {
-    if (harborRepositoriesPanel) harborRepositoriesPanel.className = "hidden";
-    if (harborRepositoryDetailPanel) harborRepositoryDetailPanel.className = "hidden";
-    if (harborManagementPanel) harborManagementPanel.className = "hidden";
-    if (harborProfileEditorPanel) harborProfileEditorPanel.className = "hidden";
-    if (harborRepositoryOverridePanel) harborRepositoryOverridePanel.className = "hidden";
-  }
 
-  function showHarborProjectsList() {
-    if (_managementPolling) _managementPolling.stop();
-    if (_profilePolling) _profilePolling.stop();
-    if (_overridePolling) _overridePolling.stop();
-    hideHarborSubPanels();
-    if (harborProjectsList) harborProjectsList.className = "card-list";
-  }
 
-  function loadHarborRepositories(projectId, projectName) {
-    if (!harborRepositoriesPanel || !harborRepositoriesList) return;
-    hideHarborSubPanels();
-    harborRepositoriesPanel.className = "";
-    if (harborProjectsList) harborProjectsList.className = "hidden";
-    if (harborRepositoriesTitle) {
-      harborRepositoriesTitle.textContent = projectName
-        ? "Repositories — " + projectName
-        : "Repositories";
-    }
-    harborRepositoriesList.innerHTML = '<div class="empty-state"><p>Loading&hellip;</p></div>';
-    fetchJSON("/api/v1/harbor/projects/" + encodeURIComponent(String(projectId)) + "/repositories")
-      .then(function (data) { renderHarborRepositories(data.items || []); })
-      .catch(function (err) {
-        harborRepositoriesList.innerHTML =
-          '<div class="error-state"><p>Failed to load repositories: ' + escHtml(err.message) + "</p></div>";
-      });
-  }
 
-  function renderHarborRepositories(items) {
-    if (!harborRepositoriesList) return;
-    if (!items.length) {
-      harborRepositoriesList.innerHTML =
-        '<div class="empty-state"><h3>No Repositories</h3><p>This project has no repositories.</p></div>';
-      return;
-    }
 
-    var html = "";
-    items.forEach(function (r) {
-      html += '<div class="detail-card">';
-      html += '<h3><code class="mono-block">' + escHtml(r.repositoryUri) + "</code> " +
-              harborVisibilityBadge(r.visibilityStatus) + "</h3>";
-      html += "<dl>";
-      html += "<dt>Repository URI</dt><dd><code>" + escHtml(r.repositoryUri) + "</code></dd>";
-      html += "<dt>Artifacts</dt><dd>" + escHtml(String(r.artifactCount == null ? "—" : r.artifactCount)) + "</dd>";
-      html += "<dt>Pull Count</dt><dd>" + escHtml(String(r.pullCount == null ? "—" : r.pullCount)) + "</dd>";
-      html += "<dt>First Seen</dt><dd>" + escHtml(r.firstSeenAt) + "</dd>";
-      html += "<dt>Last Seen</dt><dd>" + escHtml(r.lastSeenAt) + "</dd>";
-      html += '<dt></dt><dd><button type="button" class="btn" data-harbor-repository-id="' +
-              escHtml(String(r.id)) + '">View repository</button></dd>';
-      html += "</dl>";
-      html += "</div>";
-    });
 
-    harborRepositoriesList.innerHTML = html;
-  }
-
-  function loadHarborRepositoryDetail(repositoryId) {
-    if (!harborRepositoryDetailPanel || !harborRepositoryDetail) return;
-    if (harborRepositoriesPanel) harborRepositoriesPanel.className = "hidden";
-    harborRepositoryDetailPanel.className = "";
-    harborRepositoryDetail.innerHTML = '<div class="empty-state"><p>Loading&hellip;</p></div>';
-    fetchJSON("/api/v1/harbor/repositories/" + encodeURIComponent(String(repositoryId)))
-      .then(function (repo) { renderHarborRepositoryDetail(repo); })
-      .catch(function (err) {
-        harborRepositoryDetail.innerHTML =
-          '<div class="error-state"><p>Failed to load: ' + escHtml(err.message) + "</p></div>";
-      });
-  }
-
-  function renderHarborRepositoryDetail(repo) {
-    if (!harborRepositoryDetail) return;
-    var projectName = repo.project && repo.project.name ? repo.project.name : repo.projectId;
-    var registryOrigin = repo.project && repo.project.registryOrigin ? repo.project.registryOrigin : "";
-    var html = '<div class="detail-card">';
-    html += "<h3><code class=\"mono-block\">" + escHtml(repo.repositoryUri) + "</code> " +
-            harborVisibilityBadge(repo.visibilityStatus) + "</h3>";
-    html += "<dl>";
-    html += "<dt>Repository Path</dt><dd><code>" + escHtml(repo.repositoryPath) + "</code></dd>";
-    html += "<dt>Project</dt><dd>" + escHtml(projectName) + "</dd>";
-    html += "<dt>Registry Origin</dt><dd><code>" + escHtml(registryOrigin) + "</code></dd>";
-    html += "<dt>Artifacts</dt><dd>" + escHtml(String(repo.artifactCount == null ? "—" : repo.artifactCount)) + "</dd>";
-    html += "<dt>Pull Count</dt><dd>" + escHtml(String(repo.pullCount == null ? "—" : repo.pullCount)) + "</dd>";
-    html += "<dt>First Seen</dt><dd>" + escHtml(repo.firstSeenAt) + "</dd>";
-    html += "<dt>Last Seen</dt><dd>" + escHtml(repo.lastSeenAt) + "</dd>";
-    html += "<dt>Platform ID</dt><dd><code>" + escHtml(repo.id) + "</code></dd>";
-    html += '<dt></dt><dd><button type="button" class="btn" data-harbor-repository-override-id="' +
-            escHtml(String(repo.id)) + '" data-harbor-repository-override-uri="' +
-            escHtml(repo.repositoryUri || "") + '">Manage policy</button></dd>';
-    html += "</dl>";
-    html += "</div>";
-    harborRepositoryDetail.innerHTML = html;
-  }
 
   // ---- Phase G4: management / profile / override editor flows -----------
 
@@ -4310,22 +3699,6 @@
     return html;
   }
 
-  function loadHarborApplications() {
-    if (!harborManagementApplication) return Promise.resolve([]);
-    return fetchJSON("/api/v1/applications").then(function (data) {
-      var apps = (data && data.applications) || [];
-      harborManagementApplication.innerHTML =
-        '<option value="">Select an application&hellip;</option>' +
-        apps.map(function (a) {
-          return '<option value="' + escHtml(a.id) + '">' + escHtml(a.slug) +
-            (a.displayName ? " — " + escHtml(a.displayName) : "") + "</option>";
-        }).join("");
-      return apps;
-    }).catch(function () {
-      harborManagementApplication.innerHTML = '<option value="">(applications unavailable)</option>';
-      return [];
-    });
-  }
 
   var managementDraft = {
     projectId: null, projectName: null, projectPrefix: null,
@@ -4333,714 +3706,49 @@
   };
   var _managementPolling = null;
 
-  function openHarborProjectManagement(projectId, projectName) {
-    var gen = nextUiGeneration();
-    if (_managementPolling) _managementPolling.stop();
-    managementDraft = {
-      projectId: projectId, projectName: projectName, projectPrefix: null,
-      expectedVersion: 0, applicationId: null, loaded: false,
-    };
-    if (harborProjectsList) harborProjectsList.className = "hidden";
-    if (harborRepositoriesPanel) harborRepositoriesPanel.className = "hidden";
-    if (harborRepositoryDetailPanel) harborRepositoryDetailPanel.className = "hidden";
-    if (harborProfileEditorPanel) harborProfileEditorPanel.className = "hidden";
-    if (harborRepositoryOverridePanel) harborRepositoryOverridePanel.className = "hidden";
-    if (harborManagementPanel) harborManagementPanel.className = "";
-    if (harborManagementTitle) {
-      harborManagementTitle.textContent = "Manage Project — " + (projectName || projectId);
-    }
-    if (harborManagementFacts) {
-      harborManagementFacts.innerHTML = '<div class="empty-state"><p>Loading&hellip;</p></div>';
-    }
-    if (harborManagementOperationStatus) harborManagementOperationStatus.innerHTML = "";
-    if (harborManagementDisableConfirm) harborManagementDisableConfirm.checked = false;
-    if (harborManagementPrefixConfirm) harborManagementPrefixConfirm.checked = false;
-    setManagementButtonsDisabled(true);
-    loadHarborApplications().then(function () {
-      if (!isCurrentGeneration(gen) || managementDraft.projectId !== projectId) return;
-      fetchJSON("/api/v1/harbor/projects/" + encodeURIComponent(String(projectId)))
-        .then(function (project) {
-          if (!isCurrentGeneration(gen) || managementDraft.projectId !== projectId) return;
-          managementDraft.projectPrefix = project.projectPrefix;
-          managementDraft.expectedVersion = (project.management && project.management.configVersion) || 0;
-          managementDraft.loaded = true;
-          if (harborManagementPrefix) {
-            harborManagementPrefix.textContent = project.projectPrefix || "";
-          }
-          if (harborManagementFacts) {
-            harborManagementFacts.innerHTML = renderManagementFacts(project);
-          }
-          if (harborManagementApplication && project.management && project.management.application) {
-            var select = harborManagementApplication;
-            for (var i = 0; i < select.options.length; i++) {
-              if (select.options[i].value === project.management.application.id) {
-                select.selectedIndex = i;
-                break;
-              }
-            }
-            managementDraft.applicationId = project.management.application.id;
-          }
-          updateManagementButtonsEnabled();
-        })
-        .catch(function (err) {
-          if (!isCurrentGeneration(gen)) return;
-          if (harborManagementFacts) {
-            harborManagementFacts.innerHTML =
-              '<div class="error-state"><p>Failed to load project: ' + escHtml(err.message) + "</p></div>";
-          }
-          setManagementButtonsDisabled(true);
-        });
-    });
-  }
 
-  function setManagementButtonsDisabled(disabled) {
-    if (harborManagementEnable) harborManagementEnable.disabled = disabled;
-    if (harborManagementDisable) harborManagementDisable.disabled = disabled;
-  }
 
   // Enable requires loaded facts + prefix confirmation + an Application;
   // disable requires loaded facts + the disable confirmation.  The buttons
   // are disabled until the server facts have actually loaded (fail closed).
-  function updateManagementButtonsEnabled() {
-    if (harborManagementEnable) {
-      harborManagementEnable.disabled = !(
-        managementDraft.loaded &&
-        isValidHarborProjectPrefix(managementDraft.projectPrefix) &&
-        (harborManagementPrefixConfirm ? harborManagementPrefixConfirm.checked : false) &&
-        (harborManagementApplication ? !!harborManagementApplication.value : false)
-      );
-    }
-    if (harborManagementDisable) {
-      harborManagementDisable.disabled = !(
-        managementDraft.loaded &&
-        (harborManagementDisableConfirm ? harborManagementDisableConfirm.checked : false)
-      );
-    }
-  }
 
-  function renderManagementFacts(project) {
-    var html = "<dl>";
-    html += "<dt>Project</dt><dd>" + escHtml(project.name) + " " + harborVisibilityBadge(project.visibilityStatus) + "</dd>";
-    html += "<dt>Registry Origin</dt><dd><code>" + escHtml(project.registryOrigin) + "</code></dd>";
-    html += "<dt>Management</dt>" + renderHarborManagementSummary(project.management);
-    html += "<dt>Config Version</dt><dd><code>" + escHtml(String(project.management ? project.management.configVersion : "—")) + "</code></dd>";
-    html += "</dl>";
-    return html;
-  }
 
-  function submitHarborManagement(enabled) {
-    if (!harborManagementOperationStatus) return;
-    if (!adminTokenHas()) {
-      harborManagementOperationStatus.innerHTML =
-        '<div class="error-state"><p>Connect the admin token first.</p></div>';
-      return;
-    }
-    if (enabled) {
-      if (!managementDraft.loaded ||
-          !isValidHarborProjectPrefix(managementDraft.projectPrefix) ||
-          (harborManagementPrefixConfirm && !harborManagementPrefixConfirm.checked)) {
-        harborManagementOperationStatus.innerHTML =
-          '<div class="error-state"><p>Confirm the Project Prefix above before enabling.</p></div>';
-        return;
-      }
-      var appId = harborManagementApplication ? harborManagementApplication.value : "";
-      if (!appId) {
-        harborManagementOperationStatus.innerHTML =
-          '<div class="error-state"><p>Select an Application to enable the project.</p></div>';
-        return;
-      }
-      managementDraft.applicationId = appId;
-    } else {
-      if (!managementDraft.loaded) {
-        harborManagementOperationStatus.innerHTML =
-          '<div class="error-state"><p>Project facts are still loading.</p></div>';
-        return;
-      }
-      if (harborManagementDisableConfirm && !harborManagementDisableConfirm.checked) {
-        harborManagementOperationStatus.innerHTML =
-          '<div class="error-state"><p>Confirm the disable statement to continue.</p></div>';
-        return;
-      }
-    }
-    var submitProjectId = managementDraft.projectId;
-    var submitGen = _uiGeneration;
-    setManagementButtonsDisabled(true);
 
-    var payload = {
-      operationType: "set-harbor-project-management",
-      target: { kind: "harborProject", uri: managementDraft.projectPrefix },
-      request: {
-        projectId: managementDraft.projectId,
-        enabled: enabled,
-        applicationId: enabled ? managementDraft.applicationId : null,
-        expectedVersion: managementDraft.expectedVersion,
-      },
-    };
-    var key = managementDraft.idempotencyKey || generateIdempotencyKey();
-    managementDraft.idempotencyKey = key;
-    submitOperation(payload, { idempotencyKey: key }).then(function (result) {
-      managementDraft.idempotencyKey = null;
-      _managementPolling = trackOperation(result.operation, harborManagementOperationStatus, {
-        onDone: function (op) {
-          if (!isCurrentGeneration(submitGen) || managementDraft.projectId !== submitProjectId) {
-            return;
-          }
-          // Terminal state: restore the authoritative facts and re-arm the
-          // buttons (succeeded, failed and blocked all clean up the same way).
-          reloadHarborManagementFacts(submitProjectId);
-          loadHarborProjects(harborProjectSearch ? harborProjectSearch.value.trim() : null);
-        },
-        onTimeout: function () {
-          if (!isCurrentGeneration(submitGen)) return;
-          setManagementButtonsDisabled(false);
-          updateManagementButtonsEnabled();
-        },
-      });
-    }).catch(function (err) {
-      // Uncertain network outcome — reuse the same key on Retry.
-      managementDraft.idempotencyKey = key;
-      if (!isCurrentGeneration(submitGen)) return;
-      setManagementButtonsDisabled(false);
-      updateManagementButtonsEnabled();
-      harborManagementOperationStatus.innerHTML =
-        '<div class="error-state"><p>' + escHtml(err.message) + "</p>" +
-        (err.code ? "<p>Code: <code>" + escHtml(err.code) + "</code></p>" : "") +
-        "</div>";
-    });
-  }
 
-  function reloadHarborManagementFacts(projectId) {
-    if (!isValidHarborProjectId(projectId)) return;
-    fetchJSON("/api/v1/harbor/projects/" + encodeURIComponent(String(projectId)))
-      .then(function (project) {
-        if (managementDraft.projectId !== projectId) return;
-        managementDraft.projectPrefix = project.projectPrefix;
-        managementDraft.expectedVersion = (project.management && project.management.configVersion) || 0;
-        managementDraft.loaded = true;
-        if (harborManagementPrefix) harborManagementPrefix.textContent = project.projectPrefix || "";
-        if (harborManagementFacts) harborManagementFacts.innerHTML = renderManagementFacts(project);
-        updateManagementButtonsEnabled();
-      })
-      .catch(function () {
-        if (managementDraft.projectId !== projectId) return;
-        setManagementButtonsDisabled(false);
-      });
-  }
-
-  var profileDraft = {
-    projectId: null, projectName: null, projectPrefix: null,
-    bundleId: "", mode: "observe", rules: [], expectedVersion: 0,
-    idempotencyKey: null, loaded: false,
-  };
   var _profilePolling = null;
   var _dependencyData = null;
 
-  function setProfileSaveEnabled() {
-    if (harborProfileSave) {
-      harborProfileSave.disabled = !(profileDraft.loaded && adminTokenHas());
-    }
-  }
 
-  function openHarborProfileEditor(projectId, projectName) {
-    var gen = nextUiGeneration();
-    if (_profilePolling) _profilePolling.stop();
-    profileDraft = {
-      projectId: projectId, projectName: projectName, projectPrefix: null,
-      bundleId: "", mode: "observe", rules: [], expectedVersion: 0,
-      idempotencyKey: null, loaded: false,
-    };
-    _dependencyData = null;
-    if (harborProjectsList) harborProjectsList.className = "hidden";
-    if (harborRepositoriesPanel) harborRepositoriesPanel.className = "hidden";
-    if (harborRepositoryDetailPanel) harborRepositoryDetailPanel.className = "hidden";
-    if (harborManagementPanel) harborManagementPanel.className = "hidden";
-    if (harborRepositoryOverridePanel) harborRepositoryOverridePanel.className = "hidden";
-    if (harborProfileEditorPanel) harborProfileEditorPanel.className = "";
-    if (harborProfileEditorTitle) {
-      harborProfileEditorTitle.textContent = "Project Policy Profile — " + (projectName || projectId);
-    }
-    if (harborProfileValidation) harborProfileValidation.innerHTML = "";
-    if (harborProfileDependencyWarning) harborProfileDependencyWarning.innerHTML = "";
-    if (harborProfileOperationStatus) harborProfileOperationStatus.innerHTML = "";
-    if (harborProfileEditorFacts) {
-      harborProfileEditorFacts.innerHTML = '<div class="empty-state"><p>Loading&hellip;</p></div>';
-    }
-    setProfileSaveEnabled();
-    fetchJSON("/api/v1/harbor/projects/" + encodeURIComponent(String(projectId)) + "/policy")
-      .then(function (data) {
-        if (!isCurrentGeneration(gen) || profileDraft.projectId !== projectId) return;
-        profileDraft.projectPrefix = data.projectPrefix;
-        profileDraft.expectedVersion = (data.profile && data.profile.configVersion) || 0;
-        profileDraft.loaded = true;
-        if (data.profile) {
-          profileDraft.bundleId = data.profile.bundleId;
-          profileDraft.mode = data.profile.mode;
-          profileDraft.rules = (data.profile.rules || []).map(normalizeRuleForForm);
-        } else {
-          profileDraft.bundleId = "crl-policy-observability-v1";
-          profileDraft.mode = "observe";
-          profileDraft.rules = [];
-        }
-        if (harborProfileEditorFacts) {
-          harborProfileEditorFacts.innerHTML = renderProfileEditorFacts(data);
-        }
-        if (harborProfileBundleId) harborProfileBundleId.value = profileDraft.bundleId;
-        if (harborProfileMode) harborProfileMode.value = profileDraft.mode;
-        if (harborProfileModeWarning) {
-          harborProfileModeWarning.className = profileDraft.mode === "enforce"
-            ? "obs-note" : "obs-note hidden";
-        }
-        renderProfileRulesBuilder();
-        renderProfileValidation();
-        setProfileSaveEnabled();
-      })
-      .catch(function (err) {
-        if (!isCurrentGeneration(gen)) return;
-        setProfileSaveEnabled();
-        if (harborProfileEditorFacts) {
-          harborProfileEditorFacts.innerHTML =
-            '<div class="error-state"><p>Failed to load policy: ' + escHtml(err.message) + "</p>" +
-            (err.code ? "<p>Code: <code>" + escHtml(err.code) + "</code></p>" : "") + "</div>";
-        }
-      });
-  }
 
-  function renderProfileEditorFacts(data) {
-    var html = "<dl>";
-    html += "<dt>Project</dt><dd>" + escHtml(data.projectName) + "</dd>";
-    html += "<dt>Project Prefix</dt><dd><code>" + escHtml(data.projectPrefix) + "</code></dd>";
-    html += "<dt>Management</dt>" + renderHarborManagementSummary({
-      configured: true,
-      enabled: data.managementEnabled,
-      effective: data.managementEffective,
-      configVersion: null,
-      application: null,
-    });
-    html += "<dt>Config Version</dt><dd><code>" +
-      escHtml(String(data.profile && data.profile.configVersion != null ? data.profile.configVersion : "0 (not configured yet)")) +
-      "</code></dd>";
-    if (data.profile && data.profile.digest) {
-      html += "<dt>Bundle Digest</dt><dd><code>" + escHtml(data.profile.digest) + "</code></dd>";
-    }
-    html += "</dl>";
-    return html;
-  }
 
-  function renderProfileRulesBuilder() {
-    if (!harborProfileRulesBuilder) return;
-    if (!profileDraft.rules.length) {
-      harborProfileRulesBuilder.innerHTML =
-        '<p class="obs-note">No rules yet. An empty profile is legal but decisions ' +
-        "will be <code>unknown</code> and never <code>allow</code>.</p>";
-      return;
-    }
-    var html = "";
-    profileDraft.rules.forEach(function (rule, idx) {
-      html += renderRuleEditor(rule, {
-        index: idx,
-        namePrefix: "profile.rules." + idx,
-      });
-    });
-    harborProfileRulesBuilder.innerHTML = html;
-  }
 
-  function profileReadRulesFromDom() {
-    if (!harborProfileRulesBuilder) return;
-    var next = [];
-    profileDraft.rules.forEach(function (rule, idx) {
-      var kind = "predicate";
-      var kindSel = harborProfileRulesBuilder.querySelector('[data-rule-kind="' + idx + '"]');
-      if (kindSel && kindSel.value) kind = kindSel.value;
-      var parsed = emptyRuleForKind(kind);
-      ruleKindFields(kind).forEach(function (f) {
-        var el = harborProfileRulesBuilder.querySelector(
-          '[data-rule-field="profile.rules.' + idx + '.' + f + '"]');
-        if (el && el.value !== undefined) parsed[f] = el.value;
-      });
-      next.push(parsed);
-    });
-    profileDraft.rules = next;
-  }
 
-  function renderProfileValidation() {
-    if (!harborProfileValidation) return;
-    var errors = validateProfileClient(profileDraft);
-    var html = "";
-    if (errors.length) {
-      html = '<div class="validation-box">' + errors.map(function (e) {
-        return "<p>" + escHtml(e) + "</p>";
-      }).join("") + "</div>";
-    } else if (!profileDraft.rules.length) {
-      html = '<p class="obs-note">Decision will be <code>unknown</code> — it will not allow.</p>';
-    }
-    harborProfileValidation.innerHTML = html;
-  }
 
   // Structured client validation for the Profile form.  render and submit
   // reuse the SAME result so errors always block submission (R9).
-  function validateProfileClient(draft) {
-    var errors = [];
-    if (typeof draft.bundleId !== "string" || !draft.bundleId.trim()) {
-      errors.push("Bundle ID is required.");
-    } else if (draft.bundleId.length > 128) {
-      errors.push("Bundle ID exceeds 128 characters.");
-    } else if (/[\u0000-\u001f]/.test(draft.bundleId)) {
-      errors.push("Bundle ID contains control characters.");
-    }
-    validateRulesClient(draft.rules).forEach(function (e) { errors.push(e); });
-    return errors;
-  }
 
-  function profileMarkChanged() {
-    profileDraft.idempotencyKey = null;
-    renderProfileValidation();
-  }
 
   // Load every page of the dependency API with a generation + projectId +
   // identity guard so a stale/incomplete result can never be presented as
   // authoritative ("no impact") for a different Project.  The profileVersion
   // observed on the FIRST page is required to stay identical on every later
   // page; a concurrent profile change marks the snapshot incomplete.
-  function loadProfileDependencies(gen, projectId, _profileVersion) {
-    if (!projectId) return Promise.resolve(null);
-    var limit = 200;
-    var offset = 0;
-    var all = [];
-    var firstProfileVersion = null;
-    function page() {
-      return fetchJSON("/api/v1/harbor/projects/" + encodeURIComponent(projectId) +
-        "/policy/override-dependencies?limit=" + limit + "&offset=" + offset)
-        .then(function (data) {
-          if (!isCurrentGeneration(gen) || profileDraft.projectId !== projectId) {
-            throw new Error("stale");
-          }
-          if (firstProfileVersion === null) {
-            firstProfileVersion = data.profileVersion;
-          } else if (firstProfileVersion !== data.profileVersion) {
-            // The base rules changed while we were paging — cannot claim
-            // "no impact" from this snapshot.
-            throw new Error("stale");
-          }
-          all = all.concat(data.items || []);
-          if (all.length < data.total) {
-            offset += limit;
-            return page();
-          }
-          _dependencyData = { projectId: data.projectId, profileVersion: data.profileVersion, items: all };
-          return _dependencyData;
-        });
-    }
-    return page();
-  }
 
-  function renderProfileDependencyWarning() {
-    if (!harborProfileDependencyWarning) return;
-    if (!_dependencyData) return;
-    var newIds = profileDraft.rules.map(function (r) { return r.id; }).filter(Boolean);
-    harborProfileDependencyWarning.innerHTML = renderDependencyWarning(_dependencyData, newIds);
-  }
 
-  function saveProfile() {
-    if (!harborProfileOperationStatus) return;
-    if (!adminTokenHas()) {
-      harborProfileOperationStatus.innerHTML =
-        '<div class="error-state"><p>Connect the admin token first.</p></div>';
-      return;
-    }
-    if (!profileDraft.loaded) {
-      harborProfileOperationStatus.innerHTML =
-        '<div class="error-state"><p>The profile facts are still loading.</p></div>';
-      return;
-    }
-    profileReadRulesFromDom();
-    if (harborProfileBundleId) profileDraft.bundleId = harborProfileBundleId.value.trim();
-    if (harborProfileMode) profileDraft.mode = harborProfileMode.value;
-
-    // R9: structured validation blocks submission; never send a malformed
-    // profile and let the server reject it.
-    var errors = validateProfileClient(profileDraft);
-    if (errors.length) {
-      renderProfileValidation();
-      if (harborProfileValidation) {
-        harborProfileValidation.innerHTML = '<div class="validation-box">' +
-          errors.map(function (e) { return "<p>" + escHtml(e) + "</p>"; }).join("") + "</div>";
-      }
-      return;
-    }
-
-    var submitGen = _uiGeneration;
-    var submitProjectId = profileDraft.projectId;
-    var submitProjectPrefix = profileDraft.projectPrefix;
-    var submitExpectedVersion = profileDraft.expectedVersion;
-    var submitRules = serializeRulesForSubmit(profileDraft.rules);
-    if (harborProfileSave) harborProfileSave.disabled = true;
-
-    // Dependency loading is best-effort display data; a stale/incomplete load
-    // must NOT claim safety, but the save proceeds and the server remains
-    // authoritative.  On "stale" the early warning is simply not shown.
-    var depPromise = loadProfileDependencies(submitGen, submitProjectId, submitExpectedVersion);
-    var depDone = depPromise.then(function () { return true; }).catch(function () { return false; });
-    depDone.then(function (ok) {
-      if (ok) renderProfileDependencyWarning();
-    });
-
-    depPromise.then(function () {
-      if (!isCurrentGeneration(submitGen) || profileDraft.projectId !== submitProjectId) {
-        throw new Error("stale");
-      }
-      var payload = {
-        operationType: "set-project-policy-profile",
-        target: { kind: "harborProject", uri: submitProjectPrefix },
-        request: {
-          projectId: submitProjectId,
-          bundleId: profileDraft.bundleId,
-          mode: profileDraft.mode,
-          rules: submitRules,
-          expectedVersion: submitExpectedVersion,
-        },
-      };
-      var key = profileDraft.idempotencyKey || generateIdempotencyKey();
-      profileDraft.idempotencyKey = key;
-      return submitOperation(payload, { idempotencyKey: key });
-    }).then(function (result) {
-      profileDraft.idempotencyKey = null;
-      _profilePolling = trackOperation(result.operation, harborProfileOperationStatus, {
-        onDone: function (op) {
-          if (!isCurrentGeneration(submitGen) || profileDraft.projectId !== submitProjectId) {
-            return;
-          }
-          // Terminal state cleanup (R8): re-enable Save and, on success,
-          // re-read the authoritative Profile + dependency state.
-          setProfileSaveEnabled();
-          if (op.status === "succeeded") {
-            reloadProfileAfterSuccess(submitProjectId);
-          } else if (op.error && op.error.code === "policy_config_conflict") {
-            reloadProfileVersionForConflict(submitProjectId, submitGen);
-          } else if (op.error && op.error.code === "policy_override_orphaned") {
-            loadProfileDependencies(submitGen, submitProjectId, profileDraft.expectedVersion)
-              .then(function () { renderProfileDependencyWarning(); })
-              .catch(function () { /* stale — keep draft */ });
-          }
-          loadHarborProjects(harborProjectSearch ? harborProjectSearch.value.trim() : null);
-        },
-        onTimeout: function () {
-          if (!isCurrentGeneration(submitGen)) return;
-          setProfileSaveEnabled();
-        },
-      });
-    }).catch(function (err) {
-      if (err && err.message === "stale") {
-        if (isCurrentGeneration(submitGen)) setProfileSaveEnabled();
-        return;
-      }
-      // Uncertain network outcome — the idempotency key already stored in
-      // profileDraft is reused on Retry until the form actually changes.
-      if (harborProfileSave) harborProfileSave.disabled = false;
-      if (!isCurrentGeneration(submitGen)) return;
-      harborProfileOperationStatus.innerHTML =
-        '<div class="error-state"><p>' + escHtml(err.message) + "</p>" +
-        (err.code ? "<p>Code: <code>" + escHtml(err.code) + "</code></p>" : "") + "</div>";
-    });
-  }
 
   // After a successful profile save the draft form is rebuilt from the
   // authoritative server state (new bundleId/mode/rules/configVersion).
-  function reloadProfileAfterSuccess(projectId) {
-    if (!isValidHarborProjectId(projectId)) return;
-    var gen = _uiGeneration;
-    fetchJSON("/api/v1/harbor/projects/" + encodeURIComponent(String(projectId)) + "/policy")
-      .then(function (data) {
-        if (!isCurrentGeneration(gen) || profileDraft.projectId !== projectId) return;
-        profileDraft.projectPrefix = data.projectPrefix;
-        profileDraft.expectedVersion = (data.profile && data.profile.configVersion) || 0;
-        profileDraft.bundleId = (data.profile && data.profile.bundleId) || "crl-policy-observability-v1";
-        profileDraft.mode = (data.profile && data.profile.mode) || "observe";
-        profileDraft.rules = ((data.profile && data.profile.rules) || []).map(normalizeRuleForForm);
-        profileDraft.loaded = true;
-        profileDraft.idempotencyKey = null;
-        if (harborProfileBundleId) harborProfileBundleId.value = profileDraft.bundleId;
-        if (harborProfileMode) harborProfileMode.value = profileDraft.mode;
-        if (harborProfileModeWarning) {
-          harborProfileModeWarning.className = profileDraft.mode === "enforce"
-            ? "obs-note" : "obs-note hidden";
-        }
-        if (harborProfileEditorFacts) {
-          harborProfileEditorFacts.innerHTML = renderProfileEditorFacts(data);
-        }
-        renderProfileRulesBuilder();
-        renderProfileValidation();
-        setProfileSaveEnabled();
-      })
-      .catch(function () {
-        if (!isCurrentGeneration(gen) || profileDraft.projectId !== projectId) return;
-        setProfileSaveEnabled();
-      });
-  }
 
   // On a version conflict the draft is kept; only the expectedVersion is
   // refreshed so the admin can compare against the latest server state.
-  function reloadProfileVersionForConflict(projectId, gen) {
-    fetchJSON("/api/v1/harbor/projects/" + encodeURIComponent(String(projectId)) + "/policy")
-      .then(function (data) {
-        if (!isCurrentGeneration(gen) || profileDraft.projectId !== projectId) return;
-        if (data.profile && data.profile.configVersion != null) {
-          profileDraft.expectedVersion = data.profile.configVersion;
-        }
-        if (harborProfileOperationStatus) {
-          harborProfileOperationStatus.innerHTML = renderOperationStatus({
-            status: "blocked", operationType: "set-project-policy-profile",
-            error: {
-              code: "policy_config_conflict",
-              message: "Version conflict — your draft was kept. Compare against the latest version and resubmit.",
-            },
-          });
-        }
-      })
-      .catch(function () {
-        if (!isCurrentGeneration(gen) || profileDraft.projectId !== projectId) return;
-        setProfileSaveEnabled();
-      });
-  }
 
-  function refreshHarborInventory() {
-    if (!harborInventoryOperationStatus) return;
-    if (!adminTokenHas()) {
-      harborInventoryOperationStatus.innerHTML =
-        '<div class="error-state"><p>Connect the admin token first.</p></div>';
-      return;
-    }
-    if (!harborInventoryMeta.inventoryRefreshEnabled ||
-        !isValidHarborOrigin(harborInventoryMeta.harborOrigin)) {
-      harborInventoryOperationStatus.innerHTML =
-        '<div class="error-state"><p>Inventory refresh is unavailable: ' +
-        "the server capability metadata is missing or invalid.</p></div>";
-      return;
-    }
-    if (harborInventoryRefresh) harborInventoryRefresh.disabled = true;
-    var payload = {
-      operationType: "sync-harbor-inventory",
-      target: { kind: "harborRegistry", uri: harborInventoryMeta.harborOrigin },
-      request: {},
-    };
-    var key = harborInventoryDraft.idempotencyKey || generateIdempotencyKey();
-    harborInventoryDraft.idempotencyKey = key;
-    submitOperation(payload, { idempotencyKey: key }).then(function (result) {
-      harborInventoryDraft.idempotencyKey = null;
-      trackOperation(result.operation, harborInventoryOperationStatus, {
-        onDone: function () {
-          if (harborInventoryRefresh) harborInventoryRefresh.disabled = false;
-          loadHarborProjects(harborProjectSearch ? harborProjectSearch.value.trim() : null);
-        },
-      });
-    }).catch(function (err) {
-      // Uncertain network outcome — reuse the same key on Retry until the
-      // form (or the underlying capability) actually changes.
-      harborInventoryDraft.idempotencyKey = key;
-      if (harborInventoryRefresh) harborInventoryRefresh.disabled = false;
-      harborInventoryOperationStatus.innerHTML =
-        '<div class="error-state"><p>' + escHtml(err.message) + "</p>" +
-        (err.code ? "<p>Code: <code>" + escHtml(err.code) + "</code></p>" : "") + "</div>";
-    });
-  }
 
-  var overrideDraft = {
-    repositoryId: null, repositoryUri: null, projectId: null,
-    projectBase: null, override: null, effective: null,
-    reason: "", ruleOverrides: [], additionalRules: [],
-    expectedVersion: 0, idempotencyKey: null, hasOverride: false,
-    deleteConfirmed: false, deleteIdempotencyKey: null,
-  };
   var _overridePolling = null;
 
-  function resetOverrideDeleteConfirmation() {
-    overrideDraft.deleteConfirmed = false;
-    overrideDraft.deleteIdempotencyKey = null;
-    if (harborOverrideDeleteNote) harborOverrideDeleteNote.className = "obs-note hidden";
-    if (harborOverrideDelete) {
-      harborOverrideDelete.textContent = "Delete override";
-    }
-  }
 
-  function openRepositoryOverrideEditor(repositoryId, repositoryUri) {
-    var gen = nextUiGeneration();
-    if (_overridePolling) _overridePolling.stop();
-    overrideDraft = {
-      repositoryId: repositoryId, repositoryUri: repositoryUri, projectId: null,
-      projectBase: null, override: null, effective: null,
-      reason: "", ruleOverrides: [], additionalRules: [],
-      expectedVersion: 0, idempotencyKey: null, hasOverride: false,
-      deleteConfirmed: false, deleteIdempotencyKey: null, loaded: false,
-    };
-    if (harborProjectsList) harborProjectsList.className = "hidden";
-    if (harborRepositoriesPanel) harborRepositoriesPanel.className = "hidden";
-    if (harborManagementPanel) harborManagementPanel.className = "hidden";
-    if (harborProfileEditorPanel) harborProfileEditorPanel.className = "hidden";
-    if (harborRepositoryOverridePanel) harborRepositoryOverridePanel.className = "";
-    if (harborRepositoryOverrideTitle) {
-      harborRepositoryOverrideTitle.textContent = "Repository Override — " + (repositoryUri || repositoryId);
-    }
-    if (harborRepositoryOverrideOperationStatus) harborRepositoryOverrideOperationStatus.innerHTML = "";
-    if (harborOverrideValidation) harborOverrideValidation.innerHTML = "";
-    if (harborOverrideReason) harborOverrideReason.value = "";
-    resetOverrideDeleteConfirmation();
-    setOverrideButtonsDisabled(true);
-    renderOverrideAreas();
 
-    fetchJSON("/api/v1/harbor/repositories/" + encodeURIComponent(String(repositoryId)) + "/policy")
-      .then(function (data) {
-        if (!isCurrentGeneration(gen) || overrideDraft.repositoryId !== repositoryId) return;
-        overrideDraft.projectBase = data.projectBase;
-        overrideDraft.override = data.override;
-        overrideDraft.effective = data.effective;
-        overrideDraft.loaded = true;
-        if (data.override) {
-          overrideDraft.hasOverride = true;
-          overrideDraft.expectedVersion = data.override.configVersion;
-          overrideDraft.reason = data.override.reason || "";
-          overrideDraft.ruleOverrides = (data.override.ruleOverrides || []).map(function (item) {
-            return {
-              ruleId: item.ruleId,
-              rule: normalizeRuleForForm(item.rule),
-              baseRule: findBaseRule(item.ruleId),
-            };
-          });
-          overrideDraft.additionalRules = (data.override.additionalRules || []).map(normalizeRuleForForm);
-        } else {
-          overrideDraft.hasOverride = false;
-          overrideDraft.expectedVersion = 0;
-        }
-        renderOverrideAreas();
-        if (harborOverrideReason) harborOverrideReason.value = overrideDraft.reason;
-        renderOverrideBuilders();
-        renderOverrideValidation();
-        setOverrideButtonsDisabled(false);
-      })
-      .catch(function (err) {
-        if (!isCurrentGeneration(gen)) return;
-        setOverrideButtonsDisabled(true);
-        renderOverrideError(err);
-      });
-  }
 
-  function setOverrideButtonsDisabled(disabled) {
-    if (harborOverrideSave) harborOverrideSave.disabled = disabled;
-    if (harborOverrideDelete) harborOverrideDelete.disabled = disabled;
-  }
 
-  function findBaseRule(ruleId) {
-    var base = overrideDraft.projectBase || {};
-    var rules = base.rules || [];
-    for (var i = 0; i < rules.length; i++) {
-      if (rules[i].id === ruleId) return rules[i];
-    }
-    return null;
-  }
-
-  function renderOverrideAreas() {
-    renderOverrideBase();
-    renderOverrideOverride();
-    renderOverrideEffective();
-  }
 
   function renderRuleList(prefix, rules) {
     if (!rules || !rules.length) {
@@ -5054,380 +3762,21 @@
     return html;
   }
 
-  function renderOverrideBase() {
-    if (!harborRepositoryOverrideBase) return;
-    var base = overrideDraft.projectBase;
-    var html = "<h3>Project Base</h3>";
-    if (!base) {
-      html += '<p class="obs-note">Loading&hellip;</p>';
-    } else {
-      html += "<dl>";
-      html += "<dt>Bundle</dt><dd><code>" + escHtml(base.bundleId) + "</code> " +
-        badge(base.mode || "unknown", base.mode === "enforce" ? "warning" : "info") + "</dd>";
-      html += "<dt>Config Version</dt><dd><code>" + escHtml(String(base.configVersion)) + "</code></dd>";
-      if (base.digest) html += "<dt>Digest</dt><dd><code>" + escHtml(base.digest) + "</code></dd>";
-      html += "<dt>Rules</dt><dd>" + renderRuleList("base", base.rules) + "</dd>";
-      html += "</dl>";
-    }
-    harborRepositoryOverrideBase.innerHTML = html;
-  }
 
-  function renderOverrideOverride() {
-    if (!harborRepositoryOverrideOverride) return;
-    var ov = overrideDraft.override;
-    var html = "<h3>Override</h3>";
-    if (!overrideDraft.hasOverride) {
-      html += '<p class="obs-note">Inherits project policy &mdash; no override configured.</p>';
-    } else if (!ov) {
-      html += '<p class="obs-note">Loading&hellip;</p>';
-    } else {
-      html += "<dl>";
-      html += "<dt>Config Version</dt><dd><code>" + escHtml(String(ov.configVersion)) + "</code></dd>";
-      if (ov.digest) html += "<dt>Digest</dt><dd><code>" + escHtml(ov.digest) + "</code></dd>";
-      if (ov.reason) html += "<dt>Reason</dt><dd>" + escHtml(ov.reason) + "</dd>";
-      html += "<dt>Replacements</dt><dd>";
-      (ov.ruleOverrides || []).forEach(function (item) {
-        html += '<p><code>' + escHtml(item.ruleId) + "</code> → " +
-          badge(item.rule.kind, "info") + " " + escHtml(item.rule.predicateType || "") + "</p>";
-      });
-      html += "</dd>";
-      html += "<dt>Additional Rules</dt><dd>" + renderRuleList("additional", ov.additionalRules) + "</dd>";
-      html += "</dl>";
-    }
-    harborRepositoryOverrideOverride.innerHTML = html;
-  }
 
-  function renderOverrideEffective() {
-    if (!harborRepositoryOverrideEffective) return;
-    var ef = overrideDraft.effective;
-    var html = "<h3>Effective</h3>";
-    if (!ef) {
-      html += '<p class="obs-note">Loading&hellip;</p>';
-    } else {
-      html += "<dl>";
-      html += "<dt>Bundle</dt><dd><code>" + escHtml(ef.bundleId) + "</code> " +
-        badge(ef.mode || "unknown", ef.mode === "enforce" ? "warning" : "info") + "</dd>";
-      if (ef.digest) html += "<dt>Digest</dt><dd><code>" + escHtml(ef.digest) + "</code></dd>";
-      html += "<dt>Rules</dt><dd>" + renderRuleList("effective", ef.rules) + "</dd>";
-      html += "</dl>";
-    }
-    harborRepositoryOverrideEffective.innerHTML = html;
-  }
 
-  function renderOverrideBuilders() {
-    if (harborOverrideReplacementsBuilder) {
-      var baseRules = (overrideDraft.projectBase && overrideDraft.projectBase.rules) || [];
-      if (!baseRules.length) {
-        harborOverrideReplacementsBuilder.innerHTML =
-          '<p class="obs-note">The project has no base rules to replace.</p>';
-      } else {
-        var sel = '<div class="form-field"><label>Replace a base rule</label><select id="harbor-override-add-replacement">' +
-          '<option value="">Choose a base rule&hellip;</option>' +
-          baseRules.map(function (r) {
-            return '<option value="' + escHtml(r.id) + '">' + escHtml(r.id) + " (" + escHtml(r.kind) + ")</option>";
-          }).join("") + '</select>' +
-          '<div class="form-actions"><button type="button" class="btn" id="harbor-override-add-replacement-btn">Add replacement</button></div></div>';
-        harborOverrideReplacementsBuilder.innerHTML = sel + '<div id="harbor-override-replacements-list"></div>';
-      }
-      var list = harborOverrideReplacementsBuilder.querySelector("#harbor-override-replacements-list");
-      if (list) {
-        var html = "";
-        overrideDraft.ruleOverrides.forEach(function (item, idx) {
-          html += renderRuleEditor(item.rule, {
-            index: idx, namePrefix: "override.ruleOverrides." + idx,
-            baseRule: item.baseRule,
-          });
-        });
-        list.innerHTML = html;
-      }
-    }
-    if (harborOverrideAdditionalBuilder) {
-      var addHtml = "";
-      overrideDraft.additionalRules.forEach(function (rule, idx) {
-        addHtml += renderRuleEditor(rule, {
-          index: idx, namePrefix: "override.additionalRules." + idx,
-        });
-      });
-      harborOverrideAdditionalBuilder.innerHTML = addHtml;
-    }
-  }
 
-  function overrideReadFromDom() {
-    if (!harborOverrideReplacementsBuilder) return;
-    var replacements = [];
-    overrideDraft.ruleOverrides.forEach(function (item, idx) {
-      var kind = "predicate";
-      var kindSel = harborOverrideReplacementsBuilder.querySelector('[data-rule-kind="' + idx + '"]');
-      if (kindSel && kindSel.value) kind = kindSel.value;
-      var parsed = emptyRuleForKind(kind);
-      ruleKindFields(kind).forEach(function (f) {
-        var el = harborOverrideReplacementsBuilder.querySelector(
-          '[data-rule-field="override.ruleOverrides.' + idx + '.' + f + '"]');
-        if (el && el.value !== undefined) parsed[f] = el.value;
-      });
-      // The replacement rule id stays fixed to the base rule id.
-      parsed.id = item.ruleId;
-      replacements.push({ ruleId: item.ruleId, rule: parsed, baseRule: item.baseRule });
-    });
-    overrideDraft.ruleOverrides = replacements;
-
-    var additional = [];
-    if (harborOverrideAdditionalBuilder) {
-      overrideDraft.additionalRules.forEach(function (rule, idx) {
-        var kind = "predicate";
-        var kindSel = harborOverrideAdditionalBuilder.querySelector('[data-rule-kind="' + idx + '"]');
-        if (kindSel && kindSel.value) kind = kindSel.value;
-        var parsed = emptyRuleForKind(kind);
-        ruleKindFields(kind).forEach(function (f) {
-          var el = harborOverrideAdditionalBuilder.querySelector(
-            '[data-rule-field="override.additionalRules.' + idx + '.' + f + '"]');
-          if (el && el.value !== undefined) parsed[f] = el.value;
-        });
-        additional.push(parsed);
-      });
-    }
-    overrideDraft.additionalRules = additional;
-  }
 
   // Structured client validation for the Override form.  render and submit
   // reuse the SAME result; any error blocks submission (R9).  Additional rule
   // IDs are checked against the FULL Project base IDs too.
-  function validateOverrideClient() {
-    var errors = [];
-    var baseIds = {};
-    var base = overrideDraft.projectBase || {};
-    (base.rules || []).forEach(function (r) { baseIds[r.id] = true; });
-    var replacementIds = {};
-    overrideDraft.ruleOverrides.forEach(function (item) {
-      if (replacementIds[item.ruleId]) errors.push("Duplicate replacement rule: " + item.ruleId);
-      replacementIds[item.ruleId] = true;
-      if (baseIds[item.ruleId] !== true) {
-        errors.push("Replacement rule " + item.ruleId + " is not a Project base rule.");
-      }
-      var rErrors = validateRulesClient([item.rule]);
-      if (item.rule && item.rule.id !== item.ruleId) {
-        errors.push("Replacement rule ID must stay fixed to " + item.ruleId);
-      }
-      rErrors.forEach(function (e) { errors.push("Replacement " + item.ruleId + ": " + e); });
-    });
-    var addIds = {};
-    overrideDraft.additionalRules.forEach(function (rule) {
-      if (baseIds[rule.id]) errors.push("Additional rule ID collides with a Project base rule: " + rule.id);
-      if (replacementIds[rule.id]) errors.push("Additional rule collides with a replacement rule: " + rule.id);
-      if (addIds[rule.id]) errors.push("Duplicate additional rule ID: " + rule.id);
-      addIds[rule.id] = true;
-      validateRulesClient([rule]).forEach(function (e) { errors.push("Additional: " + e); });
-    });
-    var reason = harborOverrideReason ? harborOverrideReason.value : overrideDraft.reason;
-    if (typeof reason !== "string" || !reason.trim()) {
-      errors.push("A reason is required for the override.");
-    }
-    if (typeof reason === "string" && reason.length > 512) {
-      errors.push("Reason exceeds 512 characters.");
-    }
-    return errors;
-  }
 
-  function renderOverrideValidation() {
-    if (!harborOverrideValidation) return;
-    var errors = validateOverrideClient();
-    var html = "";
-    if (errors.length) {
-      html = '<div class="validation-box">' + errors.map(function (e) {
-        return "<p>" + escHtml(e) + "</p>";
-      }).join("") + "</div>";
-    }
-    harborOverrideValidation.innerHTML = html;
-  }
 
-  function overrideMarkChanged() {
-    overrideDraft.idempotencyKey = null;
-    renderOverrideValidation();
-  }
 
-  function saveOverride() {
-    if (!harborRepositoryOverrideOperationStatus) return;
-    if (!adminTokenHas()) {
-      harborRepositoryOverrideOperationStatus.innerHTML =
-        '<div class="error-state"><p>Connect the admin token first.</p></div>';
-      return;
-    }
-    if (!overrideDraft.loaded) {
-      harborRepositoryOverrideOperationStatus.innerHTML =
-        '<div class="error-state"><p>The repository policy facts are still loading.</p></div>';
-      return;
-    }
-    overrideReadFromDom();
-    if (harborOverrideReason) overrideDraft.reason = harborOverrideReason.value.trim();
-    renderOverrideValidation();
 
-    // R9: any client validation error (including an empty override) blocks
-    // submission — never send a malformed override to the server.
-    var errors = validateOverrideClient();
-    if (errors.length) {
-      if (harborOverrideValidation) {
-        harborOverrideValidation.innerHTML = '<div class="validation-box">' +
-          errors.map(function (e) { return "<p>" + escHtml(e) + "</p>"; }).join("") + "</div>";
-      }
-      return;
-    }
 
-    var submitGen = _uiGeneration;
-    var submitRepositoryId = overrideDraft.repositoryId;
-    var submitRepositoryUri = overrideDraft.repositoryUri;
-    var submitExpectedVersion = overrideDraft.expectedVersion;
-    setOverrideButtonsDisabled(true);
-    var payload = {
-      operationType: "set-repository-policy-override",
-      target: { kind: "ociRepository", uri: submitRepositoryUri },
-      request: {
-        repositoryId: submitRepositoryId,
-        inherit: true,
-        ruleOverrides: overrideDraft.ruleOverrides.map(function (item) {
-          return { ruleId: item.ruleId, rule: ruleToSubmit(item.rule) };
-        }),
-        additionalRules: serializeRulesForSubmit(overrideDraft.additionalRules),
-        reason: overrideDraft.reason,
-        expectedVersion: submitExpectedVersion,
-      },
-    };
-    var key = overrideDraft.idempotencyKey || generateIdempotencyKey();
-    overrideDraft.idempotencyKey = key;
-    submitOperation(payload, { idempotencyKey: key }).then(function (result) {
-      overrideDraft.idempotencyKey = null;
-      _overridePolling = trackOperation(result.operation, harborRepositoryOverrideOperationStatus, {
-        onDone: function (op) {
-          if (!isCurrentGeneration(submitGen) || overrideDraft.repositoryId !== submitRepositoryId) {
-            return;
-          }
-          // Terminal state cleanup (R8): re-arm buttons and reload the
-          // authoritative server state (succeeded / failed / blocked).
-          setOverrideButtonsDisabled(false);
-          resetOverrideDeleteConfirmation();
-          if (op.status === "succeeded") {
-            openRepositoryOverrideEditor(submitRepositoryId, submitRepositoryUri);
-          } else if (op.error && op.error.code === "policy_config_conflict") {
-            reloadOverrideForConflict(submitRepositoryId, submitGen);
-          }
-        },
-        onTimeout: function () {
-          if (!isCurrentGeneration(submitGen)) return;
-          setOverrideButtonsDisabled(false);
-        },
-      });
-    }).catch(function (err) {
-      // Uncertain network outcome — the stored key is reused on Retry.
-      if (!isCurrentGeneration(submitGen)) return;
-      setOverrideButtonsDisabled(false);
-      resetOverrideDeleteConfirmation();
-      harborRepositoryOverrideOperationStatus.innerHTML =
-        '<div class="error-state"><p>' + escHtml(err.message) + "</p>" +
-        (err.code ? "<p>Code: <code>" + escHtml(err.code) + "</code></p>" : "") + "</div>";
-    });
-  }
 
-  function reloadOverrideForConflict(repositoryId, gen) {
-    fetchJSON("/api/v1/harbor/repositories/" + encodeURIComponent(String(repositoryId)) + "/policy")
-      .then(function (data) {
-        if (!isCurrentGeneration(gen) || overrideDraft.repositoryId !== repositoryId) return;
-        if (data.override && data.override.configVersion != null) {
-          overrideDraft.expectedVersion = data.override.configVersion;
-        }
-        if (harborRepositoryOverrideOperationStatus) {
-          harborRepositoryOverrideOperationStatus.innerHTML = renderOperationStatus({
-            status: "blocked", operationType: "set-repository-policy-override",
-            error: {
-              code: "policy_config_conflict",
-              message: "Version conflict — your draft was kept. Compare against the latest version and resubmit.",
-            },
-          });
-        }
-      })
-      .catch(function () {
-        if (!isCurrentGeneration(gen) || overrideDraft.repositoryId !== repositoryId) return;
-        setOverrideButtonsDisabled(false);
-      });
-  }
 
-  function deleteOverride() {
-    if (!harborRepositoryOverrideOperationStatus) return;
-    if (!adminTokenHas()) {
-      harborRepositoryOverrideOperationStatus.innerHTML =
-        '<div class="error-state"><p>Connect the admin token first.</p></div>';
-      return;
-    }
-    if (!overrideDraft.hasOverride) {
-      harborRepositoryOverrideOperationStatus.innerHTML =
-        '<div class="error-state"><p>This repository has no override to delete.</p></div>';
-      return;
-    }
-    // Two-stage confirmation: the first click only arms the confirmation and
-    // never POSTs.  Only a second explicit click with the armed state POSTs.
-    if (!overrideDraft.deleteConfirmed) {
-      overrideDraft.deleteConfirmed = true;
-      if (harborOverrideDeleteNote) harborOverrideDeleteNote.className = "obs-note";
-      if (harborOverrideDelete) {
-        harborOverrideDelete.textContent = "Confirm delete override";
-      }
-      harborRepositoryOverrideOperationStatus.innerHTML =
-        '<div class="operation-status"><p class="obs-note">Please review the ' +
-        'delete note above and click "Confirm delete override" again to ' +
-        'submit the deletion.</p></div>';
-      return;
-    }
-
-    if (harborOverrideDelete) harborOverrideDelete.disabled = true;
-    if (harborOverrideSave) harborOverrideSave.disabled = true;
-    var payload = {
-      operationType: "delete-repository-policy-override",
-      target: { kind: "ociRepository", uri: overrideDraft.repositoryUri },
-      request: {
-        repositoryId: overrideDraft.repositoryId,
-        expectedVersion: overrideDraft.expectedVersion,
-      },
-    };
-    var key = overrideDraft.deleteIdempotencyKey || generateIdempotencyKey();
-    overrideDraft.deleteIdempotencyKey = key;
-    submitOperation(payload, { idempotencyKey: key }).then(function (result) {
-      overrideDraft.deleteIdempotencyKey = null;
-      _overridePolling = trackOperation(result.operation, harborRepositoryOverrideOperationStatus, {
-        onDone: function () {
-          if (harborOverrideDelete) harborOverrideDelete.disabled = false;
-          if (harborOverrideSave) harborOverrideSave.disabled = false;
-          openRepositoryOverrideEditor(overrideDraft.repositoryId, overrideDraft.repositoryUri);
-        },
-      });
-    }).catch(function (err) {
-      // Uncertain network outcome — keep the key for Retry and disarm the
-      // confirmation so a later click goes through the two-stage flow again.
-      overrideDraft.deleteIdempotencyKey = key;
-      resetOverrideDeleteConfirmation();
-      if (harborOverrideDelete) harborOverrideDelete.disabled = false;
-      if (harborOverrideSave) harborOverrideSave.disabled = false;
-      harborRepositoryOverrideOperationStatus.innerHTML =
-        '<div class="error-state"><p>' + escHtml(err.message) + "</p>" +
-        (err.code ? "<p>Code: <code>" + escHtml(err.code) + "</code></p>" : "") + "</div>";
-    });
-  }
-
-  function renderOverrideError(err) {
-    if (harborRepositoryOverrideOperationStatus) {
-      harborRepositoryOverrideOperationStatus.innerHTML =
-        '<div class="error-state"><p>' + escHtml(err.message) + "</p>" +
-        (err.code ? "<p>Code: <code>" + escHtml(err.code) + "</code></p>" : "") + "</div>";
-    }
-  }
-
-  function showHarborProjectsTop() {
-    if (_managementPolling) _managementPolling.stop();
-    if (_profilePolling) _profilePolling.stop();
-    if (_overridePolling) _overridePolling.stop();
-    hideHarborSubPanels();
-    if (harborManagementPanel) harborManagementPanel.className = "hidden";
-    if (harborProfileEditorPanel) harborProfileEditorPanel.className = "hidden";
-    if (harborRepositoryOverridePanel) harborRepositoryOverridePanel.className = "hidden";
-    if (harborProjectsList) harborProjectsList.className = "card-list";
-  }
 
 
   // ---- policy page (Phase F) --------------------------------------------
@@ -5524,10 +3873,9 @@
 
   function renderPolicyMetaPlaceholder() {
     return (
-      '<div class="detail-card"><h3>Policy Assignment</h3>' +
-      '<p class="obs-note">Policy is assigned per managed Harbor Project. ' +
-      "Open a managed Project and configure its default Profile, or a " +
-      "Repository Override for a sparse rule-level exception.</p>" +
+      '<div class="detail-card"><h3>Policy</h3>' +
+      '<p class="obs-note">Evidence Trust/Assessment rules are evaluated over ' +
+      "immutable subjects and Evidence Sets.</p>" +
       '<p class="obs-note">Observe only &mdash; decisions never trigger automatic promotion.</p>' +
       "</div>"
     );
@@ -5741,12 +4089,6 @@
       renderSourceLinks: renderSourceLinks,
       linkStatusBadgeClass: linkStatusBadgeClass,
       linkSourceLabel: linkSourceLabel,
-      harborVisibilityBadge: harborVisibilityBadge,
-      harborLastSyncBadge: harborLastSyncBadge,
-      renderHarborLastSync: renderHarborLastSync,
-      renderHarborProjects: renderHarborProjects,
-      renderHarborRepositories: renderHarborRepositories,
-      renderHarborRepositoryDetail: renderHarborRepositoryDetail,
       signatureProfileLabel: signatureProfileLabel,
       signatureBadgeClass: signatureBadgeClass,
       signatureBadge: signatureBadge,
@@ -5766,8 +4108,6 @@
       isOperationTerminal: isOperationTerminal,
       isOperationActive: isOperationActive,
       validateOperationSelfLink: validateOperationSelfLink,
-      isValidHarborProjectId: isValidHarborProjectId,
-      isValidHarborRepositoryId: isValidHarborRepositoryId,
       isValidOperationId: isValidOperationId,
       operationStatusBadgeClass: operationStatusBadgeClass,
       operationStatusLabel: operationStatusLabel,
@@ -5786,25 +4126,11 @@
       renderRuleEditor: renderRuleEditor,
       serializeRulesForSubmit: serializeRulesForSubmit,
       renderDependencyWarning: renderDependencyWarning,
-      renderHarborManagementSummary: renderHarborManagementSummary,
-      renderHarborPolicySummary: renderHarborPolicySummary,
       // Phase G4 event-flow entry points (test-mode only).  These are the
       // real production functions — the persistent DOM event harness drives
       // the actual save/load/submit flows instead of copying any logic.
       adminFetchJSON: adminFetchJSON,
-      loadHarborProjects: loadHarborProjects,
-      refreshHarborInventory: refreshHarborInventory,
-      openHarborProjectManagement: openHarborProjectManagement,
-      submitHarborManagement: submitHarborManagement,
-      openHarborProfileEditor: openHarborProfileEditor,
-      saveProfile: saveProfile,
-      openRepositoryOverrideEditor: openRepositoryOverrideEditor,
-      saveOverride: saveOverride,
-      deleteOverride: deleteOverride,
-      isValidHarborOrigin: isValidHarborOrigin,
-      isValidHarborProjectPrefix: isValidHarborProjectPrefix,
       validateProfileClient: validateProfileClient,
-      validateOverrideClient: validateOverrideClient,
       // Phase G5 — Artifact Evidence Completion UI helpers (pure + render +
       // real event-flow entry points).
       isValidArtifactId: isValidArtifactId,

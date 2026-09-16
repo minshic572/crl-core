@@ -178,6 +178,26 @@ class EvidenceDiscoveryEngine:
         self._verifier_client = verifier_client
         self._vendor_tool_factory = vendor_tool_factory
 
+    def _lease_object(self, digest_hex: str, run_id: str) -> None:
+        """Register a committed write lease before persisting an object.
+
+        Every discovery object is written before its referencing evidence row
+        is committed by ``complete_discovery_run``.  The lease protects it from
+        the orphan cleaner until that terminal transaction releases it
+        (design Z2).
+        """
+        import time as _time
+
+        from .database import open_connection
+        from .object_store import object_lease_acquire
+
+        with open_connection(self._config.db_path) as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            object_lease_acquire(
+                conn, digest_hex, run_id, now_epoch=_time.time(),
+                ttl_seconds=6 * 3600)
+            conn.commit()
+
     # ------------------------------------------------------------------
     # Public entry point
     # ------------------------------------------------------------------
@@ -654,11 +674,14 @@ class EvidenceDiscoveryEngine:
                 records_quarantined += 1
                 continue
 
-            # Save envelope and statement to object store.
+            # Save envelope and statement to object store.  Each object is
+            # leased (committed) before it is written so the orphan cleaner
+            # can never race its later commit (design Z2).
             try:
+                self._lease_object(parsed.envelope_sha256, run_id)
                 envelope_uri = self._store.put(
                     parsed.envelope_bytes, parsed.envelope_sha256)
-            except (ValueError, OSError):
+            except Exception:
                 dq_entries.append({
                     "collector": "oci_evidence",
                     "target_key": target_key,
@@ -671,9 +694,10 @@ class EvidenceDiscoveryEngine:
                 continue
 
             try:
+                self._lease_object(parsed.statement_sha256, run_id)
                 statement_uri = self._store.put(
                     parsed.statement_bytes, parsed.statement_sha256)
-            except (ValueError, OSError):
+            except Exception:
                 dq_entries.append({
                     "collector": "oci_evidence",
                     "target_key": target_key,
@@ -733,6 +757,7 @@ class EvidenceDiscoveryEngine:
                             "message", "source artifact link extraction failed"),
                     })
             ev_entry["source_candidates"] = source_candidates
+            ev_entry["lease_owner"] = run_id
             evidence_entries.append(ev_entry)
             evidence_imported += 1
 

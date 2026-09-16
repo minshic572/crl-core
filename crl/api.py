@@ -5614,7 +5614,7 @@ class _V2ReadOnlyConfig:
         # inclusion Operation plus admin-authenticated Operation create/query
         # when the exact startup gate and admin token exist.
         scope_gate = (
-            os.environ.get("CRL_REPOSITORY_SCOPE_OPERATIONS_ENABLED") == "1"
+            os.environ.get("CRL_REPOSITORY_SELECTION_OPERATIONS_ENABLED") == "1"
             and bool(os.environ.get("CRL_ADMIN_TOKEN", ""))
         )
         self.ops_scope_enabled = scope_gate

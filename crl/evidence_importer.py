@@ -106,6 +106,28 @@ def fail_discovery_run(
 # Evidence import transaction
 # ---------------------------------------------------------------------------
 
+def _release_evidence_object_leases(conn, evidence_entries) -> None:
+    """Release-and-verify the discovery object write leases in the terminal
+    transaction.  A missing lease means the cleaner may have reclaimed the
+    object, so no evidence reference may commit (fail closed, design Z2)."""
+    from .object_store import object_lease_release
+
+    pairs: set[tuple[str, str]] = set()
+    for ev in evidence_entries:
+        if not isinstance(ev, dict):
+            continue
+        owner = ev.get("lease_owner")
+        if not isinstance(owner, str) or not owner:
+            continue
+        for key in ("envelope_sha256", "statement_sha256"):
+            digest = ev.get(key)
+            if isinstance(digest, str) and digest:
+                pairs.add((digest, owner))
+    for digest, owner in sorted(pairs):
+        if not object_lease_release(conn, digest, owner):
+            raise DiscoveryScopeRevoked("object_lease_lost")
+
+
 def complete_discovery_run(
     db_path: str,
     run_id: str,
@@ -199,6 +221,11 @@ def complete_discovery_run(
                     repository_uri=repository_uri,
                     digest_hex=digest_hex,
                 )
+
+            # 0b. Release the discovery object write leases on THIS terminal
+            #     transaction before any evidence reference is written.  A
+            #     missing lease means the object may be gone (fail closed).
+            _release_evidence_object_leases(conn, evidence_entries)
 
             # 1. Upsert evidence records (+ Link-A source artifact links).
             pending_verified_links: list[str] = []

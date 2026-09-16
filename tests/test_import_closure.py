@@ -37,7 +37,7 @@ crl.adapters.repository_inventory crl.adapters.v2_capability_matrix
 crl.collectors crl.collectors.gitea crl.collectors.gitea_client
 crl.collectors.harbor crl.collectors.harbor_client
 crl.collectors.harbor_inventory crl.collectors.oci_named_resolve
-crl.config_v2_assembly crl.dsse_parser crl.evidence crl.evidence_discovery
+crl.config_v2_assembly crl.dsse_parser crl.evidence
 crl.evidence_level crl.http_transport crl.models crl.normalized_imports
 crl.object_store crl.oci_client crl.oci_manifest_resolution crl.oci_transport
 crl.operations.crl_observation_manifest crl.operations.dispatch_client
@@ -54,8 +54,8 @@ crl.verifier_client
 _B = frozenset("""
 crl.api crl.artifact_evidence_batch_coordinator
 crl.artifact_evidence_batch_planner crl.artifact_runtime crl.config
-crl.config_v2 crl.configured_oci_targets crl.database crl.evidence_importer
-crl.evidence_target_source crl.imports crl.legacy_022_single_source
+crl.config_v2 crl.configured_oci_targets crl.database crl.evidence_discovery
+crl.evidence_importer crl.evidence_target_source crl.imports crl.legacy_022_single_source
 crl.operation_eligibility crl.operations.queue
 crl.operations.trusted_build_result crl.project_scope
 crl.registry_presence crl.scope_repositories crl.sync crl.worker

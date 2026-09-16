@@ -101,6 +101,32 @@ class CleanerRaceTests(unittest.TestCase):
             ).fetchone()
             self.assertEqual(row["result_object_sha256"], digest)
 
+    def test_control_disabling_reference_protections_deletes_object(self):
+        """Control: with both reference protections disabled, the cleaner DOES
+        delete a referenced object.  This proves the protections are
+        load-bearing and that the anti-race assertion would fail without them.
+        """
+        store = ObjectStore(self.objects_dir)
+        digest = _sha256(b"committed-result")
+        store.put(b"committed-result", digest)
+        _age(self._files_under(self.objects_dir))
+        with open_connection(self.db_path) as conn:
+            self._seed_operation(conn, result_object_sha256=digest)
+            conn.commit()
+
+        original_ref = object_store.referenced_sha256
+        original_digest = object_store._digest_is_referenced
+        object_store.referenced_sha256 = lambda conn: set()
+        object_store._digest_is_referenced = lambda conn, d: False
+        try:
+            with open_connection(self.db_path) as conn:
+                clean_orphans(store, conn, now_epoch=2.0, ttl_seconds=0)
+        finally:
+            object_store.referenced_sha256 = original_ref
+            object_store._digest_is_referenced = original_digest
+        # Protection disabled -> the committed reference is now dangling.
+        self.assertFalse(store.exists(digest))
+
     # -- AUDIT-CLEANER-REFERENCE-READ-FAILURE -------------------------------
     def test_reference_read_failure_is_fail_closed(self):
         store = ObjectStore(self.objects_dir)

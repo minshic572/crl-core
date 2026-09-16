@@ -4358,7 +4358,7 @@ def main() -> None:
 
     if isinstance(loaded, ValidatedConfigDocument):
         ops_enabled = os.environ.get(
-            "CRL_REPOSITORY_SCOPE_OPERATIONS_ENABLED") == "1"
+            "CRL_REPOSITORY_SELECTION_OPERATIONS_ENABLED") == "1"
         if not ops_enabled:
             print(json.dumps({"error": "config_error",
                               "message": "repository scope operations are "

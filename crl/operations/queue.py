@@ -576,11 +576,6 @@ def create_operation(
     result_object_sha256: str | None = None,
     upstream_id: str | None = None,
     repository_path: str | None = None,
-    management_request: dict[str, Any] | None = None,
-    policy_request: dict[str, Any] | None = None,
-    inventory_request: dict[str, Any] | None = None,
-    scope_request: dict[str, Any] | None = None,
-    scope_limits: Any = None,
     selection_request: dict[str, Any] | None = None,
     selection_document: Any = None,
 ) -> dict[str, Any]:
@@ -626,9 +621,6 @@ def create_operation(
     # Validate operation type.
     if operation_type not in _VALID_OPERATION_TYPES:
         raise ValueError(f"unknown operation type: {operation_type}")
-
-    del management_request, policy_request, inventory_request
-    del scope_request, scope_limits
 
     # The repository-selection sync Operation requires its typed request.
     if operation_type == SELECTION_OPERATION_TYPE:
