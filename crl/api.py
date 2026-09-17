@@ -63,6 +63,10 @@ from urllib.parse import unquote
 from urllib.parse import urlsplit
 
 from .config import Config, ConfigError, load_config
+from .config_facade import (
+    ConfigFacadeIncomplete,
+    READ_ONLY_BATCH_CONFIG_ATTRS,
+)
 from .config_v2 import ConfigV2Error, ValidatedConfigDocument, load_config_auto
 from . import database
 from .database import connect, migrate  # used in main()
@@ -2764,6 +2768,9 @@ class _Handler(BaseHTTPRequestHandler):
             raise _HttpError(400, "bad_request", "invalid artifact ID")
         except ArtifactNotFoundError:
             raise _HttpError(404, "not_found", "artifact not found")
+        except ConfigFacadeIncomplete:
+            raise _HttpError(500, "config_facade_incomplete",
+                             "the server config facade is incomplete")
         except Exception:
             raise _HttpError(503, "database_unavailable",
                              "could not compute artifact eligibility")
@@ -5092,6 +5099,9 @@ def _artifact_evidence_batches_preview(self, body: bool) -> None:  # type: ignor
     except PlannerError:
         raise _HttpError(503, "database_unavailable",
                          "could not compute the batch plan")
+    except ConfigFacadeIncomplete:
+        raise _HttpError(500, "config_facade_incomplete",
+                         "the server config facade is incomplete")
     except Exception:
         raise _HttpError(503, "database_unavailable",
                          "could not compute the batch plan")
@@ -5159,6 +5169,9 @@ def _artifact_evidence_batches_create(self, body: bool) -> None:  # type: ignore
         raise _HttpError(status, exc.code or "bad_request", exc.message)
     except InvalidBatchRequestError as exc:
         raise _HttpError(400, exc.code or "bad_request", exc.message)
+    except ConfigFacadeIncomplete:
+        raise _HttpError(500, "config_facade_incomplete",
+                         "the server config facade is incomplete")
     except Exception:
         raise _HttpError(503, "database_unavailable",
                          "could not create the batch")
@@ -5606,6 +5619,19 @@ class _V2ReadOnlyConfig:
     No provider, realm, Verifier, Signer, Worker or tool secret is ever
     exposed here.
     """
+
+    # Runtime load-bearing contract for the read-only batch/eligibility path
+    # (planner + eligibility consumers; the Worker facade provides more).
+    CONFIG_FACADE_CONTRACT_ATTRS = READ_ONLY_BATCH_CONFIG_ATTRS
+
+    def __getattr__(self, name: str) -> Any:
+        """Fail closed for any attribute the read-only facade does not provide.
+
+        Converts a missing attribute into :class:`ConfigFacadeIncomplete` (a
+        stable, attributable ``AttributeError``) so no consumer reaches a raw
+        ``AttributeError`` crash.  Only reached when normal lookup fails.
+        """
+        raise ConfigFacadeIncomplete(name)
 
     def __init__(
         self,

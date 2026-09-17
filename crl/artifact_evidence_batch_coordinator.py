@@ -70,6 +70,13 @@ from .artifact_evidence_batch_planner import (
     compute_batch_plan,
     validate_batch_request,
 )
+from .config_facade import (
+    BATCH_FAMILY_CONFIG_ATTRS,
+    ConfigFacadeIncomplete,
+    READ_ONLY_BATCH_CONFIG_ATTRS,
+    config_facade_incomplete_diagnostic,
+    require_config_facade,
+)
 from .database import open_connection
 from .operations.queue import cancel_operation, create_operation
 from .project_scope import managed_scope_for_repository
@@ -170,12 +177,14 @@ _KV_REDACT_RE = re.compile(
     r"(?P<sep>\s*[:=]\s*)"
     r"(?P<val>\"(?:[^\"\\]|\\.)*\"|'(?:[^'\\]|\\.)*'|[^\s)\]}\"']+)"
 )
-# One ``key=value`` pair inside an authentication parameter list.  A quoted
-# value may contain commas/escaped quotes; an unquoted value runs to the next
-# comma or whitespace.  Matched with the unrolled quote form so a long
-# unmatched input cannot trigger catastrophic backtracking.
+# One ``key = value`` pair inside an authentication parameter list.  RFC 7235
+# ``auth-param`` allows *bounded optional whitespace* (BWS) on both sides of
+# the ``=``; a quoted value may contain commas/escaped quotes, and an unquoted
+# value runs to the next comma or whitespace.  Matched with the unrolled quote
+# form so a long unmatched input cannot trigger catastrophic backtracking.
 _AUTH_PARAM_RE = (
-    r"[A-Za-z0-9_.\-]+=(?:\"(?:[^\"\\]|\\.)*\"|'(?:[^'\\]|\\.)*'|[^,\s]+)"
+    r"[A-Za-z0-9_.\-]+\s*=\s*"
+    r"(?:\"(?:[^\"\\]|\\.)*\"|'(?:[^'\\]|\\.)*'|[^,\s]+)"
 )
 # ``Digest`` (the standard multi-parameter scheme) carries the credential
 # material in a comma-separated parameter list: ``username``/``realm``/
@@ -417,6 +426,10 @@ def create_batch_and_parent(
     returns the existing batch (caller maps to 200); same key + different
     request raises ``BatchRequestConflict``.
     """
+    # Runtime load-bearing facade gate (R3-F1 structural fix): the create path
+    # recomputes the plan through the read-only planner/eligibility consumers,
+    # so assert their contract before touching the facade.
+    require_config_facade(config, READ_ONLY_BATCH_CONFIG_ATTRS)
     if not isinstance(idempotency_key, str) or not idempotency_key.strip():
         raise BatchRequestConflict(
             "invalid_idempotency_key", "a valid idempotency key is required")
@@ -596,6 +609,9 @@ def materialize_batch(
     verification asserts the Item set, each Item's Step set and every sequence
     matches the plan, otherwise ``BatchError`` (503-visible) is raised.
     """
+    # Runtime load-bearing facade gate (R3-F1 structural fix): assert the full
+    # batch-family contract before the Worker-side execution path reads it.
+    require_config_facade(config)
     with open_connection(db_path) as conn:
         batch = conn.execute(
             "SELECT * FROM artifact_evidence_batches WHERE id = ?",
@@ -1457,7 +1473,26 @@ def coordinator_tick(
     materialization or terminates the Batch as ``failed``, never leaving it
     active forever.  Then admission convergence (RR-02) runs before any new
     child is enqueued.
+
+    A missing config-facade attribute is a stable, attributable failure: the
+    active Batch is terminated ``failed`` with ``config_facade_incomplete``
+    instead of propagating an ``AttributeError``.
     """
+    try:
+        require_config_facade(config)
+    except ConfigFacadeIncomplete as exc:
+        diagnostic = config_facade_incomplete_diagnostic(exc)
+        with open_connection(db_path) as conn:
+            active = conn.execute(
+                "SELECT id FROM artifact_evidence_batches "
+                "WHERE status IN ('queued','planning','running','cancelling') "
+                "ORDER BY created_at ASC, id ASC LIMIT 1",
+            ).fetchone()
+        if active is None:
+            return {"reconciled": 0, "errorCode": exc.code}
+        _fail_batch(db_path, active["id"], exc.code, diagnostic)
+        return {"batchId": active["id"], "status": "failed",
+                "errorCode": exc.code}
     with open_connection(db_path) as conn:
         batch = conn.execute(
             "SELECT * FROM artifact_evidence_batches "

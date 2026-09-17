@@ -31,6 +31,12 @@ from typing import Any
 from urllib.parse import urlsplit
 
 from .config import Config, ConfigError, load_config
+from .config_facade import (
+    BATCH_FAMILY_CONFIG_ATTRS,
+    ConfigFacadeIncomplete,
+    config_facade_incomplete_diagnostic,
+    require_config_facade,
+)
 from .database import connect, migrate, open_connection
 from .shared import utcnow
 
@@ -512,6 +518,22 @@ class Worker:
         # Create operations temp directory.
         ops_tmp = Path(config.data_dir) / "operations" / "tmp"
         ops_tmp.mkdir(parents=True, exist_ok=True)
+
+        # Runtime load-bearing facade contract gate (R3-F1 structural fix):
+        # when the facade declares a consumer contract (the v2 Worker facade),
+        # assert it is actually provided at startup so a regression fails
+        # closed with an attributable error instead of an AttributeError deep
+        # in an operation handler.  Legacy facades without a declared contract
+        # are unaffected.
+        contract = getattr(type(config), "CONFIG_FACADE_CONTRACT_ATTRS", None)
+        if contract is not None:
+            try:
+                require_config_facade(config, contract)
+            except ConfigFacadeIncomplete as exc:
+                raise ConfigError(
+                    "config facade is incomplete: "
+                    f"{config_facade_incomplete_diagnostic(exc)}"
+                ) from exc
 
     def _vendor_cosign_startup_preflight(self, config: Config) -> None:
         """Fail closed unless the pinned Cosign binary is present and exact.
@@ -1982,6 +2004,11 @@ class Worker:
             batch_failure_diagnostic,
             materialize_batch,
         )
+        from .config_facade import (
+            ConfigFacadeIncomplete,
+            config_facade_incomplete_diagnostic,
+            require_config_facade,
+        )
 
         if not self._config.ops_artifact_evidence_batches_allowed():
             return {
@@ -2010,10 +2037,25 @@ class Worker:
                 "error_message": "the batch parent target is invalid",
             }
         try:
+            # Runtime load-bearing facade gate (R3-F1): fail closed with a
+            # stable code before the batch execution path reads the facade.
+            require_config_facade(self._config)
             outcome = materialize_batch(
                 self._db_path, self._config, self._config.objects_dir,
                 batch_id,
             )
+        except ConfigFacadeIncomplete as exc:
+            diagnostic = config_facade_incomplete_diagnostic(exc)
+            return {
+                "status": "failed",
+                "error_code": exc.code,
+                "error_message": f"batch coordination failed: {diagnostic}",
+                "status_reason": diagnostic,
+                "event_message": (
+                    f"batch materialization failed: {exc.code}"),
+                "event_details_json": _json.dumps(
+                    {"failureDiagnostic": diagnostic}, ensure_ascii=False),
+            }
         except BatchError as exc:
             return {
                 "status": "failed",
@@ -4580,6 +4622,22 @@ class _V2WorkerConfig:
     and signing features stay disabled here; enabling them requires the
     corresponding server-side selectors and tokens.
     """
+
+    # Runtime load-bearing contract: every attribute the v2 batch/eligibility
+    # consumers require from this facade.  Asserted at Worker startup and
+    # before the batch execution path reads the facade.
+    CONFIG_FACADE_CONTRACT_ATTRS = BATCH_FAMILY_CONFIG_ATTRS
+
+    def __getattr__(self, name: str) -> Any:
+        """Fail closed for any attribute the facade does not provide.
+
+        Converting a missing attribute into :class:`ConfigFacadeIncomplete`
+        (a stable, attributable ``AttributeError``) removes the raw
+        ``AttributeError`` crash path for direct and indirect consumers alike.
+        Only reached when normal attribute lookup fails, so provided
+        attributes, ``hasattr`` and ``getattr(..., default)`` are unaffected.
+        """
+        raise ConfigFacadeIncomplete(name)
 
     def __init__(
         self,

@@ -50,7 +50,7 @@ crl.artifact_runtime crl.collectors crl.collectors.gitea
 crl.collectors.gitea_client crl.collectors.github
 crl.collectors.github_client crl.collectors.harbor
 crl.collectors.harbor_client crl.collectors.harbor_inventory
-crl.collectors.oci_named_resolve crl.config crl.config_v2
+crl.collectors.oci_named_resolve crl.config crl.config_facade crl.config_v2
 crl.config_v2_assembly crl.configured_oci_targets crl.database crl.dsse_parser
 crl.evidence crl.evidence_discovery crl.evidence_importer crl.evidence_level
 crl.evidence_target_source crl.github_source_sync crl.http_transport crl.imports

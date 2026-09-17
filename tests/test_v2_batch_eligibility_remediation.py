@@ -20,37 +20,61 @@ compares FOUR frozen expectations:
 3. the map of *undecidable* accesses that cannot be statically resolved
    (``vars(config)``, non-literal ``getattr(config, name)``, ``config.__dict__``,
    subscript / starred / returned / container-escaped receivers, assignment to
-   a non-name target) — these are an EXPLICITLY DECLARED residual and any
-   change to the declared set fails closed;
+   a non-name target);
 4. the map of cross-module receiver passes (a receiver handed to a module-level
-   callee imported from another module), so a new cross-module flow cannot
-   silently consume a facade attribute.
+   callee imported from another module).
 
-The gate is deliberately *not* claimed to be a sound whole-program analysis:
-aliases/parameters/``self._config`` are resolved within a module; the four
-frozen sets make every remaining residual explicit and fail closed on change.
-Resident controls (add/remove a module, shrink/expand each frozen set, alias,
-helper/keyword/tuple propagation, ``self._config``, ``vars``/non-literal
-``getattr``/``__dict__``/subscript/return/container, a new attr-less receiver,
-a new cross-module pass, hide any required attribute) must each make the
-relevant gate fail.
+IMPORTANT — this static gate is **advisory / best-effort inventory only**.  It
+cannot be a sound whole-program proof: indirect spellings such as
+``operator.attrgetter("x")(config)``, ``functools.partial(getattr, config, ...)()``,
+``object.__getattribute__(config, ...)``, ``config.get(...)`` and arbitrary
+variable-name indirection can consume an attribute without changing the four
+frozen sets (audit R3-F1).  These are **explicitly declared residuals**, not a
+proof gap: the LOAD-BEARING guarantee moved to the executable facade contract in
+``crl.config_facade`` —
+
+- each v2 facade declares ``CONFIG_FACADE_CONTRACT_ATTRS`` and its
+  ``__getattr__`` fails closed with the stable ``config_facade_incomplete``
+  code for any attribute it does not provide (so direct *and* indirect
+  consumers hit an attributable, non-crashing error);
+- ``require_config_facade`` asserts the declared contract at Worker startup and
+  before the batch execution path reads the facade, converging to a stable
+  terminal result.
+
+The static gate's four frozen sets remain a resident "add/remove/shrink/expand
+⇒ fail" regression inventory and are labeled advisory wherever they are
+asserted.  Resident static controls (add/remove a module, shrink/expand each
+frozen set, alias, helper/keyword/tuple propagation, ``self._config``,
+``vars``/non-literal ``getattr``/``__dict__``/subscript/return/container, a new
+attr-less receiver, a new cross-module pass) must each make the relevant
+advisory set fail.
+
+Registered static-proof residual forms (covered at runtime by the facade
+contract): ``operator.attrgetter`` (module or direct import),
+``functools.partial(getattr, config, ...)``, ``config.get``, arbitrary
+variable-name indirect calls, and ``object.__getattribute__(config, ...)`` — the
+last bypasses Python's ``__getattr__`` by design and is registered here as an
+inherent residual of the runtime approach (it cannot be intercepted by any
+Python-level attribute hook on the instance).
 
 M1-F4: an unexpected coordinator failure must leave a bounded, de-valued
 diagnostic (exception type + truncated message) so a ``batch_coordinator_error``
-is attributable.  Generic credential shapes (``key=value``/``key: value``,
-``Bearer``/``Authorization`` headers, URL userinfo) are de-valued together with
-every resolved facade/adapter/environment secret.  A standard multi-parameter
-``Digest`` credential header (``username``/``realm``/``nonce``/``response``/
-``cnonce``/``qop``/``nc``/``uri``) has its WHOLE parameter list removed, and an
-explicit ``Authorization``/``Proxy-Authorization`` header is removed for every
-scheme (including an unknown/future one).  Redaction precedes truncation (so a
-secret crossing the boundary is never persisted as a fragment), and the whole
-construction is fail-safe (a throwing secret getter or pathological ``__str__``
-degrades to the type-only form and never raises).  The Digest canary is checked
-at all four sinks: Operation ``error_message``/``status_reason``,
-``operation_events``, Batch events and stderr.  Resident controls disable the
-diagnostic (attribution must be lost) and disable the redaction (the same
-message must leak the canary).
+is attributable.  Generic credential shapes (``key=value``/``key: value``/
+``key = value`` with optional whitespace, ``Bearer``/``Authorization`` headers,
+URL userinfo) are de-valued together with every resolved
+facade/adapter/environment secret.  A standard multi-parameter ``Digest``
+credential header (``username``/``realm``/``nonce``/``response``/
+``cnonce``/``qop``/``nc``/``uri``) has its WHOLE parameter list removed,
+including RFC 7235 bounded optional whitespace around the ``=`` on both sides,
+and an explicit ``Authorization``/``Proxy-Authorization`` header is removed for
+every scheme (including an unknown/future one).  Redaction precedes truncation
+(so a secret crossing the boundary is never persisted as a fragment), and the
+whole construction is fail-safe (a throwing secret getter or pathological
+``__str__`` degrades to the type-only form and never raises).  The Digest
+canary is checked at all four sinks: Operation ``error_message``/
+``status_reason``, ``operation_events``, Batch events and stderr.  Resident
+controls disable the diagnostic (attribution must be lost) and disable the
+redaction (the same message must leak the canary).
 
 A v2 ``fill-gaps`` batch end-to-end (plan + parent handler + coordinator tick)
 runs on a real database with an Artifact whose upstream-origin gap is
@@ -64,6 +88,7 @@ import ast
 import contextlib
 import functools
 import io
+import operator
 import os
 import tempfile
 import unittest
@@ -85,6 +110,16 @@ from crl.artifact_evidence_batch_planner import (
     STEP_PLANNED,
     compute_batch_plan,
 )
+from crl.config_facade import (
+    BATCH_FAMILY_CONFIG_ATTRS,
+    CONFIG_FACADE_INCOMPLETE_CODE,
+    READ_ONLY_BATCH_CONFIG_ATTRS,
+    ConfigFacadeIncomplete,
+    config_facade_incomplete_diagnostic,
+    missing_config_facade_attrs,
+    require_config_facade,
+)
+from crl.config import ConfigError
 from crl.config_v2 import validate_and_build_config_v2
 from crl.database import open_connection
 from crl.operation_eligibility import compute_artifact_eligibility
@@ -384,6 +419,10 @@ EXPECTED_CONFIG_RECEIVER_FUNCTIONS_BY_MODULE: dict[str, tuple[str, ...]] = {
         "_scope_status",
         "compute_batch_plan",
     ),
+    "config_facade.py": (
+        "missing_config_facade_attrs",
+        "require_config_facade",
+    ),
     "evidence.py": (
         "_build_engine",
         "_discover_artifact",
@@ -495,8 +534,11 @@ EXPECTED_CROSS_MODULE_CONFIG_PASSES_BY_MODULE: dict[str, tuple[str, ...]] = {
     "artifact_evidence_batch_coordinator.py": (
         "_materialize_item->compute_artifact_eligibility",
         "_plan_for_batch->compute_batch_plan",
+        "coordinator_tick->require_config_facade",
         "create_batch_and_parent->compute_batch_plan",
+        "create_batch_and_parent->require_config_facade",
         "materialize_batch->compute_batch_plan",
+        "materialize_batch->require_config_facade",
     ),
     "artifact_evidence_batch_planner.py": (
         "compute_batch_plan->compute_artifact_eligibility",
@@ -516,8 +558,10 @@ EXPECTED_CROSS_MODULE_CONFIG_PASSES_BY_MODULE: dict[str, tuple[str, ...]] = {
         "_build_harbor_sync_registry->build_harbor_descriptor",
     ),
     "worker.py": (
+        "__init__->require_config_facade",
         "_handle_complete_artifact_evidence_batch->batch_failure_diagnostic",
         "_handle_complete_artifact_evidence_batch->materialize_batch",
+        "_handle_complete_artifact_evidence_batch->require_config_facade",
         "_reconcile_artifact_evidence_batches->batch_failure_diagnostic",
         "_reconcile_artifact_evidence_batches->coordinator_tick",
     ),
@@ -1767,6 +1811,129 @@ class BatchFailureDiagnosticTests(unittest.TestCase):
             self.assertNotIn(canary[:12], diagnostic)
         self.assertIn("Digest ***", diagnostic)
 
+    def test_diagnostic_redacts_digest_with_whitespace_around_equals(self):
+        """RFC 7235 auth-param BWS around ``=`` is accepted (R3-F2)."""
+        message = (
+            'Digest username = "robot", realm = "registry", '
+            f'nonce = "{_DIGEST_NONCE}", '
+            'uri = "/v2/team/app/manifests/latest", '
+            f'response = "{_DIGEST_RESPONSE}", qop = auth, nc = 00000001, '
+            'cnonce = "abcdef0123456789", opaque = "deadbeef"'
+        )
+        diagnostic = batch_failure_diagnostic(RuntimeError(message))
+        for canary in _DIGEST_CANARIES:
+            self.assertNotIn(canary, diagnostic)
+            self.assertNotIn(canary[:12], diagnostic)
+        self.assertIn("Digest ***", diagnostic)
+
+    def test_diagnostic_redacts_bare_digest_with_whitespace(self):
+        """A bare Digest parameter list with BWS is de-valued (R3-F2)."""
+        message = (
+            f'nonce = "{_DIGEST_NONCE}", response = "{_DIGEST_RESPONSE}", '
+            'qop = auth, nc = 00000001'
+        )
+        diagnostic = batch_failure_diagnostic(RuntimeError(message))
+        for canary in _DIGEST_CANARIES:
+            self.assertNotIn(canary, diagnostic)
+            self.assertNotIn(canary[:12], diagnostic)
+
+    def test_diagnostic_redacts_bws_digest_with_tabs_and_case(self):
+        """Tabs are valid BWS; the rules stay case-insensitive."""
+        message = (
+            'dIgEsT\tusername\t=\t"robot",\t'
+            'NONCE\t=\t"' + _DIGEST_NONCE + '",\t'
+            'response\t=\t"' + _DIGEST_RESPONSE + '"\t,\tqop\t=\tauth'
+        )
+        diagnostic = batch_failure_diagnostic(RuntimeError(message))
+        for canary in _DIGEST_CANARIES:
+            self.assertNotIn(canary, diagnostic)
+            self.assertNotIn(canary[:12], diagnostic)
+
+    def test_diagnostic_redacts_bws_digest_crossing_boundary(self):
+        """BWS Digest is de-valued before the 200-char truncation."""
+        message = (
+            "A" * 150
+            + ' Digest username = "u", nonce = "' + _DIGEST_NONCE
+            + '", response = "' + _DIGEST_RESPONSE + '", qop = auth'
+        )
+        diagnostic = batch_failure_diagnostic(RuntimeError(message))
+        for canary in _DIGEST_CANARIES:
+            self.assertNotIn(canary, diagnostic)
+            self.assertNotIn(canary[:12], diagnostic)
+        self.assertIn("Digest ***", diagnostic)
+
+    def test_bws_digest_canary_not_leaked_in_operation_or_events(self):
+        """Sink 1/2 with BWS Digest (R3-F2)."""
+        harness, artifact_id, config = self._seeded()
+        _batch_id, parent_id = self._queue_parent(harness, config, artifact_id)
+        worker = Worker(config)
+        message = (
+            'Digest username = "robot", nonce = "' + _DIGEST_NONCE
+            + '", response = "' + _DIGEST_RESPONSE + '", qop = auth'
+        )
+        with unittest.mock.patch(
+                "crl.artifact_evidence_batch_coordinator.materialize_batch",
+                side_effect=RuntimeError(message)):
+            worker.run_once(operation_id=parent_id)
+        parent = harness.operation(parent_id)
+        blob = " ".join([
+            parent["error_message"] or "",
+            parent["status_reason"] or "",
+            harness.operation_event_blobs(parent_id),
+        ])
+        self.assertIn("RuntimeError", blob)
+        for canary in _DIGEST_CANARIES:
+            self.assertNotIn(canary, blob)
+            self.assertNotIn(canary[:12], blob)
+
+    def test_bws_digest_canary_not_leaked_in_batch_event_or_stderr(self):
+        """Sink 3/4 with BWS Digest (R3-F2)."""
+        harness, artifact_id, config = self._seeded()
+        batch_id, _parent_id = self._queue_parent(
+            harness, config, artifact_id)
+        message = (
+            'Digest username = "robot", nonce = "' + _DIGEST_NONCE
+            + '", response = "' + _DIGEST_RESPONSE + '"'
+        )
+        with unittest.mock.patch(
+                "crl.artifact_evidence_batch_coordinator.compute_batch_plan",
+                side_effect=ValueError(message)):
+            coordinator_tick(harness.db_path, config, harness.objects_dir)
+        events = " ".join(e["message"] for e in harness.batch_events(batch_id))
+        self.assertIn("ValueError", events)
+        for canary in _DIGEST_CANARIES:
+            self.assertNotIn(canary, events)
+            self.assertNotIn(canary[:12], events)
+
+        worker = Worker(config)
+        buffer = io.StringIO()
+        with unittest.mock.patch(
+                "crl.artifact_evidence_batch_coordinator.coordinator_tick",
+                side_effect=ValueError(message)), \
+                contextlib.redirect_stderr(buffer):
+            worker._reconcile_artifact_evidence_batches()
+        captured = buffer.getvalue()
+        self.assertIn("ValueError", captured)
+        for canary in _DIGEST_CANARIES:
+            self.assertNotIn(canary, captured)
+            self.assertNotIn(canary[:12], captured)
+
+    def test_control_disabling_redaction_leaks_bws_digest(self):
+        """§4.13: without redaction the BWS Digest canaries are visible."""
+        message = (
+            'Digest username = "robot", nonce = "' + _DIGEST_NONCE
+            + '", response = "' + _DIGEST_RESPONSE + '"'
+        )
+        with unittest.mock.patch(
+                "crl.artifact_evidence_batch_coordinator._redact_shapes",
+                lambda text: text), \
+                unittest.mock.patch(
+                    "crl.artifact_evidence_batch_coordinator._redact_values",
+                    lambda text, secrets: text):
+            leaked = batch_failure_diagnostic(RuntimeError(message))
+        for canary in _DIGEST_CANARIES:
+            self.assertIn(canary, leaked)
+
     def test_digest_canary_not_leaked_in_operation_or_events(self):
         """Sink 1/2: Operation error_message/status_reason/operation_events."""
         harness, artifact_id, config = self._seeded()
@@ -1987,6 +2154,283 @@ class BatchFailureDiagnosticTests(unittest.TestCase):
                 conn.rollback()
                 raise
         return created["batchId"], created["operationId"]
+
+
+# ---------------------------------------------------------------------------
+# R3-F1 structural fix — executable, load-bearing config-facade contract
+# ---------------------------------------------------------------------------
+
+class ConfigFacadeRuntimeGateTests(unittest.TestCase):
+    """The runtime facade contract is the load-bearing R3-F1 guarantee.
+
+    The static inventory gate above is advisory: indirect spellings such as
+    ``operator.attrgetter``/``functools.partial``/``config.get`` do not change
+    its frozen sets.  These tests exercise the executable contract that
+    replaces it — a facade missing a consumer-required attribute fails closed
+    with the stable ``config_facade_incomplete`` code (never an unhandled
+    ``AttributeError`` crash), at Worker startup and before the batch path.
+    """
+
+    # A declared batch-family attribute accessed directly (not via a
+    # getattr-default) by the coordinator/eligibility path.
+    _HIDDEN = "ops_artifact_evidence_batches_max_active_child_operations"
+    _DIRECT_HIDDEN = "harbor_origin"
+
+    def _seeded(self):
+        patcher = _env(
+            CRL_VERIFIER_TOKEN=_VERIFIER_TOKEN,
+            CRL_SIGNER_TOKEN=_SIGNER_TOKEN,
+            TRIVY_SERVER_TOKEN=_TRIVY_TOKEN)
+        try:
+            harness = _Harness(self, _batch_ops_doc())
+            artifact_id = harness.seed_scope_and_present_artifact()
+            config = harness.worker_config()
+        finally:
+            patcher.stop()
+        return harness, artifact_id, config
+
+    def _queue_parent(self, harness, config, artifact_id):
+        with open_connection(harness.db_path) as conn:
+            plan = compute_batch_plan(
+                conn, config, harness.objects_dir, "fill-gaps", [artifact_id])
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                created = create_batch_and_parent(
+                    conn, config=config, objects_dir=harness.objects_dir,
+                    mode="fill-gaps", artifact_ids=[artifact_id],
+                    plan_digest=plan["planDigest"],
+                    idempotency_key="aeb-runtime-gate-key",
+                    requested_by="test")
+                conn.commit()
+            except BaseException:
+                conn.rollback()
+                raise
+        return created["batchId"], created["operationId"]
+
+    def test_contract_constants_match_the_frozen_batch_union(self):
+        """The runtime contract is the same frozen batch-family contract."""
+        self.assertEqual(
+            set(BATCH_FAMILY_CONFIG_ATTRS), set(EXPECTED_CONSUMER_CONFIG_ATTRS))
+        self.assertTrue(
+            READ_ONLY_BATCH_CONFIG_ATTRS <= BATCH_FAMILY_CONFIG_ATTRS)
+
+    def test_complete_facades_satisfy_their_contracts(self):
+        patcher = _env()
+        try:
+            harness = _Harness(self, _batch_ops_doc())
+            worker_config = harness.worker_config()
+            read_only = harness.read_only_config()
+        finally:
+            patcher.stop()
+        self.assertEqual(
+            missing_config_facade_attrs(worker_config, BATCH_FAMILY_CONFIG_ATTRS),
+            ())
+        self.assertEqual(
+            missing_config_facade_attrs(read_only, READ_ONLY_BATCH_CONFIG_ATTRS),
+            ())
+        require_config_facade(worker_config)
+        require_config_facade(read_only, READ_ONLY_BATCH_CONFIG_ATTRS)
+
+    def test_require_config_facade_lists_missing_attributes(self):
+        patcher = _env()
+        try:
+            harness = _Harness(self, _batch_ops_doc())
+            config = harness.worker_config()
+        finally:
+            patcher.stop()
+        delattr(config, self._HIDDEN)
+        with self.assertRaises(ConfigFacadeIncomplete) as ctx:
+            require_config_facade(config)
+        self.assertEqual(ctx.exception.code, CONFIG_FACADE_INCOMPLETE_CODE)
+        self.assertEqual(ctx.exception.missing, (self._HIDDEN,))
+        diagnostic = config_facade_incomplete_diagnostic(ctx.exception)
+        self.assertIn(CONFIG_FACADE_INCOMPLETE_CODE, diagnostic)
+        self.assertIn(self._HIDDEN, diagnostic)
+
+    def test_facade_getattr_fails_closed_with_stable_code(self):
+        patcher = _env()
+        try:
+            harness = _Harness(self, _batch_ops_doc())
+            config = harness.worker_config()
+        finally:
+            patcher.stop()
+        with self.assertRaises(ConfigFacadeIncomplete) as ctx:
+            config.audit_missing_attribute
+        self.assertEqual(ctx.exception.code, CONFIG_FACADE_INCOMPLETE_CODE)
+        self.assertEqual(ctx.exception.missing, ("audit_missing_attribute",))
+
+    def test_read_only_facade_getattr_fails_closed(self):
+        patcher = _env()
+        try:
+            harness = _Harness(self, _batch_ops_doc())
+            read_only = harness.read_only_config()
+        finally:
+            patcher.stop()
+        with self.assertRaises(ConfigFacadeIncomplete) as ctx:
+            read_only.audit_read_only_missing
+        self.assertEqual(ctx.exception.code, CONFIG_FACADE_INCOMPLETE_CODE)
+
+    def test_facade_getattr_preserves_hasattr_and_default(self):
+        """Fail-closed must not break ``hasattr`` / ``getattr(..., default)``."""
+        patcher = _env()
+        try:
+            harness = _Harness(self, _batch_ops_doc())
+            config = harness.worker_config()
+        finally:
+            patcher.stop()
+        self.assertFalse(hasattr(config, "audit_missing_attribute"))
+        self.assertEqual(
+            getattr(config, "audit_missing_attribute", "fallback"), "fallback")
+
+    def test_registered_indirect_forms_fail_closed_at_runtime(self):
+        """The exact R3-F1 indirect spellings now fail closed, not crash."""
+        patcher = _env()
+        try:
+            harness = _Harness(self, _batch_ops_doc())
+            config = harness.worker_config()
+        finally:
+            patcher.stop()
+        with self.assertRaises(ConfigFacadeIncomplete):
+            operator.attrgetter("audit_attrgetter")(config)
+        with self.assertRaises(ConfigFacadeIncomplete):
+            functools.partial(getattr, config, "audit_partial")()
+        with self.assertRaises(ConfigFacadeIncomplete):
+            config.get("audit_dict_like")
+        with self.assertRaises(ConfigFacadeIncomplete):
+            getattr(config, "audit_variable")
+        # ``__class__`` is provided by the object model, not the facade.
+        self.assertIsNotNone(config.__class__)
+
+    def test_object_getattribute_bypass_is_a_declared_residual(self):
+        """``object.__getattribute__`` bypasses Python attribute hooks.
+
+        Registered as an inherent residual of the runtime approach: it raises a
+        plain ``AttributeError`` that ``__getattr__`` cannot convert, and it is
+        therefore *not* claimed as covered (see the module docstring).
+        """
+        patcher = _env()
+        try:
+            harness = _Harness(self, _batch_ops_doc())
+            config = harness.worker_config()
+        finally:
+            patcher.stop()
+        with self.assertRaises(AttributeError) as ctx:
+            object.__getattribute__(config, "audit_object_dunder")
+        self.assertNotIsInstance(ctx.exception, ConfigFacadeIncomplete)
+
+    def test_fail_safe_when_hasattr_raises(self):
+        """A pathological facade degrades to a stable failure, not a crash."""
+        class _ExplodingConfig:
+            def __getattribute__(self, name):
+                raise RuntimeError(f"boom: {name}")
+
+        with self.assertRaises(ConfigFacadeIncomplete) as ctx:
+            require_config_facade(_ExplodingConfig(), {"a", "b"})
+        self.assertEqual(ctx.exception.code, CONFIG_FACADE_INCOMPLETE_CODE)
+        self.assertEqual(ctx.exception.missing, ("a", "b"))
+
+    def test_worker_startup_rejects_incomplete_facade(self):
+        patcher = _env(
+            CRL_VERIFIER_TOKEN=_VERIFIER_TOKEN,
+            CRL_SIGNER_TOKEN=_SIGNER_TOKEN,
+            TRIVY_SERVER_TOKEN=_TRIVY_TOKEN)
+        try:
+            harness = _Harness(self, _batch_ops_doc())
+            config = harness.worker_config()
+        finally:
+            patcher.stop()
+        delattr(config, self._HIDDEN)
+        with self.assertRaises(ConfigError) as ctx:
+            Worker(config)
+        self.assertIn(CONFIG_FACADE_INCOMPLETE_CODE, str(ctx.exception))
+        self.assertIn(self._HIDDEN, str(ctx.exception))
+
+    def test_worker_batch_handler_fails_closed_on_missing_attribute(self):
+        """No AttributeError crash: a stable terminal Operation result."""
+        harness, artifact_id, config = self._seeded()
+        _batch_id, parent_id = self._queue_parent(harness, config, artifact_id)
+        worker = Worker(config)
+        delattr(worker._config, self._HIDDEN)
+        exit_code = worker.run_once(operation_id=parent_id)
+        self.assertEqual(exit_code, 1)
+        parent = harness.operation(parent_id)
+        self.assertEqual(parent["status"], "failed")
+        self.assertEqual(parent["error_code"], CONFIG_FACADE_INCOMPLETE_CODE)
+        self.assertIn(self._HIDDEN, parent["error_message"])
+        self.assertIn(self._HIDDEN, parent["status_reason"])
+        self.assertIn(
+            CONFIG_FACADE_INCOMPLETE_CODE,
+            harness.operation_event_blobs(parent_id))
+
+    def test_control_disabling_runtime_gate_loses_stable_code(self):
+        """§4.13 protection control: the runtime gate is load-bearing.
+
+        With the explicit gate disabled and a facade whose missing attribute is
+        a plain ``AttributeError``, the same batch path yields a raw
+        ``AttributeError`` instead of the stable ``config_facade_incomplete``
+        code.
+        """
+        harness, artifact_id, config = self._seeded()
+        batch_id, _parent_id = self._queue_parent(harness, config, artifact_id)
+        hidden = _AttributeHidden(config, {self._DIRECT_HIDDEN})
+        with self.assertRaises(ConfigFacadeIncomplete):
+            materialize_batch(
+                harness.db_path, hidden, harness.objects_dir, batch_id)
+        with unittest.mock.patch(
+                "crl.artifact_evidence_batch_coordinator.require_config_facade",
+                lambda *args, **kwargs: None):
+            with self.assertRaises(AttributeError) as ctx:
+                materialize_batch(
+                    harness.db_path, hidden, harness.objects_dir, batch_id)
+        self.assertNotIsInstance(ctx.exception, ConfigFacadeIncomplete)
+
+    def test_coordinator_materialize_fails_closed_on_missing_attribute(self):
+        harness, artifact_id, config = self._seeded()
+        batch_id, _parent_id = self._queue_parent(harness, config, artifact_id)
+        hidden = _AttributeHidden(config, {self._HIDDEN})
+        with self.assertRaises(ConfigFacadeIncomplete) as ctx:
+            materialize_batch(
+                harness.db_path, hidden, harness.objects_dir, batch_id)
+        self.assertEqual(ctx.exception.code, CONFIG_FACADE_INCOMPLETE_CODE)
+        self.assertEqual(ctx.exception.missing, (self._HIDDEN,))
+
+    def test_eligibility_entry_fails_closed_on_incomplete_facade(self):
+        """The eligibility entry rejects a missing attr without a crash."""
+        harness, artifact_id, config = self._seeded()
+        delattr(config, self._DIRECT_HIDDEN)
+        with open_connection(harness.db_path) as conn:
+            with self.assertRaises(ConfigFacadeIncomplete) as ctx:
+                compute_artifact_eligibility(
+                    conn, config, harness.objects_dir, artifact_id)
+        self.assertEqual(ctx.exception.code, CONFIG_FACADE_INCOMPLETE_CODE)
+        self.assertIn(self._DIRECT_HIDDEN, ctx.exception.missing)
+
+    def test_create_path_fails_closed_on_incomplete_read_only_facade(self):
+        harness, artifact_id, _config = self._seeded()
+        hidden = _AttributeHidden(
+            harness.read_only_config(), {self._DIRECT_HIDDEN})
+        with open_connection(harness.db_path) as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                with self.assertRaises(ConfigFacadeIncomplete) as ctx:
+                    create_batch_and_parent(
+                        conn, config=hidden, objects_dir=harness.objects_dir,
+                        mode="fill-gaps", artifact_ids=[artifact_id],
+                        plan_digest="sha256:" + "a" * 64,
+                        idempotency_key="aeb-readonly-gate",
+                        requested_by="test")
+            finally:
+                conn.rollback()
+        self.assertEqual(ctx.exception.code, CONFIG_FACADE_INCOMPLETE_CODE)
+
+    def test_coordinator_tick_fails_batch_closed_on_missing_attribute(self):
+        harness, artifact_id, config = self._seeded()
+        batch_id, _parent_id = self._queue_parent(harness, config, artifact_id)
+        hidden = _AttributeHidden(config, {self._HIDDEN})
+        coordinator_tick(harness.db_path, hidden, harness.objects_dir)
+        batch = harness.batch(batch_id)
+        self.assertEqual(batch["status"], "failed")
+        self.assertEqual(batch["error_code"], CONFIG_FACADE_INCOMPLETE_CODE)
 
 
 if __name__ == "__main__":

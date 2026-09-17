@@ -152,7 +152,8 @@ def reconcile_adapter_declaration(
 _B = frozenset("""
 crl.api crl.artifact_evidence_batch_coordinator
 crl.artifact_evidence_batch_planner crl.artifact_runtime crl.config
-crl.config_v2 crl.configured_oci_targets crl.database crl.evidence_discovery
+crl.config_facade crl.config_v2 crl.configured_oci_targets crl.database
+crl.evidence_discovery
 crl.evidence_importer crl.evidence_target_source crl.imports crl.legacy_022_single_source
 crl.operation_eligibility crl.operations.queue
 crl.operations.trusted_build_result crl.project_scope
