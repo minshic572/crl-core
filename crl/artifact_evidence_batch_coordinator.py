@@ -170,8 +170,45 @@ _KV_REDACT_RE = re.compile(
     r"(?P<sep>\s*[:=]\s*)"
     r"(?P<val>\"(?:[^\"\\]|\\.)*\"|'(?:[^'\\]|\\.)*'|[^\s)\]}\"']+)"
 )
-_BEARER_REDACT_RE = re.compile(
-    r"(?i)\b(?P<scheme>bearer|basic|digest)\s+(?P<val>[A-Za-z0-9._~+/=\-]+)")
+# One ``key=value`` pair inside an authentication parameter list.  A quoted
+# value may contain commas/escaped quotes; an unquoted value runs to the next
+# comma or whitespace.  Matched with the unrolled quote form so a long
+# unmatched input cannot trigger catastrophic backtracking.
+_AUTH_PARAM_RE = (
+    r"[A-Za-z0-9_.\-]+=(?:\"(?:[^\"\\]|\\.)*\"|'(?:[^'\\]|\\.)*'|[^,\s]+)"
+)
+# ``Digest`` (the standard multi-parameter scheme) carries the credential
+# material in a comma-separated parameter list: ``username``/``realm``/
+# ``nonce``/``response``/``cnonce``/``qop``/``nc``/``uri``/``opaque``.  The
+# WHOLE parameter list is removed, not just the first token, so no parameter
+# value survives.
+_DIGEST_REDACT_RE = re.compile(
+    r"(?i)\b(?P<scheme>digest)\s+(?P<params>"
+    + _AUTH_PARAM_RE
+    + r"(?:\s*,\s*" + _AUTH_PARAM_RE + r")*)"
+)
+# Keys that only appear in a Digest credential list.  A bare parameter list
+# (a ``Digest`` header value whose scheme word was dropped, or a fragment of
+# one) still has its whole list removed when any of these keys is present.
+_DIGEST_CREDENTIAL_PARAM_KEYS = frozenset(
+    {"nonce", "response", "cnonce", "qop", "nc"})
+_DIGEST_PARAM_LIST_RE = re.compile(
+    r"(?i)(?P<params>"
+    + _AUTH_PARAM_RE
+    + r"(?:\s*,\s*" + _AUTH_PARAM_RE + r")*)"
+)
+_DIGEST_PARAM_KEY_RE = re.compile(r"[A-Za-z0-9_.\-]+(?=\s*=)")
+# ``Bearer``/``Basic`` carry a single opaque credential token.
+_BEARER_BASIC_REDACT_RE = re.compile(
+    r"(?i)\b(?P<scheme>bearer|basic)\s+(?P<val>[A-Za-z0-9._~+/=\-]+)")
+# An explicit ``Authorization``/``Proxy-Authorization`` header names an
+# arbitrary (including unknown/future) scheme; every credential byte after the
+# scheme keyword on the header line is removed so a scheme this code does not
+# know about still cannot leak its parameters.
+_AUTH_HEADER_REDACT_RE = re.compile(
+    r"(?i)(?P<name>(?:proxy-)?authorization)\s*(?P<sep>[:=]\s*)"
+    r"(?P<scheme>[A-Za-z][A-Za-z0-9+._\-]*)\s+(?P<payload>[^\r\n]+)"
+)
 # URL userinfo (``scheme://user:password@host``) is a credential vector too.
 _URL_USERINFO_REDACT_RE = re.compile(
     r"(?i)(?P<scheme>[a-z][a-z0-9+.\-]*://)(?P<userinfo>[^/\s@]+)@")
@@ -219,7 +256,11 @@ def _diagnostic_secret_values(config: Any = None) -> tuple[str, ...]:
                 continue
             if isinstance(value, str) and value:
                 values.add(value)
-        for env_name in _adapter_credential_env_names(config):
+        try:
+            adapter_env_names = _adapter_credential_env_names(config)
+        except Exception:
+            adapter_env_names = ()
+        for env_name in adapter_env_names:
             try:
                 value = os.environ.get(env_name, "")
             except Exception:
@@ -253,11 +294,32 @@ def _redact_values(message: str, secrets: tuple[str, ...]) -> str:
     return message
 
 
+def _redact_digest_param_list(match: "re.Match[str]") -> str:
+    """Remove a whole parameter list when it carries Digest credential keys."""
+    params = match.group("params")
+    keys = {key.lower() for key in _DIGEST_PARAM_KEY_RE.findall(params)}
+    if keys & _DIGEST_CREDENTIAL_PARAM_KEYS:
+        return "***"
+    return match.group(0)
+
+
 def _redact_shapes(message: str) -> str:
-    """De-value unknown credential-shaped key/value and header forms."""
+    """De-value unknown credential-shaped key/value and header forms.
+
+    Ordering matters: URL userinfo is de-valued first, then an explicit auth
+    header (any scheme), then a standalone standard ``Digest`` parameter list
+    as a whole, then a standalone ``Bearer``/``Basic`` token, and finally
+    generic sensitive key/value pairs.  Every rule runs before truncation.
+    """
     message = _URL_USERINFO_REDACT_RE.sub(
         lambda m: m.group("scheme") + "***@", message)
-    message = _BEARER_REDACT_RE.sub(
+    message = _AUTH_HEADER_REDACT_RE.sub(
+        lambda m: m.group("name") + m.group("sep") + m.group("scheme") + " ***",
+        message)
+    message = _DIGEST_REDACT_RE.sub(
+        lambda m: m.group("scheme") + " ***", message)
+    message = _DIGEST_PARAM_LIST_RE.sub(_redact_digest_param_list, message)
+    message = _BEARER_BASIC_REDACT_RE.sub(
         lambda m: m.group("scheme") + " ***", message)
     message = _KV_REDACT_RE.sub(
         lambda m: m.group("key") + m.group("sep") + "***", message)

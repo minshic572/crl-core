@@ -8,23 +8,49 @@ upstream-origin dimension with a stable, non-fillable reason instead of
 crashing (``AttributeError``) or silently masking it.
 
 A resident coverage-class reconciliation gate (§4.13) mechanically derives the
-config consumer module map by AST-scanning every module under ``crl/`` (a new
-module referencing a config attribute is auto-included), compares it to a frozen
-expectation, asserts the real ``_V2WorkerConfig`` and ``_V2ReadOnlyConfig``
-provide every referenced attribute, and carries resident "add/remove module,
-shrink/expand the frozen set, hide any required attribute ⇒ gate fails"
-controls.
+config-consumer surface by AST-scanning every module under ``crl/`` and
+compares FOUR frozen expectations:
+
+1. the referenced attribute map (``config.<attr>`` / literal
+   ``getattr(config, "<attr>")``, plus simple aliases, function/method/lambda
+   parameter flow and ``self._config``);
+2. the set of receiver functions per module (every function/method that has a
+   config parameter or reads ``self._config``) — a new receiver fails until it
+   is explicitly registered;
+3. the map of *undecidable* accesses that cannot be statically resolved
+   (``vars(config)``, non-literal ``getattr(config, name)``, ``config.__dict__``,
+   subscript / starred / returned / container-escaped receivers, assignment to
+   a non-name target) — these are an EXPLICITLY DECLARED residual and any
+   change to the declared set fails closed;
+4. the map of cross-module receiver passes (a receiver handed to a module-level
+   callee imported from another module), so a new cross-module flow cannot
+   silently consume a facade attribute.
+
+The gate is deliberately *not* claimed to be a sound whole-program analysis:
+aliases/parameters/``self._config`` are resolved within a module; the four
+frozen sets make every remaining residual explicit and fail closed on change.
+Resident controls (add/remove a module, shrink/expand each frozen set, alias,
+helper/keyword/tuple propagation, ``self._config``, ``vars``/non-literal
+``getattr``/``__dict__``/subscript/return/container, a new attr-less receiver,
+a new cross-module pass, hide any required attribute) must each make the
+relevant gate fail.
 
 M1-F4: an unexpected coordinator failure must leave a bounded, de-valued
 diagnostic (exception type + truncated message) so a ``batch_coordinator_error``
 is attributable.  Generic credential shapes (``key=value``/``key: value``,
 ``Bearer``/``Authorization`` headers, URL userinfo) are de-valued together with
-every resolved facade/adapter/environment secret, redaction precedes truncation
-(so a secret crossing the boundary is never persisted as a fragment), and the
-whole construction is fail-safe (a throwing secret getter or pathological
-``__str__`` degrades to the type-only form and never raises).  A control
-disables the diagnostic and proves the attribution test would fail; another
-disables the redaction and proves the same message would leak the canary.
+every resolved facade/adapter/environment secret.  A standard multi-parameter
+``Digest`` credential header (``username``/``realm``/``nonce``/``response``/
+``cnonce``/``qop``/``nc``/``uri``) has its WHOLE parameter list removed, and an
+explicit ``Authorization``/``Proxy-Authorization`` header is removed for every
+scheme (including an unknown/future one).  Redaction precedes truncation (so a
+secret crossing the boundary is never persisted as a fragment), and the whole
+construction is fail-safe (a throwing secret getter or pathological ``__str__``
+degrades to the type-only form and never raises).  The Digest canary is checked
+at all four sinks: Operation ``error_message``/``status_reason``,
+``operation_events``, Batch events and stderr.  Resident controls disable the
+diagnostic (attribution must be lost) and disable the redaction (the same
+message must leak the canary).
 
 A v2 ``fill-gaps`` batch end-to-end (plan + parent handler + coordinator tick)
 runs on a real database with an Artifact whose upstream-origin gap is
@@ -36,14 +62,14 @@ from __future__ import annotations
 
 import ast
 import contextlib
+import functools
 import io
 import os
-import shutil
 import tempfile
 import unittest
 import unittest.mock
 from pathlib import Path
-from typing import Any
+from typing import Any, NamedTuple
 
 import crl
 from crl import database
@@ -77,6 +103,11 @@ _TRIVY_TOKEN = "trivy-token-value"
 # environment); only generic credential-shape redaction can remove them.
 _UNKNOWN_TOKEN = "UNKNOWN-TOKEN-CANARY-1234567890"
 _UNKNOWN_PASSWORD = "UNKNOWN-PASSWORD-CANARY-0987654321"
+# Standard multi-parameter Digest canaries (nonce/response are the exact fields
+# the previous remediation failed to de-value).
+_DIGEST_NONCE = "DIGEST-NONCE-CANARY-1234567890ABCDEF"
+_DIGEST_RESPONSE = "DIGEST-RESPONSE-CANARY-0987654321FEDCBA"
+_DIGEST_CANARIES = (_DIGEST_NONCE, _DIGEST_RESPONSE)
 
 _ENV_KEYS = (
     "CRL_REPOSITORY_SELECTION_OPERATIONS_ENABLED",
@@ -107,13 +138,18 @@ _READ_ONLY_CONSUMER_MODULES = (
     "operation_eligibility.py",
 )
 
-# Mechanically derived expectation (§4.13 coverage class).  Every module under
-# ``crl/`` that references ``config.<attr>`` (or ``getattr(config, "<attr>")``)
-# must appear here with exactly its referenced attribute set.  The derivation
-# is a pure AST scan: a NEW config consumer module, a REMOVED/renamed module,
-# or a changed reference in an existing module all make the derived map differ
-# from this frozen map, so the gate fails until the author explicitly evolves
-# the frozen expectation (an intentional action).
+# ---------------------------------------------------------------------------
+# Frozen expectations (§4.13 coverage class).
+#
+# These were mechanically derived from the package at the frozen commit.  The
+# derivation is a pure AST scan; a NEW consumer/receiver, a REMOVED/renamed
+# module, a changed reference, a new undeclared undecidable access or a new
+# cross-module pass all make one of the derived projections differ from its
+# frozen expectation, so the gate fails until the author explicitly evolves the
+# frozen expectation (an intentional action).
+# ---------------------------------------------------------------------------
+
+# Derived attributes each module references on a config receiver.
 EXPECTED_CONFIG_CONSUMER_ATTRS_BY_MODULE: dict[str, tuple[str, ...]] = {
     "adapters/assembly.py": (
         "evidence_harbor_registry",
@@ -188,9 +224,23 @@ EXPECTED_CONFIG_CONSUMER_ATTRS_BY_MODULE: dict[str, tuple[str, ...]] = {
         "verifier_url",
     ),
     "evidence_discovery.py": (
+        "db_path",
+        "evidence_allow_cosign_legacy_fallback",
+        "evidence_crl_signer_identities",
         "evidence_harbor_registry",
+        "evidence_lock_path",
+        "evidence_max_blob_bytes",
+        "evidence_max_evidence_per_artifact",
+        "evidence_max_total_blob_bytes_per_artifact",
         "evidence_vendor_cosign_timeout_seconds",
         "evidence_vendor_registry_authority",
+        "gitea_origin",
+        "harbor_origin",
+        "trusted_vendors",
+        "verifier_url",
+    ),
+    "evidence_target_source.py": (
+        "evidence_harbor_registry",
     ),
     "operation_eligibility.py": (
         "harbor_origin",
@@ -232,16 +282,244 @@ EXPECTED_CONFIG_CONSUMER_ATTRS_BY_MODULE: dict[str, tuple[str, ...]] = {
     "worker.py": (
         "data_dir",
         "db_path",
+        "evidence_harbor_registry",
+        "evidence_max_manifest_bytes",
         "evidence_vendor_cosign_timeout_seconds",
         "evidence_vendor_registry_authority",
+        "evidence_verifier_timeout_seconds",
+        "gitea_base_url",
         "gitea_dispatch_token",
+        "harbor_base_url",
+        "harbor_origin",
+        "harbor_password",
+        "harbor_username",
+        "objects_dir",
+        "ops_allow_tool_operations",
         "ops_allowed_operation_types",
+        "ops_artifact_evidence_batches_allowed",
         "ops_enabled",
         "ops_gitea_dispatch_enabled",
+        "ops_gitea_dispatch_repo_for",
+        "ops_gitea_dispatch_timeout_seconds",
+        "ops_heartbeat_interval_seconds",
+        "ops_lease_seconds",
+        "ops_max_event_message_bytes",
+        "ops_max_events_per_operation",
+        "ops_max_result_json_bytes",
+        "ops_observation_config_digest",
+        "ops_operation_secret_available",
+        "ops_registry_access_for_repository",
+        "ops_selection_enabled",
+        "ops_signing_enabled",
+        "ops_signing_max_request_bytes",
+        "ops_signing_max_response_bytes",
+        "ops_signing_require_verified_before_signing",
+        "ops_signing_signer_id",
+        "ops_signing_timeout_seconds",
+        "ops_stale_running_after_seconds",
+        "ops_tool_output_max_bytes",
+        "ops_tool_timeout_seconds",
+        "ops_worker_id",
+        "raw_document",
+        "request_timeout_seconds",
+        "resolve_oci_credentials",
+        "scope_document",
         "signer_token",
+        "signer_url",
+        "sync_max_response_bytes",
+        "trivy_server_token",
+        "trivy_server_url",
+        "trusted_upstream_base_url",
+        "trusted_upstream_by_id",
         "trusted_vendors",
         "verifier_token",
+        "verifier_url",
         "worker_lock_path",
+    ),
+}
+
+# Functions/methods that receive config (parameter or ``self._config``).
+EXPECTED_CONFIG_RECEIVER_FUNCTIONS_BY_MODULE: dict[str, tuple[str, ...]] = {
+    "adapters/assembly.py": (
+        "build_compat_registry",
+        "build_gitea_descriptor",
+        "build_harbor_descriptor",
+        "build_oci_descriptor",
+    ),
+    "adapters/oci_factory.py": (
+        "build_oci_evidence_adapter",
+    ),
+    "api.py": (
+        "_enforce_tool_operation_gate",
+        "_ops_check_batches_enabled",
+        "_ops_enabled",
+        "_provider_origins",
+        "_run_background_sync_loop",
+        "_trusted_vendor_display_names",
+        "_trusted_vendors_list",
+        "create_server",
+    ),
+    "artifact_evidence_batch_coordinator.py": (
+        "_adapter_credential_env_names",
+        "_advance_and_create",
+        "_build_ops_config",
+        "_create_step_child",
+        "_current_item_admission",
+        "_diagnostic_secret_values",
+        "_gate_reason",
+        "_item_scan_platform_status",
+        "_materialize_item",
+        "_plan_for_batch",
+        "_reconcile_batch_admission",
+        "batch_failure_diagnostic",
+        "coordinator_tick",
+        "create_batch_and_parent",
+        "materialize_batch",
+    ),
+    "artifact_evidence_batch_planner.py": (
+        "_fill_gaps_steps",
+        "_fill_step",
+        "_gate_reason",
+        "_refresh_steps",
+        "_scope_status",
+        "compute_batch_plan",
+    ),
+    "evidence.py": (
+        "_build_engine",
+        "_discover_artifact",
+        "_find_target_artifacts",
+        "_make_oci_adapter_resolver",
+        "_managed_target_source",
+        "_revalidate_target_scope",
+        "_subject_to_target_dict",
+        "run_programmatic_evidence_discovery",
+    ),
+    "evidence_discovery.py": (
+        "__init__",
+        "_full_discovery",
+        "_lease_object",
+        "_make_snapshot_recheck",
+        "_recheck",
+        "_verify_only",
+        "discover",
+        "production_vendor_tool_factory",
+    ),
+    "evidence_target_source.py": (
+        "__init__",
+        "_build_subject",
+    ),
+    "operation_eligibility.py": (
+        "_attest_crl_observation",
+        "_generate_artifact_sbom",
+        "_scan_artifact_vulnerabilities",
+        "_scope_for_artifact",
+        "_trusted_upstream_options",
+        "_upstream_origin_gap",
+        "_vendor_origin_gap",
+        "_verify_artifact",
+        "_verify_upstream",
+        "compute_artifact_eligibility",
+    ),
+    "sync.py": (
+        "_build_gitea_sync_registry",
+        "_build_harbor_sync_registry",
+        "_build_sync_harbor_targets",
+        "_sync_gitea_target",
+        "_sync_harbor_inventory",
+        "_sync_harbor_target",
+        "run_programmatic_sync",
+    ),
+    "vendor_background.py": (
+        "current_valid_keys",
+        "run_vendor_verification",
+    ),
+    "worker.py": (
+        "__init__",
+        "_acquire_result_object_lease",
+        "_build_sign_evidence_terminal",
+        "_build_syft_registry_env",
+        "_build_trivy_registry_env",
+        "_collect_corrupt_sbom_evidence",
+        "_execute",
+        "_handle_attest_crl_observation",
+        "_handle_complete_artifact_evidence_batch",
+        "_handle_generate_artifact_sbom",
+        "_handle_generate_image_sbom",
+        "_handle_gitea_dispatch",
+        "_handle_scan_artifact_vulnerabilities",
+        "_handle_scan_image",
+        "_handle_sign_evidence",
+        "_handle_sync_repository_selection",
+        "_handle_trusted_build_result",
+        "_handle_verify_artifact",
+        "_handle_verify_upstream",
+        "_heartbeat_loop",
+        "_managed_scope_preflight",
+        "_managed_scope_recheck_in_tx",
+        "_reconcile_artifact_evidence_batches",
+        "_resolve_scan_platform",
+        "_run_syft_sbom_and_store",
+        "_run_trivy_scan_and_record",
+        "_upstream_execution_snapshot",
+        "_vendor_cosign_startup_preflight",
+        "_write_result_object_with_lease",
+        "recover_stale",
+        "run_once",
+    ),
+}
+
+# Declared residuals: accesses the static analyzer cannot resolve to attribute
+# names.  Each entry is ``"<enclosing function>:<form>"``.  Any change (a new
+# form, a new location, a removed entry) fails the gate closed.
+EXPECTED_UNDECIDABLE_CONFIG_ACCESSES_BY_MODULE: dict[str, tuple[str, ...]] = {
+    "api.py": (
+        "main:container(config)",
+    ),
+    "artifact_evidence_batch_coordinator.py": (
+        "_diagnostic_secret_values:getattr(config,<non-literal>)",
+    ),
+}
+
+# Declared cross-module receiver passes: ``"<caller>-><callee>"`` where a
+# config receiver is handed to a callee imported from another module.  The
+# callee's own parameter names may differ, so this is the compensation that
+# makes a new cross-module config flow fail closed.
+EXPECTED_CROSS_MODULE_CONFIG_PASSES_BY_MODULE: dict[str, tuple[str, ...]] = {
+    "adapters/oci_factory.py": (
+        "build_oci_evidence_adapter->build_oci_descriptor",
+    ),
+    "api.py": (
+        "_run_background_sync_loop->run_programmatic_evidence_discovery",
+        "_run_background_sync_loop->run_programmatic_sync",
+    ),
+    "artifact_evidence_batch_coordinator.py": (
+        "_materialize_item->compute_artifact_eligibility",
+        "_plan_for_batch->compute_batch_plan",
+        "create_batch_and_parent->compute_batch_plan",
+        "materialize_batch->compute_batch_plan",
+    ),
+    "artifact_evidence_batch_planner.py": (
+        "compute_batch_plan->compute_artifact_eligibility",
+    ),
+    "evidence.py": (
+        "_build_engine->EvidenceDiscoveryEngine",
+        "_managed_target_source->ManagedHarborEvidenceTargetSource",
+        "_resolve->build_oci_evidence_adapter",
+    ),
+    "evidence_discovery.py": (
+        "_full_discovery->run_vendor_verification",
+    ),
+    "sync.py": (
+        "_build_gitea_sync_registry->build_compat_registry",
+        "_build_gitea_sync_registry->build_gitea_descriptor",
+        "_build_harbor_sync_registry->build_compat_registry",
+        "_build_harbor_sync_registry->build_harbor_descriptor",
+    ),
+    "worker.py": (
+        "_handle_complete_artifact_evidence_batch->batch_failure_diagnostic",
+        "_handle_complete_artifact_evidence_batch->materialize_batch",
+        "_reconcile_artifact_evidence_batches->batch_failure_diagnostic",
+        "_reconcile_artifact_evidence_batches->coordinator_tick",
     ),
 }
 
@@ -353,70 +631,296 @@ def _batch_ops_doc(**overrides) -> dict:
     return _raw_doc(ops)
 
 
-def _referenced_config_attrs_in_tree(tree: ast.AST) -> set[str]:
-    """Config-interface attributes one module source references.
+class _ConfigConsumption(NamedTuple):
+    """What one module consumes from a config receiver (AST-derived)."""
 
-    Private names (``_``-prefixed) and mapping-like method names are excluded:
-    facade internals and a local ``config`` dict's methods are not part of the
-    interface a consumer requires a facade to provide.
+    attrs: tuple[str, ...]
+    receiver_functions: tuple[str, ...]
+    undecidable: tuple[str, ...]
+    cross_module_passes: tuple[str, ...]
+
+
+def _callee_repr(func: ast.expr) -> str:
+    if isinstance(func, ast.Name):
+        return func.id
+    if isinstance(func, ast.Attribute):
+        parts: list[str] = []
+        cur: ast.expr = func
+        while isinstance(cur, ast.Attribute):
+            parts.append(cur.attr)
+            cur = cur.value
+        if isinstance(cur, ast.Name):
+            parts.append(cur.id)
+        return ".".join(reversed(parts))
+    return "<expr>"
+
+
+def _params_of(node: ast.AST) -> list[str]:
+    """Parameter names of a function/method/lambda definition (AST)."""
+    args = node.args  # type: ignore[attr-defined]
+    names = [a.arg for a in (
+        list(args.posonlyargs) + list(args.args) + list(args.kwonlyargs))]
+    if args.vararg:
+        names.append(args.vararg.arg)
+    if args.kwarg:
+        names.append(args.kwarg.arg)
+    return names
+
+
+def _is_self_config(node: ast.AST) -> bool:
+    return (
+        isinstance(node, ast.Attribute)
+        and node.attr == "_config"
+        and isinstance(node.value, ast.Name)
+        and node.value.id == "self"
+    )
+
+
+def _analyze_config_consumption(tree: ast.AST) -> _ConfigConsumption:
+    """Derive one module's config-consumer surface (pure AST, no imports).
+
+    Resolved forms:
+    - ``config.<attr>`` and ``getattr(config, "<literal>")``;
+    - simple aliases (``c = config``, tuple unpacking ``(c,) = (config,)``);
+    - function/method/lambda parameters that receive a receiver from a call in
+      the same module (positional or keyword);
+    - ``self._config`` once the module assigns it from a receiver.
+
+    Everything else that touches a receiver without a derivable attribute name
+    is classified as an ``undecidable`` residual; a receiver handed to a
+    module-level callee imported from another module is a cross-module pass.
     """
-    attrs: set[str] = set()
+    # Local callables: names of functions/methods/classes and lambdas bound to
+    # a simple name, so a call can propagate a receiver into their parameters.
+    local_names: set[str] = set()
+    imported: set[str] = set()
+    defs: dict[str, list[list[str]]] = {}
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            local_names.add(node.name)
+            if not isinstance(node, ast.ClassDef):
+                defs.setdefault(node.name, []).append(_params_of(node))
+        elif isinstance(node, ast.Lambda):
+            local_names.add("<lambda>")
+        elif isinstance(node, ast.Assign) and isinstance(node.value, ast.Lambda):
+            for target in node.targets:
+                if isinstance(target, ast.Name):
+                    defs.setdefault(target.id, []).append(_params_of(node.value))
+        elif isinstance(node, ast.ImportFrom):
+            for alias in node.names:
+                imported.add(alias.asname or alias.name)
+        elif isinstance(node, ast.Import):
+            for alias in node.names:
+                imported.add((alias.asname or alias.name).split(".")[0])
 
-    def _add(name: str) -> None:
-        if name and not name.startswith("_") and name not in _DICT_LIKE_METHODS:
-            attrs.add(name)
+    receivers: set[str] = {"config"}
+    self_config = False
+
+    def is_receiver(node: ast.AST) -> bool:
+        if isinstance(node, ast.Name):
+            return node.id in receivers
+        return self_config and _is_self_config(node)
+
+    def bind(target: ast.AST, value: ast.AST) -> bool:
+        changed = False
+        if isinstance(target, ast.Name):
+            if is_receiver(value) and target.id not in receivers:
+                receivers.add(target.id)
+                changed = True
+        elif isinstance(target, (ast.Tuple, ast.List)) and isinstance(
+                value, (ast.Tuple, ast.List)):
+            for element, element_value in zip(target.elts, value.elts):
+                if is_receiver(element_value) and isinstance(element, ast.Name):
+                    if element.id not in receivers:
+                        receivers.add(element.id)
+                        changed = True
+        return changed
+
+    changed = True
+    while changed:
+        self_config = self_config or any(
+            isinstance(node, ast.Assign)
+            and any(_is_self_config(t) for t in node.targets)
+            and is_receiver(node.value)
+            for node in ast.walk(tree)
+        )
+        changed = False
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Assign):
+                for target in node.targets:
+                    if bind(target, node.value):
+                        changed = True
+            if (isinstance(node, ast.AnnAssign) and node.value is not None
+                    and bind(node.target, node.value)):
+                changed = True
+            if isinstance(node, ast.Call):
+                callees: list[list[str]] = []
+                if isinstance(node.func, ast.Name):
+                    callees = list(defs.get(node.func.id, []))
+                elif isinstance(node.func, ast.Lambda):
+                    callees = [_params_of(node.func)]
+                for params in callees:
+                    for index, arg in enumerate(node.args):
+                        if (index < len(params) and is_receiver(arg)
+                                and params[index] not in receivers):
+                            receivers.add(params[index])
+                            changed = True
+                    for keyword in node.keywords:
+                        if (keyword.arg and keyword.arg in params
+                                and is_receiver(keyword.value)
+                                and keyword.arg not in receivers):
+                            receivers.add(keyword.arg)
+                            changed = True
+
+    parent: dict[ast.AST, ast.AST] = {}
+    for node in ast.walk(tree):
+        for child in ast.iter_child_nodes(node):
+            parent[child] = node
+    enclosing: dict[ast.AST, str] = {}
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            for sub in ast.walk(node):
+                enclosing[sub] = node.name
+
+    attrs: set[str] = set()
+    undecidable: list[str] = []
+
+    def mark(node: ast.AST, form: str) -> None:
+        undecidable.append(f"{enclosing.get(node, '<module>')}:{form}")
 
     for node in ast.walk(tree):
-        if (
-            isinstance(node, ast.Attribute)
-            and isinstance(node.value, ast.Name)
-            and node.value.id == "config"
-        ):
-            _add(node.attr)
-        elif (
-            isinstance(node, ast.Call)
-            and isinstance(node.func, ast.Name)
-            and node.func.id == "getattr"
-            and len(node.args) >= 2
-            and isinstance(node.args[0], ast.Name)
-            and node.args[0].id == "config"
-            and isinstance(node.args[1], ast.Constant)
-            and isinstance(node.args[1].value, str)
-        ):
-            _add(node.args[1].value)
-    return attrs
+        if isinstance(node, ast.Attribute) and is_receiver(node.value):
+            if node.attr == "__dict__":
+                mark(node, "config.__dict__")
+            elif not node.attr.startswith("_") and node.attr not in _DICT_LIKE_METHODS:
+                attrs.add(node.attr)
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.args:
+            if node.func.id == "getattr" and len(node.args) >= 2 and is_receiver(node.args[0]):
+                descriptor = node.args[1]
+                if isinstance(descriptor, ast.Constant) and isinstance(descriptor.value, str):
+                    value = descriptor.value
+                    if not value.startswith("_") and value not in _DICT_LIKE_METHODS:
+                        attrs.add(value)
+                else:
+                    mark(node, "getattr(config,<non-literal>)")
+            if node.func.id == "vars" and is_receiver(node.args[0]):
+                mark(node, "vars(config)")
+            if node.func.id in ("setattr", "delattr") and is_receiver(node.args[0]):
+                mark(node, f"{node.func.id}(config,...)")
+
+    for node in ast.walk(tree):
+        if not is_receiver(node):
+            continue
+        holder = parent.get(node)
+        if holder is None:
+            continue
+        if isinstance(holder, ast.Subscript) and holder.value is node:
+            mark(node, "config[<dynamic>]")
+        elif isinstance(holder, ast.Starred) and holder.value is node:
+            mark(node, "starred(config)")
+        elif isinstance(holder, ast.Return) and holder.value is node:
+            mark(node, "return config")
+        elif isinstance(holder, (ast.List, ast.Tuple, ast.Set, ast.Dict)):
+            mark(node, "container(config)")
+        elif (isinstance(holder, ast.Assign) and node in holder.targets
+                and not isinstance(node, ast.Name) and not _is_self_config(node)):
+            mark(node, "assign-to-nonname")
+
+    receiver_functions: set[str] = set()
+    for node in ast.walk(tree):
+        if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            continue
+        if set(_params_of(node)) & receivers:
+            receiver_functions.add(node.name)
+        if self_config and any(
+                isinstance(sub, ast.Attribute) and _is_self_config(sub.value)
+                for sub in ast.walk(node)):
+            receiver_functions.add(node.name)
+
+    cross: set[str] = set()
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call) or not isinstance(node.func, ast.Name):
+            continue
+        args = list(node.args) + [kw.value for kw in node.keywords]
+        if not any(is_receiver(arg) for arg in args):
+            continue
+        name = node.func.id
+        if name in local_names or name in _BUILTIN_CALL_NAMES:
+            continue
+        if name in imported:
+            cross.add(f"{enclosing.get(node, '<module>')}->{_callee_repr(node.func)}")
+
+    return _ConfigConsumption(
+        attrs=tuple(sorted(attrs)),
+        receiver_functions=tuple(sorted(receiver_functions)),
+        undecidable=tuple(sorted(set(undecidable))),
+        cross_module_passes=tuple(sorted(cross)),
+    )
 
 
-def _derive_config_consumer_attrs(root: Path) -> dict[str, tuple[str, ...]]:
-    """Mechanically derive the config consumer map under *root*.
+# Builtins that never consume a config attribute and are therefore not a
+# cross-module pass when a receiver is passed to them.
+_BUILTIN_CALL_NAMES = frozenset({
+    "isinstance", "issubclass", "bool", "str", "len", "type", "repr", "id",
+    "print", "format", "int", "set", "list", "dict", "tuple", "vars",
+    "getattr", "setattr", "delattr", "hasattr",
+})
 
-    Pure, deterministic AST parsing of every ``.py`` module under *root*: no
-    import side effects, no network, no writes.  Returns
-    ``{module_relpath: sorted(referenced attrs)}`` for every module that
-    references at least one config attribute, so a newly added consumer module
-    is automatically included.
-    """
-    derived: dict[str, tuple[str, ...]] = {}
+
+def _scan_real_modules(root: Path) -> dict[str, _ConfigConsumption]:
+    """Analyse every real ``.py`` module under *root* (pure AST)."""
+    derived: dict[str, _ConfigConsumption] = {}
     for path in sorted(root.rglob("*.py")):
         if "__pycache__" in path.parts:
             continue
-        try:
-            tree = ast.parse(path.read_text(encoding="utf-8"))
-        except (OSError, SyntaxError, UnicodeDecodeError):
-            continue
-        attrs = _referenced_config_attrs_in_tree(tree)
-        if attrs:
-            derived[path.relative_to(root).as_posix()] = tuple(sorted(attrs))
+        tree = ast.parse(path.read_text(encoding="utf-8"))
+        consumption = _analyze_config_consumption(tree)
+        if any(consumption):
+            derived[path.relative_to(root).as_posix()] = consumption
     return derived
 
 
-def _copy_crl_tree(destination: Path) -> Path:
-    """Copy the real ``crl/`` source tree (no bytecode) for derivation controls."""
-    root = destination / "crl"
-    shutil.copytree(
-        _CRL_ROOT, root,
-        ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
-    return root
+@functools.lru_cache(maxsize=4)
+def _scan_real_modules_cached(root: str) -> dict[str, _ConfigConsumption]:
+    return _scan_real_modules(Path(root))
+
+
+def _derive_config_consumption(
+    root: Path,
+    *,
+    extra_sources: dict[str, str] | None = None,
+    exclude: tuple[str, ...] = (),
+) -> dict[str, _ConfigConsumption]:
+    """Derive the config-consumer surface for every module under *root*.
+
+    Pure, deterministic AST parsing: no import side effects, no network, no
+    writes.  A module is included when at least one projection is non-empty so
+    a newly added consumer/receiver is auto-included.  A file that cannot be
+    parsed fails the gate loudly rather than being silently skipped.
+
+    ``extra_sources`` are synthetic modules (name -> source) analysed exactly
+    like files on disk; ``exclude`` removes real modules.  The resident
+    controls use these to mutate the scanned package without touching it.
+    """
+    derived = dict(_scan_real_modules_cached(str(root)))
+    for relative in exclude:
+        derived.pop(relative, None)
+    for relative, source in (extra_sources or {}).items():
+        consumption = _analyze_config_consumption(ast.parse(source))
+        if any(consumption):
+            derived[relative] = consumption
+    return derived
+
+
+def _project(
+    derived: dict[str, _ConfigConsumption], field: str,
+) -> dict[str, tuple[str, ...]]:
+    """Project one field of the derived consumption, dropping empty modules."""
+    return {
+        module: getattr(consumption, field)
+        for module, consumption in derived.items()
+        if getattr(consumption, field)
+    }
 
 
 def _missing_config_attrs(config: Any, attrs: frozenset[str]) -> list[str]:
@@ -550,16 +1054,44 @@ class _Harness:
 # ---------------------------------------------------------------------------
 
 class ConsumerConfigAttributeGateTests(unittest.TestCase):
-    def test_derived_consumer_module_map_matches_frozen_expected(self):
-        """The consumer module set is mechanically derived, not hard-coded.
+    def _derived(self) -> dict[str, _ConfigConsumption]:
+        return _derive_config_consumption(_CRL_ROOT)
 
-        A new module referencing config attributes, a removed/renamed module,
-        or a changed reference in an existing module all change the derived map
-        and must fail until the frozen expectation is explicitly updated.
-        """
+    def _with_synthetic_module(
+        self, source: str,
+    ) -> dict[str, _ConfigConsumption]:
+        """Derive the package surface plus a synthetic consumer module."""
+        return _derive_config_consumption(
+            _CRL_ROOT,
+            extra_sources={"audit_synthetic_consumer.py": source},
+        )
+
+    def test_derived_consumer_attrs_match_frozen_expected(self):
+        """The attribute map is mechanically derived, not hard-coded."""
         self.assertEqual(
-            _derive_config_consumer_attrs(_CRL_ROOT),
+            _project(self._derived(), "attrs"),
             EXPECTED_CONFIG_CONSUMER_ATTRS_BY_MODULE,
+        )
+
+    def test_derived_receiver_functions_match_frozen_expected(self):
+        """The set of functions that receive config is frozen."""
+        self.assertEqual(
+            _project(self._derived(), "receiver_functions"),
+            EXPECTED_CONFIG_RECEIVER_FUNCTIONS_BY_MODULE,
+        )
+
+    def test_undeclared_undecidable_access_fails_gate(self):
+        """Undecidable accesses are an explicit, frozen residual set."""
+        self.assertEqual(
+            _project(self._derived(), "undecidable"),
+            EXPECTED_UNDECIDABLE_CONFIG_ACCESSES_BY_MODULE,
+        )
+
+    def test_undeclared_cross_module_pass_fails_gate(self):
+        """Cross-module receiver passes are an explicit, frozen set."""
+        self.assertEqual(
+            _project(self._derived(), "cross_module_passes"),
+            EXPECTED_CROSS_MODULE_CONFIG_PASSES_BY_MODULE,
         )
 
     def test_v2_worker_facade_provides_every_referenced_attribute(self):
@@ -582,57 +1114,22 @@ class ConsumerConfigAttributeGateTests(unittest.TestCase):
         self.assertEqual(
             _missing_config_attrs(config, EXPECTED_READ_ONLY_FACADE_ATTRS), [])
 
-    def test_control_new_config_consumer_module_fails_gate(self):
-        """§4.13: a newly added config consumer module is auto-included.
+    def test_frozen_attribute_set_matches_derived_batch_modules(self):
+        """The v2 Worker facade contract is the derived batch-family union."""
+        derived = self._derived()
+        batch_attrs: set[str] = set()
+        for module in _BATCH_CONSUMER_MODULES:
+            batch_attrs |= set(derived[module].attrs)
+        self.assertEqual(batch_attrs, set(EXPECTED_CONSUMER_CONFIG_ATTRS))
 
-        Deriving against a copy of the real package reproduces the frozen map;
-        adding a synthetic module that references a config attribute makes the
-        derived map differ, so the resident equality gate fails.
-        """
-        with tempfile.TemporaryDirectory() as tmp:
-            root = _copy_crl_tree(Path(tmp))
-            self.assertEqual(
-                _derive_config_consumer_attrs(root),
-                EXPECTED_CONFIG_CONSUMER_ATTRS_BY_MODULE)
-            (root / "audit_synthetic_consumer.py").write_text(
-                "def use(config):\n    return config.audit_new_required\n",
-                encoding="utf-8")
-            derived = _derive_config_consumer_attrs(root)
-            self.assertNotEqual(derived, EXPECTED_CONFIG_CONSUMER_ATTRS_BY_MODULE)
-            self.assertEqual(
-                derived["audit_synthetic_consumer.py"],
-                ("audit_new_required",))
-
-    def test_control_removed_consumer_module_fails_gate(self):
-        """§4.13: removing a consumer module makes the derived map differ."""
-        with tempfile.TemporaryDirectory() as tmp:
-            root = _copy_crl_tree(Path(tmp))
-            (root / "operation_eligibility.py").unlink()
-            derived = _derive_config_consumer_attrs(root)
-            self.assertNotEqual(derived, EXPECTED_CONFIG_CONSUMER_ATTRS_BY_MODULE)
-            self.assertNotIn("operation_eligibility.py", derived)
-
-    def test_control_shrunk_frozen_module_set_fails_gate(self):
-        """§4.13: shrinking the frozen module set fails the equality gate."""
-        derived = _derive_config_consumer_attrs(_CRL_ROOT)
-        shrunk = dict(EXPECTED_CONFIG_CONSUMER_ATTRS_BY_MODULE)
-        del shrunk["operation_eligibility.py"]
-        self.assertNotEqual(derived, shrunk)
-
-    def test_control_expanded_frozen_module_set_fails_gate(self):
-        """§4.13: expanding the frozen module set fails the equality gate."""
-        derived = _derive_config_consumer_attrs(_CRL_ROOT)
-        expanded = dict(EXPECTED_CONFIG_CONSUMER_ATTRS_BY_MODULE)
-        expanded["audit_synthetic_consumer.py"] = ("audit_new_required",)
-        self.assertNotEqual(derived, expanded)
-
-    def test_control_changed_attribute_reference_fails_gate(self):
-        """§4.13: a changed reference in an existing module fails the gate."""
-        derived = _derive_config_consumer_attrs(_CRL_ROOT)
-        changed = dict(EXPECTED_CONFIG_CONSUMER_ATTRS_BY_MODULE)
-        changed["operation_eligibility.py"] = tuple(sorted(
-            set(changed["operation_eligibility.py"]) | {"audit_new_required"}))
-        self.assertNotEqual(derived, changed)
+    def test_frozen_read_only_attribute_set_matches_derived_consumers(self):
+        """The read-only facade contract covers api.py + the batch family."""
+        derived = self._derived()
+        read_only_attrs: set[str] = set()
+        for module in _READ_ONLY_CONSUMER_MODULES:
+            read_only_attrs |= set(derived[module].attrs)
+        self.assertEqual(
+            read_only_attrs, set(EXPECTED_READ_ONLY_FACADE_ATTRS))
 
     def test_control_hiding_any_required_attribute_fails_gate(self):
         """§4.13: the reconciliation gate is load-bearing.
@@ -655,32 +1152,243 @@ class ConsumerConfigAttributeGateTests(unittest.TestCase):
                 msg=f"hiding {name!r} must be detected by the gate",
             )
 
-    def test_frozen_attribute_set_matches_derived_batch_modules(self):
-        """The v2 Worker facade contract is the derived batch-family union."""
-        derived = _derive_config_consumer_attrs(_CRL_ROOT)
-        batch_attrs: set[str] = set()
-        for module in _BATCH_CONSUMER_MODULES:
-            batch_attrs |= set(derived[module])
-        self.assertEqual(batch_attrs, set(EXPECTED_CONSUMER_CONFIG_ATTRS))
+    # -- coverage-class controls: mutation must make the gate fail ----------
+
+    def test_control_new_config_consumer_module_fails_gate(self):
+        """A newly added config consumer module is auto-included."""
+        derived = self._with_synthetic_module(
+            "def use(config):\n    return config.audit_new_required\n")
+        self.assertNotEqual(
+            _project(derived, "attrs"),
+            EXPECTED_CONFIG_CONSUMER_ATTRS_BY_MODULE)
+        self.assertEqual(
+            derived["audit_synthetic_consumer.py"].attrs,
+            ("audit_new_required",))
+
+    def test_control_removed_consumer_module_fails_gate(self):
+        """Removing a consumer module makes the derived map differ."""
+        derived = _derive_config_consumption(
+            _CRL_ROOT, exclude=("operation_eligibility.py",))
+        self.assertNotEqual(
+            _project(derived, "attrs"),
+            EXPECTED_CONFIG_CONSUMER_ATTRS_BY_MODULE)
+
+    def test_control_shrunk_frozen_module_set_fails_gate(self):
+        """Shrinking the frozen module set fails the equality gate."""
+        derived = _project(self._derived(), "attrs")
+        shrunk = dict(EXPECTED_CONFIG_CONSUMER_ATTRS_BY_MODULE)
+        del shrunk["operation_eligibility.py"]
+        self.assertNotEqual(derived, shrunk)
+
+    def test_control_expanded_frozen_module_set_fails_gate(self):
+        """Expanding the frozen module set fails the equality gate."""
+        derived = _project(self._derived(), "attrs")
+        expanded = dict(EXPECTED_CONFIG_CONSUMER_ATTRS_BY_MODULE)
+        expanded["audit_synthetic_consumer.py"] = ("audit_new_required",)
+        self.assertNotEqual(derived, expanded)
+
+    def test_control_changed_attribute_reference_fails_gate(self):
+        """A changed reference in an existing module fails the gate."""
+        derived = _project(self._derived(), "attrs")
+        changed = dict(EXPECTED_CONFIG_CONSUMER_ATTRS_BY_MODULE)
+        changed["operation_eligibility.py"] = tuple(sorted(
+            set(changed["operation_eligibility.py"]) | {"audit_new_required"}))
+        self.assertNotEqual(derived, changed)
 
     def test_control_shrinking_frozen_attribute_set_fails_gate(self):
-        """§4.13: the frozen attribute set is not a dynamic count."""
-        derived = _derive_config_consumer_attrs(_CRL_ROOT)
+        """The frozen attribute set is not a dynamic count."""
+        derived = self._derived()
         batch_attrs: set[str] = set()
         for module in _BATCH_CONSUMER_MODULES:
-            batch_attrs |= set(derived[module])
+            batch_attrs |= set(derived[module].attrs)
         reduced = set(EXPECTED_CONSUMER_CONFIG_ATTRS)
         reduced.discard("trusted_upstream_options_for_repository")
         self.assertNotEqual(batch_attrs, reduced)
 
-    def test_frozen_read_only_attribute_set_matches_derived_consumers(self):
-        """The read-only facade contract covers api.py + the batch family."""
-        derived = _derive_config_consumer_attrs(_CRL_ROOT)
-        read_only_attrs: set[str] = set()
-        for module in _READ_ONLY_CONSUMER_MODULES:
-            read_only_attrs |= set(derived[module])
+    def test_control_alias_assignment_reference_fails_gate(self):
+        """§4.13: ``c = config; c.x`` is no longer a silent escape."""
+        derived = self._with_synthetic_module(
+            "def use(config):\n"
+            "    c = config\n"
+            "    return c.alias_required\n")
+        self.assertNotEqual(
+            _project(derived, "attrs"),
+            EXPECTED_CONFIG_CONSUMER_ATTRS_BY_MODULE)
         self.assertEqual(
-            read_only_attrs, set(EXPECTED_READ_ONLY_FACADE_ATTRS))
+            derived["audit_synthetic_consumer.py"].attrs,
+            ("alias_required",))
+
+    def test_control_tuple_alias_reference_fails_gate(self):
+        """Tuple-unpacking an alias is resolved too."""
+        derived = self._with_synthetic_module(
+            "def use(config):\n"
+            "    (c,) = (config,)\n"
+            "    return c.tuple_required\n")
+        self.assertNotEqual(
+            _project(derived, "attrs"),
+            EXPECTED_CONFIG_CONSUMER_ATTRS_BY_MODULE)
+        self.assertEqual(
+            derived["audit_synthetic_consumer.py"].attrs,
+            ("tuple_required",))
+
+    def test_control_helper_parameter_propagation_fails_gate(self):
+        """A helper that receives config and reads an attribute is resolved."""
+        derived = self._with_synthetic_module(
+            "def helper(cfg):\n"
+            "    return cfg.helper_required\n"
+            "def caller():\n"
+            "    return helper(config)\n")
+        self.assertNotEqual(
+            _project(derived, "attrs"),
+            EXPECTED_CONFIG_CONSUMER_ATTRS_BY_MODULE)
+        self.assertEqual(
+            derived["audit_synthetic_consumer.py"].attrs,
+            ("helper_required",))
+
+    def test_control_keyword_helper_propagation_fails_gate(self):
+        """Keyword-argument parameter propagation is resolved too."""
+        derived = self._with_synthetic_module(
+            "def helper(cfg):\n"
+            "    return cfg.keyword_required\n"
+            "def caller():\n"
+            "    return helper(cfg=config)\n")
+        self.assertNotEqual(
+            _project(derived, "attrs"),
+            EXPECTED_CONFIG_CONSUMER_ATTRS_BY_MODULE)
+        self.assertEqual(
+            derived["audit_synthetic_consumer.py"].attrs,
+            ("keyword_required",))
+
+    def test_control_lambda_parameter_propagation_fails_gate(self):
+        """A lambda parameter bound to config is resolved."""
+        derived = self._with_synthetic_module(
+            "def use(config):\n"
+            "    read = lambda cfg: cfg.lambda_required\n"
+            "    return read(config)\n")
+        self.assertNotEqual(
+            _project(derived, "attrs"),
+            EXPECTED_CONFIG_CONSUMER_ATTRS_BY_MODULE)
+        self.assertEqual(
+            derived["audit_synthetic_consumer.py"].attrs,
+            ("lambda_required",))
+
+    def test_control_self_config_reference_fails_gate(self):
+        """``self._config = config`` plus ``self._config.x`` is resolved."""
+        derived = self._with_synthetic_module(
+            "class Consumer:\n"
+            "    def __init__(self, config):\n"
+            "        self._config = config\n"
+            "    def read(self):\n"
+            "        return self._config.self_required\n")
+        self.assertNotEqual(
+            _project(derived, "attrs"),
+            EXPECTED_CONFIG_CONSUMER_ATTRS_BY_MODULE)
+        consumption = derived["audit_synthetic_consumer.py"]
+        self.assertIn("self_required", consumption.attrs)
+        self.assertIn("read", consumption.receiver_functions)
+
+    def test_control_vars_config_fails_gate(self):
+        """§4.13: ``vars(config)`` is a fail-closed declared residual."""
+        derived = self._with_synthetic_module(
+            "def use(config):\n    return vars(config)\n")
+        self.assertNotEqual(
+            _project(derived, "undecidable"),
+            EXPECTED_UNDECIDABLE_CONFIG_ACCESSES_BY_MODULE)
+        self.assertEqual(
+            derived["audit_synthetic_consumer.py"].undecidable,
+            ("use:vars(config)",))
+
+    def test_control_nonliteral_getattr_fails_gate(self):
+        """A non-literal ``getattr(config, name)`` is fail-closed."""
+        derived = self._with_synthetic_module(
+            "def use(config, name):\n    return getattr(config, name)\n")
+        self.assertNotEqual(
+            _project(derived, "undecidable"),
+            EXPECTED_UNDECIDABLE_CONFIG_ACCESSES_BY_MODULE)
+        self.assertEqual(
+            derived["audit_synthetic_consumer.py"].undecidable,
+            ("use:getattr(config,<non-literal>)",))
+
+    def test_control_dict_attribute_fails_gate(self):
+        """``config.__dict__`` is fail-closed."""
+        derived = self._with_synthetic_module(
+            "def use(config):\n    return config.__dict__\n")
+        self.assertEqual(
+            derived["audit_synthetic_consumer.py"].undecidable,
+            ("use:config.__dict__",))
+
+    def test_control_subscript_fails_gate(self):
+        """A subscript on a receiver is fail-closed."""
+        derived = self._with_synthetic_module(
+            "def use(config):\n    return config[0]\n")
+        self.assertEqual(
+            derived["audit_synthetic_consumer.py"].undecidable,
+            ("use:config[<dynamic>]",))
+
+    def test_control_returned_receiver_fails_gate(self):
+        """Returning a receiver (an escape) is fail-closed."""
+        derived = self._with_synthetic_module(
+            "def use(config):\n    return config\n")
+        self.assertEqual(
+            derived["audit_synthetic_consumer.py"].undecidable,
+            ("use:return config",))
+
+    def test_control_container_receiver_fails_gate(self):
+        """Storing a receiver in a container is fail-closed."""
+        derived = self._with_synthetic_module(
+            "def use(config):\n    return [config]\n")
+        self.assertEqual(
+            derived["audit_synthetic_consumer.py"].undecidable,
+            ("use:container(config)",))
+
+    def test_control_new_receiver_function_fails_gate(self):
+        """A new attr-less receiver function still fails the frozen set."""
+        derived = self._with_synthetic_module(
+            "def use(config):\n    return 1\n")
+        self.assertNotEqual(
+            _project(derived, "receiver_functions"),
+            EXPECTED_CONFIG_RECEIVER_FUNCTIONS_BY_MODULE)
+        self.assertEqual(
+            derived["audit_synthetic_consumer.py"].receiver_functions,
+            ("use",))
+
+    def test_control_cross_module_pass_fails_gate(self):
+        """A new cross-module receiver pass fails the frozen set."""
+        derived = self._with_synthetic_module(
+            "from .operation_eligibility import compute_artifact_eligibility\n"
+            "def use(config):\n"
+            "    return compute_artifact_eligibility(config)\n")
+        self.assertNotEqual(
+            _project(derived, "cross_module_passes"),
+            EXPECTED_CROSS_MODULE_CONFIG_PASSES_BY_MODULE)
+        self.assertEqual(
+            derived["audit_synthetic_consumer.py"].cross_module_passes,
+            ("use->compute_artifact_eligibility",))
+
+    def test_control_shrinking_frozen_receiver_set_fails_gate(self):
+        """Removing a receiver function from the frozen set fails."""
+        derived = _project(self._derived(), "receiver_functions")
+        shrunk = {
+            module: tuple(name for name in names if name != "__init__")
+            for module, names in EXPECTED_CONFIG_RECEIVER_FUNCTIONS_BY_MODULE.items()
+        }
+        self.assertNotEqual(derived, shrunk)
+
+    def test_control_expanding_frozen_undecidable_set_fails_gate(self):
+        """Expanding the frozen undecidable set fails the equality gate."""
+        derived = _project(self._derived(), "undecidable")
+        expanded = dict(EXPECTED_UNDECIDABLE_CONFIG_ACCESSES_BY_MODULE)
+        expanded.setdefault("api.py", ())
+        expanded["api.py"] = expanded["api.py"] + ("audit:vars(config)",)
+        self.assertNotEqual(derived, expanded)
+
+    def test_control_expanding_frozen_cross_module_set_fails_gate(self):
+        """Expanding the frozen cross-module set fails the equality gate."""
+        derived = _project(self._derived(), "cross_module_passes")
+        expanded = dict(EXPECTED_CROSS_MODULE_CONFIG_PASSES_BY_MODULE)
+        expanded.setdefault("api.py", ())
+        expanded["api.py"] = expanded["api.py"] + ("audit->audit_callee",)
+        self.assertNotEqual(derived, expanded)
 
 
 # ---------------------------------------------------------------------------
@@ -972,6 +1680,125 @@ class BatchFailureDiagnosticTests(unittest.TestCase):
         self.assertIn("Bearer ***", diagnostic)
         self.assertIn("https://***@", diagnostic)
 
+    def test_diagnostic_redacts_standard_digest_parameter_list(self):
+        """A standard multi-parameter Digest header is de-valued as a whole."""
+        message = (
+            'Digest username="robot", realm="registry", '
+            f'nonce="{_DIGEST_NONCE}", uri="/v2/team/app/manifests/latest", '
+            f'response="{_DIGEST_RESPONSE}", qop=auth, nc=00000001, '
+            'cnonce="abcdef0123456789", opaque="deadbeef", algorithm=MD5'
+        )
+        diagnostic = batch_failure_diagnostic(RuntimeError(message))
+        for canary in _DIGEST_CANARIES:
+            self.assertNotIn(canary, diagnostic)
+            self.assertNotIn(canary[:12], diagnostic)
+        self.assertIn("Digest ***", diagnostic)
+        self.assertLessEqual(
+            len(diagnostic), len("RuntimeError: ") + 200)
+
+    def test_diagnostic_redacts_digest_case_insensitive_and_quoted_commas(self):
+        message = (
+            'dIgEsT Username="robot,admin", nonce="' + _DIGEST_NONCE + '", '
+            'RESPONSE="' + _DIGEST_RESPONSE + '", qop="auth, auth-int"'
+        )
+        diagnostic = batch_failure_diagnostic(RuntimeError(message))
+        for canary in _DIGEST_CANARIES:
+            self.assertNotIn(canary, diagnostic)
+            self.assertNotIn(canary[:12], diagnostic)
+
+    def test_diagnostic_redacts_auth_header_with_unknown_scheme(self):
+        """An explicit Authorization header with any scheme is de-valued."""
+        for header in ("Authorization", "Proxy-Authorization"):
+            message = (
+                f'{header}: NewFutureScheme nonce="{_DIGEST_NONCE}", '
+                f'response="{_DIGEST_RESPONSE}", custom="value"'
+            )
+            diagnostic = batch_failure_diagnostic(RuntimeError(message))
+            for canary in _DIGEST_CANARIES:
+                self.assertNotIn(canary, diagnostic)
+                self.assertNotIn(canary[:12], diagnostic)
+
+    def test_diagnostic_redacts_bare_digest_parameter_list(self):
+        """A Digest parameter list whose scheme word was dropped is de-valued."""
+        message = (
+            f'nonce="{_DIGEST_NONCE}", response="{_DIGEST_RESPONSE}", '
+            'qop=auth, nc=00000001'
+        )
+        diagnostic = batch_failure_diagnostic(RuntimeError(message))
+        for canary in _DIGEST_CANARIES:
+            self.assertNotIn(canary, diagnostic)
+            self.assertNotIn(canary[:12], diagnostic)
+
+    def test_diagnostic_redacts_digest_crossing_truncation_boundary(self):
+        """The whole Digest list is removed before the 200-char truncation."""
+        message = (
+            "A" * 160
+            + ' Digest username="u", nonce="' + _DIGEST_NONCE
+            + '", response="' + _DIGEST_RESPONSE + '", qop=auth'
+        )
+        self.assertGreater(len("A" * 160 + ' Digest username="u", nonce="'), 150)
+        diagnostic = batch_failure_diagnostic(RuntimeError(message))
+        for canary in _DIGEST_CANARIES:
+            self.assertNotIn(canary, diagnostic)
+            self.assertNotIn(canary[:12], diagnostic)
+        self.assertIn("Digest ***", diagnostic)
+
+    def test_digest_canary_not_leaked_in_operation_or_events(self):
+        """Sink 1/2: Operation error_message/status_reason/operation_events."""
+        harness, artifact_id, config = self._seeded()
+        _batch_id, parent_id = self._queue_parent(harness, config, artifact_id)
+        worker = Worker(config)
+        message = (
+            'Digest username="robot", nonce="' + _DIGEST_NONCE + '", '
+            'response="' + _DIGEST_RESPONSE + '", qop=auth, nc=00000001'
+        )
+        with unittest.mock.patch(
+                "crl.artifact_evidence_batch_coordinator.materialize_batch",
+                side_effect=RuntimeError(message)):
+            worker.run_once(operation_id=parent_id)
+        parent = harness.operation(parent_id)
+        blob = " ".join([
+            parent["error_message"] or "",
+            parent["status_reason"] or "",
+            harness.operation_event_blobs(parent_id),
+        ])
+        self.assertIn("RuntimeError", blob)
+        for canary in _DIGEST_CANARIES:
+            self.assertNotIn(canary, blob)
+            self.assertNotIn(canary[:12], blob)
+
+    def test_digest_canary_not_leaked_in_batch_event_or_stderr(self):
+        """Sink 3/4: Batch event message and the Worker tick stderr fallback."""
+        harness, artifact_id, config = self._seeded()
+        batch_id, _parent_id = self._queue_parent(
+            harness, config, artifact_id)
+        message = (
+            'Digest username="robot", nonce="' + _DIGEST_NONCE + '", '
+            'response="' + _DIGEST_RESPONSE + '"'
+        )
+        with unittest.mock.patch(
+                "crl.artifact_evidence_batch_coordinator.compute_batch_plan",
+                side_effect=ValueError(message)):
+            coordinator_tick(harness.db_path, config, harness.objects_dir)
+        events = " ".join(e["message"] for e in harness.batch_events(batch_id))
+        self.assertIn("ValueError", events)
+        for canary in _DIGEST_CANARIES:
+            self.assertNotIn(canary, events)
+            self.assertNotIn(canary[:12], events)
+
+        worker = Worker(config)
+        buffer = io.StringIO()
+        with unittest.mock.patch(
+                "crl.artifact_evidence_batch_coordinator.coordinator_tick",
+                side_effect=ValueError(message)), \
+                contextlib.redirect_stderr(buffer):
+            worker._reconcile_artifact_evidence_batches()
+        captured = buffer.getvalue()
+        self.assertIn("ValueError", captured)
+        for canary in _DIGEST_CANARIES:
+            self.assertNotIn(canary, captured)
+            self.assertNotIn(canary[:12], captured)
+
     def test_diagnostic_fail_safe_on_throwing_secret_getter(self):
         class _ThrowingSecrets:
             @property
@@ -983,6 +1810,25 @@ class BatchFailureDiagnosticTests(unittest.TestCase):
 
         diagnostic = batch_failure_diagnostic(
             RuntimeError("failed token=" + _UNKNOWN_TOKEN), _ThrowingSecrets())
+        self.assertTrue(diagnostic.startswith("RuntimeError: "))
+        self.assertNotIn(_UNKNOWN_TOKEN, diagnostic)
+
+    def test_diagnostic_fail_safe_on_throwing_adapter_iterator(self):
+        class _ThrowingAdapters:
+            def __iter__(self):
+                raise RuntimeError("adapter boom")
+
+        class _ThrowingDoc:
+            adapters = _ThrowingAdapters()
+
+        class _ThrowingDocConfig:
+            _doc = _ThrowingDoc()
+
+            def __getattr__(self, name):
+                raise RuntimeError(f"getattr boom: {name}")
+
+        diagnostic = batch_failure_diagnostic(
+            RuntimeError("failed token=" + _UNKNOWN_TOKEN), _ThrowingDocConfig())
         self.assertTrue(diagnostic.startswith("RuntimeError: "))
         self.assertNotIn(_UNKNOWN_TOKEN, diagnostic)
 
@@ -1071,6 +1917,22 @@ class BatchFailureDiagnosticTests(unittest.TestCase):
                     lambda text, secrets: text):
             leaked = batch_failure_diagnostic(RuntimeError(message))
         self.assertIn(_UNKNOWN_TOKEN, leaked)
+
+    def test_control_disabling_redaction_leaks_digest_canary(self):
+        """§4.13: without redaction the Digest nonce/response are visible."""
+        message = (
+            'Digest username="robot", nonce="' + _DIGEST_NONCE + '", '
+            'response="' + _DIGEST_RESPONSE + '"'
+        )
+        with unittest.mock.patch(
+                "crl.artifact_evidence_batch_coordinator._redact_shapes",
+                lambda text: text), \
+                unittest.mock.patch(
+                    "crl.artifact_evidence_batch_coordinator._redact_values",
+                    lambda text, secrets: text):
+            leaked = batch_failure_diagnostic(RuntimeError(message))
+        for canary in _DIGEST_CANARIES:
+            self.assertIn(canary, leaked)
 
     def _seeded(self):
         patcher = _env(
