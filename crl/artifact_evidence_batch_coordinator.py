@@ -121,10 +121,18 @@ _COUNT_KEYS = {
 _SHA256_FULL_RE = re.compile(r"^[0-9a-f]{64}$")
 _PLAN_DIGEST_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
 
-# Bounded, value-stripped diagnostics for unexpected coordinator failures
-# (M1-F4).  Only the exception type plus a truncated, control-character-free
-# message are kept, with known secret values replaced before truncation.
+# Bounded, de-valued diagnostics for unexpected coordinator failures
+# (M1-F4).  The exception type plus a truncated, control-character-free message
+# are kept; credential-shaped key/value and header forms are de-valued first,
+# then resolved secret values are replaced, and only then is the result
+# truncated.  The whole construction is fail-safe: any failure while collecting
+# the resolved secrets, de-valuing or truncating degrades to the type-only
+# minimal form and never raises on the caller's failure path.
 _DIAGNOSTIC_MAX_CHARS = 200
+# The raw message is bounded before the (bounded) de-valuing so a pathological
+# exception string cannot amplify regex work; any secret that could survive the
+# 200-char truncation is fully inside this window.
+_RAW_MESSAGE_MAX_CHARS = 2048
 _EXCEPTION_TYPE_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,63}$")
 _SECRET_CONFIG_ATTRS = (
     "verifier_token",
@@ -139,21 +147,55 @@ _SECRET_ENV_MARKERS = ("TOKEN", "SECRET", "PASSWORD", "CREDENTIAL")
 # leaked one-character ambient value cannot destroy the diagnostic while a
 # real short credential is still removed.
 _SUBSTRING_REDACT_CHARS = 4
+# Generic credential shapes (unknown keys/values, not just resolved secrets).
+# A key containing one of these fragments followed by ``:``/``=`` has its value
+# removed; ``Bearer``/``Basic``/``Digest`` header credentials are removed too.
+_SENSITIVE_KEY_FRAGMENTS = (
+    "token",
+    "secret",
+    "passwd",
+    "password",
+    "credential",
+    "authorization",
+    "api_key",
+    "apikey",
+    "private_key",
+    "key",
+)
+_KV_REDACT_RE = re.compile(
+    r"(?i)(?P<key>[A-Za-z0-9_.\-]*"
+    r"(?:" + "|".join(
+        re.escape(fragment) for fragment in _SENSITIVE_KEY_FRAGMENTS) + r")"
+    r"[A-Za-z0-9_.\-]*)"
+    r"(?P<sep>\s*[:=]\s*)"
+    r"(?P<val>\"(?:[^\"\\]|\\.)*\"|'(?:[^'\\]|\\.)*'|[^\s)\]}\"']+)"
+)
+_BEARER_REDACT_RE = re.compile(
+    r"(?i)\b(?P<scheme>bearer|basic|digest)\s+(?P<val>[A-Za-z0-9._~+/=\-]+)")
+# URL userinfo (``scheme://user:password@host``) is a credential vector too.
+_URL_USERINFO_REDACT_RE = re.compile(
+    r"(?i)(?P<scheme>[a-z][a-z0-9+.\-]*://)(?P<userinfo>[^/\s@]+)@")
 
 
 def _adapter_credential_env_names(config: Any) -> tuple[str, ...]:
     """Environment selector names the validated document's adapters bind."""
-    doc = getattr(config, "_doc", None)
-    adapters = getattr(doc, "adapters", None) or []
     names: set[str] = set()
+    try:
+        doc = getattr(config, "_doc", None)
+        adapters = getattr(doc, "adapters", None) or []
+    except Exception:
+        return ()
     for adapter in adapters:
-        credential = getattr(adapter, "registry_credential", None)
-        if credential is None:
+        try:
+            credential = getattr(adapter, "registry_credential", None)
+            if credential is None:
+                continue
+            for attr in ("token_env", "username_env", "password_env"):
+                name = getattr(credential, attr, None)
+                if isinstance(name, str) and name:
+                    names.add(name)
+        except Exception:
             continue
-        for attr in ("token_env", "username_env", "password_env"):
-            name = getattr(credential, attr, None)
-            if isinstance(name, str) and name:
-                names.add(name)
     return tuple(sorted(names))
 
 
@@ -164,27 +206,43 @@ def _diagnostic_secret_values(config: Any = None) -> tuple[str, ...]:
     the validated document's adapters select from the environment, and every
     environment value whose name looks secret-bearing (mirroring
     ``crl.operations.tool_handlers._sanitize_stderr``).  No secret is excluded
-    because of its length; short values are handled by ``_redact``.
+    because of its length; short values are handled by ``_redact``.  A throwing
+    getter or malformed document degrades to the values that could still be
+    resolved instead of failing the diagnostic.
     """
     values: set[str] = set()
     if config is not None:
         for name in _SECRET_CONFIG_ATTRS:
-            value = getattr(config, name, None)
+            try:
+                value = getattr(config, name, None)
+            except Exception:
+                continue
             if isinstance(value, str) and value:
                 values.add(value)
         for env_name in _adapter_credential_env_names(config):
-            value = os.environ.get(env_name, "")
+            try:
+                value = os.environ.get(env_name, "")
+            except Exception:
+                continue
             if isinstance(value, str) and value:
                 values.add(value)
-    for key, value in os.environ.items():
-        if not any(marker in key.upper() for marker in _SECRET_ENV_MARKERS):
+    try:
+        environ_items = list(os.environ.items())
+    except Exception:
+        environ_items = []
+    for key, value in environ_items:
+        try:
+            if not any(
+                    marker in key.upper() for marker in _SECRET_ENV_MARKERS):
+                continue
+        except Exception:
             continue
         if isinstance(value, str) and value:
             values.add(value)
     return tuple(sorted(values))
 
 
-def _redact(message: str, secrets: tuple[str, ...]) -> str:
+def _redact_values(message: str, secrets: tuple[str, ...]) -> str:
     for secret in secrets:
         if len(secret) >= _SUBSTRING_REDACT_CHARS:
             message = message.replace(secret, "***")
@@ -195,25 +253,55 @@ def _redact(message: str, secrets: tuple[str, ...]) -> str:
     return message
 
 
+def _redact_shapes(message: str) -> str:
+    """De-value unknown credential-shaped key/value and header forms."""
+    message = _URL_USERINFO_REDACT_RE.sub(
+        lambda m: m.group("scheme") + "***@", message)
+    message = _BEARER_REDACT_RE.sub(
+        lambda m: m.group("scheme") + " ***", message)
+    message = _KV_REDACT_RE.sub(
+        lambda m: m.group("key") + m.group("sep") + "***", message)
+    return message
+
+
+def _exception_type_name(exc: BaseException) -> str:
+    try:
+        name = type(exc).__name__
+    except Exception:
+        return "Exception"
+    if not isinstance(name, str) or not _EXCEPTION_TYPE_RE.match(name):
+        return "Exception"
+    return name
+
+
 def batch_failure_diagnostic(exc: BaseException, config: Any = None) -> str:
     """A bounded, de-valued diagnostic for an unexpected coordinator failure.
 
     Returns ``"<ExceptionType>: <bounded message>"``.  The type is normalised
-    to a safe identifier; the message has control characters removed, every
-    known secret value replaced with ``***`` and is truncated to a fixed bound.
-    ``str(exc)`` is never persisted or logged verbatim — truncation alone is
-    not sanitization, so redaction of the resolved secret values happens first.
+    to a safe identifier; the message has control characters removed, generic
+    credential-shaped key/value and ``Bearer``/``Basic``/``Digest`` header
+    forms de-valued, then every known secret value replaced with ``***``, and is
+    truncated to a fixed bound.  Redaction always precedes truncation, so a
+    secret crossing the truncation boundary can never be persisted as a
+    fragment.  ``str(exc)`` is never persisted or logged verbatim.  The whole
+    construction is fail-safe: any failure degrades to the type-only minimal
+    form and never raises on the caller's failure path.
     """
-    type_name = type(exc).__name__
-    if not isinstance(type_name, str) or not _EXCEPTION_TYPE_RE.match(type_name):
-        type_name = "Exception"
+    type_name = _exception_type_name(exc)
     try:
         raw = str(exc)
     except Exception:
-        raw = ""
-    message = "".join(ch for ch in raw if ord(ch) >= 0x20 and ch != "\x7f")
-    message = _redact(message, _diagnostic_secret_values(config))
-    message = message[:_DIAGNOSTIC_MAX_CHARS]
+        return type_name
+    try:
+        if not isinstance(raw, str):
+            return type_name
+        raw = raw[:_RAW_MESSAGE_MAX_CHARS]
+        message = "".join(ch for ch in raw if ord(ch) >= 0x20 and ch != "\x7f")
+        message = _redact_shapes(message)
+        message = _redact_values(message, _diagnostic_secret_values(config))
+        message = message[:_DIAGNOSTIC_MAX_CHARS]
+    except Exception:
+        return type_name
     return f"{type_name}: {message}" if message else type_name
 
 
