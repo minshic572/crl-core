@@ -792,6 +792,10 @@ def _analyze_config_consumption(tree: ast.AST) -> _ConfigConsumption:
         if isinstance(node, ast.Attribute) and is_receiver(node.value):
             if node.attr == "__dict__":
                 mark(node, "config.__dict__")
+            elif node.attr in (
+                    "__getattribute__", "__getattr__", "__setattr__",
+                    "__delattr__"):
+                mark(node, f"config.{node.attr}(...)")
             elif not node.attr.startswith("_") and node.attr not in _DICT_LIKE_METHODS:
                 attrs.add(node.attr)
         if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.args:
@@ -818,6 +822,9 @@ def _analyze_config_consumption(tree: ast.AST) -> _ConfigConsumption:
             mark(node, "config[<dynamic>]")
         elif isinstance(holder, ast.Starred) and holder.value is node:
             mark(node, "starred(config)")
+        elif (isinstance(holder, ast.keyword) and holder.arg is None
+                and holder.value is node):
+            mark(node, "**config")
         elif isinstance(holder, ast.Return) and holder.value is node:
             mark(node, "return config")
         elif isinstance(holder, (ast.List, ast.Tuple, ast.Set, ast.Dict)):
@@ -1316,6 +1323,23 @@ class ConsumerConfigAttributeGateTests(unittest.TestCase):
         self.assertEqual(
             derived["audit_synthetic_consumer.py"].undecidable,
             ("use:config.__dict__",))
+
+    def test_control_dunder_access_fails_gate(self):
+        """A dunder accessor on a receiver is fail-closed."""
+        derived = self._with_synthetic_module(
+            "def use(config):\n"
+            "    return config.__getattribute__('dunder_required')\n")
+        self.assertEqual(
+            derived["audit_synthetic_consumer.py"].undecidable,
+            ("use:config.__getattribute__(...)",))
+
+    def test_control_double_star_receiver_fails_gate(self):
+        """Splatting a receiver into a call is fail-closed."""
+        derived = self._with_synthetic_module(
+            "def use(config):\n    return dict(**config)\n")
+        self.assertEqual(
+            derived["audit_synthetic_consumer.py"].undecidable,
+            ("use:**config",))
 
     def test_control_subscript_fails_gate(self):
         """A subscript on a receiver is fail-closed."""
