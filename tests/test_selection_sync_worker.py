@@ -40,6 +40,15 @@ from crl.operations.queue import (
     SELECTION_TARGET_URI,
     create_operation,
 )
+from crl.registry_presence import (
+    ABSENT,
+    PRESENT,
+    UNKNOWN,
+    artifact_presence,
+    latest_baseline,
+    repository_presence,
+)
+from crl.scope_repositories import scope_repository_uri
 from crl.worker import Worker, _V2WorkerConfig
 
 MEDIA_MANIFEST = "application/vnd.oci.image.manifest.v1+json"
@@ -61,6 +70,7 @@ class FakeOciRegistry:
         self.manifests: dict[str, tuple[bytes, str]] = {}
         self.blobs: dict[str, bytes] = {}
         self.referrers: dict[str, bytes] = {}
+        self.tag_index: dict[str, dict[str, str | None]] = {}
         self.requests: list[str] = []
         outer = self
 
@@ -90,13 +100,27 @@ class FakeOciRegistry:
             self.manifests[f"{repository}@{digest}"] = (body, media_type)
         return digest
 
+    def put_tag(self, repository: str, tag: str, body: bytes,
+                media_type: str) -> str:
+        """Register a manifest and bind *tag* to it (Tier 0 ``tags/list``)."""
+        digest = self.put_manifest(repository, body, media_type)
+        with self.lock:
+            self.tag_index.setdefault(repository, {})[tag] = digest
+        return digest
+
+    def advertise_tag(self, repository: str, tag: str,
+                      digest: str | None = None) -> None:
+        """Advertise a tag whose manifest may be absent (dangling tag)."""
+        with self.lock:
+            self.tag_index.setdefault(repository, {})[tag] = digest
+
     def _handle(self, handler: BaseHTTPRequestHandler) -> None:
         parsed = urllib.parse.urlsplit(handler.path)
         path = parsed.path
         with self.lock:
             self.requests.append(path)
         parts = path.split("/")
-        # /v2/<repo...>/manifests|referrers/<ref>
+        # /v2/<repo...>/manifests|referrers/<ref> and /v2/<repo...>/tags/list
         if len(parts) < 5 or parts[1] != "v2":
             handler.send_response(404)
             handler.send_header("Content-Length", "0")
@@ -105,9 +129,24 @@ class FakeOciRegistry:
         kind = parts[-2]
         ref = parts[-1]
         repository = "/".join(parts[2:-2])
+        if kind == "tags" and ref == "list":
+            with self.lock:
+                tags = sorted(self.tag_index.get(repository, {}).keys())
+            payload = json.dumps(
+                {"name": repository, "tags": tags}).encode()
+            handler.send_response(200)
+            handler.send_header("Content-Type", "application/json")
+            handler.send_header("Content-Length", str(len(payload)))
+            handler.end_headers()
+            handler.wfile.write(payload)
+            return
         if kind == "manifests":
             with self.lock:
                 entry = self.manifests.get(f"{repository}@{ref}")
+                if entry is None:
+                    digest = self.tag_index.get(repository, {}).get(ref)
+                    if digest is not None:
+                        entry = self.manifests.get(f"{repository}@{digest}")
             if entry is None:
                 handler.send_response(404)
                 handler.send_header("Content-Length", "0")
@@ -116,7 +155,8 @@ class FakeOciRegistry:
             body, media_type = entry
             handler.send_response(200)
             handler.send_header("Content-Type", media_type)
-            handler.send_header("Docker-Content-Digest", ref)
+            handler.send_header(
+                "Docker-Content-Digest", f"sha256:{_sha256_hex(body)}")
             handler.send_header("Content-Length", str(len(body)))
             handler.end_headers()
             handler.wfile.write(body)
@@ -488,6 +528,192 @@ class SelectionSyncWorkerTests(unittest.TestCase):
         op = self._operation("op-bad-selection")
         self.assertEqual(op["status"], "failed")
         self.assertEqual(op["error_code"], "invalid_target")
+
+
+class Tier0WiringTests(unittest.TestCase):
+    """Tier 0 observation is wired into the selection-sync production path.
+
+    The wiring (``Worker._run_tier0_observations``) must run after a
+    successful inclusion: ``repository_observations`` / ``tag_observations``
+    get rows, ``artifacts.last_seen_at`` is stamped, and the shared presence
+    classifier can no longer answer ``unknown`` for a reachable image.  A
+    falsifiability control disables the wiring and asserts the end-to-end
+    outcome disappears (design §3.2/§3.4, contract-baseline §5.3, §4.13).
+    """
+
+    def setUp(self):
+        self._tmpdir = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmpdir.cleanup)
+        self.data_dir = Path(self._tmpdir.name) / "data"
+        self.data_dir.mkdir(parents=True)
+        self.db_path = str(self.data_dir / "crl.db")
+        conn = connect(self.db_path)
+        migrate(conn)
+        conn.close()
+        self.registry = FakeOciRegistry()
+        self.addCleanup(self.registry.close)
+        self._env = unittest.mock.patch.dict(
+            os.environ,
+            {"CRL_REPOSITORY_SELECTION_OPERATIONS_ENABLED": "1"},
+        )
+        self._env.start()
+        self.addCleanup(self._env.stop)
+
+    def _raw_doc(self) -> dict:
+        return {
+            "config_version": 2,
+            "runtime": {"data_dir": str(self.data_dir),
+                        "listen_host": "127.0.0.1", "listen_port": 8080},
+            "limits": {"request_timeout_seconds": 5,
+                       "max_response_bytes": 1 << 20,
+                       "max_pages": 4, "page_size": 10, "max_attempts": 2},
+            "adapters": [{
+                "id": "oci.default",
+                "implementation": "builtin.oci-distribution.v1",
+                "registry_origin": self.registry.origin,
+                "allow_http": True,
+                "registry_credential": {"type": "none"},
+                "token_realms": [],
+            }],
+            "applications": [{"slug": APPLICATION}],
+            "targets": [],
+            "verification_policies": [],
+        }
+
+    def _config(self, raw: dict) -> _V2WorkerConfig:
+        doc = validate_and_build_config_v2(raw)
+        return _V2WorkerConfig(
+            doc, data_dir=str(self.data_dir), admin_token="t",
+            raw_config_sha256="a" * 64, raw_document=raw)
+
+    def _enqueue(self, *, targets: list[dict], key: str = "tier0-key") -> str:
+        request = {
+            "schema": "crl-repository-selection-sync-v1",
+            "adapterId": "oci.default",
+            "targets": targets,
+        }
+        with open_connection(self.db_path) as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                result = create_operation(
+                    conn,
+                    operation_type=SELECTION_OPERATION_TYPE,
+                    target={"kind": SELECTION_TARGET_KIND,
+                            "uri": SELECTION_TARGET_URI},
+                    requested_by="scope-config-operator",
+                    idempotency_key=key,
+                    ops_config={},
+                    selection_request=request,
+                    selection_document=validate_and_build_config_v2(
+                        self._raw_doc()),
+                )
+                conn.commit()
+            except BaseException:
+                conn.rollback()
+                raise
+        return result["operation"]["id"]
+
+    def _run(self, raw: dict, operation_id: str) -> int:
+        worker = Worker(self._config(raw))
+        return worker.run_once(operation_id=operation_id)
+
+    def _target_entry(self, repository: str, digests: list[str]) -> dict:
+        return {"repository": repository, "tags": [], "digests": digests,
+                "application": APPLICATION}
+
+    def _canonical(self, repository: str = REPOSITORY) -> str:
+        return scope_repository_uri(self.registry.origin, repository)
+
+    def _observation_state(self) -> dict:
+        canonical = self._canonical()
+        with open_connection(self.db_path) as conn:
+            observations = conn.execute(
+                "SELECT completeness, baseline_advancing, detail_code "
+                "FROM repository_observations WHERE repository_uri = ?",
+                (canonical,)).fetchall()
+            tags = conn.execute(
+                "SELECT tag, digest FROM tag_observations "
+                "WHERE repository_uri = ? ORDER BY tag ASC",
+                (canonical,)).fetchall()
+            artifact = conn.execute(
+                "SELECT id, repository_uri, digest_hex, last_seen_at "
+                "FROM artifacts WHERE repository_uri = ?", (canonical,)
+            ).fetchone()
+            presence = artifact_presence(conn, artifact) \
+                if artifact is not None else None
+            baseline = latest_baseline(conn, canonical)
+            repository_state = repository_presence(baseline)
+        return {
+            "observations": [dict(row) for row in observations],
+            "tags": [dict(row) for row in tags],
+            "artifact": dict(artifact) if artifact is not None else None,
+            "presence": presence,
+            "repository_state": repository_state,
+        }
+
+    def _batch_admission(self, artifact_id: str) -> dict:
+        from crl.artifact_evidence_batch_coordinator import (
+            _current_item_admission,
+        )
+        return _current_item_admission(self.db_path, None, artifact_id)
+
+    def test_successful_selection_runs_tier0_and_stamps_last_seen(self):
+        body = _manifest_body("tier0-e2e")
+        digest = self.registry.put_manifest(REPOSITORY, body, MEDIA_MANIFEST)
+        self.registry.put_tag(REPOSITORY, "latest", body, MEDIA_MANIFEST)
+        op_id = self._enqueue(
+            targets=[self._target_entry(REPOSITORY, [digest])])
+        self.assertEqual(self._run(self._raw_doc(), op_id), 0)
+        state = self._observation_state()
+        self.assertEqual(len(state["observations"]), 1)
+        self.assertEqual(state["observations"][0]["completeness"], "complete")
+        self.assertEqual(state["observations"][0]["baseline_advancing"], 1)
+        self.assertEqual(state["tags"], [{"tag": "latest", "digest": digest}])
+        self.assertIsNotNone(state["artifact"])
+        self.assertIsNotNone(state["artifact"]["last_seen_at"])
+        self.assertEqual(state["presence"], PRESENT)
+        self.assertEqual(state["repository_state"], PRESENT)
+        # Regression (requirement 5): the batch presence gate is now
+        # satisfiable for a reachable image — no registry_presence_unknown.
+        admission = self._batch_admission(state["artifact"]["id"])
+        self.assertEqual(admission["status"], "planned")
+        self.assertEqual(admission["presence"], PRESENT)
+
+    def test_failed_observation_stays_unknown_and_never_absent(self):
+        body = _manifest_body("tier0-neg")
+        digest = self.registry.put_manifest(REPOSITORY, body, MEDIA_MANIFEST)
+        # The tag is advertised but its manifest cannot be fetched: the
+        # observation is partial and must never advance the baseline or
+        # produce ``absent``.
+        self.registry.advertise_tag(
+            REPOSITORY, "dangling", f"sha256:{'f' * 64}")
+        op_id = self._enqueue(
+            targets=[self._target_entry(REPOSITORY, [digest])])
+        self.assertEqual(self._run(self._raw_doc(), op_id), 0)
+        state = self._observation_state()
+        self.assertEqual(len(state["observations"]), 1)
+        self.assertEqual(state["observations"][0]["completeness"], "partial")
+        self.assertEqual(state["observations"][0]["baseline_advancing"], 0)
+        self.assertEqual(state["tags"], [])
+        self.assertIsNone(state["artifact"]["last_seen_at"])
+        self.assertEqual(state["presence"], UNKNOWN)
+        self.assertEqual(state["repository_state"], UNKNOWN)
+        self.assertNotEqual(state["presence"], ABSENT)
+
+    def test_disabling_wiring_removes_the_observation(self):
+        body = _manifest_body("tier0-control")
+        digest = self.registry.put_manifest(REPOSITORY, body, MEDIA_MANIFEST)
+        self.registry.put_tag(REPOSITORY, "latest", body, MEDIA_MANIFEST)
+        op_id = self._enqueue(
+            targets=[self._target_entry(REPOSITORY, [digest])])
+        with unittest.mock.patch.object(
+                Worker, "_run_tier0_observations", lambda *a, **k: None):
+            self.assertEqual(self._run(self._raw_doc(), op_id), 0)
+        state = self._observation_state()
+        self.assertEqual(state["observations"], [])
+        self.assertEqual(state["tags"], [])
+        self.assertIsNone(state["artifact"]["last_seen_at"])
+        self.assertEqual(state["presence"], UNKNOWN)
 
 
 if __name__ == "__main__":

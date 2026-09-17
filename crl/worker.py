@@ -1284,6 +1284,17 @@ class Worker:
                 # Operation remains running — will be picked up by stale recovery.
                 return 1
 
+        # v0.1 Tier 0 wiring: once the selection Operation's terminal state and
+        # the authoritative ``scope_repositories`` rows are durably committed,
+        # the Worker confirms each newly included Repository exactly once
+        # (design §3.4 "纳入 Operation 成功后由 Worker 自动探测一次",
+        # contract-baseline §5.2/§5.3).  This is a separate best-effort step in
+        # its own transaction(s): the inclusion already succeeded and MUST NOT
+        # be rolled back or failed because a registry observation is partial.
+        if op_type == "sync-repository-selection" \
+                and result.get("status") == "succeeded":
+            self._run_tier0_observations(claimed["id"], result)
+
         if result.get("status") == "succeeded":
             self._succeeded_count += 1
         elif result.get("status") == "blocked":
@@ -1794,6 +1805,166 @@ class Worker:
                 "entries": scope_entries,
             },
         }
+
+    def _run_tier0_observations(
+        self, operation_id: str, result: dict[str, Any],
+    ) -> None:
+        """Confirm each Repository included by a selection Operation once.
+
+        This is the production trigger for the Tier 0 observation closed loop
+        (``crl.registry_presence.observe_repository``): it runs only from the
+        Worker, only after the selection Operation has reached its terminal
+        ``succeeded`` state and its authoritative ``scope_repositories`` rows
+        are committed, and never from the HTTP request thread.
+
+        Guarantees (design §3.2/§3.3/§3.4, P1–P4):
+
+        * authorization still reads ONLY ``scope_repositories`` — each
+          Repository is re-checked with :func:`repository_is_in_scope` inside
+          the observation transaction before any network call;
+        * one bounded transaction per Repository, so an observation that
+          cannot be written leaves zero half-state (no observation row) while
+          the already-committed inclusion is untouched;
+        * a partial / timeout / failed observation is recorded as an honest
+          ``partial`` log entry that never advances the baseline and NEVER
+          produces ``absent``;
+        * an unexpected failure in this best-effort confirmation step never
+          fails the selection Operation nor crashes the Worker.
+
+        Returns no value; the outcome is observable through
+        ``repository_observations`` / ``tag_observations`` /
+        ``artifacts.last_seen_at``.
+        """
+        payload = result.get("scope_persistence")
+        if not isinstance(payload, dict):
+            return
+        doc = getattr(self._config, "scope_document", None)
+        if doc is None:
+            return
+        adapter_id = payload.get("adapter_id")
+        registry_origin = payload.get("registry_origin")
+        entries = payload.get("entries")
+        if not isinstance(adapter_id, str) or not isinstance(entries, list):
+            return
+        adapter = getattr(doc, "adapter_by_id", {}).get(adapter_id)
+        if adapter is None or adapter.kind not in ("oci", "harbor"):
+            return
+
+        from .collectors.oci_named_resolve import OciNamedResolver
+        from .config_v2_assembly import assemble_operator_adapter
+        from .registry_presence import (
+            OciNamedResolverObservationSource,
+            observe_repository,
+        )
+        from .scope_repositories import (
+            ScopePersistenceError,
+            repository_is_in_scope,
+            scope_repository_uri,
+        )
+
+        try:
+            auth = assemble_operator_adapter(
+                doc, adapter_id, _EnvSecretResolver())
+            limits = doc.limits
+            named = OciNamedResolver(
+                adapter=adapter,
+                auth=auth,
+                timeout_seconds=limits.request_timeout_seconds,
+                max_response_bytes=limits.max_response_bytes,
+                max_attempts=limits.max_attempts,
+            )
+        except Exception:
+            # No usable server-fixed registry access: the confirmation step is
+            # skipped entirely, leaving the Repository ``unknown`` (never
+            # ``absent``).  The inclusion itself remains valid.
+            return
+        source = OciNamedResolverObservationSource(named)
+        observed_at = utcnow()
+
+        for entry in entries:
+            if not isinstance(entry, (list, tuple)) or not entry:
+                continue
+            repository = entry[0]
+            try:
+                canonical = scope_repository_uri(
+                    registry_origin or "", repository)
+            except ScopePersistenceError:
+                continue
+            try:
+                self._observe_one_repository(
+                    canonical, adapter_id, source, observed_at, operation_id)
+            except Exception:
+                # Best-effort: a registry failure must never fail the
+                # selection Operation.  The per-Repository transaction has
+                # already rolled back, so no half-state is committed.
+                continue
+
+    def _observe_one_repository(
+        self,
+        repository_uri: str,
+        adapter_id: str,
+        source: Any,
+        observed_at: str,
+        operation_id: str,
+    ) -> None:
+        """Run and persist one Tier 0 observation in its own transaction."""
+        from .registry_presence import observe_repository
+        from .scope_repositories import repository_is_in_scope
+
+        with open_connection(self._db_path) as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                # Authorization is unchanged: only ``scope_repositories``
+                # decides whether a Repository may be observed.
+                if not repository_is_in_scope(conn, repository_uri):
+                    conn.rollback()
+                    return
+                summary = observe_repository(
+                    conn,
+                    repository_uri=repository_uri,
+                    adapter_id=adapter_id,
+                    source=source,
+                    observed_at=observed_at,
+                    source_operation_id=operation_id,
+                )
+                if summary.get("baseline_advancing"):
+                    self._project_artifact_last_seen(
+                        conn, repository_uri, summary, observed_at)
+                conn.commit()
+            except Exception:
+                conn.rollback()
+                raise
+
+    def _project_artifact_last_seen(
+        self,
+        conn: Any,
+        repository_uri: str,
+        summary: dict[str, Any],
+        observed_at: str,
+    ) -> None:
+        """Refresh ``artifacts.last_seen_at`` for the observed digest set.
+
+        ``last_seen_at`` is an existence projection input (design §3.2); it is
+        stamped only for digests present in a baseline-advancing observation
+        and never moves backwards.  No row is ever deleted.
+        """
+        observed_set = summary.get("observed_set")
+        if not isinstance(observed_set, dict):
+            return
+        digests = sorted({
+            digest for digest in observed_set.values()
+            if isinstance(digest, str) and digest.startswith("sha256:")
+        })
+        if not digests:
+            return
+        placeholders = ",".join("?" * len(digests))
+        conn.execute(
+            "UPDATE artifacts SET last_seen_at = ? "
+            "WHERE repository_uri = ? AND digest_algorithm = 'sha256' "
+            f"AND ('sha256:' || digest_hex) IN ({placeholders}) "
+            "AND (last_seen_at IS NULL OR last_seen_at <= ?)",
+            (observed_at, repository_uri, *digests, observed_at),
+        )
 
     # ----------------------------------------------------------------
     # Handler: verify-artifact
