@@ -1,0 +1,31 @@
+[
+  {
+    "sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "commit": {
+      "author": {
+        "name": "Dev One",
+        "email": "dev1@example.invalid",
+        "date": "2026-08-01T00:00:00Z"
+      },
+      "committer": {
+        "name": "Dev One",
+        "email": "dev1@example.invalid",
+        "date": "2026-08-01T00:00:00Z"
+      }
+    },
+    "html_url": "https://github.com/acme/app/commit/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "ref": "main"
+  },
+  {
+    "sha": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+    "commit": {
+      "author": {
+        "name": "Dev Two",
+        "email": "dev2@example.invalid",
+        "date": "2026-07-30T00:00:00Z"
+      }
+    },
+    "html_url": "https://github.com/acme/app/commit/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+    "ref": "main"
+  }
+]

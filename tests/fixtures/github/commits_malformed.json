@@ -1,0 +1,21 @@
+[
+  {
+    "sha": "cccccccccccccccccccccccccccccccccccccccc",
+    "commit": {
+      "author": {
+        "name": "Dev Three",
+        "email": "dev3@example.invalid",
+        "date": "2026-08-02T00:00:00Z"
+      }
+    },
+    "html_url": "https://github.com/acme/app/commit/cccccccccccccccccccccccccccccccccccccccc",
+    "ref": "main"
+  },
+  {
+    "sha": "NOT-A-FULL-SHA"
+  },
+  {
+    "foo": "bar"
+  },
+  "not-an-object"
+]

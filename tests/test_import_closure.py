@@ -24,6 +24,14 @@ _ROOTS = (
     "crl.worker",
     "crl.sync",
     "crl.scope_config_operator",
+    # Retained Source/CI collector-role production surfaces (Task B2).  The
+    # container launcher that wires them is not part of the crl-core package,
+    # so these are the package-level entry points of the GitHub/Gitea v2
+    # collector path.  The declaration-reconciliation test below ties them (and
+    # every §3.7.4 adapter module) to this closure so they can never be
+    # silently dropped again.
+    "crl.github_source_sync",
+    "crl.adapters.gitea_v2_factory",
 )
 
 # The design baseline classification (appendix D).  A = reused as-is,
@@ -50,6 +58,96 @@ crl.scope_config_render crl.scope_config_session crl.shared crl.spki
 crl.sync_state crl.validation crl.vendor_background crl.vendor_verifier
 crl.verifier_client
 """.split())
+
+# Task B2 — Source/CI migration (design §3.7.4 / D-14).
+_A = _A | frozenset("""
+crl.adapters.github crl.adapters.github_v2_factory
+crl.adapters.gitea_v2_factory crl.collectors.github
+crl.collectors.github_client crl.github_source_sync
+""".split())
+
+# §3.7.4 explicit adapter-module declaration (authoritative "reused as-is" set).
+# This is the inventory the mechanical closure must reconcile against; the
+# Task A gap was that these modules were declared but never reached by the
+# closure, so they were silently dropped.  `crl.adapters` is the package.
+DECLARED_ADAPTER_MODULES: frozenset[str] = frozenset("""
+crl.adapters.assembly crl.adapters.capabilities
+crl.adapters.contracts crl.adapters.registry
+crl.adapters.v2_capability_matrix crl.adapters.oci_realm_contract
+crl.adapters.oci_distribution crl.adapters.harbor crl.adapters.gitea
+crl.adapters.github crl.adapters.oci_factory crl.adapters.oci_v2_factory
+crl.adapters.gitea_v2_factory crl.adapters.github_v2_factory
+crl.adapters.repository_inventory
+""".split())
+
+# §3.7.4 "限用" module: a test/contract implementation that is explicitly NOT
+# a production authorization source, so it must never enter the closure.
+DECLARED_LIMITED_ADAPTER_MODULES: frozenset[str] = frozenset({
+    "crl.adapters.evidence_target_source",
+})
+
+# The Source/CI collector modules whose absence caused the Task A gap.
+DECLARED_SOURCE_CI_MODULES: frozenset[str] = frozenset({
+    "crl.collectors.github",
+    "crl.collectors.github_client",
+    "crl.github_source_sync",
+})
+
+
+class DeclarationReconciliationFailure(AssertionError):
+    """The declared retained-module set and the closure disagree."""
+
+
+def reconcile_adapter_declaration(
+    index: dict[str, str] | None = None,
+    closure: set[str] | None = None,
+) -> None:
+    """Fail-closed when the §3.7.4 declaration and the closure disagree.
+
+    - every declared adapter / Source-CI module must exist on disk and be in
+      the mechanical closure;
+    - no undeclared module may be reachable in the adapter domain;
+    - the "限用" module must never be in the production closure.
+    """
+    modules = _module_index() if index is None else index
+    reachable = compute_closure() if closure is None else closure
+
+    declared = DECLARED_ADAPTER_MODULES | DECLARED_SOURCE_CI_MODULES
+    missing = sorted(name for name in declared if name not in modules)
+    if missing:
+        raise DeclarationReconciliationFailure(
+            f"declared retained modules are absent from crl-core: {missing}")
+    unreachable = sorted(name for name in declared if name not in reachable)
+    if unreachable:
+        raise DeclarationReconciliationFailure(
+            "declared retained modules are not reachable from the retained "
+            f"entry points: {unreachable}")
+
+    present_adapters = {
+        name for name in modules if name.startswith("crl.adapters.")
+    }
+    allowed_adapter_files = (
+        DECLARED_ADAPTER_MODULES | DECLARED_LIMITED_ADAPTER_MODULES)
+    undeclared_files = sorted(present_adapters - allowed_adapter_files)
+    if undeclared_files:
+        raise DeclarationReconciliationFailure(
+            f"undeclared adapter module files exist: {undeclared_files}")
+
+    reachable_adapters = {
+        name for name in reachable if name.startswith("crl.adapters.")
+    }
+    undeclared_reachable = sorted(
+        reachable_adapters - DECLARED_ADAPTER_MODULES)
+    if undeclared_reachable:
+        raise DeclarationReconciliationFailure(
+            f"undeclared adapter modules are reachable: {undeclared_reachable}")
+
+    limited_in_closure = sorted(
+        reachable & DECLARED_LIMITED_ADAPTER_MODULES)
+    if limited_in_closure:
+        raise DeclarationReconciliationFailure(
+            "the limited (test-contract, non-authorizing) adapter module must "
+            f"not be in the production closure: {limited_in_closure}")
 
 _B = frozenset("""
 crl.api crl.artifact_evidence_batch_coordinator
@@ -152,6 +250,79 @@ class ImportClosureTests(unittest.TestCase):
         import importlib
         for root in _ROOTS:
             importlib.import_module(root)
+
+
+class DeclarationReconciliationTests(unittest.TestCase):
+    """§3.7.4 declared retained modules must match the mechanical closure.
+
+    This is the Task B2 recurrence gate: the Task A gap was that the design
+    declared GitHub adapter modules reused while the closure never reached
+    them, so they were silently dropped.
+    """
+
+    def test_declaration_reconciles_with_closure(self) -> None:
+        reconcile_adapter_declaration()
+
+    def test_all_source_ci_modules_are_present_and_reachable(self) -> None:
+        mods = _module_index()
+        closure = compute_closure()
+        for name in DECLARED_SOURCE_CI_MODULES:
+            self.assertIn(name, mods)
+            self.assertIn(name, closure)
+
+    # -- §4.13 controls: removing/renaming a declared item fails -----------
+
+    def test_control_declared_module_absent_fails(self) -> None:
+        original = globals()["_module_index"]
+        index = dict(original())
+        index.pop("crl.adapters.github", None)
+        globals()["_module_index"] = lambda: dict(index)
+        try:
+            with self.assertRaises(DeclarationReconciliationFailure):
+                reconcile_adapter_declaration()
+        finally:
+            globals()["_module_index"] = original
+
+    def test_control_declared_module_unreachable_fails(self) -> None:
+        original = globals()["compute_closure"]
+        globals()["compute_closure"] = lambda: (
+            original() - {"crl.adapters.gitea_v2_factory"})
+        try:
+            with self.assertRaises(DeclarationReconciliationFailure):
+                reconcile_adapter_declaration()
+        finally:
+            globals()["compute_closure"] = original
+
+    def test_control_undeclared_adapter_reachable_fails(self) -> None:
+        original = globals()["compute_closure"]
+        globals()["compute_closure"] = lambda: (
+            original() | {"crl.adapters.undeclared"})
+        try:
+            with self.assertRaises(DeclarationReconciliationFailure):
+                reconcile_adapter_declaration()
+        finally:
+            globals()["compute_closure"] = original
+
+    def test_control_undeclared_adapter_file_fails(self) -> None:
+        original = globals()["_module_index"]
+        index = dict(original())
+        index["crl.adapters.undeclared"] = index["crl.adapters"]
+        globals()["_module_index"] = lambda: dict(index)
+        try:
+            with self.assertRaises(DeclarationReconciliationFailure):
+                reconcile_adapter_declaration()
+        finally:
+            globals()["_module_index"] = original
+
+    def test_control_limited_module_in_closure_fails(self) -> None:
+        original = globals()["compute_closure"]
+        globals()["compute_closure"] = lambda: (
+            original() | {"crl.adapters.evidence_target_source"})
+        try:
+            with self.assertRaises(DeclarationReconciliationFailure):
+                reconcile_adapter_declaration()
+        finally:
+            globals()["compute_closure"] = original
 
 
 if __name__ == "__main__":

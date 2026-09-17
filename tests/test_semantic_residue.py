@@ -40,18 +40,20 @@ _API_PY = os.path.join(_REPO_ROOT, "crl", "api.py")
 
 EXPECTED_CLOSURE: frozenset[str] = frozenset("""
 crl crl.adapters.assembly crl.adapters.capabilities crl.adapters.contracts
-crl.adapters.gitea crl.adapters.harbor crl.adapters.oci_distribution
+crl.adapters.gitea crl.adapters.gitea_v2_factory crl.adapters.github
+crl.adapters.github_v2_factory crl.adapters.harbor crl.adapters.oci_distribution
 crl.adapters.oci_factory crl.adapters.oci_realm_contract
 crl.adapters.oci_v2_factory crl.adapters.registry
 crl.adapters.repository_inventory crl.adapters.v2_capability_matrix crl.api
 crl.artifact_evidence_batch_coordinator crl.artifact_evidence_batch_planner
 crl.artifact_runtime crl.collectors crl.collectors.gitea
-crl.collectors.gitea_client crl.collectors.harbor
+crl.collectors.gitea_client crl.collectors.github
+crl.collectors.github_client crl.collectors.harbor
 crl.collectors.harbor_client crl.collectors.harbor_inventory
 crl.collectors.oci_named_resolve crl.config crl.config_v2
 crl.config_v2_assembly crl.configured_oci_targets crl.database crl.dsse_parser
 crl.evidence crl.evidence_discovery crl.evidence_importer crl.evidence_level
-crl.evidence_target_source crl.http_transport crl.imports
+crl.evidence_target_source crl.github_source_sync crl.http_transport crl.imports
 crl.legacy_022_single_source crl.models crl.normalized_imports
 crl.object_store crl.oci_client crl.oci_manifest_resolution crl.oci_transport
 crl.operation_eligibility crl.operations.crl_observation_manifest

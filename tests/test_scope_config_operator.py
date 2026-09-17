@@ -233,10 +233,41 @@ class OperatorHttpCase(unittest.TestCase):
             base_raw=base_raw,
             resolver=resolver or DictSecretResolver({}),
             listen_host="127.0.0.1", port=0, timeout_budget_seconds=60)
-        server = HTTPServer(("127.0.0.1", 0), OperatorHandler)
+        # Per-server handler/runtime binding: the shared ``OperatorHandler``
+        # class attribute is cross-test state and can leak a runtime between
+        # concurrently-finishing loopback servers.
+        class _BoundOperatorHandler(OperatorHandler):
+            pass
+
+        _BoundOperatorHandler.runtime = runtime
+
+        # Request-idle synchronization: the operator sends the HTTP response
+        # before its handler ``finally`` releases a claimed idempotency token,
+        # so a client reading session state immediately after the response can
+        # race the release.  ``idle`` is set once the server has fully
+        # processed the request (including ``finally``).
+        class _OperatorServer(HTTPServer):
+            def __init__(self, *args, **kwargs):
+                super().__init__(*args, **kwargs)
+                self.processed = 0
+                self.processed_cond = threading.Condition()
+
+            def process_request(self, request, client_address):
+                try:
+                    super().process_request(request, client_address)
+                finally:
+                    with self.processed_cond:
+                        self.processed += 1
+                        self.processed_cond.notify_all()
+
+            def wait_for_request(self, previous: int, timeout: float = 5) -> bool:
+                with self.processed_cond:
+                    return self.processed_cond.wait_for(
+                        lambda: self.processed > previous, timeout)
+
+        server = _OperatorServer(("127.0.0.1", 0), _BoundOperatorHandler)
         server.request_queue_size = 8
         runtime.port = server.server_address[1]
-        OperatorHandler.runtime = runtime
         thread = threading.Thread(target=server.serve_forever,
                                   kwargs={"poll_interval": 0.02},
                                   daemon=True)
@@ -263,11 +294,17 @@ class OperatorHttpCase(unittest.TestCase):
         final = dict(headers or {})
         if host is not None:
             final["Host"] = host
+        previous = getattr(self.server, "processed", 0)
         conn.request(method, path, body=body, headers=final)
         response = conn.getresponse()
         payload = response.read()
         result = (response.status, dict(response.getheaders()), payload)
         response.close()
+        wait_for_request = getattr(self.server, "wait_for_request", None)
+        if wait_for_request is not None:
+            self.assertTrue(
+                wait_for_request(previous),
+                "operator server did not finish the request")
         return result
 
     def _get(self, path, **kwargs):

@@ -1,0 +1,47 @@
+{
+  "total_count": 6,
+  "workflow_runs": [
+    {
+      "id": 42424242,
+      "name": "release",
+      "head_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "head_branch": "main",
+      "status": "completed",
+      "conclusion": "success",
+      "run_number": 12,
+      "run_attempt": 1,
+      "run_started_at": "2026-08-01T00:00:00Z",
+      "updated_at": "2026-08-01T00:05:00Z",
+      "check_suite_id": 42424243
+    },
+    {
+      "id": 42424246,
+      "name": "broken-attempt",
+      "head_sha": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "head_branch": "main",
+      "status": "completed",
+      "conclusion": "success",
+      "run_attempt": 0
+    },
+    {
+      "status": "completed",
+      "run_attempt": 1
+    },
+    "not-an-object",
+    {
+      "id": 42424247,
+      "name": "bad-head-sha",
+      "head_sha": "UPPERCASE123",
+      "status": "completed",
+      "conclusion": "success",
+      "run_attempt": 1
+    },
+    {
+      "id": 42424248,
+      "name": "no-head-sha",
+      "status": "completed",
+      "conclusion": "success",
+      "run_attempt": 1
+    }
+  ]
+}

@@ -1,0 +1,31 @@
+{
+  "total_count": 2,
+  "workflow_runs": [
+    {
+      "id": 42424242,
+      "name": "release",
+      "head_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "head_branch": "main",
+      "status": "completed",
+      "conclusion": "success",
+      "run_number": 12,
+      "run_attempt": 1,
+      "run_started_at": "2026-08-01T00:00:00Z",
+      "updated_at": "2026-08-01T00:05:00Z",
+      "check_suite_id": 42424243
+    },
+    {
+      "id": 42424244,
+      "name": "release",
+      "head_sha": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "head_branch": "main",
+      "status": "completed",
+      "conclusion": "success",
+      "run_number": 11,
+      "run_attempt": 2,
+      "run_started_at": "2026-07-30T00:00:00Z",
+      "updated_at": "2026-07-30T00:05:00Z",
+      "check_suite_id": 42424245
+    }
+  ]
+}
