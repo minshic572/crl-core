@@ -28,10 +28,40 @@ import signal
 import sys
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 from .config import Config, ConfigError, load_config
 from .database import connect, migrate, open_connection
 from .shared import utcnow
+
+
+def _origin_authority(origin: str) -> str:
+    """Return the canonical ``host[:port]`` authority of a server-fixed origin."""
+    parsed = urlsplit(origin)
+    host = (parsed.hostname or "").lower()
+    if ":" in host:
+        host = f"[{host}]"
+    if parsed.port is not None:
+        host += f":{parsed.port}"
+    return host
+
+
+def _oci_repository_authority(repository_uri: str) -> str | None:
+    """Return the lowercased authority of a canonical ``oci://`` Repository URI.
+
+    The authority is exactly the server-fixed registry origin authority the
+    v2 generic OCI factory binds into the Repository URI; it never comes from
+    a request or an arbitrary URL.
+    """
+    if not isinstance(repository_uri, str):
+        return None
+    if not repository_uri.startswith("oci://"):
+        return None
+    rest = repository_uri[len("oci://"):]
+    authority = rest.split("/", 1)[0]
+    if not authority:
+        return None
+    return authority.lower()
 
 class _EnvSecretResolver:
     """Resolve a server-configured secret selector from the process env.
@@ -75,6 +105,10 @@ def _runtime_blocked_message(code: str) -> str:
         ),
         "selection_operations_disabled": (
             "repository selection operations are disabled in config"
+        ),
+        "registry_credentials_unavailable": (
+            "the registry credentials required to scan the target are not "
+            "expressible from the fixed server document and environment"
         ),
         "tool_operations_disabled": (
             "local tool operations are disabled in config"
@@ -1305,6 +1339,14 @@ class Worker:
         # Current Operation type allowlist + applicable feature gates (G5-R2).
         if op_type not in self._config.ops_allowed_operation_types:
             return _runtime_blocked_result("operation_type_disabled")
+        # I3 defence in depth: a v2 operation whose fixed secret selector is
+        # absent is not in the effective execution surface and must be blocked
+        # here, before any handler/tool/temp write.  v1 exposes no such
+        # predicate, so its behaviour is unchanged.
+        secret_available = getattr(
+            self._config, "ops_operation_secret_available", None)
+        if callable(secret_available) and not secret_available(op_type):
+            return _runtime_blocked_result("operation_type_disabled")
         if op_type in ("generate-artifact-sbom", "scan-artifact-vulnerabilities"):
             if not self._config.ops_allow_tool_operations:
                 return _runtime_blocked_result("tool_operations_disabled")
@@ -1370,6 +1412,12 @@ class Worker:
             return None
 
         if op_type not in self._config.ops_allowed_operation_types:
+            return "operation_type_disabled"
+        # I3 terminal re-check: the fixed secret selector must still be
+        # available when the operation finishes.
+        secret_available = getattr(
+            self._config, "ops_operation_secret_available", None)
+        if callable(secret_available) and not secret_available(op_type):
             return "operation_type_disabled"
 
         artifact_id = row["target_id"] or ""
@@ -3594,17 +3642,40 @@ class Worker:
     # Handler: generate-image-sbom (Syft)
     # ----------------------------------------------------------------
 
-    def _build_syft_registry_env(self) -> tuple[dict[str, str], str | None]:
-        """Build the fixed ``SYFT_REGISTRY_*`` environment from the server
-        fixed ``evidence.harbor_registry`` template (CRL-SYFT-01).
+    def _build_syft_registry_env(
+        self, repository_uri: str,
+    ) -> tuple[dict[str, str], str | None]:
+        """Build the fixed ``SYFT_REGISTRY_*`` environment for one target.
 
-        Credentials are resolved ONLY through ``Config.resolve_oci_credentials``
-        and injected ONLY into the subprocess environment — never argv, logs,
-        Operation result/error, events or DQ messages.  The registry authority
-        is not taken from the caller: the image ref is already constrained to
-        the fixed Harbor authority by the managed-scope preflight.  A missing
-        required credential fails closed with a stable error code.
+        v2: the registry origin, ``allow_http`` and credential selectors come
+        only from the matching generic OCI adapter of the validated document;
+        the legacy ``evidence.harbor_registry`` template is used only for a
+        non-v2 Worker facade.  Credentials are injected ONLY into the
+        subprocess environment and a missing required credential fails closed
+        with a stable code.
         """
+        if isinstance(self._config, _V2WorkerConfig):
+            access = self._config.ops_registry_access_for_repository(
+                repository_uri)
+            if access is None:
+                return {}, "syft_registry_credentials_missing"
+            from .operations.tool_handlers import (
+                ToolEnvError,
+                build_syft_registry_env,
+            )
+            try:
+                env = build_syft_registry_env(
+                    allow_http=access["allow_http"],
+                    auth_type=access["auth_type"],
+                    username=access["username"],
+                    password=access["password"],
+                    bearer=access["bearer"],
+                    authority=_origin_authority(access["registry_origin"]),
+                )
+            except ToolEnvError as exc:
+                return {}, getattr(
+                    exc, "code", "syft_registry_credentials_missing")
+            return env, None
         template = getattr(self._config, "evidence_harbor_registry", None)
         if not isinstance(template, dict) or not template.get("auth_type"):
             return {}, "syft_registry_credentials_missing"
@@ -3643,6 +3714,7 @@ class Worker:
         claimed: dict[str, Any],
         image_ref: str,
         scan_platform: str | None,
+        repository_uri: str,
     ) -> dict[str, Any]:
         """Run Syft, fail-closed validate the CycloneDX output, cross-check the
         controlled output bytes against the handler metadata and store the
@@ -3659,7 +3731,7 @@ class Worker:
         import json as _json
         import hashlib as _hashlib
 
-        env, env_error = self._build_syft_registry_env()
+        env, env_error = self._build_syft_registry_env(repository_uri)
         if env_error is not None:
             return {
                 "status": "failed",
@@ -3805,7 +3877,7 @@ class Worker:
         scan_platform = self._resolve_scan_platform(target_uri, target_digest)
 
         outcome = self._run_syft_sbom_and_store(
-            claimed, image_ref, scan_platform)
+            claimed, image_ref, scan_platform, target_uri)
         if outcome.get("status") != "succeeded":
             return outcome
         # Drop internal fields before returning to the worker terminal writer.
@@ -3853,7 +3925,7 @@ class Worker:
         scan_platform = self._resolve_scan_platform(target_uri, target_digest)
 
         outcome = self._run_syft_sbom_and_store(
-            claimed, image_ref, scan_platform)
+            claimed, image_ref, scan_platform, target_uri)
         if outcome.get("status") != "succeeded":
             return outcome
 
@@ -3978,12 +4050,6 @@ class Worker:
                 "status_reason": "allow_tool_operations is not enabled",
             }
 
-        from .operations.tool_handlers import run_trivy_image
-        from .object_store import ObjectStore
-        from .evidence_importer import build_crl_observation_entry
-        from crl.shared import stable_id as _stable_id, utcnow as _utcnow
-        import json as _json
-
         target_uri = claimed["target_uri"]
         target_digest = claimed["target_digest"]
 
@@ -3995,20 +4061,69 @@ class Worker:
 
         scan_platform = self._resolve_scan_platform(target_uri, target_digest)
 
+        extra_env, env_error = self._build_trivy_registry_env(target_uri)
+        if env_error is not None:
+            return _runtime_blocked_result(env_error)
+
         ops_tmp = Path(self._config.data_dir) / "operations" / "tmp" / claimed["id"]
         ops_tmp.mkdir(parents=True, exist_ok=True)
+        try:
+            return self._run_trivy_scan_and_record(
+                claimed, target_uri, target_digest, image_ref, scan_platform,
+                ops_tmp, extra_env)
+        finally:
+            import shutil
+            shutil.rmtree(ops_tmp, ignore_errors=True)
 
+    def _build_trivy_registry_env(
+        self, repository_uri: str,
+    ) -> tuple[dict[str, str], str | None]:
+        """Build the fixed Trivy registry environment for one target.
+
+        v2: the registry origin, ``allow_http`` and credential selectors come
+        only from the matching generic OCI adapter of the validated document.
+        The legacy v1 Harbor fields are used only for a non-v2 Worker facade —
+        v2 never dereferences a null Harbor field.  A missing or unsupported
+        credential fails closed with a stable blocked code.
+        """
         extra_env: dict[str, str] = {}
-        if self._config.harbor_username:
-            extra_env["HARBOR_USERNAME"] = self._config.harbor_username
-            extra_env["TRIVY_USERNAME"] = self._config.harbor_username
-        if self._config.harbor_password:
-            extra_env["HARBOR_PASSWORD"] = self._config.harbor_password
-            extra_env["TRIVY_PASSWORD"] = self._config.harbor_password
+        if isinstance(self._config, _V2WorkerConfig):
+            access = self._config.ops_registry_access_for_repository(
+                repository_uri)
+            if access is None:
+                return {}, "registry_credentials_unavailable"
+            if access["auth_type"] == "bearer_static_env":
+                # Trivy's fixed subprocess env contract has no bearer registry
+                # token slot; do not invent a mapping.
+                return {}, "registry_credentials_unavailable"
+            if access["allow_http"]:
+                extra_env["TRIVY_INSECURE"] = "true"
+            if access["auth_type"] == "basic":
+                extra_env["TRIVY_USERNAME"] = access["username"]
+                extra_env["TRIVY_PASSWORD"] = access["password"]
+        else:
+            if self._config.harbor_username:
+                extra_env["HARBOR_USERNAME"] = self._config.harbor_username
+                extra_env["TRIVY_USERNAME"] = self._config.harbor_username
+            if self._config.harbor_password:
+                extra_env["HARBOR_PASSWORD"] = self._config.harbor_password
+                extra_env["TRIVY_PASSWORD"] = self._config.harbor_password
+            if self._config.harbor_base_url.startswith("http://"):
+                extra_env["TRIVY_INSECURE"] = "true"
         if self._config.trivy_server_token:
             extra_env["TRIVY_TOKEN"] = self._config.trivy_server_token
-        if self._config.harbor_base_url.startswith("http://"):
-            extra_env["TRIVY_INSECURE"] = "true"
+        return extra_env, None
+
+    def _run_trivy_scan_and_record(
+        self, claimed: dict[str, Any], target_uri: str, target_digest: str,
+        image_ref: str, scan_platform: str | None, ops_tmp: Path,
+        extra_env: dict[str, str],
+    ) -> dict[str, Any]:
+        from .operations.tool_handlers import run_trivy_image
+        from .object_store import ObjectStore
+        from .evidence_importer import build_crl_observation_entry
+        from crl.shared import stable_id as _stable_id, utcnow as _utcnow
+        import json as _json
 
         # Record the scan start time BEFORE invoking the tool so the audit
         # window covers the actual Trivy run (Phase D exit criteria).  On the
@@ -4318,17 +4433,13 @@ class _V2WorkerConfig:
         self.verifier_token = os.environ.get("CRL_VERIFIER_TOKEN")
         self.signer_token = os.environ.get("CRL_SIGNER_TOKEN")
         self.trivy_server_token = os.environ.get("TRIVY_SERVER_TOKEN")
+        from .config_v2 import V2_TRIVY_BACKED_OPERATION_TYPES
+        self._v2_trivy_backed_operation_types = V2_TRIVY_BACKED_OPERATION_TYPES
         allowed: set[str] = set()
         if selection_enabled:
             allowed |= set(SELECTION_OPERATION_TYPES)
         for op_type in ops.allowed_operation_types:
-            if op_type == "verify-artifact":
-                if self.verifier_token:
-                    allowed.add(op_type)
-            elif op_type == "attest-crl-observation":
-                if self.verifier_token and self.signer_token:
-                    allowed.add(op_type)
-            else:
+            if self.ops_operation_secret_available(op_type):
                 allowed.add(op_type)
         self.ops_allowed_operation_types = sorted(allowed)
         self.ops_worker_id = "crl-core-worker-v1"
@@ -4395,6 +4506,107 @@ class _V2WorkerConfig:
             if selection_enabled and isinstance(raw_document, dict)
             else {}
         )
+
+    def ops_operation_secret_available(self, operation_type: str) -> bool:
+        """Whether the fixed Worker secret selector for *operation_type* is set.
+
+        Secret-gated types are removed from ``ops_allowed_operation_types``
+        when their selector is absent, so the unified preflight blocks them
+        with a stable code while the Worker still starts (I3).  The Trivy
+        token is one of the three fixed selectors and must gate the
+        Trivy-backed scan types exactly like the verifier/signer tokens gate
+        theirs.
+        """
+        if operation_type == "verify-artifact":
+            return bool(self.verifier_token)
+        if operation_type == "attest-crl-observation":
+            return bool(self.verifier_token and self.signer_token)
+        if operation_type in self._v2_trivy_backed_operation_types:
+            return bool(self.trivy_server_token)
+        return True
+
+    def ops_registry_access_for_repository(
+        self, repository_uri: str,
+    ) -> dict[str, Any] | None:
+        """Resolve v2 generic-OCI registry access for one Repository URI.
+
+        The registry origin and credential selector come only from the
+        validated v2 document's generic OCI adapter — never a legacy v1
+        Harbor field.  Returns a dict, or ``None`` when the URI does not map
+        to exactly one configured generic OCI adapter, or a required
+        credential selector is unavailable (fail closed).
+        """
+        authority = _oci_repository_authority(repository_uri)
+        if authority is None:
+            return None
+        matches = [
+            adapter for adapter in self._doc.adapters
+            if adapter.kind == "oci" and adapter.registry_origin is not None
+            and _origin_authority(adapter.registry_origin) == authority
+        ]
+        if len(matches) != 1:
+            return None
+        adapter = matches[0]
+        credential = adapter.registry_credential
+        auth_type = "none"
+        username: str | None = None
+        password: str | None = None
+        bearer: str | None = None
+        if credential is None:
+            return None
+        if credential.type == "basic_env":
+            username = os.environ.get(credential.username_env or "")
+            password = os.environ.get(credential.password_env or "")
+            if not username or not password:
+                return None
+            auth_type = "basic"
+        elif credential.type == "bearer_env":
+            token = os.environ.get(credential.token_env or "")
+            if not token:
+                return None
+            bearer = token
+            auth_type = "bearer_static_env"
+        elif credential.type != "none":
+            return None
+        return {
+            "registry_origin": adapter.registry_origin,
+            "allow_http": bool(adapter.allow_http),
+            "auth_type": auth_type,
+            "username": username,
+            "password": password,
+            "bearer": bearer,
+        }
+
+    def ops_observation_config_digest(self) -> str:
+        """SHA-256 over the non-secret v2 settings shaping an Observation.
+
+        Mirrors the v1 digest contract: the fixed Trivy endpoint, the tool
+        bounds and the generic OCI registry template projection (origin,
+        allow_http, credential type — never a selector name or value).  The
+        digest expresses scanner configuration, not an authorization snapshot.
+        """
+        import hashlib
+        import json as _json
+
+        registries = sorted(
+            [
+                adapter.implementation,
+                adapter.registry_origin or "",
+                bool(adapter.allow_http),
+                (adapter.registry_credential.type
+                 if adapter.registry_credential is not None else "none"),
+            ]
+            for adapter in self._doc.adapters if adapter.kind == "oci"
+        )
+        payload = {
+            "config_version": 2,
+            "trivy_server_url": self.trivy_server_url,
+            "tool_timeout_seconds": self.ops_tool_timeout_seconds,
+            "tool_output_max_bytes": self.ops_tool_output_max_bytes,
+            "oci_registries": registries,
+        }
+        raw = _json.dumps(payload, sort_keys=True, separators=(",", ":"))
+        return hashlib.sha256(raw.encode("utf-8")).hexdigest()
 
     def ops_artifact_evidence_batches_allowed(self) -> bool:
         return (

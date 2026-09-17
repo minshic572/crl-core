@@ -1,0 +1,80 @@
+{
+  "config_version": 2,
+  "runtime": {
+    "data_dir": "/data",
+    "listen_host": "127.0.0.1",
+    "listen_port": 8080
+  },
+  "limits": {
+    "request_timeout_seconds": 30,
+    "max_response_bytes": 4194304,
+    "max_pages": 20,
+    "page_size": 50,
+    "max_attempts": 3
+  },
+  "adapters": [
+    {
+      "id": "oci.default",
+      "implementation": "builtin.oci-distribution.v1",
+      "registry_origin": "http://127.0.0.1:5000",
+      "allow_http": true,
+      "registry_credential": {
+        "type": "none"
+      },
+      "token_realms": []
+    }
+  ],
+  "applications": [
+    {"slug": "example", "display_name": "Tier 2 Completion Example"}
+  ],
+  "targets": [
+    {
+      "key": "oci:app",
+      "kind": "oci_repository",
+      "application": "example",
+      "adapter": "oci.default",
+      "locator": {
+        "repository": "example/synthetic",
+        "tags": ["stable"],
+        "digests": [],
+        "include_index_children": false,
+        "max_index_children": 16
+      },
+      "evidence_sources": [
+        {"adapter": "oci.default"}
+      ],
+      "verification_bindings": []
+    }
+  ],
+  "verification_policies": [],
+  "operations": {
+    "allowed_operation_types": [
+      "generate-artifact-sbom",
+      "scan-artifact-vulnerabilities",
+      "verify-artifact"
+    ],
+    "allow_tool_operations": true,
+    "tool": {
+      "trivy_server_url": "http://127.0.0.1:4954",
+      "timeout_seconds": 900,
+      "output_max_bytes": 16777216
+    },
+    "verifier": {
+      "verifier_url": "http://127.0.0.1:4961",
+      "timeout_seconds": 30
+    },
+    "signing": {
+      "enabled": false,
+      "signer_id": "",
+      "signer_url": null,
+      "timeout_seconds": 180,
+      "max_request_bytes": 2097152,
+      "max_response_bytes": 65536,
+      "require_verified_before_signing": true
+    },
+    "artifact_evidence_batches": {
+      "enabled": false,
+      "max_active_child_operations": 10
+    }
+  }
+}

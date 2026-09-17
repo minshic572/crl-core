@@ -37,6 +37,7 @@ config.live.json
 config.v2.*.json
 !config.example.json
 !config.v2.developer-alpha.example.json
+!config.v2.operations.example.json
 scope-candidates.json
 
 # Generated reports, evidence and build output

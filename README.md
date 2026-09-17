@@ -59,6 +59,9 @@ HTTP 仅允许字面 loopback（`127.0.0.1` / `::1`），固定服务 path 前�
 环境选择器读取（`CRL_SIGNER_TOKEN`、`CRL_VERIFIER_TOKEN`、`TRIVY_SERVER_TOKEN`、
 `CRL_ADMIN_TOKEN`），文档、样例、日志与 Fixture 中不得出现其值。
 
+示例：`config.v2.developer-alpha.example.json` 给出 `operations` 的**关闭态**，
+`config.v2.operations.example.json` 给出**开启态**（工具/端点/verifier）。
+
 ## 文档
 
 - `PRODUCT-SCOPE.md` / `CORE-DOMAIN-MODEL.md`：产品与领域合同。

@@ -82,10 +82,13 @@ EXPECTED_BASELINE = "migrations/001_crl_core_baseline.sql"
 # the two example configs.  `config.container.json` is retained (design
 # §6.1.1) as the legacy external-environment config and is sanitized to the
 # crl-core operation vocabulary, so it is part of the frozen residue surface.
+# `config.v2.operations.example.json` is the enabled-tier2 companion to the
+# all-off developer-alpha example (audit r2 observation O-5).
 EXPECTED_SHIPPED_JSON: tuple[str, ...] = (
     "config.container.json",
     "config.example.json",
     "config.v2.developer-alpha.example.json",
+    "config.v2.operations.example.json",
 )
 _SHIPPED_JSON_PATTERNS: tuple[str, ...] = (
     "config.container.json",

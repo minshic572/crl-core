@@ -66,5 +66,31 @@
       "verification_bindings": []
     }
   ],
-  "verification_policies": []
+  "verification_policies": [],
+  "operations": {
+    "allowed_operation_types": [],
+    "allow_tool_operations": false,
+    "tool": {
+      "trivy_server_url": null,
+      "timeout_seconds": 900,
+      "output_max_bytes": 16777216
+    },
+    "verifier": {
+      "verifier_url": null,
+      "timeout_seconds": 30
+    },
+    "signing": {
+      "enabled": false,
+      "signer_id": "",
+      "signer_url": null,
+      "timeout_seconds": 180,
+      "max_request_bytes": 2097152,
+      "max_response_bytes": 65536,
+      "require_verified_before_signing": true
+    },
+    "artifact_evidence_batches": {
+      "enabled": false,
+      "max_active_child_operations": 10
+    }
+  }
 }
