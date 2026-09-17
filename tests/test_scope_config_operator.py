@@ -1,0 +1,1589 @@
+"""Operator HTTP surface tests — P2-I M1 (S0/S1).
+
+Live loopback instance (stdlib http.client only, single-threaded server):
+frozen route/method table with zero-state-change counterexamples, exact
+Host/Origin plus CSRF gates, POST body and multipart structural bounds,
+file-size vectors, TTL/version/idempotency/confirm/export semantics, and
+startup fail-closed gates.  No provider traffic exists in M1.
+"""
+
+from __future__ import annotations
+
+import http.client
+import hashlib
+import json as _jsonmod
+import os
+import re
+import sys
+import tempfile
+import threading
+import unittest
+import urllib.parse
+from http.server import BaseHTTPRequestHandler, HTTPServer, ThreadingHTTPServer
+
+json = _jsonmod  # module-level json alias (helpers below use json.dumps)
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+from crl.config_v2_assembly import DictSecretResolver
+from crl.database import connect, migrate
+from crl.collectors.oci_named_resolve import (
+    INVENTORY_PARTIAL, OCI_MANIFEST_OR_TAG_NOT_FOUND,
+    OCI_MANIFEST_RESOLUTION_UNSUPPORTED, OCI_REPOSITORY_NOT_FOUND,
+    OCI_TAGS_LIST_UNSUPPORTED, OciNamedResolver, _map_oci_http_error,
+)
+from crl.config_v2_assembly import OperatorScopedAuth
+from crl.oci_transport import OciTransportError
+from crl.scope_config_operator import (
+    OPERATOR_BODY_TOO_LARGE,
+    OPERATOR_CSRF_REJECTED,
+    OPERATOR_FORBIDDEN_FIELD,
+    OPERATOR_INPUT_REJECTED,
+    OPERATOR_METHOD_NOT_ALLOWED,
+    OPERATOR_ORIGIN_REJECTED,
+    OPERATOR_SESSION_EXPIRED,
+    OPERATOR_UNKNOWN_ADAPTER,
+    OPERATOR_VERSION_CONFLICT,
+    SELF_CHECK_FAILED_CODE,
+    OperatorHandler,
+    RepositoryCandidate,
+    build_runtime,
+)
+
+
+def _base_doc(*, targets=(), harbor_origin="http://127.0.0.1:5199",
+              oci_origin="http://127.0.0.1:5200", harbor_credential=None):
+    return {
+        "config_version": 2,
+        "runtime": {"data_dir": "data", "listen_host": "127.0.0.1",
+                    "listen_port": 8080},
+        "limits": {"request_timeout_seconds": 5, "max_response_bytes": 1 << 20,
+                   "max_pages": 4, "page_size": 10, "max_attempts": 2},
+        "adapters": [
+            {"id": "harbor.obs", "implementation": "builtin.harbor.v1",
+             "registry_origin": harbor_origin, "allow_http": True,
+             "registry_credential": (
+                 harbor_credential or {"type": "none"}),
+             "token_realms": []},
+            {"id": "oci.shop", "implementation": "builtin.oci-distribution.v1",
+             "registry_origin": oci_origin, "allow_http": True,
+             "registry_credential": {"type": "none"}, "token_realms": []},
+            # v0.1 Slice 1: the same-registry collect adapter paired with the
+            # Harbor enumeration adapter (matching the real harbor-selected
+            # config) so Confirm can resolve a collect-capable target binding.
+            {"id": "oci.registry",
+             "implementation": "builtin.oci-distribution.v1",
+             "registry_origin": harbor_origin, "allow_http": True,
+             "registry_credential": {"type": "none"}, "token_realms": []},
+        ],
+        "applications": [{"slug": "shop"}],
+        "targets": list(targets),
+        "verification_policies": [],
+    }
+
+
+def _target(key, adapter, repository):
+    return {
+        "key": key, "kind": "oci_repository", "application": "shop",
+        "adapter": adapter,
+        "locator": {"repository": repository, "tags": [], "digests": [],
+                    "include_index_children": False, "max_index_children": 16},
+        "evidence_sources": [{"adapter": adapter}],
+        "verification_bindings": [],
+    }
+
+
+def _sha256_hex(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def _oci_manifest(*, docker=True, annotation=None, config=None):
+    media = ("application/vnd.docker.distribution.manifest.v2+json"
+             if docker else "application/vnd.oci.image.manifest.v1+json")
+    doc = {
+        "schemaVersion": 2, "mediaType": media,
+        "config": config or {"mediaType": media,
+                             "digest": f"sha256:{'0' * 64}", "size": 2},
+        "layers": [],
+    }
+    if annotation is not None:
+        doc["annotations"] = {"v": annotation}
+    return json.dumps(doc).encode(), media
+
+
+class FakeOciRegistryHttp:
+    """Loopback OCI Distribution stub (tags/list + manifests), request log."""
+
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.tags: dict[str, list[str]] = {}
+        self.manifests: dict[str, tuple] = {}
+        self.request_paths: list[str] = []
+        self.tags_status = 200
+        self.manifest_status = 200
+        self.tags_error_body = b""
+        self.manifest_error_body = b""
+        self.manifest_sleep_seconds = 0.0
+        outer = self
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_GET(self):
+                outer._handle(self)
+
+        self._server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.port = self._server.server_address[1]
+        self.origin = f"http://127.0.0.1:{self.port}"
+        self._thread = threading.Thread(
+            target=self._server.serve_forever,
+            kwargs={"poll_interval": 0.02}, daemon=True)
+        self._thread.start()
+
+    def close(self):
+        self._server.shutdown()
+        self._server.server_close()
+        self._thread.join(timeout=5)
+
+    def put_repo(self, name, tag_to_body_mt):
+        for tag, (body, media) in tag_to_body_mt.items():
+            digest = f"sha256:{_sha256_hex(body)}"
+            self.manifests[f"{name}:{digest}"] = (body, media, digest)
+            self.manifests[f"{name}:{tag}"] = (body, media, digest)
+            self.tags.setdefault(name, []).append(tag)
+        self.tags[name] = sorted(set(self.tags[name]))
+
+    def _handle(self, handler):
+        path = urllib.parse.urlsplit(handler.path).path
+        with self.lock:
+            self.request_paths.append(path)
+        parts = path.strip("/").split("/")
+        if len(parts) < 4 or parts[0] != "v2":
+            handler.send_response(404)
+            handler.send_header("Content-Length", "0")
+            handler.end_headers()
+            return
+        if "tags/list" in path:
+            if self.tags_status != 200:
+                handler.send_response(self.tags_status)
+                handler.send_header("Content-Length", str(len(self.tags_error_body)))
+                handler.end_headers()
+                handler.wfile.write(self.tags_error_body)
+                return
+            name = path[len("/v2/"):-len("/tags/list")]
+            body = _jsonmod.dumps(
+                {"name": name, "tags": self.tags.get(name, [])}).encode()
+            handler.send_response(200)
+            handler.send_header("Content-Type", "application/json")
+            handler.send_header("Content-Length", str(len(body)))
+            handler.end_headers()
+            handler.wfile.write(body)
+            return
+        if "/manifests/" in path:
+            if self.manifest_sleep_seconds:
+                import time as _time
+                _time.sleep(self.manifest_sleep_seconds)
+            if self.manifest_status != 200:
+                handler.send_response(self.manifest_status)
+                handler.send_header("Content-Length", str(len(self.manifest_error_body)))
+                handler.end_headers()
+                handler.wfile.write(self.manifest_error_body)
+                return
+            name = path[len("/v2/"):path.index("/manifests/")]
+            ref = path.rsplit("/", 1)[-1]
+            entry = self.manifests.get(f"{name}:{ref}")
+            if entry is None:
+                handler.send_response(404)
+                handler.send_header("Content-Length", "0")
+                handler.end_headers()
+                return
+            body, media_type, digest = entry
+            handler.send_response(200)
+            handler.send_header("Content-Type", media_type)
+            handler.send_header("Docker-Content-Digest", digest)
+            handler.send_header("Content-Length", str(len(body)))
+            handler.end_headers()
+            handler.wfile.write(body)
+            return
+        handler.send_response(404)
+        handler.send_header("Content-Length", "0")
+        handler.end_headers()
+
+
+class OperatorHttpCase(unittest.TestCase):
+    """Per-test loopback operator instance with digest-proof helpers."""
+
+    def _spawn(self, base_raw, resolver=None):
+        # v0.1 Slice 1: every spawned operator points at a per-test migrated
+        # SQLite queue so Confirm can enqueue a real Operation.
+        if getattr(self, "_data_dir", None) is None:
+            tmp = tempfile.TemporaryDirectory()
+            self.addCleanup(tmp.cleanup)
+            self._data_dir = tmp.name
+            conn = connect(os.path.join(self._data_dir, "crl.db"))
+            migrate(conn)
+            conn.close()
+        base_raw = dict(base_raw)
+        base_raw["runtime"] = {
+            **dict(base_raw.get("runtime", {})),
+            "data_dir": self._data_dir,
+        }
+        runtime = build_runtime(
+            base_raw=base_raw,
+            resolver=resolver or DictSecretResolver({}),
+            listen_host="127.0.0.1", port=0, timeout_budget_seconds=60)
+        server = HTTPServer(("127.0.0.1", 0), OperatorHandler)
+        server.request_queue_size = 8
+        runtime.port = server.server_address[1]
+        OperatorHandler.runtime = runtime
+        thread = threading.Thread(target=server.serve_forever,
+                                  kwargs={"poll_interval": 0.02},
+                                  daemon=True)
+        thread.start()
+        self.addCleanup(thread.join, 5)
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        self.runtime = runtime
+        self.server = server
+        self.origin = f"http://127.0.0.1:{runtime.port}"
+        return runtime
+
+    def setUp(self):
+        self._data_dir = None
+        self._spawn(_base_doc())
+
+    # -- low-level HTTP -----------------------------------------------------
+
+    def _request(self, method, path, *, body=b"", headers=None,
+                 host=None):
+        conn = http.client.HTTPConnection("127.0.0.1",
+                                          self.runtime.port, timeout=10)
+        self.addCleanup(conn.close)
+        final = dict(headers or {})
+        if host is not None:
+            final["Host"] = host
+        conn.request(method, path, body=body, headers=final)
+        response = conn.getresponse()
+        payload = response.read()
+        result = (response.status, dict(response.getheaders()), payload)
+        response.close()
+        return result
+
+    def _get(self, path, **kwargs):
+        return self._request("GET", path, **kwargs)
+
+    def _post(self, path, fields, *, origin=True, csrf=True,
+              content_type="application/x-www-form-urlencoded"):
+        pairs = []
+        for name, value in fields:
+            if name == "csrf_token" and not csrf:
+                continue
+            pairs.append(
+                f"{urllib.parse.quote_plus(name)}="
+                f"{urllib.parse.quote_plus(value)}")
+        body = "&".join(pairs).encode()
+        headers = {"Content-Type": content_type,
+                   "Content-Length": str(len(body))}
+        if origin:
+            headers["Origin"] = self.origin
+        if csrf and not any(n == "csrf_token" for n, _v in fields):
+            body = (f"csrf_token={self.runtime.session.csrf_token}"
+                    + ("&" + body.decode() if body else "")).encode()
+            headers["Content-Length"] = str(len(body))
+        return self._request("POST", path, body=body, headers=headers)
+
+    def _digest(self):
+        return self.runtime.session.digest()
+
+    def _choose(self, adapter="harbor.obs", application="shop"):
+        status, _headers, _body = self._post(
+            "/select", [("adapter_id", adapter), ("application", application)])
+        self.assertIn(status, (303,))
+
+    def test_get_routes_are_complete_state_read_only(self):
+        self._choose(adapter="oci.shop")
+        self._post("/select", [("single", "team/app")])
+        before = self.runtime.session.snapshot()
+        for path in ("/", "/candidates", "/preview", "/diff", "/export",
+                 "/status"):
+            self._get(path)
+            self.assertEqual(self.runtime.session.snapshot(), before, path)
+
+    def test_selected_adapter_scoped_auth_rejects_worker_selector(self):
+        doc = _base_doc()
+        doc["adapters"][1]["registry_credential"] = {
+            "type": "bearer_env", "token_env": "CRL_WORKER_CANARY"}
+        resolver = DictSecretResolver({"CRL_WORKER_CANARY": "synthetic"})
+        self._spawn(doc, resolver=resolver)
+        self._choose(adapter="oci.shop")
+        self._post("/select", [("single", "team/app")])
+        status, _headers, body = self._post(
+            "/resolve", [("list_tags:team/app", "1")])
+        self.assertEqual(status, 400)
+        self.assertIn(b"operator_input_rejected", body)
+
+    def test_oci_404_405_mapping_is_mutually_exclusive(self):
+        self.assertEqual(
+            _map_oci_http_error(
+                OciTransportError("NAME_UNKNOWN", "", status=404),
+                repository="team/app", manifest=False),
+            OCI_REPOSITORY_NOT_FOUND)
+        self.assertEqual(
+            _map_oci_http_error(
+                OciTransportError("MANIFEST_UNKNOWN", "", status=404),
+                repository="team/app", manifest=True),
+            OCI_MANIFEST_OR_TAG_NOT_FOUND)
+        self.assertEqual(
+            _map_oci_http_error(
+                OciTransportError("MANIFEST_UNKNOWN", "", status=405),
+                repository="team/app", manifest=False),
+            OCI_TAGS_LIST_UNSUPPORTED)
+        self.assertEqual(
+            _map_oci_http_error(
+                OciTransportError("NAME_UNKNOWN", "", status=405),
+                repository="team/app", manifest=True),
+            OCI_MANIFEST_RESOLUTION_UNSUPPORTED)
+        self.assertEqual(
+            _map_oci_http_error(
+                OciTransportError("http_404", "", status=404),
+                repository="team/app", manifest=True),
+            INVENTORY_PARTIAL)
+
+    # -- assertions -----------------------------------------------------------
+
+    def assertSecurityHeaders(self, headers):
+        lowered = {k.lower(): v for k, v in headers.items()}
+        self.assertEqual(lowered.get("x-frame-options"), "DENY")
+        self.assertEqual(lowered.get("x-content-type-options"), "nosniff")
+        self.assertEqual(lowered.get("cache-control"), "no-store")
+        self.assertIn("default-src 'none'",
+                      lowered.get("content-security-policy", ""))
+        self.assertIn("form-action 'self'",
+                      lowered.get("content-security-policy", ""))
+
+    def assertRefused(self, status, body, code):
+        self.assertIn(code.encode(), body)
+
+
+class RouteMethodSurfaceTests(OperatorHttpCase):
+    """S1: frozen route/method surface with zero-state-change proofs."""
+
+    def test_get_start_renders_adapters(self):
+        status, headers, body = self._get("/")
+        self.assertEqual(status, 200)
+        self.assertSecurityHeaders(headers)
+        self.assertIn(b"harbor.obs", body)
+        self.assertIn(b"oci.shop", body)
+
+    def test_get_on_action_routes_is_405_without_state_change(self):
+        for path in ("/inventory", "/select", "/resolve", "/confirm",
+                     "/clear"):
+            before = self._digest()
+            status, headers, body = self._get(path)
+            self.assertEqual(status, 405, path)
+            self.assertSecurityHeaders(headers)
+            self.assertRefused(status, body, OPERATOR_METHOD_NOT_ALLOWED)
+            self.assertEqual(self._digest(), before)
+
+    def test_post_on_render_routes_is_405_without_state_change(self):
+        for path in ("/", "/candidates", "/preview", "/diff", "/export",
+                 "/status"):
+            before = self._digest()
+            status, _headers, body = self._post(path, [])
+            self.assertEqual(status, 405, path)
+            self.assertRefused(status, body, OPERATOR_METHOD_NOT_ALLOWED)
+            self.assertEqual(self._digest(), before)
+
+    def test_unknown_routes_404_without_state_change(self):
+        before = self._digest()
+        status, _h, body = self._get("/nope")
+        self.assertEqual(status, 404)
+        self.assertRefused(status, body, OPERATOR_INPUT_REJECTED)
+        status, _h, _b = self._post("/nope", [])
+        self.assertEqual(status, 404)
+        self.assertEqual(self._digest(), before)
+
+    def test_get_with_query_is_405_without_state_change(self):
+        before = self._digest()
+        status, _h, body = self._get("/candidates?action=select")
+        self.assertEqual(status, 405)
+        self.assertRefused(status, body, OPERATOR_METHOD_NOT_ALLOWED)
+        self.assertEqual(self._digest(), before)
+
+    def test_unsupported_methods_405(self):
+        for method in ("PUT", "DELETE", "PATCH"):
+            status, _h, body = self._request(method, "/select")
+            self.assertEqual(status, 405, method)
+            self.assertRefused(status, body, OPERATOR_METHOD_NOT_ALLOWED)
+
+
+    def test_inventory_on_manual_only_adapter_is_capability_missing(self):
+        # Generic OCI never gains an enumeration provider (M2+): the
+        # request fails closed with zero session change and zero catalog
+        # traffic (no-catalog proof lives in the M3 S3 set).
+        self._choose(adapter="oci.shop")
+        before = self._digest()
+        status, _h, body = self._post("/inventory", [])
+        self.assertEqual(status, 200)
+        self.assertRefused(status, body, "inventory_capability_missing")
+        self.assertEqual(self._digest(), before)
+
+
+class OriginCsrfGateTests(OperatorHttpCase):
+    """S1: exact Host/Origin plus CSRF gates (SI-8 counterexamples)."""
+
+    def test_post_without_origin_rejected_without_state_change(self):
+        before = self._digest()
+        status, _h, body = self._post(
+            "/select", [("adapter_id", "harbor.obs"),
+                        ("application", "shop")], origin=False)
+        self.assertEqual(status, 403)
+        self.assertRefused(status, body, OPERATOR_ORIGIN_REJECTED)
+        self.assertEqual(self._digest(), before)
+
+    def test_post_with_wrong_origin_rejected(self):
+        before = self._digest()
+        conn = http.client.HTTPConnection(
+            "127.0.0.1", self.runtime.port, timeout=10)
+        self.addCleanup(conn.close)
+        body = ("csrf_token=" + self.runtime.session.csrf_token).encode()
+        conn.request(
+            "POST", "/select", body=body,
+            headers={"Content-Type": "application/x-www-form-urlencoded",
+                     "Content-Length": str(len(body)),
+                     "Origin": "http://127.0.0.1:9"})
+        response = conn.getresponse()
+        payload = response.read()
+        self.assertEqual(response.status, 403)
+        self.assertRefused(response.status, payload, OPERATOR_ORIGIN_REJECTED)
+        response.close()
+        self.assertEqual(self._digest(), before)
+
+    def test_post_with_wrong_host_rejected(self):
+        before = self._digest()
+        body = ("csrf_token=" + self.runtime.session.csrf_token).encode()
+        conn = http.client.HTTPConnection(
+            "127.0.0.1", self.runtime.port, timeout=10)
+        self.addCleanup(conn.close)
+        conn.putrequest("POST", "/select", skip_host=True)
+        conn.putheader("Host", "evil.invalid")
+        conn.putheader("Content-Type",
+                       "application/x-www-form-urlencoded")
+        conn.putheader("Content-Length", str(len(body)))
+        conn.putheader("Origin", self.origin)
+        conn.endheaders(body)
+        response = conn.getresponse()
+        payload = response.read()
+        self.assertEqual(response.status, 403)
+        self.assertRefused(
+            response.status, payload, OPERATOR_ORIGIN_REJECTED)
+        response.close()
+        self.assertEqual(self._digest(), before)
+
+    def test_post_with_bad_csrf_rejected_without_state_change(self):
+        before = self._digest()
+        status, _h, body = self._post(
+            "/select", [("csrf_token", "0" * 64),
+                        ("adapter_id", "harbor.obs"),
+                        ("application", "shop")])
+        self.assertEqual(status, 403)
+        self.assertRefused(status, body, OPERATOR_CSRF_REJECTED)
+        self.assertEqual(self._digest(), before)
+
+    def test_forbidden_infrastructure_field_rejected(self):
+        before = self._digest()
+        status, _h, body = self._post(
+            "/select", [("adapter_id", "harbor.obs"),
+                        ("application", "shop"), ("origin", "http://x")])
+        self.assertEqual(status, 400)
+        self.assertRefused(status, body, OPERATOR_FORBIDDEN_FIELD)
+        self.assertEqual(self._digest(), before)
+
+    def test_unknown_field_rejected(self):
+        before = self._digest()
+        status, _h, body = self._post(
+            "/select", [("adapter_id", "harbor.obs"),
+                        ("application", "shop"), ("admin", "1")])
+        self.assertEqual(status, 400)
+        self.assertRefused(status, body, OPERATOR_INPUT_REJECTED)
+        self.assertEqual(self._digest(), before)
+
+    def test_unknown_adapter_and_application_rejected(self):
+        status, _h, body = self._post(
+            "/select", [("adapter_id", "oci.ghost"),
+                        ("application", "shop")])
+        self.assertEqual(status, 400)
+        self.assertRefused(status, body, OPERATOR_UNKNOWN_ADAPTER)
+        status, _h, body = self._post(
+            "/select", [("adapter_id", "harbor.obs"),
+                        ("application", "ghost")])
+        self.assertEqual(status, 400)
+        self.assertIn(b"operator_unknown_application", body)
+
+
+class BodyBoundTests(OperatorHttpCase):
+    """S0/S1: POST body and multipart structural bounds."""
+
+    def _multipart(self, parts, boundary="BOUNDARY"):
+        chunks = []
+        for name, filename, payload, extra_headers in parts:
+            header = (
+                f'--{boundary}\r\n'
+                f'Content-Disposition: form-data; name="{name}"'
+                + (f'; filename="{filename}"' if filename else '')
+                + '\r\n')
+            for key, value in extra_headers:
+                header += f"{key}: {value}\r\n"
+            chunks.append(header.encode("latin-1") + b"\r\n" + payload)
+        body = b"".join(chunks) + f"--{boundary}--\r\n".encode("latin-1")
+        return body, f"multipart/form-data; boundary={boundary}"
+
+    def _post_multipart(self, body, content_type):
+        headers = {"Content-Type": content_type,
+                   "Content-Length": str(len(body)),
+                   "Origin": self.origin}
+        return self._request("POST", "/select", body=body, headers=headers)
+
+    def test_body_over_budget_is_413_without_state_change(self):
+        before = self._digest()
+        big = b"a" * (524288 + 1)
+        status, _h, body = self._request(
+            "POST", "/select", body=big,
+            headers={"Content-Type": "application/x-www-form-urlencoded",
+                     "Content-Length": str(len(big)),
+                     "Origin": self.origin})
+        self.assertEqual(status, 413)
+        self.assertRefused(status, body, OPERATOR_BODY_TOO_LARGE)
+        self.assertEqual(self._digest(), before)
+
+    def test_multipart_unknown_field_rejected(self):
+        before = self._digest()
+        body, content_type = self._multipart([
+            ("csrf_token", None,
+             self.runtime.session.csrf_token.encode(), []),
+            ("evil", None, b"x", []),
+        ])
+        status, _h, payload = self._post_multipart(body, content_type)
+        self.assertEqual(status, 400)
+        self.assertRefused(status, payload, OPERATOR_INPUT_REJECTED)
+        self.assertEqual(self._digest(), before)
+
+    def test_multipart_over_four_fields_rejected(self):
+        body, content_type = self._multipart(
+            [("csrf_token", None,
+              self.runtime.session.csrf_token.encode(), [])]
+            + [(f"repositories_file", f"f{i}.txt", b"team/app\n", [])
+               for i in range(4)])
+        status, _h, payload = self._post_multipart(body, content_type)
+        self.assertEqual(status, 400)
+        self.assertRefused(status, payload, OPERATOR_INPUT_REJECTED)
+
+    def test_multipart_overlong_field_name_rejected(self):
+        body, content_type = self._multipart([
+            ("csrf_token", None,
+             self.runtime.session.csrf_token.encode(), []),
+            ("x" * 65, None, b"team/app\n", []),
+        ])
+        status, _h, payload = self._post_multipart(body, content_type)
+        self.assertEqual(status, 400)
+        self.assertRefused(status, payload, OPERATOR_INPUT_REJECTED)
+
+    def test_multipart_oversized_part_headers_rejected(self):
+        body, content_type = self._multipart([
+            ("csrf_token", None,
+             self.runtime.session.csrf_token.encode(),
+             [("X-Pad", "y" * 2048)]),
+        ])
+        status, _h, payload = self._post_multipart(body, content_type)
+        self.assertEqual(status, 400)
+        self.assertRefused(status, payload, OPERATOR_INPUT_REJECTED)
+
+    def test_file_at_262144_accepted(self):
+        self._choose()
+        line = b"team/app\n"
+        repeats = 262144 // len(line)
+        payload = line * repeats
+        self.assertLessEqual(len(payload), 262144)
+        body, content_type = self._multipart([
+            ("csrf_token", None,
+             self.runtime.session.csrf_token.encode(), []),
+            ("repositories_file", "repos.txt", payload, []),
+        ])
+        status, _h, _payload = self._post_multipart(body, content_type)
+        self.assertIn(status, (303,))
+        self.assertGreater(len(self.runtime.session.candidates), 0)
+
+    def test_file_at_262145_refused_whole_batch(self):
+        self._choose()
+        before = self._digest()
+        payload = b"a" * 262145
+        body, content_type = self._multipart([
+            ("csrf_token", None,
+             self.runtime.session.csrf_token.encode(), []),
+            ("repositories_file", "repos.txt", payload, []),
+        ])
+        status, _h, resp = self._post_multipart(body, content_type)
+        self.assertEqual(status, 400)
+        self.assertRefused(status, resp, OPERATOR_INPUT_REJECTED)
+        self.assertEqual(self._digest(), before)
+
+
+class SelectFlowTests(OperatorHttpCase):
+    """S1: context, manual import, checkbox, withdraw, expiry."""
+
+    def test_manual_single_and_bulk_with_dedup(self):
+        self._choose()
+        status, _h, _b = self._post(
+            "/select", [("single", "team/app")])
+        self.assertEqual(status, 303)
+        status, _h, _b = self._post(
+            "/select", [("bulk", "team/app\nteam/other\nbad..name/x")])
+        self.assertEqual(status, 400)
+        self.assertEqual(
+            sorted(c.repository
+                   for c in self.runtime.session.candidates.values()),
+            ["team/app"])
+
+    def test_bulk_bad_line_refuses_whole_batch(self):
+        self._choose()
+        before = self._digest()
+        status, _h, body = self._post(
+            "/select", [("bulk", "team/ok\nBAD LINE\nteam/also-ok")])
+        self.assertEqual(status, 400)
+        self.assertRefused(status, body, OPERATOR_INPUT_REJECTED)
+        self.assertIn(b"line 2", body)
+        self.assertEqual(self._digest(), before)
+
+    def test_checkbox_unknown_row_rejected(self):
+        self._choose()
+        before = self._digest()
+        status, _h, body = self._post("/select", [("repo", "team/ghost")])
+        self.assertEqual(status, 400)
+        self.assertRefused(status, body, OPERATOR_INPUT_REJECTED)
+        self.assertEqual(self._digest(), before)
+
+    def test_withdraw_unknown_row_is_noop_success(self):
+        self._choose()
+        self._post("/select", [("single", "team/app")])
+        before_version = self.runtime.session.version
+        status, _h, _b = self._post("/select", [("withdraw", "team/app")])
+        self.assertEqual(status, 303)
+        self.assertGreater(self.runtime.session.version, before_version)
+        self.assertEqual(len(self.runtime.session.withdrawn_log), 1)
+
+    def test_expired_session_clears_on_post(self):
+        self._choose()
+        self._post("/select", [("single", "team/app")])
+        self.runtime.session._last_active_monotonic -= 1801.0
+        status, _h, body = self._post("/select", [("single", "team/x")])
+        self.assertEqual(status, 400)
+        self.assertRefused(status, body, OPERATOR_SESSION_EXPIRED)
+        self.assertEqual(self.runtime.session.candidates, {})
+
+
+class ResolveConfirmExportTests(OperatorHttpCase):
+    """S1: resolve selection inputs, confirm gate, export download."""
+
+    def _select_repo_with_tags(self):
+        self._choose(adapter="oci.shop")
+        self._post("/select", [("single", "team/app")])
+        status, _h, _b = self._post(
+            "/resolve",
+            [("tags:team/app", "stable, edge"),
+             ("digests:team/app", "sha256:" + "a" * 64)])
+        self.assertEqual(status, 303)
+        candidate = self.runtime.session.candidates[
+            ("http://127.0.0.1:5200", "team/app")]
+        self.assertEqual(candidate.selected_tags, ("edge", "stable"))
+        self.assertEqual(
+            candidate.selected_digests, ("sha256:" + "a" * 64,))
+
+    def test_resolve_bad_tag_rejected_without_state_change(self):
+        self._choose(adapter="oci.shop")
+        self._post("/select", [("single", "team/app")])
+        before = self._digest()
+        status, _h, body = self._post(
+            "/resolve", [("tags:team/app", "has space")])
+        self.assertEqual(status, 400)
+        self.assertRefused(status, body, OPERATOR_INPUT_REJECTED)
+        self.assertEqual(self._digest(), before)
+
+    def test_resolve_idempotency_dup_is_noop(self):
+        self._choose(adapter="oci.shop")
+        self._post("/select", [("single", "team/app")])
+        token = "idem-" + "1" * 16
+        status, _h, _b = self._post(
+            "/resolve",
+            [("idempotency_token", token), ("tags:team/app", "stable")])
+        self.assertEqual(status, 303)
+        mid = self._digest()
+        status, _h, _b = self._post(
+            "/resolve",
+            [("idempotency_token", token), ("tags:team/app", "other")])
+        self.assertEqual(status, 303)
+        self.assertEqual(self._digest(), mid)
+
+    def test_confirm_requires_ack_and_version(self):
+        self._select_repo_with_tags()
+        version = self.runtime.session.version
+        status, _h, body = self._post(
+            "/confirm", [("version", str(version))])
+        self.assertEqual(status, 400)
+        self.assertRefused(status, body, OPERATOR_INPUT_REJECTED)
+        status, _h, body = self._post(
+            "/confirm", [("version", str(version + 99)),
+                         ("confirm_ack", "on")])
+        self.assertEqual(status, 409)
+        self.assertRefused(status, body, OPERATOR_VERSION_CONFLICT)
+        status, _h, _b = self._post(
+            "/confirm", [("version", str(version)),
+                         ("confirm_ack", "on")])
+        self.assertEqual(status, 303)
+        self.assertTrue(self.runtime.session.confirmed)
+
+    def test_confirm_empty_selection_rejected(self):
+        self._choose()
+        version = self.runtime.session.version
+        status, _h, body = self._post(
+            "/confirm", [("version", str(version)),
+                         ("confirm_ack", "on")])
+        self.assertEqual(status, 400)
+        self.assertRefused(status, body, OPERATOR_INPUT_REJECTED)
+
+    def test_export_requires_confirmation(self):
+        self._select_repo_with_tags()
+        status, _h, body = self._get("/export")
+        self.assertEqual(status, 400)
+        self.assertRefused(status, body, OPERATOR_INPUT_REJECTED)
+
+    def test_export_download_deterministic_with_headers(self):
+        self._select_repo_with_tags()
+        version = self.runtime.session.version
+        self._post("/confirm", [("version", str(version)),
+                                ("confirm_ack", "on")])
+        first = self._get("/export")
+        second = self._get("/export")
+        for status, headers, body in (first, second):
+            self.assertEqual(status, 200)
+            self.assertSecurityHeaders(headers)
+            lowered = {k.lower(): v for k, v in headers.items()}
+            self.assertIn("attachment", lowered.get("content-disposition", ""))
+            self.assertIn("scope-candidates.json",
+                          lowered.get("content-disposition", ""))
+        self.assertEqual(first[2], second[2])
+        self.assertIn(b"oci:team--app", first[2])
+
+    def test_export_self_check_failure_closed(self):
+        targets = [_target(f"base-{i}", "oci.shop", f"base/repo{i}")
+                   for i in range(256)]
+        self._spawn(_base_doc(targets=targets))
+        self._choose(adapter="oci.shop")
+        self._post("/select", [("single", "team/app")])
+        self._post("/resolve", [("tags:team/app", "stable")])
+        version = self.runtime.session.version
+        self._post("/confirm", [("version", str(version)),
+                                ("confirm_ack", "on")])
+        status, _h, body = self._get("/export")
+        self.assertEqual(status, 400)
+        self.assertRefused(status, body, SELF_CHECK_FAILED_CODE)
+
+
+class SelectionSyncEnqueueTests(OperatorHttpCase):
+    """S1: Confirm enqueues one sync-repository-selection Operation."""
+
+    def _select_and_confirm(self, adapter="oci.shop", token=None):
+        self._choose(adapter=adapter)
+        self._post("/select", [("single", "team/app")])
+        self._post("/resolve", [("tags:team/app", "stable")])
+        version = self.runtime.session.version
+        fields = [("version", str(version)), ("confirm_ack", "on")]
+        if token is not None:
+            fields.append(("idempotency_token", token))
+        return self._post("/confirm", fields)
+
+    def _rows(self):
+        conn = connect(os.path.join(self._data_dir, "crl.db"))
+        try:
+            rows = [dict(r) for r in conn.execute(
+                "SELECT operation_type, target_kind, target_uri, request_json,"
+                " status FROM operations ORDER BY created_at")]
+        finally:
+            conn.close()
+        return rows
+
+    def _business_counts(self):
+        conn = connect(os.path.join(self._data_dir, "crl.db"))
+        try:
+            return {
+                table: conn.execute(
+                    f"SELECT COUNT(*) AS n FROM {table}").fetchone()["n"]
+                for table in ("artifacts", "evidence_records",
+                              "oci_referrer_records")
+            }
+        finally:
+            conn.close()
+
+    def test_confirm_enqueues_single_operation_and_status_view(self):
+        before = self._business_counts()
+        status, _h, _b = self._select_and_confirm()
+        self.assertEqual(status, 303)
+        rows = self._rows()
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["operation_type"],
+                         "sync-repository-selection")
+        self.assertEqual(rows[0]["target_kind"], "ociRepository")
+        self.assertEqual(rows[0]["target_uri"], "selection")
+        self.assertEqual(rows[0]["status"], "queued")
+        request = json.loads(rows[0]["request_json"])["request"]
+        self.assertEqual(request["schema"],
+                         "crl-repository-selection-sync-v1")
+        self.assertEqual(request["adapterId"], "oci.shop")
+        self.assertEqual(request["targets"][0]["repository"], "team/app")
+        self.assertEqual(request["targets"][0]["tags"], ["stable"])
+        # The request thread wrote only the queue: no business-table row and
+        # no discovery happened.
+        self.assertEqual(self._business_counts(), before)
+        # The status view shows the enqueued Operation id and state.
+        status, headers, body = self._get("/status")
+        self.assertEqual(status, 200)
+        self.assertSecurityHeaders(headers)
+        op_id = self.runtime.session.last_operation_id
+        self.assertIn(op_id.encode(), body)
+        self.assertIn(b"queued", body)
+
+    def test_confirm_is_idempotent_for_one_token(self):
+        token = "idem-" + "2" * 16
+        status, _h, _b = self._select_and_confirm(token=token)
+        self.assertEqual(status, 303)
+        self.assertEqual(len(self._rows()), 1)
+        # A repeat submission of the consumed token is a no-op redirect and
+        # must never enqueue a second Operation.
+        version = self.runtime.session.version
+        status, _h, _b = self._post(
+            "/confirm", [("version", str(version)),
+                         ("confirm_ack", "on"),
+                         ("idempotency_token", token)])
+        self.assertEqual(status, 303)
+        self.assertEqual(len(self._rows()), 1)
+
+    def test_confirm_without_collect_adapter_fails_closed(self):
+        doc = _base_doc()
+        doc["adapters"] = [a for a in doc["adapters"]
+                           if a["id"] != "oci.registry"]
+        self._spawn(doc)
+        self._choose(adapter="harbor.obs")
+        self._post("/select", [("repo", "team/app")])
+        self._post("/resolve", [("tags:team/app", "stable")])
+        version = self.runtime.session.version
+        status, _h, body = self._post(
+            "/confirm", [("version", str(version)),
+                         ("confirm_ack", "on")])
+        self.assertEqual(status, 400)
+        self.assertRefused(status, body, "operator_no_collect_adapter")
+        self.assertEqual(self._rows(), [])
+
+    def test_status_view_without_operation_is_neutral(self):
+        status, _h, body = self._get("/status")
+        self.assertEqual(status, 200)
+        self.assertIn(b"No sync Operation", body)
+
+
+class StartupGateTests(unittest.TestCase):
+    """S0: entrypoint fail-closed gates (no server started)."""
+
+    def test_non_loopback_listen_host_refused(self):
+        with self.assertRaises(SystemExit):
+            build_runtime(
+                base_raw=_base_doc(), resolver=DictSecretResolver({}),
+                listen_host="0.0.0.0", port=8081)
+
+    def test_read_web_default_port_refused(self):
+        with self.assertRaises(SystemExit):
+            build_runtime(
+                base_raw=_base_doc(), resolver=DictSecretResolver({}),
+                listen_host="127.0.0.1", port=8080)
+
+    def test_invalid_document_refused(self):
+        with self.assertRaises(SystemExit):
+            build_runtime(
+                base_raw={"config_version": 2}, resolver=DictSecretResolver({}),
+                listen_host="127.0.0.1", port=0)
+
+
+class HarborInventoryHttpTests(OperatorHttpCase):
+    """S2/S3 slice: Harbor inventory through the frozen route surface."""
+
+    def _spawn_harbor(self, doc_credential=None, resolver=None):
+        import json as _json
+
+        state = {"projects": [{"id": 1, "name": "team"}],
+                 "repos": {"team": [{"id": 2, "name": "team/app"}]},
+                 "artifacts": {("team", "app"): [
+                     {"id": 3,
+                      "digest": "sha256:" + "a" * 64,
+                      "tags": [{"name": "stable"}, {"name": "edge"}]}]},
+                 "status": 200, "artifact_status": 200,
+                 "seen_auth": []}
+
+        class _Fake(BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_GET(self):
+                from urllib.parse import urlsplit as _split
+                path = _split(self.path).path
+                with_auth = self.headers.get("Authorization")
+                if with_auth:
+                    state["seen_auth"].append(with_auth)
+                if state["status"] != 200 and path.startswith(
+                        "/api/v2.0/projects"):
+                    self.send_response(state["status"])
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
+                if "/artifacts" in path and state["artifact_status"] != 200:
+                    self.send_response(state["artifact_status"])
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
+                if path == "/api/v2.0/projects":
+                    items = state["projects"]
+                elif path.endswith("/repositories") and "/artifacts" not in path:
+                    project = path.split("/")[4]
+                    items = state["repos"].get(project, [])
+                elif "/artifacts" in path:
+                    parts = path.split("/")
+                    items = state["artifacts"].get(
+                        (parts[4], parts[6]), [])
+                else:
+                    self.send_response(404)
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
+                body = _json.dumps(items).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.send_header("X-Total-Count", str(len(items)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), _Fake)
+        thread = threading.Thread(
+            target=server.serve_forever, kwargs={"poll_interval": 0.02},
+            daemon=True)
+        thread.start()
+        self.addCleanup(thread.join, 5)
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        origin = f"http://127.0.0.1:{server.server_address[1]}"
+        self._spawn(_base_doc(harbor_origin=origin,
+                              harbor_credential=doc_credential),
+                    resolver=resolver)
+        self.harbor_state = state
+        return origin
+
+    def setUp(self):
+        self._spawn_harbor()
+
+    def test_inventory_request_resolves_only_selected_adapter_credentials(self):
+        class TracingResolver(DictSecretResolver):
+            def __init__(self, values):
+                super().__init__(values)
+                self.calls = []
+
+            def resolve(self, selector):
+                self.calls.append(selector)
+                return super().resolve(selector)
+
+        resolver = TracingResolver({
+            "CRL_H_U": "synthetic-user", "CRL_H_P": "synthetic-pass"})
+        self._spawn_harbor(
+            doc_credential={"type": "basic_env", "username_env": "CRL_H_U",
+                            "password_env": "CRL_H_P"},
+            resolver=resolver)
+        self._choose()
+        self._post("/inventory", [])
+        self.assertEqual(resolver.calls, ["CRL_H_U", "CRL_H_P"])
+
+    def test_inventory_flow_groups_and_select(self):
+        self._choose()
+        status, _h, _b = self._post("/inventory", [])
+        self.assertEqual(status, 303)
+        # Enumeration fills options only; nothing is pre-selected.
+        self.assertEqual(len(self.runtime.session.candidates), 1)
+        self.assertFalse(next(iter(self.runtime.session.candidates.values())).selected)
+        status, _h, body = self._get("/candidates")
+        self.assertEqual(status, 200)
+        self.assertIn(b"Project: team", body)
+        self.assertIn(b"team/app", body)
+        self.assertIn(b"stable", body)
+        self.assertNotIn(b"checked", body)
+        status, _h, _b = self._post("/select", [("repo", "team/app")])
+        self.assertEqual(status, 303)
+
+    def test_resolve_page_available_for_subset_selection(self):
+        # MT-F07: two enumerated repositories, only one selected, must still
+        # expose the resolve form (previously blocked until all were checked).
+        self.harbor_state["repos"]["team"] = [
+            {"id": 2, "name": "team/app"}, {"id": 4, "name": "team/other"}]
+        self._choose()
+        self._post("/inventory", [])
+        self.assertEqual(len(self.runtime.session.candidates), 2)
+        self._post("/select", [("repo", "team/app")])
+        status, _h, body = self._get("/candidates")
+        self.assertEqual(status, 200)
+        self.assertIn(b'action="/resolve"', body)
+        self.assertIn(b"Tags to resolve", body)
+        self.assertIn(b'name="tags:team/app"', body)
+        self.assertNotIn(b'name="tags:team/other"', body)
+
+    def test_forward_links_resolve_to_preview_and_export(self):
+        self._choose()
+        self._post("/inventory", [])
+        self._post("/select", [("repo", "team/app")])
+        status, _h, body = self._get("/candidates")
+        self.assertEqual(status, 200)
+        self.assertIn(b'href="/preview"', body)
+        self._post("/resolve", [("tags:team/app", "stable")])
+        version = self.runtime.session.version
+        self._post("/confirm", [("version", str(version)),
+                                ("confirm_ack", "on")])
+        status, _h, body = self._get("/preview")
+        self.assertEqual(status, 200)
+        self.assertIn(b'href="/export"', body)
+
+    def test_harbor_auto_and_manual_identity_merges_with_lineage(self):
+        self._choose()
+        self._post("/inventory", [])
+        self._post("/select", [("repo", "team/app")])
+        self._post("/select", [("single", "team/app")])
+        origin = self.runtime.registry_adapters()[0][2]
+        candidate = self.runtime.session.candidates[
+            (origin, "team/app")]
+        self.assertEqual(candidate.source, "harbor-inventory+manual-single")
+        self.assertEqual(candidate.completeness, "authoritative")
+        status, _headers, body = self._get("/preview")
+        self.assertEqual(status, 200)
+        self.assertIn(b"source=harbor-inventory+manual-single", body)
+
+    def test_harbor_partial_lineage_survives_preview_and_report(self):
+        self._choose()
+        self.harbor_state["artifact_status"] = 500
+        status, _headers, _body = self._post("/inventory", [])
+        self.assertEqual(status, 303)
+        candidate = next(iter(self.runtime.session.candidates.values()))
+        self.assertEqual(candidate.source, "harbor-inventory")
+        self.assertEqual(candidate.completeness, "partial")
+        self.assertEqual(candidate.error, "inventory_partial")
+        status, _headers, body = self._get("/preview")
+        self.assertEqual(status, 200)
+        self.assertIn(b"source=harbor-inventory", body)
+        self.assertIn(b"completeness=partial", body)
+        self.assertIn(b"inventory_partial", body)
+
+    def test_inventory_empty_selection_confirms_nothing(self):
+        # S0 empty-selection vector on the Harbor path: enumerated but
+        # unchecked rows yield no candidates and a stable refusal.
+        self._choose()
+        self._post("/inventory", [])
+        version = self.runtime.session.version
+        status, _h, body = self._post(
+            "/confirm", [("version", str(version)),
+                         ("confirm_ack", "on")])
+        self.assertEqual(status, 400)
+        self.assertRefused(status, body, OPERATOR_INPUT_REJECTED)
+
+    def test_refetch_preserves_selections(self):
+        self._choose()
+        self._post("/inventory", [])
+        self._post("/select", [("repo", "team/app")])
+        self._post("/resolve", [("tags:team/app", "stable")])
+        before = self.runtime.session.digest()
+        self._post("/inventory", [])
+        candidate = next(iter(self.runtime.session.candidates.values()))
+        self.assertEqual(candidate.selected_tags, ("stable",))
+        self.assertIsNotNone(before)
+
+    def test_inventory_401_records_notice_without_candidates(self):
+        self._choose()
+        self.harbor_state["status"] = 401
+        before = self.runtime.session.version
+        status, _h, _b = self._post("/inventory", [])
+        self.assertEqual(status, 303)
+        self.assertEqual(self.runtime.session.candidates, {})
+        self.assertGreater(self.runtime.session.version, before)
+        status, _h, body = self._get("/candidates")
+        self.assertIn(b"inventory_unauthorized", body)
+
+    def test_basic_credential_reaches_registry(self):
+        self._spawn_harbor(
+            doc_credential={"type": "basic_env",
+                            "username_env": "CRL_H_U",
+                            "password_env": "CRL_H_P"},
+            resolver=DictSecretResolver(
+                {"CRL_H_U": "synthetic-operator-user",
+                 "CRL_H_P": "synthetic-operator-pass"}))
+        self._choose()
+        self._post("/inventory", [])
+        self.assertTrue(self.harbor_state["seen_auth"])
+        self.assertTrue(all(v.startswith("Basic ")
+                            for v in self.harbor_state["seen_auth"]))
+        self.assertEqual(len(self.runtime.session.tag_options), 1)
+        self.assertEqual(len(self.runtime.session.candidates), 1)
+        self.assertFalse(next(iter(self.runtime.session.candidates.values())).selected)
+
+    def test_missing_registry_secret_is_deferred_to_selected_post(self):
+        # Startup loads only public adapter metadata; the selected POST
+        # performs the scoped secret assembly.
+        runtime = build_runtime(
+                base_raw=_base_doc(
+                    targets=[],
+                    harbor_origin="http://127.0.0.1:5199",
+                    harbor_credential={
+                        "type": "basic_env",
+                        "username_env": "CRL_H_U",
+                        "password_env": "CRL_H_P"}),
+                resolver=DictSecretResolver({}),
+                listen_host="127.0.0.1", port=0)
+        self.assertIsNotNone(runtime)
+
+
+class OciManualFlowHttpTests(OperatorHttpCase):
+    """S2/S3 slice: generic-OCI manual paths, named resolution, no-catalog.
+
+    The OCI adapter serves manual paths only: single/bulk/file import,
+    named tag-list refresh, tag→digest resolution with P2-C cross-checks,
+    redrift/newly_resolved report lines, withdrawn display semantics,
+    auto/manual equivalence golden, and canary desensitization.
+    """
+
+    def _spawn_oci(self, resolver=None):
+        self.oci_registry = FakeOciRegistryHttp()
+        self.addCleanup(self.oci_registry.close)
+        body_a, media = _oci_manifest(docker=True, annotation="a")
+        body_b, media = _oci_manifest(docker=True, annotation="b")
+        self.oci_registry.put_repo(
+            "team/app",
+            {"stable": (body_a, media), "edge": (body_b, media)})
+        self.oci_registry.put_repo("team/other", {"old": (body_a, media)})
+        self._spawn(_base_doc(oci_origin=self.oci_registry.origin),
+                    resolver=resolver)
+        self._choose(adapter="oci.shop")
+
+    def setUp(self):
+        self._spawn_oci()
+
+    def test_manual_import_no_catalog(self):
+        self._post("/select", [("single", "team/app")])
+        # Whole-batch refusal: an invalid line rejects the batch and the
+        # selection is unchanged; a clean batch then adds the second repo.
+        status, _h, body = self._post(
+            "/select", [("bulk", "team/other\nbad..repo")])
+        self.assertEqual(status, 400)
+        self.assertRefused(status, body, OPERATOR_INPUT_REJECTED)
+        self.assertEqual(
+            sorted(c.repository
+                   for c in self.runtime.session.candidates.values()),
+            ["team/app"])
+        status, _h, _b = self._post("/select", [("bulk", "team/other")])
+        self.assertEqual(status, 303)
+        self.assertEqual(
+            sorted(c.repository
+                   for c in self.runtime.session.candidates.values()),
+            ["team/app", "team/other"])
+        self.assertEqual(
+            [p for p in self.oci_registry.request_paths if "_catalog" in p],
+            [])
+
+    def test_tag_list_refresh_is_named_only(self):
+        self._post("/select", [("single", "team/app")])
+        status, _h, _b = self._post(
+            "/resolve", [("list_tags:team/app", "1")])
+        self.assertEqual(status, 303)
+        key = next(iter(self.runtime.session.tag_options))
+        self.assertEqual(self.runtime.session.tag_options[key][0],
+                         ("edge", "stable"))
+        paths = self.oci_registry.request_paths
+        self.assertTrue(any("team/app/tags/list" in p for p in paths))
+        self.assertFalse(any("_catalog" in p for p in paths))
+
+    def test_real_oci_request_error_taxonomy(self):
+        error = lambda code: _jsonmod.dumps({
+            "errors": [{"code": code, "message": "synthetic"}]}).encode()
+        self.oci_registry.tags_status = 404
+        self.oci_registry.tags_error_body = error("NAME_UNKNOWN")
+        self._post("/select", [("single", "team/missing")])
+        self._post("/resolve", [("list_tags:team/missing", "1")])
+        key = (self.oci_registry.origin, "team/missing")
+        self.assertEqual(
+            self.runtime.session.resolve_errors[key], OCI_REPOSITORY_NOT_FOUND)
+
+        self.oci_registry.tags_status = 405
+        self.oci_registry.tags_error_body = error("NAME_UNKNOWN")
+        self._post("/resolve", [("list_tags:team/app", "1")])
+        key = (self.oci_registry.origin, "team/app")
+        self.assertEqual(
+            self.runtime.session.resolve_errors[key], OCI_TAGS_LIST_UNSUPPORTED)
+
+        self.oci_registry.tags_status = 200
+        self.oci_registry.manifest_status = 405
+        self.oci_registry.manifest_error_body = error("MANIFEST_UNKNOWN")
+        self._post("/select", [("single", "team/app")])
+        self._post("/resolve", [("tags:team/app", "stable")])
+        self._post("/resolve", [("resolve_now", "1")])
+        self.assertEqual(
+            self.runtime.session.resolve_errors[key],
+            OCI_MANIFEST_RESOLUTION_UNSUPPORTED)
+        self.oci_registry.manifest_status = 404
+        self.oci_registry.manifest_error_body = error("MANIFEST_UNKNOWN")
+        self._post("/resolve", [("resolve_now", "1")])
+        self.assertEqual(
+            self.runtime.session.resolve_errors[key],
+            OCI_MANIFEST_OR_TAG_NOT_FOUND)
+        self.oci_registry.manifest_error_body = b"{}"
+        self._post("/resolve", [("resolve_now", "1")])
+        self.assertEqual(
+            self.runtime.session.resolve_errors[key], INVENTORY_PARTIAL)
+
+    def test_manifest_not_found_is_not_confirmable_or_exportable(self):
+        error = _jsonmod.dumps({
+            "errors": [{"code": "MANIFEST_UNKNOWN", "message": "synthetic"}]}
+        ).encode()
+        self.oci_registry.manifest_status = 404
+        self.oci_registry.manifest_error_body = error
+        self._post("/select", [("single", "team/app")])
+        self._post("/resolve", [("tags:team/app", "stable")])
+        self._post("/resolve", [("resolve_now", "1")])
+        key = (self.oci_registry.origin, "team/app")
+        self.assertEqual(
+            self.runtime.session.resolve_errors[key],
+            OCI_MANIFEST_OR_TAG_NOT_FOUND)
+        self.assertFalse(self.runtime.session.candidates[key].selected)
+        status, _headers, preview = self._get("/preview")
+        self.assertEqual(status, 200)
+        self.assertIn(OCI_MANIFEST_OR_TAG_NOT_FOUND.encode(), preview)
+        version = self.runtime.session.version
+        status, _headers, body = self._post(
+            "/confirm", [("version", str(version)), ("confirm_ack", "on")])
+        self.assertEqual(status, 400)
+        self.assertIn(b"operator_input_rejected", body)
+        status, _headers, body = self._get("/export")
+        self.assertEqual(status, 400)
+        self.assertIn(b"operator_input_rejected", body)
+
+    def test_real_loopback_oci_timeout_maps_to_inventory_partial(self):
+        self.oci_registry.manifest_sleep_seconds = 0.1
+        adapter = self.runtime.doc.adapter_by_id["oci.shop"]
+        resolver = OciNamedResolver(
+            adapter=adapter,
+            auth=OperatorScopedAuth(adapter_id="oci.shop"),
+            timeout_seconds=0.01,
+            max_response_bytes=1 << 20,
+            max_attempts=1,
+        )
+        digest, error = resolver.resolve_tag("team/app", "stable")
+        self.assertIsNone(digest)
+        self.assertEqual(error, INVENTORY_PARTIAL)
+
+    def test_resolve_now_records_digests_and_redrift_lines(self):
+        self._post("/select", [("single", "team/app")])
+        self._post("/resolve", [("tags:team/app", "stable")])
+        # First resolution: stable -> A.
+        body_a, media = _oci_manifest(docker=True, annotation="a")
+        self.oci_registry.put_repo("team/app", {"stable": (body_a, media)})
+        status, _h, _b = self._post(
+            "/resolve", [("resolve_now", "1")])
+        self.assertEqual(status, 303)
+        hex_a = _sha256_hex(body_a)
+        # Registry drift: stable now points at B.
+        body_b, media = _oci_manifest(docker=True, annotation="b")
+        self.oci_registry.put_repo("team/app", {"stable": (body_b, media)})
+        status, _h, _b = self._post(
+            "/resolve", [("resolve_now", "1")])
+        self.assertEqual(status, 303)
+        candidate = next(iter(self.runtime.session.candidates.values()))
+        hex_b = _sha256_hex(body_b)
+        self.assertIn(f"sha256:{hex_b}", candidate.selected_digests)
+        report_lines = self.runtime.session.resolution_lines
+        self.assertTrue(any(
+            v.startswith("tag_redrifted stable: sha256:")
+            and v.endswith(f"-> sha256:{hex_b}")
+            for v in report_lines.values()))
+        self.assertIsNotNone(self.runtime.session.last_resolution_at)
+
+    def test_resolve_now_newly_resolved(self):
+        self._post("/select", [("single", "team/app")])
+        self._post("/resolve", [("tags:team/app", "edge")])
+        self._post("/resolve", [("resolve_now", "1")])
+        lines = self.runtime.session.resolution_lines
+        self.assertTrue(any(v.startswith("edge: newly_resolved sha256:")
+                            for v in lines.values()))
+
+    def test_resolve_now_missing_repo_shows_error(self):
+        # An unresolvable named repository fails the ROW inline (stable
+        # code, no traceback, selection otherwise unchanged) rather than
+        # aborting the whole action.
+        self._post("/select", [("single", "team/missing")])
+        self._post("/resolve", [("tags:team/missing", "stable")])
+        status, _h, _b = self._post(
+            "/resolve", [("resolve_now", "1")])
+        self.assertEqual(status, 303)
+        key = next(iter(self.runtime.session.candidates))
+        error = self.runtime.session.resolve_errors.get(key)
+        self.assertIsNotNone(error)
+        status, _h, body = self._get("/candidates")
+        self.assertEqual(status, 200)
+        self.assertIn(error.encode(), body)
+        self.assertNotIn(b"Traceback", body)
+
+    def test_withdrawn_candidate_display_only(self):
+        self._post("/select", [("single", "team/app")])
+        self._post("/select", [("withdraw", "team/app")])
+        status, _h, body = self._get("/candidates")
+        self.assertEqual(status, 200)
+        self.assertIn(b"withdrawn", body)
+        self.assertIn(b"no delete instruction", body)
+        self.assertEqual(self.runtime.session.candidates, {})
+
+    def test_auto_manual_equivalence_golden(self):
+        # Auto (Harbor) path here is not available on the OCI adapter, so
+        # the golden proves the reverse: two manual sources producing the
+        # same identity yield ONE candidate whose source is merged.
+        self._post("/select", [("single", "team/app")])
+        self._post("/select", [("bulk", "team/app")])
+        self.assertEqual(len(self.runtime.session.candidates), 1)
+        candidate = next(iter(self.runtime.session.candidates.values()))
+        self.assertEqual(candidate.source, "manual-batch+manual-single")
+
+    def test_canary_digest_and_repo_never_escape_to_export(self):
+        self._post("/select", [("single", "team/app")])
+        self._post("/resolve", [("digests:team/app",
+                                 "sha256:" + "c" * 64)])
+        version = self.runtime.session.version
+        self._post("/confirm", [("version", str(version)),
+                                ("confirm_ack", "on")])
+        status, _headers, body = self._get("/export")
+        self.assertEqual(status, 200)
+        # Canary digest above resolves against nothing here but the
+        # selection still exported the explicit digest verbatim; assert
+        # no secret/host text and no provider body enters the download.
+        self.assertIn(b"sha256:" + b"c" * 64, body)
+        for forbidden in (b"Traceback", b"Authorization", b"Bearer"):
+            self.assertNotIn(forbidden, body)
+
+
+class R1aFirstRunAndInventoryGuardTests(OperatorHttpCase):
+    """R1a A-1/A-2 (S0-S2): fresh-session entry plus inventory token guard.
+
+    The inventory walk is stubbed at the ``run_harbor_inventory`` boundary
+    (call counting only, zero network): duplicate submissions under one
+    token must perform zero additional walks with a deterministic redirect,
+    and a failed walk must release the token with a stable refusal code.
+    """
+
+    def _stub_walk(self, behavior):
+        import crl.scope_config_operator as opmod
+        calls: list[int] = []
+
+        def _fake(**kwargs):
+            calls.append(1)
+            return behavior(kwargs["session"], calls)
+
+        previous = opmod.run_harbor_inventory
+        opmod.run_harbor_inventory = _fake
+        self.addCleanup(setattr, opmod, "run_harbor_inventory", previous)
+        return calls
+
+    def _ok_walk(self):
+        return self._stub_walk(lambda session, calls: ["walk complete."])
+
+    def test_fresh_session_candidates_renders_first_run_entry(self):
+        self._choose()
+        status, headers, body = self._get("/candidates")
+        self.assertEqual(status, 200)
+        self.assertSecurityHeaders(headers)
+        # Zero-checkbox dead end is gone: Refetch path is present.
+        self.assertIn(b"Refetch inventory", body)
+        self.assertIn(b"action=\"/inventory\"", body)
+        self.assertIn(b"serially on the single operator thread", body)
+        self.assertIn(b"idempotency_token", body)
+
+    def test_no_context_candidates_has_no_refetch(self):
+        status, _h, body = self._get("/candidates")
+        self.assertEqual(status, 200)
+        self.assertNotIn(b"Refetch inventory", body)
+
+    def test_start_page_continue_guidance_with_context(self):
+        _s, _h, before = self._get("/")
+        self.assertNotIn(b"Continue to candidates", before)
+        self._choose()
+        _s, _h, after = self._get("/")
+        self.assertEqual(_s, 200)
+        self.assertIn(b"Continue to candidates", after)
+        self.assertIn(b"href=\"/candidates\"", after)
+
+    def test_candidates_fragment_guides_update_to_preview(self):
+        self._choose()
+        _s, _h, body = self._get("/candidates")
+        self.assertIn(b"Update selection", body)
+        self.assertIn(b"href=\"/preview\"", body)
+
+    def test_inventory_duplicate_token_performs_zero_extra_walks(self):
+        self._choose()
+        calls = self._ok_walk()
+        token = "idem-" + "2" * 16
+        status, _h, _b = self._post(
+            "/inventory", [("idempotency_token", token)])
+        self.assertEqual(status, 303)
+        self.assertEqual(len(calls), 1)
+        mid = self._digest()
+        status, headers, _b = self._post(
+            "/inventory", [("idempotency_token", token)])
+        # Deterministic post-dequeue response: redirect, zero new walks,
+        # zero state change.
+        self.assertEqual(status, 303)
+        self.assertEqual(
+            dict(headers).get("Location"), "/candidates")
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(self._digest(), mid)
+
+    def test_inventory_failed_walk_releases_token_with_stable_code(self):
+        from crl.adapters.capabilities import AdapterContractError
+        self._choose()
+        calls = self._stub_walk(
+            lambda session, _calls: (_ for _ in ()).throw(
+                AdapterContractError("synthetic_probe_failure")))
+        token = "idem-" + "3" * 16
+        before = self._digest()
+        status, _h, body = self._post(
+            "/inventory", [("idempotency_token", token)])
+        self.assertEqual(status, 400)
+        self.assertRefused(status, body, OPERATOR_INPUT_REJECTED)
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(self._digest(), before)
+        # Token released: the same value walks again instead of short
+        # circuiting as a duplicate.
+        status, _h, _b = self._post(
+            "/inventory", [("idempotency_token", token)])
+        self.assertEqual(status, 400)
+        self.assertEqual(len(calls), 2)
+
+    def test_inventory_without_token_still_walks_once(self):
+        self._choose()
+        calls = self._ok_walk()
+        status, _h, _b = self._post("/inventory", [])
+        self.assertEqual(status, 303)
+        self.assertEqual(len(calls), 1)
+
+    def test_capability_missing_releases_claimed_token(self):
+        self._choose(adapter="oci.shop")
+        token = "idem-" + "4" * 16
+        before = self._digest()
+        status, _h, body = self._post(
+            "/inventory", [("idempotency_token", token)])
+        self.assertEqual(status, 200)
+        self.assertRefused(status, body, "inventory_capability_missing")
+        self.assertEqual(self._digest(), before)
+        # Retry with the same value is treated as first use (no walk
+        # exists on this adapter, so the stable refusal repeats).
+        status, _h, body = self._post(
+            "/inventory", [("idempotency_token", token)])
+        self.assertEqual(status, 200)
+        self.assertRefused(status, body, "inventory_capability_missing")
+
+    # -- r5 remediation vectors (F-H1/F-H2) --------------------------------
+
+    def test_generic_fresh_candidates_has_no_harbor_refetch(self):
+        # F-H1: a manual-only adapter keeps its pre-r4 report rendering;
+        # no Harbor inventory form is advertised and GET stays read-only.
+        self._choose(adapter="oci.shop")
+        before = self._digest()
+        status, headers, body = self._get("/candidates")
+        self.assertEqual(status, 200)
+        self.assertSecurityHeaders(headers)
+        self.assertNotIn(b"Refetch inventory", body)
+        self.assertNotIn(b"action=\"/inventory\"", body)
+        self.assertEqual(self._digest(), before)
+
+    def test_generic_inventory_runs_zero_walks_with_token(self):
+        # F-H1/F-H2: capability-missing refusal performs zero walks and
+        # holds no token, so the same-value retry repeats the refusal.
+        self._choose(adapter="oci.shop")
+        calls = self._ok_walk()
+        token = "idem-" + "5" * 16
+        before = self._digest()
+        status, _h, body = self._post(
+            "/inventory", [("idempotency_token", token)])
+        self.assertEqual(status, 200)
+        self.assertRefused(status, body, "inventory_capability_missing")
+        self.assertEqual(calls, [])
+        self.assertEqual(self._digest(), before)
+        status, _h, body = self._post(
+            "/inventory", [("idempotency_token", token)])
+        self.assertEqual(status, 200)
+        self.assertRefused(status, body, "inventory_capability_missing")
+        self.assertEqual(calls, [])
+
+    def test_missing_credential_same_token_retries_same_failure(self):
+        # F-H2: scoped-auth OperatorError releases the token; the retry
+        # re-executes assembly (counted) and returns the same stable 400.
+        from crl.config_v2_assembly import DictSecretResolver as _Dict
+
+        class _Counting(_Dict):
+            def __init__(self):
+                super().__init__({})
+                self.calls: list[str] = []
+
+            def resolve(self, selector):
+                self.calls.append(selector)
+                return super().resolve(selector)
+
+        resolver = _Counting()
+        self._spawn(_base_doc(harbor_credential={
+            "type": "basic_env", "username_env": "CRL_R5_U",
+            "password_env": "CRL_R5_P"}), resolver=resolver)
+        self._choose()
+        token = "idem-" + "6" * 16
+        before = self._digest()
+        status, _h, first = self._post(
+            "/inventory", [("idempotency_token", token)])
+        self.assertEqual(status, 400)
+        self.assertRefused(status, first, OPERATOR_INPUT_REJECTED)
+        self.assertEqual(self._digest(), before)
+        status, _h, second = self._post(
+            "/inventory", [("idempotency_token", token)])
+        self.assertEqual(status, 400)
+        self.assertRefused(status, second, OPERATOR_INPUT_REJECTED)
+        self.assertEqual(first, second)
+        # Assembly re-ran for both attempts (no 303 short-circuit).
+        self.assertGreaterEqual(len(resolver.calls), 2)
+        self.assertEqual(self._digest(), before)
+
+    def test_unexpected_exception_same_token_retries_same_failure(self):
+        # F-H2: an unexpected walk Exception releases the token; the
+        # retry re-invokes the walk and returns the same stable 500.
+        self._choose()
+        calls = self._stub_walk(
+            lambda session, _calls: (_ for _ in ()).throw(
+                RuntimeError("synthetic")))
+        token = "idem-" + "7" * 16
+        before = self._digest()
+        status, _h, first = self._post(
+            "/inventory", [("idempotency_token", token)])
+        self.assertEqual(status, 500)
+        self.assertRefused(status, first, OPERATOR_INPUT_REJECTED)
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(self._digest(), before)
+        status, _h, second = self._post(
+            "/inventory", [("idempotency_token", token)])
+        self.assertEqual(status, 500)
+        self.assertRefused(status, second, OPERATOR_INPUT_REJECTED)
+        self.assertEqual(first, second)
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(self._digest(), before)
+
+
+if __name__ == "__main__":
+    unittest.main()

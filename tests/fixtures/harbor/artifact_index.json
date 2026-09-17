@@ -1,0 +1,50 @@
+{
+  "id": 1,
+  "type": "IMAGE",
+  "digest": "sha256:63cd954307239a7282189c6471221b734c2643d137081806361696217f2d35ad",
+  "size": 0,
+  "media_type": "application/vnd.oci.image.index.v1+json",
+  "manifest_media_type": "application/vnd.oci.image.manifest.v1+json",
+  "push_time": "2026-07-26T10:33:00.000Z",
+  "pull_time": "2026-07-26T11:00:00.000Z",
+  "extra_attrs": {"architecture": "", "os": "", "created": "2026-07-26T10:32:00.000Z"},
+  "references": [
+    {
+      "child_digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "child_id": 2,
+      "parent_id": 1,
+      "platform": {"architecture": "amd64", "os": "linux"}
+    },
+    {
+      "child_digest": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "child_id": 3,
+      "parent_id": 1,
+      "platform": {"architecture": "arm64", "os": "linux"}
+    }
+  ],
+  "tags": [
+    {"id": 1, "name": "latest", "push_time": "2026-07-26T10:33:00.000Z"},
+    {"id": 2, "name": "sha-7afe032173a6", "push_time": "2026-07-26T10:33:00.000Z"}
+  ],
+  "scan_overview": {
+    "application/vnd.security.vulnerability.report; version=1.1": {
+      "report_id": "rpt-001",
+      "scan_status": "Success",
+      "severity": "Medium",
+      "duration": 45,
+      "summary": {
+        "total": 12,
+        "fixable": 4,
+        "summary": {
+          "Critical": 0,
+          "High": 2,
+          "Medium": 6,
+          "Low": 4,
+          "None": 0
+        }
+      },
+      "start_time": "2026-07-26T10:34:00.000Z",
+      "end_time": "2026-07-26T10:34:45.000Z"
+    }
+  }
+}

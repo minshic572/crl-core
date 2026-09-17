@@ -1,0 +1,63 @@
+services:
+  signer:
+    image: harbor.crl:5080/library/cybersupplychain-runner:1.0.1@sha256:d0a881fac226394d17706fd48c467d166b18093be55a2305bb2a1af25312ddfa
+    container_name: crl-signer
+    restart: unless-stopped
+    env_file:
+      - .env
+    environment:
+      ALLOWED_IMAGE_PREFIX: harbor.crl:5080/
+      COSIGN_PRIVATE_KEY_PATH: /run/secrets/cosign.key
+      COSIGN_REGISTRY_REFERRERS_MODE: oci-1-1
+      DOCKER_CONFIG: /run/signer-docker-config
+      HARBOR_REGISTRY: harbor.crl:5080
+      LISTEN_PORT: "4960"
+    command:
+      - /service/signer-entrypoint.sh
+    ports:
+      - "4960:4960"
+    volumes:
+      - ./signer_service.py:/service/signer_service.py:ro
+      - ./signer-entrypoint.sh:/service/signer-entrypoint.sh:ro
+      - ./secrets/cosign.key:/run/secrets/cosign.key:ro
+    tmpfs:
+      - /run/signer-docker-config:mode=0700
+      - /tmp:mode=0700
+    extra_hosts:
+      - "harbor.crl:host-gateway"
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+
+  verifier:
+    image: harbor.crl:5080/library/cybersupplychain-runner:1.0.1@sha256:d0a881fac226394d17706fd48c467d166b18093be55a2305bb2a1af25312ddfa
+    container_name: crl-verifier
+    restart: unless-stopped
+    env_file:
+      - .env
+    environment:
+      COSIGN_REGISTRY_REFERRERS_MODE: oci-1-1
+      DOCKER_CONFIG: /run/verifier-docker-config
+      HARBOR_REGISTRY: harbor.crl:5080
+      LISTEN_PORT: "4961"
+      TRUST_POLICY_PATH: /trust/trust-policy.json
+    command:
+      - /service/verifier-entrypoint.sh
+    ports:
+      - "4961:4961"
+    volumes:
+      - ./verifier_service.py:/service/verifier_service.py:ro
+      - ./verifier-entrypoint.sh:/service/verifier-entrypoint.sh:ro
+      # Non-real example trust material only; see trust-example/README.md.
+      - ./trust-example/trust-policy.example.json:/trust/trust-policy.json:ro
+      - ./trust-example/cosign.pub.example:/trust/cosign.pub:ro
+    tmpfs:
+      - /run/verifier-docker-config:mode=0700
+      - /tmp:mode=0700
+    extra_hosts:
+      - "harbor.crl:host-gateway"
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL

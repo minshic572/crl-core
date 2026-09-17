@@ -1,0 +1,32 @@
+[
+  {
+    "id": 301, "artifact_id": 1,
+    "digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa1",
+    "type": "cosign.signature", "size": 2256,
+    "creation_time": "2026-07-26T10:33:30.000Z"
+  },
+  {
+    "id": 302, "artifact_id": 1,
+    "digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa2",
+    "type": "cosign.sbom", "size": 8192,
+    "creation_time": "2026-07-26T10:33:30.000Z"
+  },
+  {
+    "id": 303, "artifact_id": 1,
+    "digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa3",
+    "type": "cosign.attestation", "size": 4096,
+    "creation_time": "2026-07-26T10:33:30.000Z"
+  },
+  {
+    "id": 304, "artifact_id": 1,
+    "digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa4",
+    "type": "cosign.vuln", "size": 16384,
+    "creation_time": "2026-07-26T10:34:00.000Z"
+  },
+  {
+    "id": 305, "artifact_id": 1,
+    "digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa5",
+    "type": "cosign.slsaprovenance", "size": 32768,
+    "creation_time": "2026-07-26T10:34:00.000Z"
+  }
+]

@@ -114,10 +114,17 @@ from .provenance import (
 _STATIC_DIR = Path(__file__).resolve().parent / "static"
 _STATIC_FILES: dict[str, tuple[str, bytes]] = {}
 
+# Authoritative startup preload manifest.  The frozen coverage gate in
+# tests/test_semantic_residue.py compares this declaration, the request-handler
+# route table, and the actually loaded runtime set against the frozen expected
+# static set; dropping an entry here (or from the routes) must fail the gate.
+_STATIC_PRELOAD: tuple[str, ...] = ("index.html", "styles.css", "app.js")
+
 
 def _load_static_files() -> None:
     """Preload static assets at startup so we don't hit disk on every request."""
-    for name in ("index.html", "styles.css", "app.js"):
+    _STATIC_FILES.clear()
+    for name in _STATIC_PRELOAD:
         path = _STATIC_DIR / name
         if path.is_file():
             _STATIC_FILES[name] = (_mime_for(name), path.read_bytes())
@@ -3185,10 +3192,11 @@ class _Handler(BaseHTTPRequestHandler):
     def _scope_observed_repositories(self, body: bool) -> None:
         """GET /api/v1/scope/observed-repositories — observed + managed flag.
 
-        Read-only projection over the rebuildable Harbor inventory
-        (``harbor_repositories``) joined to the authoritative
-        ``scope_repositories`` so the UI can distinguish only-observed from
-        included repositories.  No observation fact table is created.
+        Read-only projection over the neutral, rebuildable
+        ``observed_repositories`` discovery projection joined to the
+        authoritative ``scope_repositories`` so the UI can distinguish
+        only-observed from included repositories.  The projection never
+        authorizes or confirms anything.
         """
         from .scope_repositories import list_observed_repositories
 

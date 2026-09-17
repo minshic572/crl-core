@@ -1,0 +1,3 @@
+This is not valid JSON at all.
+It contains garbage bytes: \x00\x01\x02\xFF\xFE.
+The loader must reject this with a safe error message.

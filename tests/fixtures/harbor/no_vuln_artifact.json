@@ -1,0 +1,16 @@
+{
+  "id": 10,
+  "type": "IMAGE",
+  "digest": "sha256:ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+  "size": 52428800,
+  "media_type": "application/vnd.oci.image.manifest.v1+json",
+  "manifest_media_type": "application/vnd.oci.image.manifest.v1+json",
+  "push_time": "2026-07-26T09:00:00.000Z",
+  "pull_time": "2026-07-26T09:30:00.000Z",
+  "extra_attrs": {"architecture": "amd64", "os": "linux"},
+  "references": [],
+  "tags": [
+    {"id": 10, "name": "no-vuln-test", "push_time": "2026-07-26T09:00:00.000Z"}
+  ],
+  "scan_overview": {}
+}

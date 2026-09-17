@@ -1,0 +1,26 @@
+[
+  {
+    "id": 101,
+    "artifact_id": 1,
+    "digest": "sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+    "type": "cosign.signature",
+    "size": 2256,
+    "creation_time": "2026-07-26T10:33:30.000Z"
+  },
+  {
+    "id": 102,
+    "artifact_id": 1,
+    "digest": "sha256:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+    "type": "cosign.sbom",
+    "size": 8192,
+    "creation_time": "2026-07-26T10:33:30.000Z"
+  },
+  {
+    "id": 103,
+    "artifact_id": 1,
+    "digest": "sha256:eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+    "type": "cosign.attestation",
+    "size": 4096,
+    "creation_time": "2026-07-26T10:33:30.000Z"
+  }
+]

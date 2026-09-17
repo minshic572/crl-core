@@ -351,6 +351,11 @@ def _validate_target(
 # v0.1 Slice 1 — repository-selection request validation
 # ---------------------------------------------------------------------------
 
+_SELECTION_SEGMENT_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,255}$")
+_SELECTION_TAG_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+_SELECTION_IDENTIFIER_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$")
+
+
 def is_repository_stable_id(repository_id: str) -> bool:
     """True when *repository_id* matches the canonical Repository ID."""
     return isinstance(repository_id, str) and bool(

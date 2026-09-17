@@ -1,17 +1,31 @@
 """F-02 semantic-residue scan over an explicitly frozen product surface.
 
 Coverage gate (MODEL-COLLABORATION §4.13): the expected source set is frozen
-as an explicit constant.  A missing required item, an extra served resource,
-a closure that differs from the frozen set, or a retired-semantics match all
-fail.  The scan never derives its expectation from the currently-present files.
+as an explicit constant.  The gate is derived from the authoritative product
+surface, not from whatever happens to be present:
 
-Constant controls (always run): removing a required static resource, adding an
-extra served resource, dropping a closure module, or pointing a module at a
-missing file must each make the scan fail.
+- the API startup preload manifest (`crl.api._STATIC_PRELOAD`), both parsed
+  from source and read back from the imported module;
+- the API request-handler static route table (`_static("...")`);
+- the physical static resources under ``crl/static``;
+- the baseline Migration;
+- the shipped JSON configs.
+
+A missing required item, an extra served resource, a preload/route/resource
+mismatch, a closure that differs from the frozen set, or a retired-semantics
+match all fail.  The gate never derives its expectation from the current file
+set.
+
+Constant controls (always run and each must make ``scan_sources`` raise
+``ScanFailure``): removing a required static resource, adding an extra served
+resource, dropping a closure module, pointing a module at a missing file,
+adding an extra shipped JSON, dropping an entry from the API preload
+declaration (source and runtime), and dropping a static route.
 """
 
 from __future__ import annotations
 
+import glob
 import os
 import re
 import unittest
@@ -20,6 +34,7 @@ from tests.test_import_closure import compute_closure
 
 _REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 _STATIC_ROOT = os.path.join(_REPO_ROOT, "crl", "static")
+_API_PY = os.path.join(_REPO_ROOT, "crl", "api.py")
 
 # --- Frozen expected product surface (do not derive from the filesystem) ----
 
@@ -61,9 +76,18 @@ EXPECTED_INLINE_STATIC: frozenset[str] = frozenset(
     os.path.basename(p) for p in EXPECTED_STATIC_RELPATHS)
 
 EXPECTED_BASELINE = "migrations/001_crl_core_baseline.sql"
+# Shipped JSON product surface: the legacy container compatibility input plus
+# the two example configs.  `config.container.json` is retained (design
+# §6.1.1) as the legacy external-environment config and is sanitized to the
+# crl-core operation vocabulary, so it is part of the frozen residue surface.
 EXPECTED_SHIPPED_JSON: tuple[str, ...] = (
+    "config.container.json",
     "config.example.json",
     "config.v2.developer-alpha.example.json",
+)
+_SHIPPED_JSON_PATTERNS: tuple[str, ...] = (
+    "config.container.json",
+    "*.example.json",
 )
 EXPECTED_TOTAL_SOURCES = (
     len(EXPECTED_CLOSURE)
@@ -133,6 +157,10 @@ _FORBIDDEN_SQL_FRAGMENTS: tuple[str, ...] = (
     "update harbor_repositories",
 )
 
+_PRELOAD_DECL_RE = re.compile(
+    r"_STATIC_PRELOAD[^=\n]*=\s*\(([^)]*)\)", re.DOTALL)
+_ROUTE_DECL_RE = re.compile(r'_static\("([^"]+)"')
+
 
 class ScanFailure(AssertionError):
     """The frozen coverage contract was violated."""
@@ -162,17 +190,60 @@ def _static_relpaths(static_root: str | None = None) -> list[str]:
 
 def _shipped_json_files(root: str | None = None) -> list[str]:
     base = root or _REPO_ROOT
-    return sorted(
-        os.path.basename(p)
-        for p in __import__("glob").glob(os.path.join(base, "*.example.json")))
+    found: set[str] = set()
+    for pattern in _SHIPPED_JSON_PATTERNS:
+        for path in glob.glob(os.path.join(base, pattern)):
+            found.add(os.path.basename(path))
+    return sorted(found)
 
 
-def _served_manifest() -> set[str]:
-    """The static filenames the API actually serves (from api.py)."""
-    with open(os.path.join(_REPO_ROOT, "crl", "api.py"),
-              encoding="utf-8") as handle:
-        text = handle.read()
-    return set(re.findall(r'_static\("([^"]+)"', text))
+def _api_source() -> str:
+    """Authoritative ``crl/api.py`` source text (patchable seam)."""
+    return _read(_API_PY)
+
+
+def _preload_manifest(source: str | None = None) -> frozenset[str]:
+    """Parse the startup preload declaration from ``crl/api.py`` source."""
+    text = source if source is not None else _api_source()
+    match = _PRELOAD_DECL_RE.search(text)
+    if match is None:
+        raise ScanFailure(
+            "api.py startup preload manifest declaration "
+            f"(_STATIC_PRELOAD) is missing: {_API_PY}")
+    return frozenset(re.findall(r'"([^"]+)"', match.group(1)))
+
+
+def _route_manifest(source: str | None = None) -> frozenset[str]:
+    """Parse the request-handler static route table from ``crl/api.py``."""
+    text = source if source is not None else _api_source()
+    return frozenset(_ROUTE_DECL_RE.findall(text))
+
+
+def _runtime_preload_manifest() -> tuple[str, ...]:
+    """Read the imported module's authoritative preload declaration."""
+    from crl import api as api_module
+    try:
+        manifest = getattr(api_module, "_STATIC_PRELOAD")
+    except AttributeError as exc:  # pragma: no cover - defensive fail-closed
+        raise ScanFailure(
+            "api.py module has no _STATIC_PRELOAD declaration") from exc
+    return tuple(manifest)
+
+
+def _runtime_loaded_static() -> frozenset[str]:
+    """Run the real startup preloader and read back what it actually loaded."""
+    from crl import api as api_module
+    api_module._load_static_files()
+    return frozenset(api_module._STATIC_FILES)
+
+
+def _served_manifest(source: str | None = None) -> set[str]:
+    """The static filenames the API actually serves.
+
+    Derived from the authoritative preload declaration; the request-handler
+    route table is checked separately so dropping either layer fails.
+    """
+    return set(_preload_manifest(source))
 
 
 def _read(path: str) -> str:
@@ -182,7 +253,12 @@ def _read(path: str) -> str:
         return handle.read()
 
 
-def scan_sources(static_root: str | None = None) -> tuple[int, list[str]]:
+def scan_sources(
+    static_root: str | None = None,
+    *,
+    api_source: str | None = None,
+    shipped_json_root: str | None = None,
+) -> tuple[int, list[str]]:
     """Return ``(scanned_count, violations)``; fail-closed on any mismatch."""
     # 1. Frozen closure check (no self-referential "current actual" set).
     closure = compute_closure()
@@ -199,14 +275,33 @@ def scan_sources(static_root: str | None = None) -> tuple[int, list[str]]:
             "served static set differs from the frozen expected set: "
             f"missing={sorted(set(EXPECTED_STATIC_RELPATHS) - set(actual_static))} "
             f"extra={sorted(set(actual_static) - set(EXPECTED_STATIC_RELPATHS))}")
-    if _served_manifest() != EXPECTED_INLINE_STATIC:
+
+    # 3. Authoritative API preload manifest + route table + runtime effect.
+    source = api_source if api_source is not None else _api_source()
+    if _preload_manifest(source) != EXPECTED_INLINE_STATIC:
         raise ScanFailure(
-            "api.py served manifest differs from the frozen static set: "
-            f"{sorted(_served_manifest())}")
-    if _shipped_json_files() != sorted(EXPECTED_SHIPPED_JSON):
+            "api.py startup preload manifest differs from the frozen static "
+            f"set: {sorted(_preload_manifest(source))}")
+    if _route_manifest(source) != EXPECTED_INLINE_STATIC:
+        raise ScanFailure(
+            "api.py static route manifest differs from the frozen static "
+            f"set: {sorted(_route_manifest(source))}")
+    if frozenset(_runtime_preload_manifest()) != EXPECTED_INLINE_STATIC:
+        raise ScanFailure(
+            "crl.api._STATIC_PRELOAD differs from the frozen static set: "
+            f"{sorted(_runtime_preload_manifest())}")
+    if _runtime_loaded_static() != EXPECTED_INLINE_STATIC:
+        raise ScanFailure(
+            "loaded _STATIC_FILES differs from the frozen static set: "
+            f"{sorted(_runtime_loaded_static())}")
+
+    # 4. Frozen shipped-JSON check.
+    actual_shipped = _shipped_json_files(shipped_json_root)
+    if actual_shipped != sorted(EXPECTED_SHIPPED_JSON):
         raise ScanFailure(
             "shipped JSON set differs from the frozen expected set: "
-            f"actual={_shipped_json_files()}")
+            f"missing={sorted(set(EXPECTED_SHIPPED_JSON) - set(actual_shipped))} "
+            f"extra={sorted(set(actual_shipped) - set(EXPECTED_SHIPPED_JSON))}")
 
     sources: list[tuple[str, str]] = []
     for name in sorted(EXPECTED_CLOSURE):
@@ -219,7 +314,8 @@ def scan_sources(static_root: str | None = None) -> tuple[int, list[str]]:
     sources.append((EXPECTED_BASELINE, _read(
         os.path.join(_REPO_ROOT, EXPECTED_BASELINE))))
     for rel in EXPECTED_SHIPPED_JSON:
-        sources.append((rel, _read(os.path.join(_REPO_ROOT, rel))))
+        base = shipped_json_root or _REPO_ROOT
+        sources.append((rel, _read(os.path.join(base, rel))))
 
     violations: list[str] = []
     for label, raw in sources:
@@ -242,7 +338,12 @@ class SemanticResidueTests(unittest.TestCase):
         self.assertEqual(violations, [], "retired semantics remain in product")
 
     def test_served_manifest_matches_frozen_static_set(self):
-        self.assertEqual(_served_manifest(), EXPECTED_INLINE_STATIC)
+        source = _api_source()
+        self.assertEqual(_preload_manifest(source), EXPECTED_INLINE_STATIC)
+        self.assertEqual(_route_manifest(source), EXPECTED_INLINE_STATIC)
+        self.assertEqual(
+            frozenset(_runtime_preload_manifest()), EXPECTED_INLINE_STATIC)
+        self.assertEqual(_runtime_loaded_static(), EXPECTED_INLINE_STATIC)
 
     # -- §4.13 coverage controls: removing/adding a required item fails ------
 
@@ -276,18 +377,6 @@ class SemanticResidueTests(unittest.TestCase):
         finally:
             globals()["compute_closure"] = original
 
-    def test_control_extra_shipped_json_fails(self):
-        import tempfile
-        with tempfile.TemporaryDirectory() as tmp:
-            for name in EXPECTED_SHIPPED_JSON:
-                with open(os.path.join(tmp, name), "w", encoding="utf-8") as fh:
-                    fh.write("{}")
-            with open(os.path.join(tmp, "config.extra.example.json"), "w",
-                      encoding="utf-8") as fh:
-                fh.write("{}")
-            self.assertNotEqual(_shipped_json_files(tmp),
-                                sorted(EXPECTED_SHIPPED_JSON))
-
     def test_control_missing_module_file_fails(self):
         original = globals()["_module_file"]
 
@@ -302,6 +391,110 @@ class SemanticResidueTests(unittest.TestCase):
                 scan_sources()
         finally:
             globals()["_module_file"] = original
+
+    def test_control_extra_shipped_json_fails(self):
+        """R3-F02: the extra shipped-JSON control must exercise the real gate.
+
+        It patches the shipped-JSON enumerator used by ``scan_sources`` and
+        asserts the *real* gate raises ``ScanFailure`` (not merely that a set
+        comparison differs), so disabling the gate's fail-closed branch cannot
+        leave this control green.
+        """
+        original = globals()["_shipped_json_files"]
+        globals()["_shipped_json_files"] = lambda root=None: sorted(
+            list(EXPECTED_SHIPPED_JSON) + ["config.extra.example.json"])
+        try:
+            with self.assertRaises(ScanFailure):
+                scan_sources()
+        finally:
+            globals()["_shipped_json_files"] = original
+
+    def test_control_missing_required_shipped_json_fails(self):
+        original = globals()["_shipped_json_files"]
+        globals()["_shipped_json_files"] = lambda root=None: sorted(
+            EXPECTED_SHIPPED_JSON[:-1])
+        try:
+            with self.assertRaises(ScanFailure):
+                scan_sources()
+        finally:
+            globals()["_shipped_json_files"] = original
+
+    def test_control_preload_removed_item_source_fails(self):
+        """R3-F01: dropping an item from the api.py preload tuple must fail.
+
+        Reproduces the audited bypass (removing ``app.js`` from the startup
+        preload manifest while leaving the physical file and the request
+        routes intact) at the source-parse layer.
+        """
+        original = globals()["_api_source"]
+        patched = _read(_API_PY).replace(
+            '_STATIC_PRELOAD: tuple[str, ...] = ("index.html", "styles.css", '
+            '"app.js")',
+            '_STATIC_PRELOAD: tuple[str, ...] = ("index.html", "styles.css")',
+        )
+        self.assertNotEqual(patched, _read(_API_PY),
+                            "preload patch did not apply")
+        globals()["_api_source"] = lambda: patched
+        try:
+            with self.assertRaises(ScanFailure):
+                scan_sources()
+        finally:
+            globals()["_api_source"] = original
+
+    def test_control_preload_removed_item_runtime_fails(self):
+        """R3-F01: the runtime preload tuple is authoritative and load-bearing."""
+        from crl import api as api_module
+        original = api_module._STATIC_PRELOAD
+        api_module._STATIC_PRELOAD = ("index.html", "styles.css")
+        try:
+            with self.assertRaises(ScanFailure):
+                scan_sources()
+        finally:
+            api_module._STATIC_PRELOAD = original
+
+    def test_control_shrunk_expected_closure_fails(self):
+        """Shrinking the frozen closure set alone must fail.
+
+        ``compute_closure`` is computed independently of the frozen constant,
+        so a reduced expectation can never self-pass.
+        """
+        original = globals()["EXPECTED_CLOSURE"]
+        globals()["EXPECTED_CLOSURE"] = original - {"crl.api"}
+        try:
+            with self.assertRaises(ScanFailure):
+                scan_sources()
+        finally:
+            globals()["EXPECTED_CLOSURE"] = original
+
+    def test_control_shrunk_expected_static_fails(self):
+        original = globals()["EXPECTED_INLINE_STATIC"]
+        globals()["EXPECTED_INLINE_STATIC"] = original - {"app.js"}
+        try:
+            with self.assertRaises(ScanFailure):
+                scan_sources()
+        finally:
+            globals()["EXPECTED_INLINE_STATIC"] = original
+
+    def test_control_shrunk_expected_shipped_json_fails(self):
+        original = globals()["EXPECTED_SHIPPED_JSON"]
+        globals()["EXPECTED_SHIPPED_JSON"] = tuple(original[:-1])
+        try:
+            with self.assertRaises(ScanFailure):
+                scan_sources()
+        finally:
+            globals()["EXPECTED_SHIPPED_JSON"] = original
+
+    def test_control_static_route_removed_fails(self):
+        original = globals()["_api_source"]
+        patched = _read(_API_PY).replace('self._static("app.js", body)',
+                                         'pass')
+        self.assertNotEqual(patched, _read(_API_PY), "route patch did not apply")
+        globals()["_api_source"] = lambda: patched
+        try:
+            with self.assertRaises(ScanFailure):
+                scan_sources()
+        finally:
+            globals()["_api_source"] = original
 
     def test_operations_check_has_no_retired_types(self):
         import sqlite3

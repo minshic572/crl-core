@@ -1,0 +1,340 @@
+"""
+Tests for the HTTP API — health, summary, static UI, error handling, security.
+"""
+
+import http.client
+import json
+import os
+import sqlite3
+import sys
+import tempfile
+import threading
+import time
+import unittest
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
+
+class TestConfig:
+    """Minimal fake config for the API test server."""
+
+    def __init__(self, data_dir: str):
+        self.data_dir = data_dir
+        self.listen_host = "127.0.0.1"
+        self.listen_port = 0  # OS picks a free port
+        self.gitea_base_url = "http://gitea.example:3000"
+        self.harbor_base_url = "http://harbor.example:5080"
+        self.signer_url = "http://signer.example:8090"
+        self.verifier_url = "http://verifier.example:8091"
+        self.trivy_server_url = "http://trivy-server.example:4954"
+        self.sync_interval_seconds = 300
+        self.request_timeout_seconds = 30
+        self.max_body_bytes = 1_048_576
+        self.max_object_bytes = 104_857_600
+        self.operation_timeout_seconds = 3600
+        self.admin_token = "test-admin-token"
+
+    @property
+    def gitea_origin(self):
+        return "http://gitea.example:3000"
+
+    @property
+    def harbor_origin(self):
+        return "http://harbor.example:5080"
+
+    @property
+    def db_path(self):
+        return str(Path(self.data_dir) / "crl.db")
+
+    @property
+    def objects_dir(self):
+        return str(Path(self.data_dir) / "objects")
+
+    def configured_source_origins(self):
+        """Mirror the real Config opaque source-to-origin mapping (P1-D)."""
+        return {"gitea": self.gitea_origin, "harbor": self.harbor_origin}
+
+
+class APITestCase(unittest.TestCase):
+    """Test the HTTP API with a live server on a random port."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls._tmpdir = tempfile.TemporaryDirectory()
+        cls.config = TestConfig(cls._tmpdir.name)
+
+        from crl.database import connect, migrate
+        cls.mig_conn = connect(cls.config.db_path)
+        migrate(cls.mig_conn)
+        cls.mig_conn.close()
+
+        from crl.api import _load_static_files, create_server
+        _load_static_files()
+        cls.server = create_server(cls.config, cls.config.db_path)
+
+        cls._thread = threading.Thread(target=cls.server.serve_forever,
+                                       daemon=True)
+        cls._thread.start()
+        time.sleep(0.1)
+
+        cls.host = cls.config.listen_host
+        cls.port = cls.server.server_address[1]
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.server.shutdown()
+        cls.server.server_close()
+        cls._thread.join(timeout=2)
+        cls._tmpdir.cleanup()
+
+    def _request(self, method: str, path: str,
+                 body: bytes | None = None,
+                 headers: dict | None = None
+                 ) -> tuple[int, dict | None, bytes, dict]:
+        conn = http.client.HTTPConnection(self.host, self.port, timeout=5)
+        hdrs = headers or {}
+        conn.request(method, path, body=body, headers=hdrs)
+        resp = conn.getresponse()
+        data = resp.read()
+        resp_headers = dict(resp.getheaders())
+        conn.close()
+
+        content_type = resp_headers.get("Content-Type", "")
+        parsed = None
+        if "application/json" in content_type and data:
+            try:
+                parsed = json.loads(data)
+            except json.JSONDecodeError:
+                pass
+        return resp.status, parsed, data, resp_headers
+
+    # ---- healthz --------------------------------------------------------
+
+    def test_healthz_returns_ok(self):
+        status, body, _, _ = self._request("GET", "/api/v1/healthz")
+        self.assertEqual(status, 200)
+        self.assertEqual(body["status"], "ok")
+        self.assertEqual(body["version"], "poc-v0.1-slice6")
+        self.assertEqual(body["database"], "ok")
+
+    def test_healthz_head(self):
+        conn = http.client.HTTPConnection(self.host, self.port, timeout=5)
+        conn.request("HEAD", "/api/v1/healthz")
+        resp = conn.getresponse()
+        self.assertEqual(resp.status, 200)
+        data = resp.read()
+        self.assertEqual(len(data), 0)
+
+    def test_healthz_503_when_db_unavailable(self):
+        """If the database file cannot be opened, healthz returns 503."""
+        import os
+
+        # Point to a directory that cannot be used as a database path.
+        handler_cls = self.server.RequestHandlerClass
+        old_path = handler_cls.db_path
+        handler_cls.db_path = "/dev/null/nonexistent/crl.db"
+        try:
+            status, body, _, _ = self._request("GET", "/api/v1/healthz")
+            self.assertEqual(status, 503)
+            self.assertEqual(body["status"], "degraded")
+        finally:
+            handler_cls.db_path = old_path
+
+    # ---- summary --------------------------------------------------------
+
+    def test_summary_empty_database(self):
+        status, body, _, _ = self._request("GET", "/api/v1/summary")
+        self.assertEqual(status, 200)
+        self.assertEqual(body["applications"], 0)
+        self.assertEqual(body["repositories"], 0)
+        self.assertEqual(body["revisions"], 0)
+        self.assertEqual(body["buildRuns"], 0)
+        self.assertEqual(body["artifacts"], 0)
+        self.assertEqual(body["evidenceRecords"], 0)
+        self.assertEqual(body["operations"]["queued"], 0)
+        self.assertEqual(body["operations"]["running"], 0)
+        self.assertEqual(body["operations"]["succeeded"], 0)
+        self.assertEqual(body["operations"]["failed"], 0)
+
+    def test_summary_stable_structure(self):
+        _, body1, _, _ = self._request("GET", "/api/v1/summary")
+        _, body2, _, _ = self._request("GET", "/api/v1/summary")
+        self.assertEqual(set(body1.keys()), set(body2.keys()))
+        self.assertEqual(body1, body2)
+
+    def test_summary_503_when_db_unavailable(self):
+        handler_cls = self.server.RequestHandlerClass
+        old_path = handler_cls.db_path
+        handler_cls.db_path = "/dev/null/nonexistent/crl.db"
+        try:
+            status, body, _, _ = self._request("GET", "/api/v1/summary")
+            self.assertEqual(status, 503)
+            self.assertEqual(body["error"]["code"], "database_unavailable")
+        finally:
+            handler_cls.db_path = old_path
+
+    # ---- static UI ------------------------------------------------------
+
+    def test_index_returns_html(self):
+        status, _, raw, hdrs = self._request("GET", "/")
+        self.assertEqual(status, 200)
+        ct = hdrs.get("Content-Type", "")
+        self.assertIn("text/html", ct)
+        self.assertIn(b"<html", raw.lower())
+
+    def test_static_css(self):
+        status, _, raw, hdrs = self._request("GET", "/styles.css")
+        self.assertEqual(status, 200)
+        self.assertIn("text/css", hdrs.get("Content-Type", ""))
+
+    def test_static_js(self):
+        status, _, raw, hdrs = self._request("GET", "/app.js")
+        self.assertEqual(status, 200)
+        self.assertIn("javascript", hdrs.get("Content-Type", ""))
+
+    # ---- unknown route --------------------------------------------------
+
+    def test_unknown_route_404(self):
+        status, body, _, _ = self._request("GET", "/api/v1/nonexistent")
+        self.assertEqual(status, 404)
+        self.assertIn("error", body)
+        self.assertEqual(body["error"]["code"], "not_found")
+
+    def test_unknown_route_no_traceback(self):
+        _, body, raw, _ = self._request("GET", "/api/v1/nonexistent")
+        raw_str = raw.decode("utf-8", errors="replace")
+        self.assertNotIn("Traceback", raw_str)
+        self.assertNotIn("File \"", raw_str)
+
+    # ---- method not allowed ---------------------------------------------
+
+    def test_post_returns_405(self):
+        status, body, _, hdrs = self._request("POST", "/api/v1/healthz")
+        self.assertEqual(status, 405)
+        self.assertEqual(body["error"]["code"], "method_not_allowed")
+        self.assertIn("Allow", hdrs)
+
+    def test_put_returns_405(self):
+        status, body, _, hdrs = self._request("PUT", "/api/v1/summary",
+                                               body=b"{}")
+        self.assertEqual(status, 405)
+
+    def test_delete_returns_405(self):
+        status, body, _, _ = self._request("DELETE", "/api/v1/healthz")
+        self.assertEqual(status, 405)
+
+    def test_patch_returns_405(self):
+        status, body, _, _ = self._request("PATCH", "/")
+        self.assertEqual(status, 405)
+
+    def test_post_unknown_route_returns_405(self):
+        status, body, _, hdrs = self._request("POST", "/api/v1/nonexistent")
+        self.assertEqual(status, 405)
+        self.assertIn("Allow", hdrs)
+        self.assertEqual(hdrs["Allow"], "GET, HEAD")
+
+    # ---- content-length validation --------------------------------------
+
+    def test_non_numeric_content_length_returns_400(self):
+        status, body, _, _ = self._request(
+            "GET", "/api/v1/healthz",
+            headers={"Content-Length": "abcdef"},
+        )
+        self.assertEqual(status, 400)
+        self.assertEqual(body["error"]["code"], "bad_request")
+
+    def test_negative_content_length_returns_400(self):
+        status, body, _, _ = self._request(
+            "GET", "/api/v1/healthz",
+            headers={"Content-Length": "-1"},
+        )
+        self.assertEqual(status, 400)
+
+    def test_oversized_content_length_returns_413(self):
+        """Content-Length exceeding max_body_bytes must return 413, not 200."""
+        status, body, _, hdrs = self._request(
+            "GET", "/api/v1/healthz",
+            headers={"Content-Length": str(self.config.max_body_bytes + 1)},
+        )
+        self.assertEqual(status, 413)
+        self.assertEqual(body["error"]["code"], "payload_too_large")
+        # Security headers must still be present on error responses.
+        self.assertEqual(hdrs.get("X-Content-Type-Options"), "nosniff")
+
+    def test_content_length_at_limit_accepted(self):
+        """Content-Length exactly at max_body_bytes should be accepted."""
+        status, body, _, _ = self._request(
+            "GET", "/api/v1/healthz",
+            headers={"Content-Length": str(self.config.max_body_bytes)},
+        )
+        self.assertEqual(status, 200)
+
+    # ---- security headers -----------------------------------------------
+
+    def test_security_headers_present(self):
+        _, _, _, hdrs = self._request("GET", "/api/v1/healthz")
+        self.assertEqual(hdrs.get("X-Content-Type-Options"), "nosniff")
+        self.assertEqual(hdrs.get("Referrer-Policy"), "no-referrer")
+        self.assertEqual(hdrs.get("Cache-Control"), "no-store")
+
+    def test_security_headers_on_error(self):
+        _, _, _, hdrs = self._request("GET", "/api/v1/nonexistent")
+        self.assertEqual(hdrs.get("X-Content-Type-Options"), "nosniff")
+
+    def test_security_headers_on_405(self):
+        _, _, _, hdrs = self._request("POST", "/api/v1/healthz")
+        self.assertEqual(hdrs.get("X-Content-Type-Options"), "nosniff")
+
+    def test_security_headers_on_413(self):
+        _, _, _, hdrs = self._request(
+            "GET", "/api/v1/healthz",
+            headers={"Content-Length": str(self.config.max_body_bytes + 1)},
+        )
+        self.assertEqual(hdrs.get("X-Content-Type-Options"), "nosniff")
+
+    def test_csp_no_unsafe_inline(self):
+        """CSP must not include 'unsafe-inline' — no inline styles/scripts used."""
+        _, _, _, hdrs = self._request("GET", "/")
+        csp = hdrs.get("Content-Security-Policy", "")
+        self.assertIn("default-src 'self'", csp)
+        self.assertNotIn("unsafe-inline", csp)
+        self.assertIn("style-src 'self'", csp)
+        self.assertIn("script-src 'self'", csp)
+
+    # ---- error body shape -----------------------------------------------
+
+    def test_error_response_shape(self):
+        status, body, _, _ = self._request("GET", "/api/v1/nonexistent")
+        self.assertIn("error", body)
+        err = body["error"]
+        self.assertIn("code", err)
+        self.assertIn("message", err)
+        self.assertIn("requestId", err)
+
+    def test_error_body_consistent_for_405(self):
+        """405 errors must have the same shape as 404."""
+        status, body, _, _ = self._request("POST", "/api/v1/healthz")
+        err = body["error"]
+        self.assertIn("code", err)
+        self.assertIn("requestId", err)
+
+    # ---- no secrets in response -----------------------------------------
+
+    def test_error_no_paths_or_secrets(self):
+        _, body, raw, _ = self._request("GET", "/api/v1/nonexistent")
+        raw_str = raw.decode("utf-8", errors="replace")
+        self.assertNotIn(self._tmpdir.name, raw_str)
+        self.assertNotIn("admin_token", raw_str.lower())
+
+    # ---- HTML escaping --------------------------------------------------
+
+    def test_static_html_escapes_script_tag(self):
+        _, _, raw, _ = self._request("GET", "/")
+        html_str = raw.decode("utf-8", errors="replace")
+        script_count = html_str.count("<script")
+        self.assertLessEqual(script_count, 2)
+
+
+if __name__ == "__main__":
+    unittest.main()

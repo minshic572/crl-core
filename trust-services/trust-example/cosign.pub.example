@@ -1,0 +1,9 @@
+EXAMPLE-NOT-A-TRUST-ANCHOR
+This file is an explicitly non-real example placeholder shipped with crl-core.
+It is NOT a public key, is NOT derived from any platform key, and MUST NOT be
+used to verify real artifacts.
+
+Provision the reviewed platform public key out of band and mount it at the
+path expected by the Trust Policy (`publicKeyPath`, default
+`/trust/cosign.pub`). See ../../README.md (Provisioning) and the example
+compose mapping in ../docker-compose.yml.

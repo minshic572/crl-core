@@ -1,0 +1,7 @@
+{
+  "schemaVersion": 1,
+  "mediaType": "application/vnd.docker.distribution.manifest.v1+prettyjws",
+  "manifests": [
+    {"digest": "sha256:ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"}
+  ]
+}

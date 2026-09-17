@@ -1,0 +1,31 @@
+[
+  {
+    "id": 101,
+    "digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "tags": [
+      {
+        "name": "stable",
+        "push_time": "2026-09-06T00:00:00.000Z"
+      }
+    ],
+    "scan_overview": {
+      "application/vnd.security.vulnerability.report; version=1.1": {
+        "report_id": "report-1",
+        "scan_status": "Success",
+        "severity": "High",
+        "vulnerabilities": [
+          {
+            "id": "CVE-2099-0001",
+            "package": "synthetic-package",
+            "version": "1.0",
+            "severity": "High"
+          }
+        ]
+      }
+    },
+    "extra_unexpected_object": {
+      "password": "SYNTHETIC-CANARY-SECRET-VALUE",
+      "token": "synthetic-canary-token"
+    }
+  }
+]

@@ -1,0 +1,29 @@
+{
+  "schemaVersion": "cybersupplychain/trust-policy/v1",
+  "example": true,
+  "exampleNote": "Non-real example Trust Policy shipped with crl-core. Not a trust anchor. publicKeyPath points at the example placeholder mounted by trust-services/docker-compose.yml; provision a real reviewed key out of band.",
+  "allowedImagePrefixes": [
+    "harbor.crl:5080/"
+  ],
+  "publicKeyPath": "/trust/cosign.pub",
+  "allowHttpRegistry": true,
+  "ignoreTransparencyLog": true,
+  "requiredAttestations": [
+    {
+      "name": "image-sbom",
+      "predicateType": "cyclonedx"
+    },
+    {
+      "name": "build-provenance",
+      "predicateType": "slsaprovenance1"
+    },
+    {
+      "name": "image-vulnerability",
+      "predicateType": "vuln"
+    },
+    {
+      "name": "evidence-manifest",
+      "predicateType": "https://cyberresilience.local/attestations/evidence-manifest/v1"
+    }
+  ]
+}

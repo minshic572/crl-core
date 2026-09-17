@@ -1,7 +1,7 @@
 """
 Bounded Signer Client — Slice 6.
 
-HTTP client for the independent Signer service (trust-services/signer_service.py).
+HTTP client for the in-repo independent Signer service (trust-services/signer_service.py).
 
 Design constraints (SLICE-6-DETAILED-DESIGN §7-8):
 

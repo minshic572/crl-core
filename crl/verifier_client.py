@@ -1,7 +1,7 @@
 """
 Independent Verifier client — Slice 4.
 
-Calls the independent Verifier service (trust-services/verifier_service.py)
+Calls the in-repo independent Verifier service (trust-services/verifier_service.py)
 with a fixed Trust Policy.  Distinguishes:
 - verified: HTTP 200, status='verified'
 - rejected: HTTP 422, Trust Policy not satisfied

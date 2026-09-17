@@ -1,0 +1,35 @@
+{
+  "id": 20,
+  "type": "IMAGE",
+  "digest": "sha256:1111111111111111111111111111111111111111111111111111111111111111",
+  "size": 0,
+  "media_type": "application/vnd.oci.image.index.v1+json",
+  "manifest_media_type": "application/vnd.oci.image.index.v1+json",
+  "push_time": "2026-07-26T10:00:00.000Z",
+  "pull_time": "2026-07-26T11:00:00.000Z",
+  "extra_attrs": {"architecture": "", "os": ""},
+  "references": [
+    {
+      "child_digest": "sha256:2222222222222222222222222222222222222222222222222222222222222222",
+      "child_id": 21,
+      "parent_id": 20,
+      "platform": {"architecture": "amd64", "os": "linux"}
+    },
+    {
+      "child_digest": "sha256:3333333333333333333333333333333333333333333333333333333333333333",
+      "child_id": 22,
+      "parent_id": 20,
+      "platform": {"architecture": "arm64", "os": "linux"}
+    },
+    {
+      "child_digest": "sha256:4444444444444444444444444444444444444444444444444444444444444444",
+      "child_id": 23,
+      "parent_id": 20,
+      "platform": {"architecture": "arm", "os": "linux", "variant": "v7"}
+    }
+  ],
+  "tags": [
+    {"id": 20, "name": "multi-arch", "push_time": "2026-07-26T10:00:00.000Z"}
+  ],
+  "scan_overview": {}
+}

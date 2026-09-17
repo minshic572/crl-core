@@ -270,8 +270,8 @@ def _subject_matches_target(
 def _parse_invocation_id(invocation_id: Any) -> tuple[str | None, int | None]:
     """Parse ``runDetails.metadata.invocationId`` as ``runId/attempt``.
 
-    The ``runId/attempt`` layout is the trusted-build script convention
-    (see supply-chain-actions/trusted-build/scripts/trusted-build.sh).
+    The ``runId/attempt`` layout follows the external trusted-build
+    integration-script convention (not shipped with the product).
     Returns ``(run_id, attempt)``; attempt is ``None`` when absent.
     Returns ``(None, None)`` when the value cannot be parsed at all —
     callers record a data-quality issue instead of crashing.

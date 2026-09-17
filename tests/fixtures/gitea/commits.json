@@ -1,0 +1,22 @@
+[
+  {
+    "sha": "7afe032173a6165d8ff509d8cf647650f0f7ab16",
+    "html_url": "http://gitea.example:3000/admin/target-v3-cicd/commit/7afe032173a6165d8ff509d8cf647650f0f7ab16",
+    "commit": {
+      "author": {"name": "admin", "date": "2026-07-25T08:30:00Z"},
+      "committer": {"name": "admin", "date": "2026-07-25T08:30:00Z"},
+      "message": "feat: implement trust verification\n\nSigned-off-by: admin"
+    },
+    "parents": [{"sha": "c0ffee173a6165d8ff509d8cf647650f0f7ac0ff"}]
+  },
+  {
+    "sha": "48042ebc288612017391dd1281110cd237f4dfab",
+    "html_url": "http://gitea.example:3000/admin/target-v3-cicd/commit/48042ebc288612017391dd1281110cd237f4dfab",
+    "commit": {
+      "author": {"name": "admin", "date": "2026-07-26T10:15:00Z"},
+      "committer": {"name": "admin", "date": "2026-07-26T10:15:00Z"},
+      "message": "fix: correct evidence manifest subject\n\nSigned-off-by: admin"
+    },
+    "parents": [{"sha": "7afe032173a6165d8ff509d8cf647650f0f7ab16"}]
+  }
+]

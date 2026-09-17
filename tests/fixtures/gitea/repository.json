@@ -1,0 +1,17 @@
+{
+  "id": 1,
+  "owner": {"id": 1, "login": "admin", "full_name": "Administrator"},
+  "name": "target-v3-cicd",
+  "full_name": "admin/target-v3-cicd",
+  "description": "Target v3 CI/CD test application",
+  "empty": false,
+  "private": false,
+  "fork": false,
+  "default_branch": "main",
+  "html_url": "http://gitea.example:3000/admin/target-v3-cicd",
+  "clone_url": "http://gitea.example:3000/admin/target-v3-cicd.git",
+  "ssh_url": "git@gitea.example:admin/target-v3-cicd.git",
+  "archived": false,
+  "created_at": "2026-07-01T00:00:00Z",
+  "updated_at": "2026-07-26T12:00:00Z"
+}
