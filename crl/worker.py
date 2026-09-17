@@ -1979,6 +1979,7 @@ class Worker:
         import json as _json
         from .artifact_evidence_batch_coordinator import (
             BatchError,
+            batch_failure_diagnostic,
             materialize_batch,
         )
 
@@ -2021,11 +2022,16 @@ class Worker:
                 "event_message": f"batch materialization failed: "
                                  f"{exc.code or 'batch_coordinator_error'}",
             }
-        except Exception:
+        except Exception as exc:
+            diagnostic = batch_failure_diagnostic(exc, self._config)
             return {
                 "status": "failed",
                 "error_code": "batch_coordinator_error",
-                "error_message": "batch coordination failed",
+                "error_message": f"batch coordination failed: {diagnostic}",
+                "status_reason": diagnostic,
+                "event_message": f"batch coordination failed: {diagnostic}",
+                "event_details_json": _json.dumps(
+                    {"failureDiagnostic": diagnostic}, ensure_ascii=False),
             }
 
         return {
@@ -4446,16 +4452,27 @@ class Worker:
 
         Runs only from the Worker main loop (never the HTTP request thread).
         The coordinator persists only stable error codes and fixed messages;
-        any unexpected failure is dropped here so it can never crash the
-        Worker or leak raw exception text.
+        an unexpected failure never crashes the Worker, but is surfaced as a
+        bounded, de-valued diagnostic (exception type + truncated,
+        secret-redacted message) so it can be attributed.
         """
         try:
             from .artifact_evidence_batch_coordinator import coordinator_tick
             coordinator_tick(
                 self._db_path, self._config, self._config.objects_dir,
             )
-        except Exception:
-            pass
+        except Exception as exc:
+            from .artifact_evidence_batch_coordinator import (
+                batch_failure_diagnostic,
+            )
+            print(
+                json.dumps({
+                    "event": "batch_coordinator_tick_error",
+                    "errorCode": "batch_coordinator_error",
+                    "diagnostic": batch_failure_diagnostic(exc, self._config),
+                }, ensure_ascii=False),
+                file=sys.stderr,
+            )
 
     def _has_queued_tasks(self) -> bool:
         """Check if there are queued operations."""
@@ -4801,6 +4818,19 @@ class _V2WorkerConfig:
                 )
             )
         )
+
+    def trusted_upstream_options_for_repository(
+        self, repository_uri: str,
+    ) -> list:
+        """v2 carries no trusted-upstream surface.
+
+        The trusted-upstream capability was deferred by decision, so the Worker
+        facade exposes exactly zero selector options for every Repository.  The
+        gap calculator therefore reports the upstream-origin dimension as
+        ``not_applicable`` (``upstream_not_configured``) rather than inventing a
+        pending gap, and ``verify-upstream`` is never eligible.
+        """
+        return []
 
 
 def main() -> None:

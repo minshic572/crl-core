@@ -426,7 +426,10 @@ def _upstream_origin_gap(
     source.
 
     Semantics (G5-R5):
-    - no selector / no configured upstream → ``not_applicable``;
+    - no selector / no configured upstream → ``not_applicable`` with the
+      stable ``upstream_not_configured`` reason (the dimension is genuinely
+      not fillable, never a pending ``missing`` gap and never a crash on a
+      facade that carries no trusted-upstream surface);
     - no origin row or ``unknown-local`` → ``missing`` (pending verification);
     - ``upstream-mirrored`` → mapped from its verification status;
     - a known protected non-upstream class (``platform-built``,
@@ -441,7 +444,11 @@ def _upstream_origin_gap(
     ).fetchone()
 
     if not selectors:
-        return {"status": GAP_NOT_APPLICABLE, "originClass": None}
+        return {
+            "status": GAP_NOT_APPLICABLE,
+            "originClass": None,
+            "reason": RC_UPSTREAM_NOT_CONFIGURED,
+        }
 
     base: dict[str, Any] = {"originClass": None}
     if origin_row is None:

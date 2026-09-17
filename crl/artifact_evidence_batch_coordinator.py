@@ -35,6 +35,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import re
 import sqlite3
 from typing import Any
@@ -119,6 +120,101 @@ _COUNT_KEYS = {
 
 _SHA256_FULL_RE = re.compile(r"^[0-9a-f]{64}$")
 _PLAN_DIGEST_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
+
+# Bounded, value-stripped diagnostics for unexpected coordinator failures
+# (M1-F4).  Only the exception type plus a truncated, control-character-free
+# message are kept, with known secret values replaced before truncation.
+_DIAGNOSTIC_MAX_CHARS = 200
+_EXCEPTION_TYPE_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,63}$")
+_SECRET_CONFIG_ATTRS = (
+    "verifier_token",
+    "signer_token",
+    "trivy_server_token",
+    "admin_token",
+    "gitea_dispatch_token",
+)
+_SECRET_ENV_MARKERS = ("TOKEN", "SECRET", "PASSWORD", "CREDENTIAL")
+# A plausibly-sized secret is redacted wherever it appears; a shorter value
+# (at most a few characters) is redacted only as a standalone token, so a
+# leaked one-character ambient value cannot destroy the diagnostic while a
+# real short credential is still removed.
+_SUBSTRING_REDACT_CHARS = 4
+
+
+def _adapter_credential_env_names(config: Any) -> tuple[str, ...]:
+    """Environment selector names the validated document's adapters bind."""
+    doc = getattr(config, "_doc", None)
+    adapters = getattr(doc, "adapters", None) or []
+    names: set[str] = set()
+    for adapter in adapters:
+        credential = getattr(adapter, "registry_credential", None)
+        if credential is None:
+            continue
+        for attr in ("token_env", "username_env", "password_env"):
+            name = getattr(credential, attr, None)
+            if isinstance(name, str) and name:
+                names.add(name)
+    return tuple(sorted(names))
+
+
+def _diagnostic_secret_values(config: Any = None) -> tuple[str, ...]:
+    """Known secret values to redact from a coordinator diagnostic.
+
+    Collects the Worker facade's fixed secret selectors, every credential value
+    the validated document's adapters select from the environment, and every
+    environment value whose name looks secret-bearing (mirroring
+    ``crl.operations.tool_handlers._sanitize_stderr``).  No secret is excluded
+    because of its length; short values are handled by ``_redact``.
+    """
+    values: set[str] = set()
+    if config is not None:
+        for name in _SECRET_CONFIG_ATTRS:
+            value = getattr(config, name, None)
+            if isinstance(value, str) and value:
+                values.add(value)
+        for env_name in _adapter_credential_env_names(config):
+            value = os.environ.get(env_name, "")
+            if isinstance(value, str) and value:
+                values.add(value)
+    for key, value in os.environ.items():
+        if not any(marker in key.upper() for marker in _SECRET_ENV_MARKERS):
+            continue
+        if isinstance(value, str) and value:
+            values.add(value)
+    return tuple(sorted(values))
+
+
+def _redact(message: str, secrets: tuple[str, ...]) -> str:
+    for secret in secrets:
+        if len(secret) >= _SUBSTRING_REDACT_CHARS:
+            message = message.replace(secret, "***")
+        else:
+            message = re.sub(
+                r"(?<![A-Za-z0-9])" + re.escape(secret) + r"(?![A-Za-z0-9])",
+                "***", message)
+    return message
+
+
+def batch_failure_diagnostic(exc: BaseException, config: Any = None) -> str:
+    """A bounded, de-valued diagnostic for an unexpected coordinator failure.
+
+    Returns ``"<ExceptionType>: <bounded message>"``.  The type is normalised
+    to a safe identifier; the message has control characters removed, every
+    known secret value replaced with ``***`` and is truncated to a fixed bound.
+    ``str(exc)`` is never persisted or logged verbatim — truncation alone is
+    not sanitization, so redaction of the resolved secret values happens first.
+    """
+    type_name = type(exc).__name__
+    if not isinstance(type_name, str) or not _EXCEPTION_TYPE_RE.match(type_name):
+        type_name = "Exception"
+    try:
+        raw = str(exc)
+    except Exception:
+        raw = ""
+    message = "".join(ch for ch in raw if ord(ch) >= 0x20 and ch != "\x7f")
+    message = _redact(message, _diagnostic_secret_values(config))
+    message = message[:_DIAGNOSTIC_MAX_CHARS]
+    return f"{type_name}: {message}" if message else type_name
 
 
 class BatchRequestConflict(Exception):
@@ -1023,12 +1119,16 @@ def _reconcile_batch_admission(
 
 def _plan_for_batch(
     db_path: str, config: Any, objects_dir: str, batch_id: str,
-) -> dict[str, Any] | None:
+) -> tuple[dict[str, Any] | None, str | None]:
     """Recompute the current plan from the stored batch request.
 
-    Returns None on a systematic failure (missing batch/parent, malformed
-    request, DB error) so the caller can terminate the Batch cleanly instead
-    of leaving it active forever (RR-01).
+    Returns ``(None, diagnostic)`` on a systematic failure (missing
+    batch/parent, malformed request, DB error) so the caller can terminate the
+    Batch cleanly instead of leaving it active forever (RR-01).  The bounded,
+    de-valued diagnostic is carried to ``_fail_batch`` so a
+    ``batch_coordinator_error`` is attributable rather than silent; a missing
+    batch/parent or malformed stored request yields ``(None, None)`` because no
+    unexpected exception occurred.
     """
     try:
         with open_connection(db_path) as conn:
@@ -1038,27 +1138,37 @@ def _plan_for_batch(
                 (batch_id,),
             ).fetchone()
             if batch is None:
-                return None
+                return None, None
             parent = conn.execute(
                 "SELECT request_json FROM operations WHERE id = ?",
                 (batch["parent_operation_id"],),
             ).fetchone()
             if parent is None:
-                return None
+                return None, None
             request = json.loads(parent["request_json"])["request"]
             mode = request["mode"]
             artifact_ids = request["artifactIds"]
             return compute_batch_plan(
-                conn, config, objects_dir, mode, artifact_ids)
+                conn, config, objects_dir, mode, artifact_ids), None
     except (json.JSONDecodeError, KeyError, TypeError):
-        return None
-    except Exception:
-        return None
+        return None, None
+    except Exception as exc:
+        return None, batch_failure_diagnostic(exc, config)
 
 
-def _fail_batch(db_path: str, batch_id: str, code: str) -> None:
-    """Terminate an active Batch as ``failed`` with a stable code (RR-01)."""
+def _fail_batch(
+    db_path: str, batch_id: str, code: str, diagnostic: str | None = None,
+) -> None:
+    """Terminate an active Batch as ``failed`` with a stable code (RR-01).
+
+    When a bounded diagnostic is supplied it is appended to the persisted Batch
+    event message so the failure is attributable; the code remains the stable
+    ``error_code``.
+    """
     now = utcnow()
+    message = "batch failed: " + code
+    if diagnostic:
+        message = f"{message} ({diagnostic})"
     with open_connection(db_path) as conn:
         conn.execute(
             "UPDATE artifact_evidence_batches "
@@ -1067,8 +1177,7 @@ def _fail_batch(db_path: str, batch_id: str, code: str) -> None:
             "'succeeded','completed_with_failures','blocked','cancelled','failed')",
             (code, now, batch_id),
         )
-        _append_batch_event(conn, batch_id, "failed", "failed",
-                            "batch failed: " + code)
+        _append_batch_event(conn, batch_id, "failed", "failed", message)
         conn.commit()
 
 
@@ -1213,11 +1322,11 @@ def coordinator_tick(
             or batch["status"] == "cancelling"
         )
 
-    plan = _plan_for_batch(db_path, config, objects_dir, batch_id)
+    plan, diagnostic = _plan_for_batch(db_path, config, objects_dir, batch_id)
     if plan is None:
         # Cannot recompute the authoritative plan → terminate the Batch
         # cleanly instead of leaving it permanently active.
-        _fail_batch(db_path, batch_id, RC_COORDINATOR_ERROR)
+        _fail_batch(db_path, batch_id, RC_COORDINATOR_ERROR, diagnostic)
         return {"batchId": batch_id, "status": "failed"}
 
     try:
@@ -1227,9 +1336,10 @@ def coordinator_tick(
         # idempotent (deterministic IDs + INSERT OR IGNORE) and completes the
         # missing Item/Step rows + first child wave + aggregate.
         materialize_batch(db_path, config, objects_dir, batch_id)
-        plan = _plan_for_batch(db_path, config, objects_dir, batch_id)
+        plan, diagnostic = _plan_for_batch(
+            db_path, config, objects_dir, batch_id)
         if plan is None:
-            _fail_batch(db_path, batch_id, RC_COORDINATOR_ERROR)
+            _fail_batch(db_path, batch_id, RC_COORDINATOR_ERROR, diagnostic)
             return {"batchId": batch_id, "status": "failed"}
 
     # Admission convergence BEFORE any new child is enqueued (RR-02): re-read
