@@ -73,6 +73,9 @@ def _runtime_blocked_message(code: str) -> str:
         "operation_type_disabled": (
             "operation type is no longer allowed by config"
         ),
+        "selection_operations_disabled": (
+            "repository selection operations are disabled in config"
+        ),
         "tool_operations_disabled": (
             "local tool operations are disabled in config"
         ),
@@ -727,37 +730,41 @@ class Worker:
             # operations before any handler runs.  The Worker never trusts the
             # creation-time scope state — a revoked scope blocks the operation
             # without calling any external tool or writing any projection.
-            scope_block = self._managed_scope_preflight(claimed, op_type)
-            if scope_block is not None:
-                result = scope_block
-            elif op_type == "verify-artifact":
-                result = self._handle_verify_artifact(claimed)
-            elif op_type == "sign-evidence":
-                result = self._handle_sign_evidence(claimed)
-            elif op_type in ("scan-source", "trusted-build"):
-                result = self._handle_gitea_dispatch(claimed, op_type)
-            elif op_type == "scan-image":
-                result = self._handle_scan_image(claimed)
-            elif op_type == "generate-image-sbom":
-                result = self._handle_generate_image_sbom(claimed)
-            elif op_type == "generate-artifact-sbom":
-                result = self._handle_generate_artifact_sbom(claimed)
-            elif op_type == "scan-artifact-vulnerabilities":
-                result = self._handle_scan_artifact_vulnerabilities(claimed)
-            elif op_type == "verify-upstream":
-                result = self._handle_verify_upstream(claimed)
-            elif op_type == "attest-crl-observation":
-                result = self._handle_attest_crl_observation(claimed)
-            elif op_type == "complete-artifact-evidence-batch":
-                result = self._handle_complete_artifact_evidence_batch(claimed)
-            elif op_type == "sync-repository-selection":
-                result = self._handle_sync_repository_selection(claimed)
+            selection_block = self._selection_gate_preflight(op_type)
+            if selection_block is not None:
+                result = selection_block
             else:
-                result = {
-                    "status": "failed",
-                    "error_code": "unsupported_operation_type",
-                    "error_message": f"unknown operation type: {op_type}",
-                }
+                scope_block = self._managed_scope_preflight(claimed, op_type)
+                if scope_block is not None:
+                    result = scope_block
+                elif op_type == "verify-artifact":
+                    result = self._handle_verify_artifact(claimed)
+                elif op_type == "sign-evidence":
+                    result = self._handle_sign_evidence(claimed)
+                elif op_type in ("scan-source", "trusted-build"):
+                    result = self._handle_gitea_dispatch(claimed, op_type)
+                elif op_type == "scan-image":
+                    result = self._handle_scan_image(claimed)
+                elif op_type == "generate-image-sbom":
+                    result = self._handle_generate_image_sbom(claimed)
+                elif op_type == "generate-artifact-sbom":
+                    result = self._handle_generate_artifact_sbom(claimed)
+                elif op_type == "scan-artifact-vulnerabilities":
+                    result = self._handle_scan_artifact_vulnerabilities(claimed)
+                elif op_type == "verify-upstream":
+                    result = self._handle_verify_upstream(claimed)
+                elif op_type == "attest-crl-observation":
+                    result = self._handle_attest_crl_observation(claimed)
+                elif op_type == "complete-artifact-evidence-batch":
+                    result = self._handle_complete_artifact_evidence_batch(claimed)
+                elif op_type == "sync-repository-selection":
+                    result = self._handle_sync_repository_selection(claimed)
+                else:
+                    result = {
+                        "status": "failed",
+                        "error_code": "unsupported_operation_type",
+                        "error_message": f"unknown operation type: {op_type}",
+                    }
         except Exception:
             # G5-R4: never persist or log the raw exception text.  An
             # unexpected failure from a tool / Signer / Verifier / upstream
@@ -1252,6 +1259,25 @@ class Worker:
             exit_code = 1
 
         return exit_code
+
+    def _selection_gate_preflight(
+        self, op_type: str,
+    ) -> dict[str, Any] | None:
+        """I12 execution-time enforcement point for the selection Operation.
+
+        The selection handler is reached by direct dispatch and is not filtered
+        by ``ops_allowed_operation_types`` (the queue predicate is ``1 = 1`` and
+        the OCI-only preflight skips it), so the gate must be applied here,
+        before any selection handler runs.  When the fixed environment gate is
+        not exactly ``1``, a claimed selection Operation terminates ``blocked``
+        with a stable code and zero scope/object/network writes.
+        """
+        from .operations.queue import SELECTION_OPERATION_TYPES
+        if op_type not in SELECTION_OPERATION_TYPES:
+            return None
+        if getattr(self._config, "ops_selection_enabled", False):
+            return None
+        return _runtime_blocked_result("selection_operations_disabled")
 
     def _managed_scope_preflight(
         self, claimed: dict[str, Any], op_type: str,
@@ -4265,29 +4291,45 @@ class _V2WorkerConfig:
             SELECTION_OPERATION_TYPES,
         )
 
+        from .config_v2 import disabled_operations_v2
+
         self._doc = doc
         self.data_dir = data_dir
         self.db_path = os.path.join(data_dir, "crl.db")
         self.objects_dir = os.path.join(data_dir, "objects")
         self.worker_lock_path = os.path.join(data_dir, "worker.lock")
         self.ops_enabled = True
-        # Tier 2 completion + selection are always claimable; operations that
-        # require a Worker-only secret are only enabled when that secret is
-        # present, so a missing secret can never make the Worker fail to start
-        # (it fails closed per-operation instead).
+
+        # I12: the selection sub-Operation is executable only when the fixed
+        # environment gate is exactly "1".  When it is not, the Worker must not
+        # hold or provide the scope/raw document at all.
+        selection_enabled = (
+            os.environ.get("CRL_REPOSITORY_SELECTION_OPERATIONS_ENABLED") == "1"
+        )
+        self.ops_selection_enabled = selection_enabled
+
+        ops = getattr(doc, "operations", None) or disabled_operations_v2()
+
+        # Tier 2 completion + selection are claimable; operations that require a
+        # Worker-only secret are enabled only when that secret is present, so a
+        # missing secret can never make the Worker fail to start (it fails
+        # closed per-operation instead).  Secret availability shrinks the
+        # effective execution surface (I3).
         self.verifier_token = os.environ.get("CRL_VERIFIER_TOKEN")
         self.signer_token = os.environ.get("CRL_SIGNER_TOKEN")
-        allowed = set(SELECTION_OPERATION_TYPES) | {
-            "complete-artifact-evidence-batch",
-            "generate-artifact-sbom",
-            "scan-artifact-vulnerabilities",
-            "scan-image",
-            "generate-image-sbom",
-        }
-        if self.verifier_token:
-            allowed.update({"verify-artifact", "verify-upstream"})
-        if self.verifier_token and self.signer_token:
-            allowed.add("attest-crl-observation")
+        self.trivy_server_token = os.environ.get("TRIVY_SERVER_TOKEN")
+        allowed: set[str] = set()
+        if selection_enabled:
+            allowed |= set(SELECTION_OPERATION_TYPES)
+        for op_type in ops.allowed_operation_types:
+            if op_type == "verify-artifact":
+                if self.verifier_token:
+                    allowed.add(op_type)
+            elif op_type == "attest-crl-observation":
+                if self.verifier_token and self.signer_token:
+                    allowed.add(op_type)
+            else:
+                allowed.add(op_type)
         self.ops_allowed_operation_types = sorted(allowed)
         self.ops_worker_id = "crl-core-worker-v1"
         self.ops_lease_seconds = 300
@@ -4297,19 +4339,85 @@ class _V2WorkerConfig:
         self.ops_max_result_json_bytes = 65536
         self.ops_max_event_message_bytes = 2048
         self.ops_gitea_dispatch_enabled = False
-        self.ops_allow_tool_operations = False
-        self.ops_signing_enabled = False
+        self.ops_allow_tool_operations = ops.allow_tool_operations
+        self.ops_signing_enabled = ops.signing.enabled
+        self.ops_artifact_evidence_batches_enabled = (
+            ops.artifact_evidence_batches.enabled
+        )
+        self.ops_artifact_evidence_batches_max_active_child_operations = (
+            ops.artifact_evidence_batches.max_active_child_operations
+        )
         self.gitea_dispatch_token = None
         self.trusted_vendors: list = []
         self.raw_config_sha256 = raw_config_sha256
         self.admin_token = admin_token
+
+        # Execution settings come only from the validated document (non-secret
+        # endpoints and bounds); secrets come only from the fixed environment
+        # selectors above.
+        self.trivy_server_url = ops.tool.trivy_server_url
+        self.ops_tool_timeout_seconds = ops.tool.timeout_seconds
+        self.ops_tool_output_max_bytes = ops.tool.output_max_bytes
+        self.verifier_url = ops.verifier.verifier_url
+        self.evidence_verifier_timeout_seconds = ops.verifier.timeout_seconds
+        self.signer_url = ops.signing.signer_url
+        self.ops_signing_signer_id = ops.signing.signer_id
+        self.ops_signing_timeout_seconds = ops.signing.timeout_seconds
+        self.ops_signing_max_request_bytes = ops.signing.max_request_bytes
+        self.ops_signing_max_response_bytes = ops.signing.max_response_bytes
+        self.ops_signing_require_verified_before_signing = (
+            ops.signing.require_verified_before_signing
+        )
+        self.request_timeout_seconds = doc.limits.request_timeout_seconds
+        self.sync_max_response_bytes = doc.limits.max_response_bytes
+        # v2 has no Harbor management surface; the batch scan-platform resolver
+        # and child-operation ops_config fail closed with these unset rather
+        # than reading a v1 provider.
+        self.harbor_base_url = None
+        self.harbor_username = None
+        self.harbor_password = None
+        self.harbor_origin = None
+        self.evidence_oci_repositories: list = []
+        self.sync_applications: list = []
+        self.trusted_upstreams: list = []
+        self.user_declared_upstreams_enabled = False
+
         # The validated v2 document the repository-selection handler
-        # re-validates its synthesized target set against.
-        self.scope_document = doc
+        # re-validates its synthesized target set against.  Only held when the
+        # selection gate is open (I12).
+        self.scope_document = doc if selection_enabled else None
         # v0.1 Slice 1: the exact raw config read at startup, used to
         # synthesize + re-validate the repository-selection target document.
-        # Selector names only — never a secret value.
-        self.raw_document = raw_document if isinstance(raw_document, dict) else {}
+        # Selector names only — never a secret value.  Not held when the
+        # selection gate is closed (I12).
+        self.raw_document = (
+            raw_document
+            if selection_enabled and isinstance(raw_document, dict)
+            else {}
+        )
+
+    def ops_artifact_evidence_batches_allowed(self) -> bool:
+        return (
+            self.ops_enabled
+            and self.ops_artifact_evidence_batches_enabled
+            and "complete-artifact-evidence-batch"
+            in self.ops_allowed_operation_types
+        )
+
+    def ops_refresh_crl_evidence_gate_open(self) -> bool:
+        return (
+            self.ops_allow_tool_operations
+            and self.ops_signing_enabled
+            and all(
+                ot in self.ops_allowed_operation_types
+                for ot in (
+                    "generate-artifact-sbom",
+                    "scan-artifact-vulnerabilities",
+                    "attest-crl-observation",
+                    "verify-artifact",
+                )
+            )
+        )
 
 
 def main() -> None:
@@ -4351,15 +4459,21 @@ def main() -> None:
     from .config_v2 import ValidatedConfigDocument
 
     if isinstance(loaded, ValidatedConfigDocument):
-        ops_enabled = os.environ.get(
+        selection_enabled = os.environ.get(
             "CRL_REPOSITORY_SELECTION_OPERATIONS_ENABLED") == "1"
-        if not ops_enabled:
+        admin_token = os.environ.get("CRL_ADMIN_TOKEN", "")
+        ops = getattr(loaded, "operations", None)
+        completion_declared = bool(
+            ops is not None and ops.declares_completion)
+        # Startup truth table (design §4.3): a completion-only Worker may start
+        # without the selection env gate and without an Admin Token; the
+        # selection gate additionally requires the Admin Token.
+        if not selection_enabled and not completion_declared:
             print(json.dumps({"error": "config_error",
                               "message": "repository scope operations are "
                                          "not enabled"}), file=sys.stderr)
             sys.exit(2)
-        admin_token = os.environ.get("CRL_ADMIN_TOKEN", "")
-        if not admin_token:
+        if selection_enabled and not admin_token:
             print(json.dumps({"error": "config_error",
                               "message": "CRL_ADMIN_TOKEN is required for "
                                          "repository scope operations"}),

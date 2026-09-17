@@ -294,6 +294,13 @@ _G5_EVIDENCE_COMPLETION_TYPES = frozenset({
 # Allowed ociArtifact target fields for the G5 payload contract.
 _G5_TARGET_KEYS = frozenset({"kind", "artifactId", "repositoryUri", "digest"})
 
+# Tool-operation types whose creation requires ``ops_allow_tool_operations``
+# (the existing fail-fast creation gate, retained unchanged).
+_TOOL_OPERATION_TYPES = frozenset({
+    "scan-image", "generate-image-sbom",
+    "generate-artifact-sbom", "scan-artifact-vulnerabilities",
+})
+
 # Bounds for Phase G1 harbor inventory list/detail endpoints.
 _HARBOR_DEFAULT_LIMIT = 200
 _HARBOR_MAX_LIMIT = 500
@@ -4364,6 +4371,19 @@ def _parse_json_strict(body_bytes: bytes):    # type: ignore[return]
         raise _HttpError(400, "bad_request", "request body is not valid JSON")
 
 
+def _enforce_tool_operation_gate(config, operation_type: str) -> None:
+    """Fail-fast creation gate for tool-operation types (retained, CE3/F-M1).
+
+    Tool types require ``ops_allow_tool_operations``.  A document that lists a
+    tool type stays valid; this API-layer gate rejects creation with a stable
+    503.  Extracted into a named seam so the protection is falsifiable.
+    """
+    if operation_type in _TOOL_OPERATION_TYPES:
+        if not getattr(config, "ops_allow_tool_operations", False):
+            raise _HttpError(503, ERR_OPERATION_TYPE_DISABLED,
+                            "Local tool operations are disabled in config")
+
+
 def _create_operation(self, body: bool) -> None:  # type: ignore[no-untyped-def]
     # self is _Handler instance.
     # Validate admin token.
@@ -4491,14 +4511,11 @@ def _create_operation(self, body: bool) -> None:  # type: ignore[no-untyped-def]
         raise _HttpError(503, ERR_OPERATION_TYPE_DISABLED,
                         f"operation type '{operation_type}' is not enabled in config")
 
-    # Extra check: tool-operation types require allow_tool_operations.
-    if operation_type in (
-        "scan-image", "generate-image-sbom",
-        "generate-artifact-sbom", "scan-artifact-vulnerabilities",
-    ):
-        if not getattr(self.config, "ops_allow_tool_operations", False):
-            raise _HttpError(503, ERR_OPERATION_TYPE_DISABLED,
-                            "Local tool operations are disabled in config")
+    # Extra check: tool-operation types require allow_tool_operations.  This
+    # fail-fast creation gate is retained unchanged (CE3 / F-M1); only its
+    # body was extracted into a named seam so the implementation audit can
+    # prove it is load-bearing.
+    _enforce_tool_operation_gate(self.config, operation_type)
 
     # Slice 6: sign-evidence requires signing enabled.
     if operation_type == "sign-evidence":
@@ -5614,25 +5631,44 @@ class _V2ReadOnlyConfig:
         self.ops_allowed_operation_types: list = []
         self.ops_allow_tool_operations = False
         self.ops_signing_enabled = False
+        self.ops_artifact_evidence_batches_enabled = False
         self.user_declared_upstreams_enabled = False
         self.evidence_oci_repositories: list = []
         self.sync_applications: list = []
-        self.admin_token = None
-        # The configuration-v2 facade may enable the repository-selection
-        # inclusion Operation plus admin-authenticated Operation create/query
-        # when the exact startup gate and admin token exist.
-        scope_gate = (
+        # O-2: the server-side Admin Token is exposed to the facade whenever the
+        # fixed environment selector is non-empty, independent of the selection
+        # gate.  It is only ever compared with hmac.compare_digest and never
+        # serialized, echoed, logged or persisted.
+        admin_token_env = os.environ.get("CRL_ADMIN_TOKEN", "")
+        self.admin_token = admin_token_env or None
+
+        from .config_v2 import disabled_operations_v2
+        ops = getattr(doc, "operations", None) or disabled_operations_v2()
+
+        # Creation gate: the selection gate OR a declared completion surface
+        # with an Admin Token.  The facade never reads, holds or infers any
+        # tool/verifier/signer secret (I3/I11) — those are Worker-only.
+        selection_gate = (
             os.environ.get("CRL_REPOSITORY_SELECTION_OPERATIONS_ENABLED") == "1"
-            and bool(os.environ.get("CRL_ADMIN_TOKEN", ""))
         )
+        scope_gate = selection_gate and bool(admin_token_env)
         self.ops_scope_enabled = scope_gate
+        advertised: list[str] = []
+        if scope_gate:
+            advertised.extend(sorted(SELECTION_OPERATION_TYPES))
+        advertised.extend(ops.allowed_operation_types)
+        self.ops_allowed_operation_types = list(dict.fromkeys(advertised))
+        self.ops_allow_tool_operations = ops.allow_tool_operations
+        self.ops_signing_enabled = ops.signing.enabled
+        self.ops_artifact_evidence_batches_enabled = (
+            ops.artifact_evidence_batches.enabled
+        )
+        self.ops_enabled = scope_gate or (
+            ops.declares_completion and bool(admin_token_env)
+        )
         # The repository-selection handler needs the validated v2 document.
         self.scope_document = doc
         self.raw_document: dict = {}
-        if scope_gate:
-            self.ops_enabled = True
-            self.ops_allowed_operation_types = sorted(SELECTION_OPERATION_TYPES)
-            self.admin_token = os.environ.get("CRL_ADMIN_TOKEN", "")
 
     def configured_source_origins(self) -> dict[str, str]:
         # Provider-neutral: keys come from each adapter's own validated kind
@@ -5654,17 +5690,47 @@ class _V2ReadOnlyConfig:
         return self.configured_source_origins().get("gitea")
 
     def ops_operation_type_allowed(self, operation_type: str) -> bool:
-        return operation_type in SELECTION_OPERATION_TYPES \
-            and self.ops_scope_enabled
+        return (
+            self.ops_enabled
+            and operation_type in self.ops_allowed_operation_types
+        )
 
     def ops_signing_allowed(self) -> bool:
-        return False
+        return (
+            self.ops_enabled
+            and "sign-evidence" in self.ops_allowed_operation_types
+            and self.ops_signing_enabled
+        )
 
     def ops_crl_observation_attestation_allowed(self) -> bool:
-        return False
+        return (
+            self.ops_enabled
+            and "attest-crl-observation" in self.ops_allowed_operation_types
+            and self.ops_signing_enabled
+        )
 
     def ops_artifact_evidence_batches_allowed(self) -> bool:
-        return False
+        return (
+            self.ops_enabled
+            and self.ops_artifact_evidence_batches_enabled
+            and "complete-artifact-evidence-batch"
+            in self.ops_allowed_operation_types
+        )
+
+    def ops_refresh_crl_evidence_gate_open(self) -> bool:
+        return (
+            self.ops_allow_tool_operations
+            and self.ops_signing_enabled
+            and all(
+                ot in self.ops_allowed_operation_types
+                for ot in (
+                    "generate-artifact-sbom",
+                    "scan-artifact-vulnerabilities",
+                    "attest-crl-observation",
+                    "verify-artifact",
+                )
+            )
+        )
 
     def trusted_upstream_options_for_repository(
         self, repository_uri: str,

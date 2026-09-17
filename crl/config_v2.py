@@ -129,6 +129,45 @@ _CREDENTIAL_TYPES_NON_OCI = frozenset({"none", "basic_env", "bearer_env"})
 _OCI_REGISTRY_CREDENTIAL_TYPES = frozenset({"none", "basic_env", "bearer_env"})
 _REALM_CREDENTIAL_TYPES = frozenset({"none", "basic_env"})
 
+# ---------------------------------------------------------------------------
+# v2 Tier 2 completion surface (frozen D2 vocabulary + operation settings)
+# ---------------------------------------------------------------------------
+
+# The frozen closed set of Tier 2 completion Operation types that may be listed
+# in a configuration v2 ``operations.allowed_operation_types`` block.  Any other
+# type (including the selector-controlled ``sync-repository-selection`` and the
+# excluded legacy image types) is an unknown type and fails closed.
+V2_OPERATION_TYPES = frozenset({
+    "generate-artifact-sbom",
+    "scan-artifact-vulnerabilities",
+    "attest-crl-observation",
+    "verify-artifact",
+    "verify-upstream",
+    "complete-artifact-evidence-batch",
+})
+_V2_MAX_ALLOWED_OPERATION_TYPES = len(V2_OPERATION_TYPES)
+# Types backed by the server-fixed Trivy endpoint (frozen implementation
+# contract): listing any of them requires ``operations.tool.trivy_server_url``.
+V2_TRIVY_BACKED_OPERATION_TYPES = frozenset({"scan-artifact-vulnerabilities"})
+_V2_VERIFIER_BACKED_OPERATION_TYPES = frozenset({"verify-artifact"})
+
+_MAX_COMPLETION_BASE_URL_LENGTH = 2048
+_SIGNER_ID_RE = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
+_LOOPBACK_HOSTS = frozenset({"127.0.0.1", "::1"})
+
+# Secret-like value shapes that must never be embedded in the operations
+# block; the document carries selector names and non-secret structure only.
+_SECRET_VALUE_PREFIXES = (
+    "ghp_", "gho_", "ghu_", "ghs_", "github_pat_", "glpat-", "sk-",
+    "xoxb-", "xoxp-", "AKIA", "ASIA", "-----BEGIN",
+)
+_SECRET_VALUE_JWT_RE = re.compile(
+    r"^eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$")
+_SECRET_KEY_MARKERS = (
+    "password", "secret", "token", "credential", "authorization", "cookie",
+    "apikey", "api_key",
+)
+
 
 class ConfigV2Error(ValueError):
     """A configuration v2 validation failure (stable, sanitized message)."""
@@ -270,6 +309,101 @@ def _require_https_exact_origin(value: Any, field: str) -> str:
     return origin
 
 
+def _require_completion_base_url(value: Any, field: str) -> str:
+    """Validate and canonicalise a server-fixed completion service base URL.
+
+    The frozen endpoint rule (design I10): ``scheme://host[:port][/path]``
+    with HTTPS required and plaintext HTTP allowed only for a literal loopback
+    host (``127.0.0.1`` / ``::1``).  A fixed service path prefix is allowed and
+    canonicalised; userinfo, query, fragment, percent-encoding, backslashes,
+    control characters, empty/dot path segments and out-of-range ports fail
+    closed.  The canonical result re-parses to the same host and path.
+    """
+    text = _require_str(value, field, max_length=_MAX_COMPLETION_BASE_URL_LENGTH)
+    try:
+        parsed = urlsplit(text)
+        port = parsed.port
+    except ValueError:
+        raise ConfigV2Error(f"config_v2.{field} has an invalid host or port")
+    scheme = parsed.scheme
+    if scheme not in ("https", "http"):
+        raise ConfigV2Error(
+            f"config_v2.{field} must use https (plaintext http only for loopback)"
+        )
+    if parsed.username is not None or parsed.password is not None:
+        raise ConfigV2Error(f"config_v2.{field} must not contain userinfo")
+    if not parsed.hostname:
+        raise ConfigV2Error(f"config_v2.{field} must include a hostname")
+    if parsed.query or parsed.fragment:
+        raise ConfigV2Error(f"config_v2.{field} must not contain query or fragment")
+    if "%" in text or "\\" in text:
+        raise ConfigV2Error(
+            f"config_v2.{field} must not contain encoded or backslash path segments"
+        )
+    if port is not None and not (1 <= port <= 65535):
+        raise ConfigV2Error(f"config_v2.{field} port out of range")
+    host = parsed.hostname.lower()
+    if scheme == "http" and host not in _LOOPBACK_HOSTS:
+        raise ConfigV2Error(
+            f"config_v2.{field} plaintext http is only allowed for a literal "
+            "loopback host"
+        )
+    path = parsed.path
+    if path in ("", "/"):
+        normalized_path = ""
+    else:
+        if not path.startswith("/"):
+            raise ConfigV2Error(f"config_v2.{field} path must be absolute")
+        segments = path.split("/")[1:]
+        if segments and segments[-1] == "":
+            segments = segments[:-1]
+        if any(seg in ("", ".", "..") for seg in segments):
+            raise ConfigV2Error(
+                f"config_v2.{field} path contains empty or dot segments"
+            )
+        normalized_path = "/" + "/".join(segments)
+    bracketed = f"[{host}]" if ":" in host else host
+    netloc = bracketed
+    default_port = 443 if scheme == "https" else 80
+    if port is not None and port != default_port:
+        netloc += f":{port}"
+    canonical = f"{scheme}://{netloc}{normalized_path}"
+    try:
+        reparsed = urlsplit(canonical)
+    except ValueError:
+        raise ConfigV2Error(f"config_v2.{field} could not be canonicalized")
+    if reparsed.hostname != parsed.hostname or reparsed.path != normalized_path:
+        raise ConfigV2Error(f"config_v2.{field} could not be canonicalized")
+    return canonical
+
+
+def _reject_secret_like_operations(raw: Any, field: str) -> None:
+    """Reject secret-shaped keys/values inside the ``operations`` block.
+
+    The frozen schema already rejects unknown keys, so this is a defence in
+    depth for a known field carrying a token-shaped value.  Error messages stay
+    bounded and never echo the raw value.
+    """
+    if isinstance(raw, dict):
+        for key, value in raw.items():
+            lowered = key.lower() if isinstance(key, str) else ""
+            if any(marker in lowered for marker in _SECRET_KEY_MARKERS):
+                raise ConfigV2Error(
+                    f"config_v2.{field} must not contain secret-like keys"
+                )
+            _reject_secret_like_operations(value, f"{field}.{key}")
+        return
+    if isinstance(raw, list):
+        for item in raw:
+            _reject_secret_like_operations(item, field)
+        return
+    if isinstance(raw, str):
+        if raw.startswith(_SECRET_VALUE_PREFIXES) or _SECRET_VALUE_JWT_RE.match(raw):
+            raise ConfigV2Error(
+                f"config_v2.{field} must not contain a secret-like value"
+            )
+
+
 # ---------------------------------------------------------------------------
 # Immutable parsed structures
 # ---------------------------------------------------------------------------
@@ -392,6 +526,84 @@ class LimitsV2:
 
 
 @dataclass(slots=True, frozen=True)
+class ToolSettingsV2:
+    trivy_server_url: str | None
+    timeout_seconds: int
+    output_max_bytes: int
+
+
+@dataclass(slots=True, frozen=True)
+class VerifierSettingsV2:
+    verifier_url: str | None
+    timeout_seconds: int
+
+
+@dataclass(slots=True, frozen=True)
+class SigningSettingsV2:
+    enabled: bool
+    signer_id: str
+    signer_url: str | None
+    timeout_seconds: int
+    max_request_bytes: int
+    max_response_bytes: int
+    require_verified_before_signing: bool
+
+
+@dataclass(slots=True, frozen=True)
+class ArtifactEvidenceBatchSettingsV2:
+    enabled: bool
+    max_active_child_operations: int
+
+
+@dataclass(slots=True, frozen=True)
+class OperationsV2:
+    """Validated, immutable v2 completion switch/settings block.
+
+    Non-secret structure only: endpoint base URLs and selectors, never a
+    secret value.  A missing ``operations`` block is the all-off default.
+    """
+
+    allowed_operation_types: tuple[str, ...]
+    allow_tool_operations: bool
+    tool: ToolSettingsV2
+    verifier: VerifierSettingsV2
+    signing: SigningSettingsV2
+    artifact_evidence_batches: ArtifactEvidenceBatchSettingsV2
+
+    @property
+    def declares_completion(self) -> bool:
+        """Whether the document declares at least one completion surface."""
+        return bool(
+            self.allowed_operation_types
+            or self.allow_tool_operations
+            or self.signing.enabled
+            or self.artifact_evidence_batches.enabled
+        )
+
+
+def disabled_operations_v2() -> OperationsV2:
+    """The frozen all-off default (missing/empty ``operations``)."""
+    return OperationsV2(
+        allowed_operation_types=(),
+        allow_tool_operations=False,
+        tool=ToolSettingsV2(
+            trivy_server_url=None, timeout_seconds=900,
+            output_max_bytes=16_777_216,
+        ),
+        verifier=VerifierSettingsV2(verifier_url=None, timeout_seconds=30),
+        signing=SigningSettingsV2(
+            enabled=False, signer_id="", signer_url=None, timeout_seconds=180,
+            max_request_bytes=2_097_152, max_response_bytes=65_536,
+            require_verified_before_signing=True,
+        ),
+        artifact_evidence_batches=ArtifactEvidenceBatchSettingsV2(
+            enabled=False, max_active_child_operations=10,
+        ),
+    )
+
+
+
+@dataclass(slots=True, frozen=True)
 class ValidatedConfigDocument:
     """Immutable, fully-validated and canonicalised configuration v2.
 
@@ -407,6 +619,8 @@ class ValidatedConfigDocument:
     applications: tuple[ApplicationV2, ...]
     targets: tuple[TargetV2, ...]
     policies: tuple[PolicyV2, ...]
+    # v2 Tier 2 completion switch/settings block (all-off when absent).
+    operations: OperationsV2 = field(default_factory=disabled_operations_v2)
     # Optional Verifier call-token selector (discovery role projection).
     verifier_token_env: str | None = None
     # Cross-reference indexes (immutable mapping proxies).
@@ -1106,6 +1320,247 @@ def _validate_and_collect_env_selectors(
         )
 
 
+_OPERATIONS_KNOWN_KEYS = frozenset({
+    "allowed_operation_types", "allow_tool_operations", "tool", "verifier",
+    "signing", "artifact_evidence_batches",
+})
+_TOOL_KNOWN_KEYS = frozenset({
+    "trivy_server_url", "timeout_seconds", "output_max_bytes",
+})
+_VERIFIER_SETTINGS_KNOWN_KEYS = frozenset({"verifier_url", "timeout_seconds"})
+_SIGNING_KNOWN_KEYS = frozenset({
+    "enabled", "signer_id", "signer_url", "timeout_seconds",
+    "max_request_bytes", "max_response_bytes", "require_verified_before_signing",
+})
+_BATCHES_KNOWN_KEYS = frozenset({
+    "enabled", "max_active_child_operations",
+})
+
+
+def _parse_allowed_operation_types(value: Any) -> tuple[str, ...]:
+    raw = _require_list(
+        value, "operations.allowed_operation_types",
+        max_len=_V2_MAX_ALLOWED_OPERATION_TYPES,
+    )
+    seen: set[str] = set()
+    out: list[str] = []
+    for item in raw:
+        if not isinstance(item, str):
+            raise ConfigV2Error(
+                "config_v2.operations.allowed_operation_types must be strings"
+            )
+        if item not in V2_OPERATION_TYPES:
+            raise ConfigV2Error(
+                "config_v2.operations.allowed_operation_types contains an "
+                "unknown operation type"
+            )
+        if item in seen:
+            raise ConfigV2Error(
+                "config_v2.operations.allowed_operation_types contains duplicates"
+            )
+        seen.add(item)
+        out.append(item)
+    return tuple(out)
+
+
+def _parse_tool_settings(value: Any) -> ToolSettingsV2:
+    if value is None:
+        return ToolSettingsV2(
+            trivy_server_url=None, timeout_seconds=900,
+            output_max_bytes=16_777_216,
+        )
+    if not isinstance(value, dict):
+        raise ConfigV2Error("config_v2.operations.tool must be an object")
+    _validate_no_unknown_keys(value, _TOOL_KNOWN_KEYS, "operations.tool")
+    url_raw = value.get("trivy_server_url")
+    trivy_server_url = None if url_raw is None else _require_completion_base_url(
+        url_raw, "operations.tool.trivy_server_url")
+    timeout = _require_int(
+        value.get("timeout_seconds", 900), "operations.tool.timeout_seconds",
+        lo=10, hi=3600,
+    )
+    output_max = _require_int(
+        value.get("output_max_bytes", 16_777_216),
+        "operations.tool.output_max_bytes", lo=4096, hi=134_217_728,
+    )
+    return ToolSettingsV2(
+        trivy_server_url=trivy_server_url, timeout_seconds=timeout,
+        output_max_bytes=output_max,
+    )
+
+
+def _parse_verifier_settings(value: Any) -> VerifierSettingsV2:
+    if value is None:
+        return VerifierSettingsV2(verifier_url=None, timeout_seconds=30)
+    if not isinstance(value, dict):
+        raise ConfigV2Error("config_v2.operations.verifier must be an object")
+    _validate_no_unknown_keys(
+        value, _VERIFIER_SETTINGS_KNOWN_KEYS, "operations.verifier")
+    url_raw = value.get("verifier_url")
+    verifier_url = None if url_raw is None else _require_completion_base_url(
+        url_raw, "operations.verifier.verifier_url")
+    timeout = _require_int(
+        value.get("timeout_seconds", 30), "operations.verifier.timeout_seconds",
+        lo=1, hi=300,
+    )
+    return VerifierSettingsV2(verifier_url=verifier_url, timeout_seconds=timeout)
+
+
+def _parse_signing_settings(value: Any) -> SigningSettingsV2:
+    if value is None:
+        return SigningSettingsV2(
+            enabled=False, signer_id="", signer_url=None, timeout_seconds=180,
+            max_request_bytes=2_097_152, max_response_bytes=65_536,
+            require_verified_before_signing=True,
+        )
+    if not isinstance(value, dict):
+        raise ConfigV2Error("config_v2.operations.signing must be an object")
+    _validate_no_unknown_keys(value, _SIGNING_KNOWN_KEYS, "operations.signing")
+    enabled = _require_bool(
+        value.get("enabled", False), "operations.signing.enabled")
+    signer_id = _require_str(
+        value.get("signer_id", ""), "operations.signing.signer_id",
+        max_length=64, allow_empty=True,
+    )
+    if signer_id and not _SIGNER_ID_RE.match(signer_id):
+        raise ConfigV2Error(
+            "config_v2.operations.signing.signer_id must match [A-Za-z0-9._-] "
+            "with 1-64 characters"
+        )
+    url_raw = value.get("signer_url")
+    signer_url = None if url_raw is None else _require_completion_base_url(
+        url_raw, "operations.signing.signer_url")
+    timeout = _require_int(
+        value.get("timeout_seconds", 180), "operations.signing.timeout_seconds",
+        lo=10, hi=300,
+    )
+    max_request = _require_int(
+        value.get("max_request_bytes", 2_097_152),
+        "operations.signing.max_request_bytes", lo=4096, hi=20_971_520,
+    )
+    max_response = _require_int(
+        value.get("max_response_bytes", 65_536),
+        "operations.signing.max_response_bytes", lo=1024, hi=1_048_576,
+    )
+    require_verified = _require_bool(
+        value.get("require_verified_before_signing", True),
+        "operations.signing.require_verified_before_signing",
+    )
+    if not require_verified:
+        raise ConfigV2Error(
+            "config_v2.operations.signing.require_verified_before_signing must "
+            "be true"
+        )
+    return SigningSettingsV2(
+        enabled=enabled, signer_id=signer_id, signer_url=signer_url,
+        timeout_seconds=timeout, max_request_bytes=max_request,
+        max_response_bytes=max_response, require_verified_before_signing=True,
+    )
+
+
+def _parse_batch_settings(value: Any) -> ArtifactEvidenceBatchSettingsV2:
+    if value is None:
+        return ArtifactEvidenceBatchSettingsV2(
+            enabled=False, max_active_child_operations=10)
+    if not isinstance(value, dict):
+        raise ConfigV2Error(
+            "config_v2.operations.artifact_evidence_batches must be an object")
+    _validate_no_unknown_keys(
+        value, _BATCHES_KNOWN_KEYS,
+        "operations.artifact_evidence_batches",
+    )
+    enabled = _require_bool(
+        value.get("enabled", False),
+        "operations.artifact_evidence_batches.enabled",
+    )
+    max_active = _require_int(
+        value.get("max_active_child_operations", 10),
+        "operations.artifact_evidence_batches.max_active_child_operations",
+        lo=1, hi=20,
+    )
+    return ArtifactEvidenceBatchSettingsV2(
+        enabled=enabled, max_active_child_operations=max_active)
+
+
+def _validate_operations_cross(ops: OperationsV2) -> None:
+    types = set(ops.allowed_operation_types)
+    if "verify-upstream" in types:
+        raise ConfigV2Error(
+            "config_v2.operations.allowed_operation_types must not list "
+            "'verify-upstream': configuration v2 has no trusted-upstream "
+            "binding surface"
+        )
+    if "attest-crl-observation" in types and not ops.signing.enabled:
+        raise ConfigV2Error(
+            "config_v2.operations: listing 'attest-crl-observation' requires "
+            "operations.signing.enabled=true"
+        )
+    if ops.signing.enabled:
+        if not ops.signing.signer_id:
+            raise ConfigV2Error(
+                "config_v2.operations.signing.signer_id is required when "
+                "signing is enabled"
+            )
+        if ops.signing.signer_url is None:
+            raise ConfigV2Error(
+                "config_v2.operations.signing.signer_url is required when "
+                "signing is enabled"
+            )
+    if ops.artifact_evidence_batches.enabled \
+            and "complete-artifact-evidence-batch" not in types:
+        raise ConfigV2Error(
+            "config_v2.operations.artifact_evidence_batches.enabled requires "
+            "listing 'complete-artifact-evidence-batch'"
+        )
+    if "complete-artifact-evidence-batch" in types \
+            and not ops.artifact_evidence_batches.enabled:
+        raise ConfigV2Error(
+            "config_v2.operations: listing 'complete-artifact-evidence-batch' "
+            "requires operations.artifact_evidence_batches.enabled=true"
+        )
+    if types & V2_TRIVY_BACKED_OPERATION_TYPES and ops.tool.trivy_server_url is None:
+        raise ConfigV2Error(
+            "config_v2.operations.tool.trivy_server_url is required when a "
+            "Trivy-backed operation type is listed"
+        )
+    if "verify-artifact" in types and ops.verifier.verifier_url is None:
+        raise ConfigV2Error(
+            "config_v2.operations.verifier.verifier_url is required when "
+            "'verify-artifact' is listed"
+        )
+    if "attest-crl-observation" in types:
+        if ops.signing.signer_url is None or ops.verifier.verifier_url is None:
+            raise ConfigV2Error(
+                "config_v2.operations: listing 'attest-crl-observation' "
+                "requires operations.signing.signer_url and "
+                "operations.verifier.verifier_url"
+            )
+
+
+def _parse_operations(value: Any) -> OperationsV2:
+    if value is None:
+        return disabled_operations_v2()
+    if not isinstance(value, dict):
+        raise ConfigV2Error("config_v2.operations must be an object")
+    _validate_no_unknown_keys(value, _OPERATIONS_KNOWN_KEYS, "operations")
+    _reject_secret_like_operations(value, "operations")
+    ops = OperationsV2(
+        allowed_operation_types=_parse_allowed_operation_types(
+            value.get("allowed_operation_types", [])),
+        allow_tool_operations=_require_bool(
+            value.get("allow_tool_operations", False),
+            "operations.allow_tool_operations",
+        ),
+        tool=_parse_tool_settings(value.get("tool")),
+        verifier=_parse_verifier_settings(value.get("verifier")),
+        signing=_parse_signing_settings(value.get("signing")),
+        artifact_evidence_batches=_parse_batch_settings(
+            value.get("artifact_evidence_batches")),
+    )
+    _validate_operations_cross(ops)
+    return ops
+
+
 def _parse_runtime(raw: Any) -> RuntimeV2:
     if not isinstance(raw, dict):
         raise ConfigV2Error("config_v2.runtime must be an object")
@@ -1188,16 +1643,17 @@ def validate_and_build_config_v2(raw: dict[str, Any]) -> ValidatedConfigDocument
         raw,
         (
             "config_version", "runtime", "limits", "adapters", "applications",
-            "targets", "verification_policies",
+            "targets", "verification_policies", "operations",
         ),
         "config_v2",
     )
 
     # Reject legacy v1 field mixing (P2 §5.1): v2 must not carry legacy
-    # top-level Provider fields.
+    # top-level Provider fields.  ``operations`` is a v2-reused top-level key
+    # with its own closed v2 schema (never interpreted with v1 semantics).
     legacy_keys = (
         "gitea_base_url", "harbor_base_url", "signer_url", "verifier_url",
-        "trivy_server_url", "sync", "evidence", "operations",
+        "trivy_server_url", "sync", "evidence",
         "trusted_upstreams", "trusted_vendors", "policy",
     )
     for key in legacy_keys:
@@ -1208,6 +1664,7 @@ def validate_and_build_config_v2(raw: dict[str, Any]) -> ValidatedConfigDocument
 
     runtime = _parse_runtime(raw.get("runtime", {}))
     limits = _parse_limits(raw.get("limits", {}))
+    operations = _parse_operations(raw.get("operations"))
     verifier_token_env = _parse_verifier(raw.get("verifier"))
 
     adapters_raw = _require_list(raw.get("adapters", []), "adapters", max_len=_MAX_ADAPTERS)
@@ -1242,6 +1699,7 @@ def validate_and_build_config_v2(raw: dict[str, Any]) -> ValidatedConfigDocument
         applications=applications,
         targets=targets,
         policies=policies,
+        operations=operations,
         verifier_token_env=verifier_token_env,
     )
 
@@ -1282,7 +1740,7 @@ def load_config_v2(path: str) -> ValidatedConfigDocument:
 
 _LEGACY_TOP_LEVEL_KEYS = frozenset({
     "gitea_base_url", "harbor_base_url", "signer_url", "verifier_url",
-    "trivy_server_url", "sync", "evidence", "operations",
+    "trivy_server_url", "sync", "evidence",
     "trusted_upstreams", "trusted_vendors", "policy",
 })
 

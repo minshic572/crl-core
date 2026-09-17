@@ -46,6 +46,19 @@ CRL_REPOSITORY_SELECTION_OPERATIONS_ENABLED=1 CRL_ADMIN_TOKEN=... \
   python3.11 -m crl.worker --config config.v2.json --run-once
 ```
 
+### 配置主路径
+
+**配置 v2 是当前主路径**：新部署应从 `config_version: 2` 文档开始，并在其中用顶层
+`operations` 块声明 Tier 2 补全开关、端点与上限（默认全关）。v1 文档（无
+`config_version`）保留为兼容路径，语义与行为不变，不是主路径，也不在本阶段弃用。
+
+`operations` 块只承载非秘密结构：`allowed_operation_types`、`allow_tool_operations`、
+`tool.trivy_server_url`、`verifier.verifier_url`、`signing.*` 与
+`artifact_evidence_batches.*`。补全端点必须是服务端固定 base URL：HTTPS 必需，明文
+HTTP 仅允许字面 loopback（`127.0.0.1` / `::1`），固定服务 path 前缀合法。Token 只从固定
+环境选择器读取（`CRL_SIGNER_TOKEN`、`CRL_VERIFIER_TOKEN`、`TRIVY_SERVER_TOKEN`、
+`CRL_ADMIN_TOKEN`），文档、样例、日志与 Fixture 中不得出现其值。
+
 ## 文档
 
 - `PRODUCT-SCOPE.md` / `CORE-DOMAIN-MODEL.md`：产品与领域合同。

@@ -35,6 +35,8 @@ crl-core 是 CyberResilienceLaboratory（CRL）的**最小核心**实现：多�
 
 ## 目标与入口
 
+- 配置主路径是 v2（`config_version: 2`，Tier 2 补全由顶层 `operations` 块声明，默认全关）；
+  v1 兼容路径保留且语义不变。
 - 入口沿用 `python -m crl.api` / `python -m crl.worker` 命名；另有 `crl.sync`、
   `crl.scope_config_operator`。
 - 保留 B9 的 v1 配置加载器与 CLI（`crl.config`）与 8081 选择工具；本阶段不改造。

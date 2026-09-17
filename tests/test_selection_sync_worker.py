@@ -25,6 +25,7 @@ import sys
 import tempfile
 import threading
 import unittest
+import unittest.mock
 import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -160,6 +161,14 @@ class SelectionSyncWorkerTests(unittest.TestCase):
         conn.close()
         self.registry = FakeOciRegistry()
         self.addCleanup(self.registry.close)
+        # The repository-selection Operation is executable only when the fixed
+        # environment gate is exactly "1" (I12); these tests exercise it open.
+        self._env = unittest.mock.patch.dict(
+            os.environ,
+            {"CRL_REPOSITORY_SELECTION_OPERATIONS_ENABLED": "1"},
+        )
+        self._env.start()
+        self.addCleanup(self._env.stop)
 
     # -- fixtures -----------------------------------------------------------
 
