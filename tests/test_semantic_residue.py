@@ -382,6 +382,22 @@ class SemanticResidueTests(unittest.TestCase):
         finally:
             globals()["compute_closure"] = original
 
+    def test_control_new_reachable_submodule_fails_residue(self):
+        """R4-F2: an extra reachable module must fail the residue gate.
+
+        The closure derivation (shared with ``test_import_closure``) must make
+        a newly reachable `from . import name` submodule change the closure, so
+        the frozen residue surface no longer matches and the scan fails closed.
+        """
+        original = globals()["compute_closure"]
+        globals()["compute_closure"] = lambda: EXPECTED_CLOSURE | {
+            "crl.audit_closure_escape"}
+        try:
+            with self.assertRaises(ScanFailure):
+                scan_sources()
+        finally:
+            globals()["compute_closure"] = original
+
     def test_control_missing_module_file_fails(self):
         original = globals()["_module_file"]
 

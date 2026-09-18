@@ -460,6 +460,22 @@ class Worker:
     """Serial operation executor."""
 
     def __init__(self, config: Config):
+        # Runtime load-bearing facade contract gate (R3-F1 / R4-F1): assert the
+        # declared contract BEFORE the first facade read so a missing contract
+        # attribute is attributed as the declared startup ``ConfigError``
+        # instead of an unmapped ``ConfigFacadeIncomplete`` raised while
+        # reading an earlier attribute.  Legacy facades without a declared
+        # contract are unaffected.
+        contract = getattr(type(config), "CONFIG_FACADE_CONTRACT_ATTRS", None)
+        if contract is not None:
+            try:
+                require_config_facade(config, contract)
+            except ConfigFacadeIncomplete as exc:
+                raise ConfigError(
+                    "config facade is incomplete: "
+                    f"{config_facade_incomplete_diagnostic(exc)}"
+                ) from exc
+
         self._config = config
         self._db_path = config.db_path
         self._running = True
@@ -518,22 +534,6 @@ class Worker:
         # Create operations temp directory.
         ops_tmp = Path(config.data_dir) / "operations" / "tmp"
         ops_tmp.mkdir(parents=True, exist_ok=True)
-
-        # Runtime load-bearing facade contract gate (R3-F1 structural fix):
-        # when the facade declares a consumer contract (the v2 Worker facade),
-        # assert it is actually provided at startup so a regression fails
-        # closed with an attributable error instead of an AttributeError deep
-        # in an operation handler.  Legacy facades without a declared contract
-        # are unaffected.
-        contract = getattr(type(config), "CONFIG_FACADE_CONTRACT_ATTRS", None)
-        if contract is not None:
-            try:
-                require_config_facade(config, contract)
-            except ConfigFacadeIncomplete as exc:
-                raise ConfigError(
-                    "config facade is incomplete: "
-                    f"{config_facade_incomplete_diagnostic(exc)}"
-                ) from exc
 
     def _vendor_cosign_startup_preflight(self, config: Config) -> None:
         """Fail closed unless the pinned Cosign binary is present and exact.
@@ -821,6 +821,18 @@ class Worker:
                         "error_code": "unsupported_operation_type",
                         "error_message": f"unknown operation type: {op_type}",
                     }
+        except ConfigFacadeIncomplete as exc:
+            # R4-F1: a missing declared config-facade attribute anywhere in the
+            # preflight or handler region converges to the stable, attributable
+            # ``config_facade_incomplete`` terminal result instead of a generic
+            # ``worker_execution_error``.
+            diagnostic = config_facade_incomplete_diagnostic(exc)
+            result = {
+                "status": "failed",
+                "error_code": exc.code,
+                "error_message": f"worker execution failed: {diagnostic}",
+                "status_reason": diagnostic,
+            }
         except Exception:
             # G5-R4: never persist or log the raw exception text.  An
             # unexpected failure from a tool / Signer / Verifier / upstream
@@ -2010,36 +2022,37 @@ class Worker:
             require_config_facade,
         )
 
-        if not self._config.ops_artifact_evidence_batches_allowed():
-            return {
-                "status": "blocked",
-                "error_code": "artifact_evidence_batches_disabled",
-                "error_message": (
-                    "artifact evidence batches are disabled in config"
-                ),
-                "status_reason": (
-                    "operations.artifact_evidence_batches is not enabled"
-                ),
-            }
-
-        target_uri = claimed.get("target_uri") or ""
-        if not target_uri.startswith("crl://artifact-evidence-batches/"):
-            return {
-                "status": "failed",
-                "error_code": "batch_coordinator_error",
-                "error_message": "the batch parent target is invalid",
-            }
-        batch_id = target_uri.rsplit("/", 1)[-1]
-        if not batch_id.startswith("aeb-") or len(batch_id) != 68:
-            return {
-                "status": "failed",
-                "error_code": "batch_coordinator_error",
-                "error_message": "the batch parent target is invalid",
-            }
         try:
-            # Runtime load-bearing facade gate (R3-F1): fail closed with a
-            # stable code before the batch execution path reads the facade.
+            # R4-F1: assert the full contract before the FIRST facade read in
+            # this handler (the feature gate) and keep the ConfigFacadeIncomplete
+            # mapping covering the whole protected region.
             require_config_facade(self._config)
+            if not self._config.ops_artifact_evidence_batches_allowed():
+                return {
+                    "status": "blocked",
+                    "error_code": "artifact_evidence_batches_disabled",
+                    "error_message": (
+                        "artifact evidence batches are disabled in config"
+                    ),
+                    "status_reason": (
+                        "operations.artifact_evidence_batches is not enabled"
+                    ),
+                }
+
+            target_uri = claimed.get("target_uri") or ""
+            if not target_uri.startswith("crl://artifact-evidence-batches/"):
+                return {
+                    "status": "failed",
+                    "error_code": "batch_coordinator_error",
+                    "error_message": "the batch parent target is invalid",
+                }
+            batch_id = target_uri.rsplit("/", 1)[-1]
+            if not batch_id.startswith("aeb-") or len(batch_id) != 68:
+                return {
+                    "status": "failed",
+                    "error_code": "batch_coordinator_error",
+                    "error_message": "the batch parent target is invalid",
+                }
             outcome = materialize_batch(
                 self._db_path, self._config, self._config.objects_dir,
                 batch_id,

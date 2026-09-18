@@ -1199,7 +1199,14 @@ def _reconcile_batch_admission(
               or item_row["digest"] != plan_item.get("digest")):
             identity_drift = RC_ARTIFACT_IDENTITY_CHANGED
 
+        # Bound on every path: it is read unconditionally after the status
+        # decision below.  Only the ``already_satisfied`` planner reason flips
+        # it True; the identity-drift and real-skipped/blocked paths keep it
+        # False.
+        already_satisfied = False
         if identity_drift is not None:
+            # A missing plan Item / identity drift is a stable fail-closed
+            # ``blocked`` convergence (never an unbound-local crash).
             target_status, target_reason = "blocked", identity_drift
         else:
             # AEB-RRA-02: combine the Planner's eligibility decision with the
@@ -1209,38 +1216,41 @@ def _reconcile_batch_admission(
             # ``planned``.  Planner terminal decisions win; otherwise the live
             # presence/scope admission decides.
             plan_status = plan_item.get("itemStatus") if plan_item else None
-            if plan_status is not None and plan_status != ITEM_PLANNED:
-                target_status = plan_status
-                target_reason = plan_item.get("reasonCode")
+            plan_reason = plan_item.get("reasonCode") if plan_item else None
+            if (plan_status == ITEM_SKIPPED
+                    and plan_reason == RC_ALREADY_SATISFIED):
+                # The recomputed plan found no remaining CRL-fillable gap.  This
+                # is NOT an authoritative absence (RC_ARTIFACT_NOT_PRESENT is
+                # reserved for a real absent target): converge the Item's still
+                # pending Steps to ``already_satisfied`` and derive the Item
+                # status from the converged Steps below, so an Item whose own
+                # children succeeded is reported succeeded, never downgraded to
+                # ``skipped``.
+                already_satisfied = True
+                target_status = None
+                target_reason = RC_ALREADY_SATISFIED
             else:
-                target_status = admission["status"]
-                target_reason = admission["reason"]
+                if plan_status is not None and plan_status != ITEM_PLANNED:
+                    target_status = plan_status
+                    target_reason = plan_reason
+                else:
+                    target_status = admission["status"]
+                    target_reason = admission["reason"]
 
-        # Persist current presence + admission status (never downgrades a
-        # terminal Item; a non-terminal Item never keeps a finished_at —
-        # AEB-RRA-02 forbids the ``planned + finished_at`` contradiction).
-        with open_connection(db_path) as conn:
-            conn.execute(
-                "UPDATE artifact_evidence_batch_items "
-                "SET registry_presence = ?, status = ?, reason_code = ?, "
-                "finished_at = CASE WHEN ? IN "
-                "('succeeded','partial','skipped','blocked','failed',"
-                "'cancelled') THEN COALESCE(finished_at, ?) ELSE NULL END "
-                "WHERE id = ? AND status NOT IN "
-                "('succeeded','partial','failed','cancelled')",
-                (admission["presence"], target_status, target_reason,
-                 target_status, now, item_id),
-            )
-            conn.commit()
-
-        # Converge pending (not-yet-bound) Steps of this Item.
+        # Converge pending (not-yet-bound) Steps of this Item FIRST so the Item
+        # status written below can be derived from the converged Step set.
         item_steps = [s for s in steps if s["batch_item_id"] == item_id]
         for step in item_steps:
             if step["status"] not in ("planned", "waiting_dependency"):
                 continue
             if step["operation_id"] is not None:
                 continue
-            if target_status == "skipped":
+            if already_satisfied:
+                _set_step_terminal(
+                    db_path, step["id"], STEP_ALREADY_SATISFIED,
+                    RC_ALREADY_SATISFIED)
+                step["status"] = STEP_ALREADY_SATISFIED
+            elif target_status == "skipped":
                 _set_step_terminal(
                     db_path, step["id"], "skipped", RC_ARTIFACT_NOT_PRESENT)
                 step["status"] = "skipped"
@@ -1267,6 +1277,29 @@ def _reconcile_batch_admission(
                     _set_step_terminal(
                         db_path, step["id"], "blocked", RC_DEPENDENCY_FAILED)
                     step["status"] = "blocked"
+
+        if already_satisfied:
+            # Derive from the converged Step set: all executed Steps in
+            # {succeeded, already_satisfied} → succeeded; a still-running bound
+            # child keeps the Item running.
+            target_status = _item_status(item_row["status"], item_steps)
+
+        # Persist current presence + admission status (never downgrades a
+        # terminal Item; a non-terminal Item never keeps a finished_at —
+        # AEB-RRA-02 forbids the ``planned + finished_at`` contradiction).
+        with open_connection(db_path) as conn:
+            conn.execute(
+                "UPDATE artifact_evidence_batch_items "
+                "SET registry_presence = ?, status = ?, reason_code = ?, "
+                "finished_at = CASE WHEN ? IN "
+                "('succeeded','partial','skipped','blocked','failed',"
+                "'cancelled') THEN COALESCE(finished_at, ?) ELSE NULL END "
+                "WHERE id = ? AND status NOT IN "
+                "('succeeded','partial','failed','cancelled')",
+                (admission["presence"], target_status, target_reason,
+                 target_status, now, item_id),
+            )
+            conn.commit()
 
     # Invariant (RR-02): after convergence, no non-fillable Item may keep a
     # pending Step that could be enqueued.

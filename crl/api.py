@@ -66,6 +66,7 @@ from .config import Config, ConfigError, load_config
 from .config_facade import (
     ConfigFacadeIncomplete,
     READ_ONLY_BATCH_CONFIG_ATTRS,
+    require_config_facade,
 )
 from .config_v2 import ConfigV2Error, ValidatedConfigDocument, load_config_auto
 from . import database
@@ -1066,30 +1067,21 @@ class _Handler(BaseHTTPRequestHandler):
                             "verified": False,
                         })
 
-                    # Registry presence: the most recent successful Harbor sync
-                    # per repository, for the artifacts on this page.
-                    repo_sync_map: dict[str, str | None] = {}
+                    # Registry presence: the authoritative Tier 0 baseline
+                    # (baseline-advancing ``repository_observations``) per
+                    # repository, the same observation model the batch planner
+                    # uses.  The latest baseline row's ``detail_code`` is read so
+                    # an authoritative ``absent`` is never inverted to
+                    # ``present``.  Exact repository match on the canonical URI —
+                    # never a legacy Harbor ``sync_runs`` row and never a
+                    # substring.
+                    repo_baseline_map: dict[str, Any] = {}
                     repo_uris = sorted({r["repository_uri"] for r in rows})
                     if repo_uris:
-                        latest_rows = conn.execute(
-                            "SELECT target_key, MAX(started_at) AS last_start "
-                            "FROM sync_runs "
-                            "WHERE collector = 'harbor' "
-                            "  AND status IN "
-                            "('succeeded', 'succeeded_with_warnings') "
-                            "GROUP BY target_key",
-                        ).fetchall()
-                        for srow in latest_rows:
-                            tk = srow["target_key"] or ""
-                            for repo_uri in repo_uris:
-                                # Exact repository match: the managed sync
-                                # target_key is ``harbor:managed:<repo_uri>``.
-                                # A bare substring test would wrongly match
-                                # ``.../cilium/cilium`` against the later
-                                # ``.../cilium/cilium-envoy`` sync and mark a
-                                # present digest absent.
-                                if tk.endswith(repo_uri):
-                                    repo_sync_map[repo_uri] = srow["last_start"]
+                        from .registry_presence import (
+                            latest_baselines as _latest_baselines,
+                        )
+                        repo_baseline_map = _latest_baselines(conn, repo_uris)
 
         except _HttpError:
             raise
@@ -1117,8 +1109,8 @@ class _Handler(BaseHTTPRequestHandler):
                 },
             }
             last_seen = row["last_seen_at"]
-            last_sync = repo_sync_map.get(row["repository_uri"])
-            art["registryPresence"] = _registry_presence(last_seen, last_sync)
+            art["registryPresence"] = _registry_presence_from_baseline(
+                last_seen, repo_baseline_map.get(row["repository_uri"]))
             aid = row["id"]
             if aid in vuln_map:
                 art["vulnerability"] = vuln_map[aid]
@@ -3128,25 +3120,19 @@ class _Handler(BaseHTTPRequestHandler):
                 if cr is not None:
                     crl_att = _build_crl_observation_attestation(cr)
 
-                # Registry presence: compare this digest's last-seen snapshot
-                # against the repository's most recent successful sync.
-                # ``started_at`` is used (not finished_at) because
-                # last_seen_at is stamped during the snapshot pull, which is
-                # always at/after the run's start and before its finish.
-                # Exact repository match (never a bare substring, which would
-                # match ``.../cilium/cilium`` against the later
-                # ``.../cilium/cilium-envoy`` sync).
-                repo_sync_row = conn.execute(
-                    "SELECT MAX(started_at) AS last_start "
-                    "FROM sync_runs "
-                    "WHERE collector = 'harbor' "
-                    "  AND target_key LIKE ? "
-                    "  AND status IN ('succeeded', 'succeeded_with_warnings')",
-                    (f"%{art['repository_uri']}",),
-                ).fetchone()
-                registry_presence = _registry_presence(
+                # Registry presence: the authoritative Tier 0 baseline
+                # (baseline-advancing ``repository_observations``) for this
+                # canonical Repository URI — the same observation model the
+                # batch planner uses.  The latest baseline row's ``detail_code``
+                # is read so an authoritative ``absent`` is never inverted to
+                # ``present``; otherwise ``observed_at`` is compared with the
+                # stored ``last_seen_at``.  No legacy Harbor ``sync_runs``
+                # lookup and no substring match (which could match a longer
+                # sibling path).
+                from .registry_presence import latest_baseline as _latest_baseline
+                registry_presence = _registry_presence_from_baseline(
                     art["last_seen_at"],
-                    repo_sync_row["last_start"] if repo_sync_row else None,
+                    _latest_baseline(conn, art["repository_uri"]),
                 )
         except _HttpError:
             raise
@@ -3686,19 +3672,17 @@ def _split_tags(tags_str: str | None) -> list[str]:
     return [t.strip() for t in tags_str.split(",") if t.strip()]
 
 
-def _registry_presence(
-    last_seen_at: str | None,
-    last_sync_started_at: str | None,
-) -> str:
-    """Classify whether an artifact digest is still present in Harbor.
+def _registry_presence_from_baseline(last_seen_at: str | None, baseline: Any) -> str:
+    """Classify one Artifact from its Repository's latest authoritative baseline.
 
-    Delegates to the shared classifier (crl.registry_presence) so the API and
-    the Artifact Evidence Batch planner share one implementation.  See
-    ``crl/registry_presence.py`` for the exact classification rules.
+    Delegates to the shared classifier so the API and the batch planner share
+    one implementation.  This reads the baseline row's ``detail_code`` so a
+    definitive ``authoritative_absent`` is never inverted to ``present`` by a
+    later ``last_seen_at``.
     """
-    from .registry_presence import registry_presence
+    from .registry_presence import registry_presence_from_baseline
 
-    return registry_presence(last_seen_at, last_sync_started_at)
+    return registry_presence_from_baseline(last_seen_at, baseline)
 
 
 def _build_crl_observation_attestation(row: Any) -> dict[str, Any]:
@@ -5072,7 +5056,15 @@ def _artifact_evidence_batches_preview(self, body: bool) -> None:  # type: ignor
     feature flag.
     """
     _ops_check_admin_token(self)
-    _ops_check_batches_enabled(self.config)
+    # R4-F1: assert the full read-only contract before the first facade read
+    # (the feature gate) so an incomplete facade fails closed with the stable
+    # attribution instead of a generic 500 or a silently successful plan.
+    try:
+        require_config_facade(self.config, READ_ONLY_BATCH_CONFIG_ATTRS)
+        _ops_check_batches_enabled(self.config)
+    except ConfigFacadeIncomplete:
+        raise _HttpError(500, "config_facade_incomplete",
+                         "the server config facade is incomplete")
 
     payload = _read_json_body(self)
     if not isinstance(payload, dict):
@@ -5119,7 +5111,15 @@ def _artifact_evidence_batches_create(self, body: bool) -> None:  # type: ignore
     the existing batch (200); same key + different request is a 409.
     """
     _ops_check_admin_token(self)
-    _ops_check_batches_enabled(self.config)
+    # R4-F1: assert the full read-only contract before the first facade read
+    # (the feature gate) so an incomplete facade fails closed with the stable
+    # attribution instead of a generic 500.
+    try:
+        require_config_facade(self.config, READ_ONLY_BATCH_CONFIG_ATTRS)
+        _ops_check_batches_enabled(self.config)
+    except ConfigFacadeIncomplete:
+        raise _HttpError(500, "config_facade_incomplete",
+                         "the server config facade is incomplete")
 
     payload = _read_json_body(self)
     if not isinstance(payload, dict):

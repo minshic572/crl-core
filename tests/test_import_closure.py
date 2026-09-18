@@ -9,7 +9,9 @@ from __future__ import annotations
 
 import ast
 import os
+import tempfile
 import unittest
+from typing import Iterable
 
 _REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 _CRL_ROOT = os.path.join(_REPO_ROOT, "crl")
@@ -168,16 +170,17 @@ crl.repository_scope_tracking
 """.split())
 
 
-def _module_index() -> dict[str, str]:
+def _module_index(crl_root: str = _CRL_ROOT) -> dict[str, str]:
+    repo_root = os.path.dirname(crl_root)
     mods: dict[str, str] = {}
-    for dirpath, _dirnames, filenames in os.walk(_CRL_ROOT):
+    for dirpath, _dirnames, filenames in os.walk(crl_root):
         if "__pycache__" in dirpath:
             continue
         for filename in filenames:
             if not filename.endswith(".py"):
                 continue
             path = os.path.join(dirpath, filename)
-            name = os.path.relpath(path, _REPO_ROOT)[:-3].replace(os.sep, ".")
+            name = os.path.relpath(path, repo_root)[:-3].replace(os.sep, ".")
             if name.endswith(".__init__"):
                 name = name[: -len(".__init__")]
             mods[name] = path
@@ -189,10 +192,15 @@ def _read(path: str) -> str:
         return handle.read()
 
 
-def _deps(path: str) -> set[str]:
+# Dynamic imports (``importlib.import_module`` / ``__import__`` / string-based
+# imports) are NOT statically resolvable and are a declared residual of this
+# closure derivation (MODEL-COLLABORATION §4.15): they are not covered here and
+# must be explicitly registered/reviewed if introduced.  Only static
+# ``import`` / ``from ... import ...`` statements are derived.
+def _deps(path: str, repo_root: str = _REPO_ROOT) -> set[str]:
     tree = ast.parse(_read(path))
     out: set[str] = set()
-    rel = os.path.relpath(path, _REPO_ROOT)
+    rel = os.path.relpath(path, repo_root)
     pkg = ".".join(rel[:-3].split(os.sep)[:-1])
     for node in ast.walk(tree):
         if isinstance(node, ast.ImportFrom):
@@ -200,9 +208,20 @@ def _deps(path: str) -> set[str]:
                 base = pkg.split(".")
                 base = base[: len(base) - (node.level - 1)] if node.level > 1 \
                     else base
-                out.add(".".join(base + ([node.module] if node.module else [])))
+                prefix = base + ([node.module] if node.module else [])
+                out.add(".".join(prefix))
+                # R4-F2: a relative ``from . import name`` / ``from ..pkg
+                # import name`` may name a submodule.  Add every alias
+                # candidate so a newly reachable submodule cannot escape the
+                # closure; ``_resolve`` truncates to the longest real prefix.
+                for alias in node.names:
+                    if alias.name != "*":
+                        out.add(".".join(prefix + [alias.name]))
             elif node.module and node.module.startswith("crl"):
                 out.add(node.module)
+                for alias in node.names:
+                    if alias.name != "*":
+                        out.add(node.module + "." + alias.name)
         elif isinstance(node, ast.Import):
             for alias in node.names:
                 if alias.name.startswith("crl"):
@@ -221,20 +240,27 @@ def _resolve(name: str, mods: dict[str, str]) -> str | None:
     return None
 
 
-def compute_closure() -> set[str]:
-    mods = _module_index()
+def _closure_from(
+    mods: dict[str, str],
+    roots: Iterable[str],
+    repo_root: str = _REPO_ROOT,
+) -> set[str]:
     seen: set[str] = set()
-    stack = list(_ROOTS)
+    stack = list(roots)
     while stack:
         name = stack.pop()
         if name in seen or name not in mods:
             continue
         seen.add(name)
-        for dep in _deps(mods[name]):
+        for dep in _deps(mods[name], repo_root):
             resolved = _resolve(dep, mods)
             if resolved:
                 stack.append(resolved)
     return seen
+
+
+def compute_closure() -> set[str]:
+    return _closure_from(_module_index(), _ROOTS)
 
 
 class ImportClosureTests(unittest.TestCase):
@@ -251,6 +277,74 @@ class ImportClosureTests(unittest.TestCase):
         import importlib
         for root in _ROOTS:
             importlib.import_module(root)
+
+    # -- R4-F2 controls: standard relative imports must be fully derived ----
+
+    def test_relative_from_dot_import_records_alias_submodule(self) -> None:
+        """`from . import name` must add the alias submodule candidate."""
+        with tempfile.TemporaryDirectory() as tmp:
+            crl_root = os.path.join(tmp, "crl")
+            os.makedirs(crl_root)
+            for name, source in (
+                ("__init__.py", ""),
+                ("api.py", "from . import new_module\n"),
+                ("new_module.py", ""),
+            ):
+                with open(os.path.join(crl_root, name), "w",
+                          encoding="utf-8") as handle:
+                    handle.write(source)
+            mods = _module_index(crl_root)
+            self.assertIn("crl.new_module", _deps(mods["crl.api"], tmp))
+
+    def test_relative_from_parent_package_import_records_alias_submodule(
+        self,
+    ) -> None:
+        """`from ..pkg import name` must add the alias submodule candidate."""
+        with tempfile.TemporaryDirectory() as tmp:
+            crl_root = os.path.join(tmp, "crl")
+            for sub in ("", "pkg", "sub"):
+                os.makedirs(os.path.join(crl_root, sub), exist_ok=True)
+            for rel, source in (
+                ("__init__.py", ""),
+                ("pkg/__init__.py", ""),
+                ("pkg/name.py", ""),
+                ("sub/__init__.py", ""),
+                ("sub/mod.py", "from ..pkg import name\n"),
+            ):
+                with open(os.path.join(crl_root, rel), "w",
+                          encoding="utf-8") as handle:
+                    handle.write(source)
+            mods = _module_index(crl_root)
+            self.assertIn("crl.pkg.name", _deps(mods["crl.sub.mod"], tmp))
+
+    def test_control_new_reachable_submodule_changes_closure(self) -> None:
+        """A reachable `from . import` submodule enters the derived closure.
+
+        This is the R4-F2 resident counterexample: adding a real submodule that
+        a retained root imports with the standard relative form must change the
+        derived closure, so the frozen closure/residue gates fail.
+        """
+        with tempfile.TemporaryDirectory() as tmp:
+            crl_root = os.path.join(tmp, "crl")
+            os.makedirs(crl_root)
+            for name, source in (
+                ("__init__.py", ""),
+                ("api.py", ""),
+                ("new_module.py", ""),
+            ):
+                with open(os.path.join(crl_root, name), "w",
+                          encoding="utf-8") as handle:
+                    handle.write(source)
+            mods = _module_index(crl_root)
+            before = _closure_from(mods, ("crl.api",), tmp)
+            self.assertNotIn("crl.new_module", before)
+
+            with open(os.path.join(crl_root, "api.py"), "w",
+                      encoding="utf-8") as handle:
+                handle.write("from . import new_module\n")
+            after = _closure_from(mods, ("crl.api",), tmp)
+            self.assertIn("crl.new_module", after)
+            self.assertNotEqual(before, after)
 
 
 class DeclarationReconciliationTests(unittest.TestCase):

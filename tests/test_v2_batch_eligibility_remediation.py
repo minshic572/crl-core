@@ -87,10 +87,13 @@ from __future__ import annotations
 import ast
 import contextlib
 import functools
+import http.client
 import io
+import json
 import operator
 import os
 import tempfile
+import threading
 import unittest
 import unittest.mock
 from pathlib import Path
@@ -134,6 +137,7 @@ _APP = "app"
 _VERIFIER_TOKEN = "verifier-token-value"
 _SIGNER_TOKEN = "signer-token-value"
 _TRIVY_TOKEN = "trivy-token-value"
+_ADMIN_TOKEN = "s3cr3t-admin-token-value"
 # Canaries that are NOT configured anywhere (not in the facade, not in the
 # environment); only generic credential-shape redaction can remove them.
 _UNKNOWN_TOKEN = "UNKNOWN-TOKEN-CANARY-1234567890"
@@ -998,6 +1002,93 @@ class _AttributeHidden:
         return getattr(object.__getattribute__(self, "_target"), name)
 
 
+def _hide_facade_attr(facade: Any, name: str) -> Any:
+    """Make *name* appear absent on *facade* for every contract attribute.
+
+    Instance attributes are deleted; class-level attributes (methods and
+    properties) are shadowed by a dynamically created subclass whose descriptor
+    raises ``AttributeError`` so the facade ``__getattr__`` fail-closed path
+    takes over.  Returns the (possibly re-typed) facade.
+    """
+    try:
+        delattr(facade, name)
+    except AttributeError:
+        pass
+    else:
+        if not hasattr(facade, name):
+            return facade
+
+    def _missing(_self: Any) -> Any:
+        raise AttributeError(name)
+
+    hidden_type = type(
+        f"_FacadeHidden_{name}", (type(facade),), {name: property(_missing)})
+    facade.__class__ = hidden_type
+    return facade
+
+
+class _ReadOnlyApiHarness:
+    """A live loopback API server whose read-only facade hides a dynamic set.
+
+    The hidden set is mutable so a parameterized test can reuse one server and
+    toggle each contract attribute in turn.
+    """
+
+    def __init__(
+        self, test: unittest.TestCase, raw: dict, hidden: set[str] | None = None,
+        **env: str,
+    ):
+        self._test = test
+        self.tmp = tempfile.TemporaryDirectory()
+        test.addCleanup(self.tmp.cleanup)
+        self.data_dir = os.path.join(self.tmp.name, "data")
+        os.makedirs(self.data_dir, exist_ok=True)
+        self.doc = validate_and_build_config_v2(raw)
+        patcher = _env(**env)
+        try:
+            real = _V2ReadOnlyConfig(
+                self.doc, data_dir=self.data_dir,
+                listen_host="127.0.0.1", listen_port=0)
+        finally:
+            patcher.stop()
+        self.hidden = hidden if hidden is not None else set()
+        self.config = _AttributeHidden(real, self.hidden)
+        self.db_path = os.path.join(self.data_dir, "crl.db")
+        conn = database.connect(self.db_path)
+        database.migrate(conn)
+        conn.close()
+        from crl.api import _load_static_files, create_server
+        _load_static_files()
+        self.server = create_server(self.config, self.db_path)
+        self._thread = threading.Thread(
+            target=self.server.serve_forever, daemon=True)
+        self._thread.start()
+        self.host = self.config.listen_host
+        self.port = self.server.server_address[1]
+
+    def close(self) -> None:
+        try:
+            self.server.shutdown()
+            self.server.server_close()
+        finally:
+            self._thread.join(timeout=2)
+
+    def request(self, method: str, path: str, body: bytes | None = None,
+                headers: dict | None = None):
+        conn = http.client.HTTPConnection(self.host, self.port, timeout=5)
+        conn.request(method, path, body=body, headers=headers or {})
+        resp = conn.getresponse()
+        data = resp.read()
+        conn.close()
+        parsed = None
+        if data:
+            try:
+                parsed = json.loads(data)
+            except json.JSONDecodeError:
+                parsed = None
+        return resp.status, parsed
+
+
 class _Harness:
     def __init__(self, test: unittest.TestCase, raw: dict):
         self._tmp = tempfile.TemporaryDirectory()
@@ -1462,6 +1553,31 @@ class ConsumerConfigAttributeGateTests(unittest.TestCase):
 # ---------------------------------------------------------------------------
 # M1-F3 — upstream-origin gap is stable / non-fillable, never a crash
 # ---------------------------------------------------------------------------
+
+class M1ResidentCoverageIntegrityTests(unittest.TestCase):
+    def test_m1_required_resident_gate_is_independently_present(self):
+        """Keep the M1 named-set gate alive outside its own test module."""
+        import importlib
+
+        m1 = importlib.import_module("tests.test_m1_f1f2_remediation")
+        expected = set(m1.REQUIRED_RESIDENT_TESTS)
+        loader = unittest.TestLoader()
+        suite = loader.loadTestsFromModule(m1)
+        delivered: set[str] = set()
+
+        def collect(node: unittest.TestSuite | unittest.TestCase) -> None:
+            if isinstance(node, unittest.TestSuite):
+                for child in node:
+                    collect(child)
+                return
+            delivered.add(f"{type(node).__name__}.{node._testMethodName}")
+
+        collect(suite)
+        self.assertIn(
+            "ResidentCoverageGateTests.test_required_resident_test_set_is_exactly_delivered",
+            delivered,
+        )
+        self.assertEqual(delivered, expected)
 
 class UpstreamOriginGapTests(unittest.TestCase):
     def test_v2_no_upstream_surface_gap_is_stable_not_applicable(self):
@@ -2431,6 +2547,149 @@ class ConfigFacadeRuntimeGateTests(unittest.TestCase):
         batch = harness.batch(batch_id)
         self.assertEqual(batch["status"], "failed")
         self.assertEqual(batch["error_code"], CONFIG_FACADE_INCOMPLETE_CODE)
+
+    # -- R4-F1: every declared entry maps the FULL contract, attribute by ----
+    # attribute, not one representative.
+
+    def _fresh_worker_config(self) -> _V2WorkerConfig:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        data_dir = os.path.join(tmp.name, "data")
+        os.makedirs(data_dir, exist_ok=True)
+        return _V2WorkerConfig(
+            validate_and_build_config_v2(_batch_ops_doc()),
+            data_dir=data_dir, admin_token="",
+            raw_config_sha256="a" * 64, raw_document={})
+
+    def test_worker_startup_stable_config_error_for_every_contract_attr(self):
+        for name in sorted(BATCH_FAMILY_CONFIG_ATTRS):
+            with self.subTest(attribute=name):
+                config = self._fresh_worker_config()
+                _hide_facade_attr(config, name)
+                with self.assertRaises(ConfigError) as ctx:
+                    Worker(config)
+                message = str(ctx.exception)
+                self.assertIn(CONFIG_FACADE_INCOMPLETE_CODE, message)
+                self.assertIn(name, message)
+
+    def test_worker_batch_handler_stable_for_every_contract_attr(self):
+        for name in sorted(BATCH_FAMILY_CONFIG_ATTRS):
+            with self.subTest(attribute=name):
+                harness, artifact_id, config = self._seeded()
+                _batch_id, parent_id = self._queue_parent(
+                    harness, config, artifact_id)
+                worker = Worker(config)
+                _hide_facade_attr(worker._config, name)
+                exit_code = worker.run_once(operation_id=parent_id)
+                self.assertEqual(exit_code, 1)
+                parent = harness.operation(parent_id)
+                self.assertEqual(parent["status"], "failed")
+                self.assertEqual(
+                    parent["error_code"], CONFIG_FACADE_INCOMPLETE_CODE)
+                blob = " ".join([
+                    parent["error_message"] or "",
+                    parent["status_reason"] or "",
+                    harness.operation_event_blobs(parent_id),
+                ])
+                self.assertIn(name, blob)
+
+    def test_materialize_fails_closed_for_every_contract_attr(self):
+        harness, artifact_id, config = self._seeded()
+        batch_id, _parent_id = self._queue_parent(harness, config, artifact_id)
+        for name in sorted(BATCH_FAMILY_CONFIG_ATTRS):
+            with self.subTest(attribute=name):
+                hidden = _AttributeHidden(config, {name})
+                with self.assertRaises(ConfigFacadeIncomplete) as ctx:
+                    materialize_batch(
+                        harness.db_path, hidden, harness.objects_dir, batch_id)
+                self.assertEqual(
+                    ctx.exception.code, CONFIG_FACADE_INCOMPLETE_CODE)
+                self.assertEqual(ctx.exception.missing, (name,))
+
+    def test_coordinator_tick_fails_batch_for_every_contract_attr(self):
+        for name in sorted(BATCH_FAMILY_CONFIG_ATTRS):
+            with self.subTest(attribute=name):
+                harness, artifact_id, config = self._seeded()
+                batch_id, _parent_id = self._queue_parent(
+                    harness, config, artifact_id)
+                hidden = _AttributeHidden(config, {name})
+                coordinator_tick(harness.db_path, hidden, harness.objects_dir)
+                batch = harness.batch(batch_id)
+                self.assertEqual(batch["status"], "failed")
+                self.assertEqual(
+                    batch["error_code"], CONFIG_FACADE_INCOMPLETE_CODE)
+
+    def test_create_path_fails_closed_for_every_readonly_contract_attr(self):
+        harness, artifact_id, _config = self._seeded()
+        for name in sorted(READ_ONLY_BATCH_CONFIG_ATTRS):
+            with self.subTest(attribute=name):
+                hidden = _AttributeHidden(harness.read_only_config(), {name})
+                with open_connection(harness.db_path) as conn:
+                    conn.execute("BEGIN IMMEDIATE")
+                    try:
+                        with self.assertRaises(
+                                ConfigFacadeIncomplete) as ctx:
+                            create_batch_and_parent(
+                                conn, config=hidden,
+                                objects_dir=harness.objects_dir,
+                                mode="fill-gaps", artifact_ids=[artifact_id],
+                                plan_digest="sha256:" + "a" * 64,
+                                idempotency_key="aeb-readonly-gate",
+                                requested_by="test")
+                    finally:
+                        conn.rollback()
+                self.assertEqual(
+                    ctx.exception.code, CONFIG_FACADE_INCOMPLETE_CODE)
+                self.assertEqual(ctx.exception.missing, (name,))
+
+    def _readonly_api_harness(self) -> _ReadOnlyApiHarness:
+        harness = _ReadOnlyApiHarness(
+            self, _batch_ops_doc(), CRL_ADMIN_TOKEN=_ADMIN_TOKEN)
+        self.addCleanup(harness.close)
+        return harness
+
+    def test_preview_api_fails_closed_for_every_readonly_contract_attr(self):
+        harness = self._readonly_api_harness()
+        body = json.dumps({"mode": "fill-gaps", "artifactIds": []}).encode()
+        headers = {"Content-Type": "application/json",
+                   "X-CRL-Admin-Token": _ADMIN_TOKEN}
+        for name in sorted(READ_ONLY_BATCH_CONFIG_ATTRS):
+            with self.subTest(attribute=name):
+                harness.hidden.add(name)
+                try:
+                    status, parsed = harness.request(
+                        "POST", "/api/v1/artifact-evidence-batches/preview",
+                        body, headers)
+                finally:
+                    harness.hidden.discard(name)
+                self.assertEqual(status, 500, name)
+                self.assertEqual(
+                    parsed["error"]["code"], CONFIG_FACADE_INCOMPLETE_CODE,
+                    name)
+
+    def test_create_api_fails_closed_for_every_readonly_contract_attr(self):
+        harness = self._readonly_api_harness()
+        body = json.dumps({
+            "mode": "fill-gaps",
+            "artifactIds": [],
+            "planDigest": "sha256:" + "a" * 64,
+            "idempotencyKey": "aeb-api-gate",
+        }).encode()
+        headers = {"Content-Type": "application/json",
+                   "X-CRL-Admin-Token": _ADMIN_TOKEN}
+        for name in sorted(READ_ONLY_BATCH_CONFIG_ATTRS):
+            with self.subTest(attribute=name):
+                harness.hidden.add(name)
+                try:
+                    status, parsed = harness.request(
+                        "POST", "/api/v1/artifact-evidence-batches",
+                        body, headers)
+                finally:
+                    harness.hidden.discard(name)
+                self.assertEqual(status, 500, name)
+                self.assertEqual(
+                    parsed["error"]["code"], CONFIG_FACADE_INCOMPLETE_CODE,
+                    name)
 
 
 if __name__ == "__main__":

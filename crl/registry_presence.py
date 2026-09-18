@@ -212,6 +212,75 @@ def registry_presence(
     return ABSENT
 
 
+def latest_baselines(
+    conn: sqlite3.Connection, repository_uris: list[str],
+) -> dict[str, Any]:
+    """Map each canonical Repository URI → its latest baseline row (or None).
+
+    The row is selected by the same single-row total order as
+    :func:`latest_baseline` (``observed_at`` DESC, stable ``seq`` DESC), so a
+    read-only projection can inspect the authoritative baseline's
+    ``detail_code`` in one query without stitching separate maxima.
+    """
+    result: dict[str, Any] = {uri: None for uri in repository_uris}
+    if not repository_uris:
+        return result
+    placeholders = ",".join("?" * len(repository_uris))
+    rows = conn.execute(
+        "SELECT repository_uri, observed_at, detail_code, seq "
+        "FROM repository_observations "
+        "WHERE baseline_advancing = 1 AND repository_uri IN (%s) "
+        "ORDER BY repository_uri ASC, observed_at DESC, seq DESC"
+        % placeholders,
+        tuple(repository_uris),
+    ).fetchall()
+    for row in rows:
+        uri = row["repository_uri"]
+        if uri in result and result[uri] is None:
+            result[uri] = row
+    return result
+
+
+def registry_presence_from_baseline(
+    last_seen_at: str | None, baseline: Any,
+) -> str:
+    """Classify one object from its Repository's latest authoritative baseline.
+
+    An ``authoritative_absent`` baseline is an affirmative absence and overrides
+    the timing rule (so it can never be inverted to ``present`` by a later
+    ``last_seen_at``).  Otherwise the time rule applies:
+    ``last_seen_at >= baseline.observed_at -> present``, no baseline ->
+    ``unknown``, ``last_seen_at < baseline.observed_at`` or ``NULL`` -> ``absent``.
+    """
+    if baseline is None:
+        return UNKNOWN
+    if baseline["detail_code"] == DETAIL_AUTHORITATIVE_ABSENT:
+        return ABSENT
+    return registry_presence(last_seen_at, baseline["observed_at"])
+
+
+def artifact_registry_presence(
+    conn: sqlite3.Connection, artifact_row: Any,
+) -> str:
+    """The read-only API projection classification for one Artifact row.
+
+    Reuses the authoritative baseline ``detail_code`` (never inverting a
+    definitive ``authoritative_absent`` to ``present``) plus the Artifact's
+    stored ``last_seen_at``.  The Repository URI is matched exactly on the row's
+    canonical value; a malformed row fails closed as ``unknown``.
+    """
+    try:
+        repo_uri = artifact_row["repository_uri"]
+        last_seen = artifact_row["last_seen_at"]
+    except (KeyError, TypeError):
+        return UNKNOWN
+    if not isinstance(repo_uri, str):
+        return UNKNOWN
+    return registry_presence_from_baseline(
+        last_seen, latest_baseline(conn, repo_uri))
+
+
+
 def artifact_presence(conn: sqlite3.Connection, artifact_row: Any) -> str:
     """Classify one Artifact row from the authoritative observation model.
 
