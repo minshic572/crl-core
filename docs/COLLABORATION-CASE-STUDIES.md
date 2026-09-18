@@ -64,7 +64,15 @@ FAIL→PASS、实现整改或同合同 remediation 不触发设计合并。
 - 通用框架由 A 的 `docs/MODEL-COLLABORATION.md` 拆为三层：通用框架
   （`docs/MODEL-COLLABORATION.md`）、项目 profile（`AGENTS.md`「协作 profile」）、案例集（本文件）。
 - handoff 迁移按内容快照冻结集合身份（确定性枚举 + 逐文件 sha256 + manifest 摘要），复制而非
-  移动；A 转为只读归档。
-- **生效点 = A 内容快照摘要 + crl-core 目标 commit `44110a67befbb9225c504d1bab5a34f1fe271268`**。
+  移动；A（`../CyberResilienceLaboratory`）转为**只读归档**：本迁移不写 A，保留其完整历史、handoff
+  与本地集成环境，不再作为协作入口。
+- **生效点 = A 内容快照摘要 + crl-core 目标 commit `abc672b71a1e6cbb18b3cad27cc51ecf16c33900`**。
   快照摘要、计数、排除/增补与逐文件哈希保存在 `docs/review-handoffs/` 的迁移证据中。A commit
   仅作辅助上下文：A 的 `docs/review-handoffs/` 被 Git 忽略，不能标识来源集合。
+- **实现期基线 commit（历史保留）**：`44110a67befbb9225c504d1bab5a34f1fe271268`。这是实现会话启动时
+  的 crl-core HEAD，被当时冻结的 `v0.1-crl-core-hub-migration-implementation.md` 与
+  `v0.1-crl-core-hub-migration-audit-r1.md` 按当时事实记为生效点。orchestrator 路由裁定 R1 核明：承载
+  本次迁移的实际提交是 `abc672b71a1e6cbb18b3cad27cc51ecf16c33900`（等于 B HEAD，
+  `docs(collaboration): switch hub to crl-core with project-independent framework`，
+  `.gitignore` + `AGENTS.md` + `docs/*` + `templates`，946 insertions / 0 deletions），故生效点更正为
+  `abc672b`。原 `44110a6` 作为**实现期基线**保留于新增字段，不删除历史；已冻结的实现/审计报告不原地改写。
