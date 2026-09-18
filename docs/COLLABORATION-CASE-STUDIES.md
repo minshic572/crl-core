@@ -1,0 +1,70 @@
+# 协作实证与历史案例（crl-core）
+
+状态：项目案例集。**不随通用框架分发，也不被框架当作必读或规则来源**；删除本文件后
+`docs/MODEL-COLLABORATION.md` 仍完整、可分发。本文件承载从 CyberResilienceLaboratory（A）迁移
+协作框架时外移的实证、历史与阶段叙述，供 crl-core 后续会话理解规则由来。
+
+## 1. 设计碎片化实证（原框架 §4.7）
+
+`current design` 定期合并规则直接来自 DSR-5 的实证：R1 `superseded_before_audit`、R2/R3 FAIL、
+R4 PASS 之后，同一特性出现多份相互继承/取代的设计修订与多轮文档整改，修订链与哈希链持续
+膨胀，而产品纵向价值不变。这属于**设计语义碎片化**，而不是普通实现整改；因此普通实现审计的
+FAIL→PASS、实现整改或同合同 remediation 不触发设计合并。
+
+## 2. 哈希级联实证（原框架 §4.8）
+
+交接与哈希精简规则直接来自 DSR-4/DSR-5 的实证：单条 finding 的合同修订也要绑定 8–21 个上游
+哈希，且每一轮修订都引发全链哈希级联。该实证支撑了 `primary_sources`（逐项校验、建议 ≤ 8）+
+基线 commit、历史链作为 `read_only_context` 的约定。
+
+## 3. P1 阶段到风险等级的映射（原框架 §7）
+
+迁移前项目（A）在 P1 阶段曾按如下方式应用 T0–T4：
+
+- P1-A：T1/T2，合同、装配骨架和依赖守卫；定向测试；
+- P1-B：T3，Gitea Adapter/Importer 生产切换；定向双版本与 Source/Origin 邻接回归；
+- P1-C：T3，Harbor/OCI 网络、事务和 Observation 隔离；定向双版本和相关闭环；
+- P1-D：T3，Evidence TargetSource/Discovery Engine；定向双版本和 Evidence/Scope 闭环；
+- P1-E：T4，由审计模型在最终稳定代码上独立运行一次完整权威矩阵。
+
+该映射同时是“T 标签不机械决定最终验证集合”的历史注脚：T3 阶段日常运行定向双版本与受影响
+闭环，只有 T4 才运行一次完整权威矩阵。crl-core 当前阶段的绑定值见 `AGENTS.md` 的「协作 profile」。
+
+## 4. M1 手工验收教训
+
+以下教训来自 v0.1-crl-core 的 M1 真实环境手工验收（见归档 handoff `v0.1-crl-core-m1-verification-findings-r1.md`、
+`v0.1-crl-core-collaboration-cutover-r1.md`）：
+
+1. **端到端触发缺失**：Tier 0 观察模块与单测齐全，但生产 `worker.py` 从不调用，单测直接调用
+   函数因此全绿；只有手工端到端验收（只读查库 + 代码检索）发现“存在性恒为 unknown”。
+   教训：模块、门与测试齐全不等于端到端路径被触发，自动化审计必须验证触发点。
+2. **静态枚举 vs 运行时承载**：v2 worker facade 缺接口导致批量协调器崩溃后，连续四轮静态 AST
+   枚举对抗都能被别名、`attrgetter`/`functools.partial`/`object.__getattribute__`/`config.get`
+   等间接写法绕过。最终裁定停止在静态枚举上对抗，改为**运行时 load-bearing 门**（使用 facade
+   前动态断言其提供全部被引用属性，缺失即 fail-closed），静态门降级为 advisory，并显式登记残余。
+   这直接形成通用框架 §4.10.3 的“派生优于枚举、运行时承载、残余显式、停止条件”。
+3. **诊断 secret 卫生**：协调器兜底 `except Exception` 曾无痕吞掉异常，且脱敏器在 `Digest`
+   参数、多参数与 `=` 两侧空白等形态下从四个出口泄漏 nonce/response。教训：诊断工具必须
+   **先脱敏后截断**、覆盖全部出口、按形态通用脱敏且自身永不抛错（通用框架 §4.10.3）。
+
+## 5. §4.14 交叉复核判定记录
+
+- **2026-09-17 · v2 补全整改定向复审**：触发通用框架 §4.10.2 的“门控/secret”与“PASS 依赖集合
+  穷尽”条件，由**发现 F-H1/F-H2 的模型**执行定向复审（PASS），并在报告中逐项覆盖按项覆盖的
+  具名集合。
+- **orchestrator 裁定**：不再另安排第三方全量复核——首个模型在该工件上已显示覆盖更弱（漏掉
+  第三个 selector），第三方复核在此为低价值；以复审携带的**逐项覆盖表**作为完备性控制，并
+  记录“为何未触发完整复核”。
+
+## 6. 本次 hub 迁移与生效记录
+
+- 协作中枢在 M1 正式收口后由 A（CyberResilienceLaboratory）切换到 crl-core：
+  `AGENTS.md`、`docs/SESSION-START.md`、`docs/review-handoffs/` 的**相对路径与文件名不变**，
+  通过“角色会话在 crl-core 工作目录启动”使提示词解析到本仓库。
+- 通用框架由 A 的 `docs/MODEL-COLLABORATION.md` 拆为三层：通用框架
+  （`docs/MODEL-COLLABORATION.md`）、项目 profile（`AGENTS.md`「协作 profile」）、案例集（本文件）。
+- handoff 迁移按内容快照冻结集合身份（确定性枚举 + 逐文件 sha256 + manifest 摘要），复制而非
+  移动；A 转为只读归档。
+- **生效点 = A 内容快照摘要 + crl-core 目标 commit `44110a67befbb9225c504d1bab5a34f1fe271268`**。
+  快照摘要、计数、排除/增补与逐文件哈希保存在 `docs/review-handoffs/` 的迁移证据中。A commit
+  仅作辅助上下文：A 的 `docs/review-handoffs/` 被 Git 忽略，不能标识来源集合。

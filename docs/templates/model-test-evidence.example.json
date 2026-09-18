@@ -1,0 +1,56 @@
+{
+  "schema_version": 2,
+  "task_id": "replace-with-task-id",
+  "producer_role": "coding-model",
+  "routing_track": 1,
+  "base_commit": "replace-with-base-commit",
+  "tested_commit": null,
+  "working_tree_state": "uncommitted",
+  "changed_files": [
+    "replace/with/changed-file"
+  ],
+  "risk_level": "T3",
+  "verification_sets_completed": ["S0", "S1", "S2", "S3"],
+  "verification_rationale": "replace: why this smallest set proves the exit gates; the risk tier and the chosen evidence are recorded separately",
+  "product_vertical_path_evidence": {
+    "success_path": {"status": "pass", "evidence": "replace with command/result reference"},
+    "critical_failure_path": {"status": "pass", "evidence": "replace with command/result reference"},
+    "zero_side_effect_assertions": [
+      {"assertion": "replace with the zero-side-effect assertion", "status": "pass", "evidence": "replace with command/result reference"}
+    ]
+  },
+  "primary_sources_verified": [
+    {"path": "docs/replace-current-design.md", "sha256": "replace-with-bound-hash", "match": true}
+  ],
+  "commands": [
+    {
+      "command": "replace with the project profile test command",
+      "result": "passed",
+      "tests_run": 1,
+      "failures": 0,
+      "errors": 0,
+      "skipped": 0,
+      "duration_seconds": 0.1,
+      "finished_at": "2026-01-01T00:00:00+00:00",
+      "safe_summary": "OK"
+    }
+  ],
+  "reused_evidence": [
+    "replace: hash-consistent coder/prior evidence reused instead of being re-run; cite the source and hashes"
+  ],
+  "not_run": [
+    {
+      "test_set": "S4",
+      "reason": "reserved for the T4 final audit gate"
+    }
+  ],
+  "evidence_fresh": true,
+  "code_changed_after_tests": false,
+  "coordination_cost": {
+    "audit_rounds_to_pass": 0,
+    "handoffs": 0,
+    "hash_bindings": 2,
+    "rework_ratio": 0.0
+  },
+  "notes": []
+}

@@ -77,3 +77,38 @@ git diff --check
 - 一次变更只处理一个明确目标；提交前检查 `git status --short`、`git diff`、`git diff --cached`。
 - 不提交生成文件、运行状态、Secret、本地配置、临时脚本或未脱敏输出。
 - 未经用户明确要求，不提交、不 Push、不创建 PR。
+
+## 协作 profile（crl-core 绑定值）
+
+本仓库采用 `docs/MODEL-COLLABORATION.md` 的通用协作框架；本 profile 只承载该框架委托的**绑定值**，
+不新增框架未授权的规则。会话入口与权威顺序见 `docs/SESSION-START.md`，设计标准见
+`docs/DESIGN-DOC-STANDARD.md`，实证与历史见 `docs/COLLABORATION-CASE-STUDIES.md`。
+
+1. **S4 权威全量矩阵**（框架 §4.1 / §4.2；T4 或明确扩大时执行）：
+
+```bash
+python3.11 -m unittest discover -s tests -v
+python3.13 -m unittest discover -s tests -v
+python3.11 -W error::ResourceWarning -m unittest discover -s tests -v
+python3.13 -X tracemalloc=10 -W always::ResourceWarning -m unittest discover -s tests -v
+python3.11 -m pytest -q -rs
+python3.11 -m compileall -q crl tests
+python3.13 -m compileall -q crl tests
+node --check crl/static/app.js
+git diff --check
+```
+
+2. **框架 §3「典型变更」在本仓库的形态**：T1 局部纯逻辑（`crl/collectors/` 解析器、校验器、
+   不可变模型）；T2 组件行为（Importer、API handler、状态投影、前端 `app.js`）；T3 跨边界高
+   风险（Migration、Worker/网络/凭据、密码学与签名验证、Adapter/Capability、跨源
+   Evidence/Origin 身份闭环）。
+3. **框架 §4.3 取证约定**：长测试首次执行启用 `pipefail` 并用 `tee` 把完整输出保存到
+   `/private/tmp`；`unittest` 全量使用 `-v`，`pytest` 使用 `-rs`；从同一日志提取跳过项名称、
+   原因与有界 traceback，并在 `*-test-evidence.json` 记录脱敏摘要、数量、耗时、退出状态与必要
+   日志 SHA-256。
+4. **当前阶段 → 风险等级绑定**：核心已收口、无进行中的阶段设计；新增/修订产品合同、安全边界、
+   schema/Migration、公共 API、依赖或生产写/网络面按 T3（影响面较小时可 T1/T2），纯文档/导航
+   按 T0，完整阶段收口或发布候选按 T4。T 标签不机械决定最终 S 集合。
+5. **指引**：产品合同见 `PRODUCT-SCOPE.md` 与 `CORE-DOMAIN-MODEL.md`；运行身份与配置主路径见
+   `README.md`；历史与实证见 `docs/COLLABORATION-CASE-STUDIES.md`；当前本地协作证据在
+   `docs/review-handoffs/`（被忽略）。

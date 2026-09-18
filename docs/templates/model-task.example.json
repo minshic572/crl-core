@@ -1,0 +1,86 @@
+{
+  "schema_version": 2,
+  "task_id": "example-feature-rollout",
+  "phase": "example-phase",
+  "status": "approved_for_implementation",
+  "routing_track": 1,
+  "semantics_frozen": false,
+  "current_design": "docs/CURRENT-DESIGN.md",
+  "supersedes": [],
+  "design_documents": [
+    "docs/CURRENT-DESIGN.md"
+  ],
+  "base_commit": "replace-with-git-rev-parse-head",
+  "risk_level": "T3",
+  "scope": [
+    "replace with bounded implementation outcomes"
+  ],
+  "non_goals": [
+    "replace with explicit exclusions"
+  ],
+  "invariants": [
+    "replace with security and correctness invariants"
+  ],
+  "product_vertical_path": {
+    "success_path": "replace: the observable end-to-end product behavior this task must prove (input to visible result)",
+    "critical_failure_path": "replace: the most important failure/denial path that must be isolated and fail closed; give a named counterexample",
+    "zero_side_effect_assertions": [
+      "replace: assertions that the rejected/failed path leaves no state change (e.g. operation count unchanged, no writes, no external side effect)"
+    ]
+  },
+  "exit_gates": [
+    "replace with independently testable exit gates",
+    "product_vertical_path success_path, critical_failure_path and zero_side_effect_assertions each have an evidence status (pass/fail/not-run with reason) in the implementation report, test evidence and audit report"
+  ],
+  "product_blocking_threshold": [
+    "blocks only if it changes or prevents proof of required product behavior or security boundaries",
+    "blocks if it can report real failure as success or hide required side effects or secret leakage",
+    "blocks if it prevents necessary independent reproduction or changes scope, risk, acceptance, or routing"
+  ],
+  "stop_investigation_when": "additional investigation cannot change PASS/BLOCKED, scope, risk level, remediation direction, acceptance criteria, or next-role routing",
+  "primary_sources": [
+    {"path": "docs/CURRENT-DESIGN.md", "sha256": "replace-with-minimal-set-only"},
+    {"path": "docs/review-handoffs/replace-latest-audit.md", "sha256": "replace-with-latest-valid-audit"}
+  ],
+  "read_only_context": [
+    "docs/review-handoffs/replace-superseded-design-r1.md",
+    "docs/review-handoffs/replace-earlier-audit-r1.md"
+  ],
+  "test_plan": {
+    "required_sets": ["S0", "S1", "S2", "S3"],
+    "verification_rationale": "replace: why this smallest set proves the exit gates and why no higher set is needed; note the risk tier separately from the chosen evidence",
+    "required_commands": [
+      "replace with repository-real command"
+    ],
+    "full_matrix_required": false,
+    "escalation_triggers": [
+      "unplanned public API, config, schema, or transaction change",
+      "impact cannot be bounded by S3"
+    ]
+  },
+  "coordination_budget": {
+    "max_remediation_rounds": 3,
+    "consolidation_triggers": [
+      "design semantic fragmentation (multiple inherited/superseded design revisions with no single current design)",
+      "revision count over threshold",
+      "superseded chain",
+      "an upcoming semantic change"
+    ],
+    "consolidation_not_triggered_by": "ordinary implementation-audit FAIL-to-PASS, implementation remediation or in-contract remediation",
+    "on_exceed": "designer refreshes the current design (§4.6) or the orchestrator escalates to the user"
+  },
+  "inputs": {
+    "previous_implementation_report": "docs/review-handoffs/replace-implementation.md",
+    "previous_audit_report": "docs/review-handoffs/replace-audit.md"
+  },
+  "outputs": {
+    "implementation_report": "docs/review-handoffs/example-feature-rollout-implementation.md",
+    "test_evidence": "docs/review-handoffs/example-feature-rollout-test-evidence.json",
+    "audit_report": "docs/review-handoffs/example-feature-rollout-audit.md",
+    "audit_evidence": "docs/review-handoffs/example-feature-rollout-audit-evidence.json"
+  },
+  "git_authorization": {
+    "commit": false,
+    "push": false
+  }
+}
