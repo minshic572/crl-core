@@ -282,7 +282,7 @@ EXPECTED_CONFIG_CONSUMER_ATTRS_BY_MODULE: dict[str, tuple[str, ...]] = {
         "evidence_harbor_registry",
     ),
     "operation_eligibility.py": (
-        "harbor_origin",
+        "local_registry_origin_for_repository",
         "ops_allow_tool_operations",
         "ops_allowed_operation_types",
         "ops_enabled",
@@ -332,6 +332,7 @@ EXPECTED_CONFIG_CONSUMER_ATTRS_BY_MODULE: dict[str, tuple[str, ...]] = {
         "harbor_origin",
         "harbor_password",
         "harbor_username",
+        "local_registry_origin_for_repository",
         "objects_dir",
         "ops_allow_tool_operations",
         "ops_allowed_operation_types",
@@ -566,6 +567,7 @@ EXPECTED_CROSS_MODULE_CONFIG_PASSES_BY_MODULE: dict[str, tuple[str, ...]] = {
         "_handle_complete_artifact_evidence_batch->batch_failure_diagnostic",
         "_handle_complete_artifact_evidence_batch->materialize_batch",
         "_handle_complete_artifact_evidence_batch->require_config_facade",
+        "_handle_verify_upstream->require_config_facade",
         "_reconcile_artifact_evidence_batches->batch_failure_diagnostic",
         "_reconcile_artifact_evidence_batches->coordinator_tick",
     ),
@@ -580,6 +582,7 @@ EXPECTED_CONSUMER_CONFIG_ATTRS = frozenset({
     "harbor_origin",
     "harbor_password",
     "harbor_username",
+    "local_registry_origin_for_repository",
     "ops_allow_tool_operations",
     "ops_allowed_operation_types",
     "ops_artifact_evidence_batches_max_active_child_operations",
@@ -603,9 +606,9 @@ EXPECTED_READ_ONLY_FACADE_ATTRS = frozenset({
     "configured_source_origins",
     "data_dir",
     "db_path",
-    "harbor_origin",
     "listen_host",
     "listen_port",
+    "local_registry_origin_for_repository",
     "objects_dir",
     "ops_allow_tool_operations",
     "ops_allowed_operation_types",
@@ -2513,13 +2516,14 @@ class ConfigFacadeRuntimeGateTests(unittest.TestCase):
     def test_eligibility_entry_fails_closed_on_incomplete_facade(self):
         """The eligibility entry rejects a missing attr without a crash."""
         harness, artifact_id, config = self._seeded()
-        delattr(config, self._DIRECT_HIDDEN)
+        hidden_ref = "local_registry_origin_for_repository"
+        hidden = _hide_facade_attr(config, hidden_ref)
         with open_connection(harness.db_path) as conn:
             with self.assertRaises(ConfigFacadeIncomplete) as ctx:
                 compute_artifact_eligibility(
-                    conn, config, harness.objects_dir, artifact_id)
+                    conn, hidden, harness.objects_dir, artifact_id)
         self.assertEqual(ctx.exception.code, CONFIG_FACADE_INCOMPLETE_CODE)
-        self.assertIn(self._DIRECT_HIDDEN, ctx.exception.missing)
+        self.assertIn(hidden_ref, ctx.exception.missing)
 
     def test_create_path_fails_closed_on_incomplete_read_only_facade(self):
         harness, artifact_id, _config = self._seeded()

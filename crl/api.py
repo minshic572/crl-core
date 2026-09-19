@@ -66,6 +66,7 @@ from .config import Config, ConfigError, load_config
 from .config_facade import (
     ConfigFacadeIncomplete,
     READ_ONLY_BATCH_CONFIG_ATTRS,
+    VERIFY_UPSTREAM_READ_ONLY_CONFIG_ATTRS,
     require_config_facade,
 )
 from .config_v2 import ConfigV2Error, ValidatedConfigDocument, load_config_auto
@@ -2752,6 +2753,8 @@ class _Handler(BaseHTTPRequestHandler):
         )
 
         try:
+            require_config_facade(
+                self.config, VERIFY_UPSTREAM_READ_ONLY_CONFIG_ATTRS)
             with database.open_connection(self.db_path) as conn:
                 payload = compute_artifact_eligibility(
                     conn, self.config, self.objects_dir, artifact_id,
@@ -4419,6 +4422,18 @@ def _create_operation(self, body: bool) -> None:  # type: ignore[no-untyped-def]
     if not isinstance(operation_type, str) or not operation_type.strip():
         raise _HttpError(400, "bad_request", "operationType is required")
 
+    # Verify-upstream creation gate: assert the read-only Verify-Upstream
+    # consumer contract before the first verify-upstream facade read so an
+    # incomplete facade fails closed with the stable attribution instead of a
+    # silently degraded empty surface.
+    if operation_type == "verify-upstream":
+        try:
+            require_config_facade(
+                self.config, VERIFY_UPSTREAM_READ_ONLY_CONFIG_ATTRS)
+        except ConfigFacadeIncomplete:
+            raise _HttpError(500, "config_facade_incomplete",
+                             "the server config facade is incomplete")
+
     target = body_obj.get("target")
     if not isinstance(target, dict):
         raise _HttpError(400, "bad_request", "target must be an object")
@@ -4484,63 +4499,73 @@ def _create_operation(self, body: bool) -> None:  # type: ignore[no-untyped-def]
             raise _HttpError(400, "repository_path_too_long",
                              "repositoryPath exceeds 512 UTF-8 bytes")
 
-    # Check operation type is allowed.
-    _valid_types = {
-        "verify-artifact", "scan-source", "trusted-build",
-        "scan-image", "generate-image-sbom", "sign-evidence",
-        "verify-upstream",
-        # Phase D — CRL Observation Evidence generation.
-        "generate-artifact-sbom", "scan-artifact-vulnerabilities",
-        # Phase E — CRL Observation Attestation.
-        "attest-crl-observation",
-    }
-    if operation_type not in _valid_types:
-        raise _HttpError(400, "bad_request",
-                        f"unknown operation type: {operation_type}")
+    # Depth mapping (F1 remediation): every subsequent facade read in the
+    # creation path converges to the stable 500 config_facade_incomplete
+    # instead of a generic internal_error, so a contract that lost a member is
+    # still attributable and fail-closed even when the early explicit gate was
+    # bypassed by a shrunken required set.
+    try:
+        # Check operation type is allowed.
+        _valid_types = {
+            "verify-artifact", "scan-source", "trusted-build",
+            "scan-image", "generate-image-sbom", "sign-evidence",
+            "verify-upstream",
+            # Phase D — CRL Observation Evidence generation.
+            "generate-artifact-sbom", "scan-artifact-vulnerabilities",
+            # Phase E — CRL Observation Attestation.
+            "attest-crl-observation",
+        }
+        if operation_type not in _valid_types:
+            raise _HttpError(400, "bad_request",
+                            f"unknown operation type: {operation_type}")
 
-    if not self.config.ops_operation_type_allowed(operation_type):
-        raise _HttpError(503, ERR_OPERATION_TYPE_DISABLED,
-                        f"operation type '{operation_type}' is not enabled in config")
+        if not self.config.ops_operation_type_allowed(operation_type):
+            raise _HttpError(503, ERR_OPERATION_TYPE_DISABLED,
+                            f"operation type '{operation_type}' is not enabled in config")
 
-    # Extra check: tool-operation types require allow_tool_operations.  This
-    # fail-fast creation gate is retained unchanged (CE3 / F-M1); only its
-    # body was extracted into a named seam so the implementation audit can
-    # prove it is load-bearing.
-    _enforce_tool_operation_gate(self.config, operation_type)
+        # Extra check: tool-operation types require allow_tool_operations.  This
+        # fail-fast creation gate is retained unchanged (CE3 / F-M1); only its
+        # body was extracted into a named seam so the implementation audit can
+        # prove it is load-bearing.
+        _enforce_tool_operation_gate(self.config, operation_type)
 
-    # Slice 6: sign-evidence requires signing enabled.
-    if operation_type == "sign-evidence":
-        if not self.config.ops_signing_allowed():
-            raise _HttpError(503, ERR_SIGNING_DISABLED,
-                            "Evidence signing is disabled in local config")
+        # Slice 6: sign-evidence requires signing enabled.
+        if operation_type == "sign-evidence":
+            if not self.config.ops_signing_allowed():
+                raise _HttpError(503, ERR_SIGNING_DISABLED,
+                                "Evidence signing is disabled in local config")
 
-    # Phase E: attest-crl-observation requires signing enabled too (it calls
-    # the independent Signer), but not allow_tool_operations (no local tools).
-    if operation_type == "attest-crl-observation":
-        if not self.config.ops_crl_observation_attestation_allowed():
-            raise _HttpError(503, ERR_SIGNING_DISABLED,
-                            "CRL observation attestation is disabled in local config")
+        # Phase E: attest-crl-observation requires signing enabled too (it calls
+        # the independent Signer), but not allow_tool_operations (no local tools).
+        if operation_type == "attest-crl-observation":
+            if not self.config.ops_crl_observation_attestation_allowed():
+                raise _HttpError(503, ERR_SIGNING_DISABLED,
+                                "CRL observation attestation is disabled in local config")
 
-    # Idempotency key from header or body.
-    idempotency_key = self.headers.get("Idempotency-Key")
-    if not idempotency_key:
-        idempotency_key = body_obj.get("idempotencyKey")
-    if isinstance(idempotency_key, str):
-        idempotency_key = idempotency_key.strip()
+        # Idempotency key from header or body.
+        idempotency_key = self.headers.get("Idempotency-Key")
         if not idempotency_key:
-            idempotency_key = None
+            idempotency_key = body_obj.get("idempotencyKey")
+        if isinstance(idempotency_key, str):
+            idempotency_key = idempotency_key.strip()
+            if not idempotency_key:
+                idempotency_key = None
 
-    # Build operations config dict for queue.py.
-    ops_config = {
-        "oci_repositories": getattr(self.config, "evidence_oci_repositories", []),
-        "sync_applications": getattr(self.config, "sync_applications", []),
-        "signing_enabled": getattr(self.config, "ops_signing_enabled", False),
-        "trusted_upstreams": getattr(self.config, "trusted_upstreams", []),
-        "harbor_origin": self.config.harbor_origin,
-        # Phase 2: registry user-declared feature gate (default off).
-        "user_declared_upstreams_enabled": getattr(
-            self.config, "user_declared_upstreams_enabled", False),
-    }
+        # Build operations config dict for queue.py.
+        ops_config = {
+            "oci_repositories": getattr(self.config, "evidence_oci_repositories", []),
+            "sync_applications": getattr(self.config, "sync_applications", []),
+            "signing_enabled": getattr(self.config, "ops_signing_enabled", False),
+            "trusted_upstreams": self.config.trusted_upstreams,
+            "harbor_origin": self.config.harbor_origin,
+            # Phase 2: registry user-declared feature gate (default off).
+            "user_declared_upstreams_enabled":
+                self.config.user_declared_upstreams_enabled,
+        }
+    except ConfigFacadeIncomplete:
+        raise _HttpError(500, "config_facade_incomplete",
+                         "the server config facade is incomplete")
+
 
     # Create operation in database.
     with database.open_connection(self.db_path) as conn:
@@ -5621,8 +5646,10 @@ class _V2ReadOnlyConfig:
     """
 
     # Runtime load-bearing contract for the read-only batch/eligibility path
-    # (planner + eligibility consumers; the Worker facade provides more).
-    CONFIG_FACADE_CONTRACT_ATTRS = READ_ONLY_BATCH_CONFIG_ATTRS
+    # (planner + eligibility consumers; the Worker facade provides more), plus
+    # the verify-upstream read-only consumers.
+    CONFIG_FACADE_CONTRACT_ATTRS = (
+        READ_ONLY_BATCH_CONFIG_ATTRS | VERIFY_UPSTREAM_READ_ONLY_CONFIG_ATTRS)
 
     def __getattr__(self, name: str) -> Any:
         """Fail closed for any attribute the read-only facade does not provide.
@@ -5650,7 +5677,6 @@ class _V2ReadOnlyConfig:
         self.max_body_bytes = 1 << 20
         self.sync_interval_seconds = 60
         self.trusted_vendors: list = []
-        self.trusted_upstreams: list = []
         self.sync_gitea_targets: dict = {}
         self.sync_harbor_targets: dict = {}
         self.ops_enabled = False
@@ -5692,6 +5718,10 @@ class _V2ReadOnlyConfig:
         self.ops_enabled = scope_gate or (
             ops.declares_completion and bool(admin_token_env)
         )
+        # U3: v2 derives the user-declared path gate from the presence of a
+        # configured registry-level upstream (no separate writable switch).
+        self.trusted_upstreams = list(ops.trusted_upstreams)
+        self.user_declared_upstreams_enabled = bool(self.trusted_upstreams)
         # The repository-selection handler needs the validated v2 document.
         self.scope_document = doc
         self.raw_document: dict = {}
@@ -5758,10 +5788,22 @@ class _V2ReadOnlyConfig:
             )
         )
 
+    def local_registry_origin_for_repository(
+        self, repository_uri: str,
+    ) -> str | None:
+        """U1 resolver over the validated v2 document's generic OCI adapters."""
+        from .upstream_config import resolve_local_registry_origin
+        return resolve_local_registry_origin(self._doc.adapters, repository_uri)
+
     def trusted_upstream_options_for_repository(
         self, repository_uri: str,
     ) -> list:
-        return []
+        """Return every configured registry-level upstream option (v2).
+
+        v2 has no per-repository narrowing face: any declared trusted registry
+        is selectable for every in-scope Artifact (U4/U5).
+        """
+        return list(self.trusted_upstreams)
 
 
 def _main_v2(doc: ValidatedConfigDocument) -> None:

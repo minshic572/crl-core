@@ -984,13 +984,17 @@ class CE17AdminTokenTests(unittest.TestCase):
 
 
 # ---------------------------------------------------------------------------
-# CE18 — verify-upstream cannot be listed
+# CE18 — verify-upstream listing is conditionally gated by a declared registry
 # ---------------------------------------------------------------------------
 
 class CE18VerifyUpstreamTests(unittest.TestCase):
-    def test_listing_is_rejected_regardless_of_bindings(self):
+    def test_listing_without_a_trusted_registry_is_rejected(self):
         variants = [
             {"allowed_operation_types": ["verify-upstream"]},
+            {
+                "allowed_operation_types": ["verify-upstream"],
+                "trusted_upstreams": [],
+            },
             {
                 "allowed_operation_types": ["verify-upstream"],
                 "verifier": {"verifier_url": "https://verifier.internal:4961/v"},
@@ -1009,6 +1013,23 @@ class CE18VerifyUpstreamTests(unittest.TestCase):
                     validate_and_build_config_v2(_raw_doc(ops))
         self.assertIn("verify-upstream", V2_OPERATION_TYPES)
 
+    def test_listing_with_a_registry_level_upstream_is_accepted(self):
+        doc = validate_and_build_config_v2(_raw_doc({
+            "allowed_operation_types": ["verify-upstream"],
+            "trusted_upstreams": [{
+                "id": "upstream-v1",
+                "registry": "127.0.0.1:5999",
+                "allow_http": True,
+                "require_digest_match": True,
+                "auth_realm_origin": "http://127.0.0.1:5001",
+            }],
+        }))
+        entry = doc.operations.trusted_upstreams[0]
+        self.assertEqual(entry["id"], "upstream-v1")
+        self.assertEqual(entry["mode"], "user-declared")
+        self.assertEqual(entry["token_realm_origin"], "http://127.0.0.1:5001")
+        self.assertEqual(entry["allowed_target_repositories"], [])
+
 
 # ---------------------------------------------------------------------------
 # Frozen surface coverage (§4.13): operation vocabulary + operations key set
@@ -1024,7 +1045,7 @@ EXPECTED_V2_OPERATION_TYPES = frozenset({
 })
 EXPECTED_OPERATIONS_KEYS = frozenset({
     "allowed_operation_types", "allow_tool_operations", "tool", "verifier",
-    "signing", "artifact_evidence_batches",
+    "signing", "artifact_evidence_batches", "trusted_upstreams",
 })
 
 

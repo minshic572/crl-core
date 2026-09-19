@@ -808,12 +808,23 @@ def _verify_upstream(
         result["upstreamOptions"] = options
 
     # Deterministic, zero-authorization default-path suggestion derived only
-    # from the Artifact's own Harbor Repository name (design §6).  It is an
-    # unauthorised UI hint — never a verification, never an Origin write, and
-    # the server still re-validates whatever the client eventually submits.
+    # from the Artifact's own local OCI registry origin (design §6/U1).  The
+    # resolver returns None when no local OCI adapter authority matches (or the
+    # match is ambiguous), in which case the inference is unavailable and the
+    # inferrer is never called with a None origin.  It is an unauthorised UI
+    # hint — never a verification, never an Origin write, and the server still
+    # re-validates whatever the client eventually submits.
     from .shared import infer_upstream_repository_default
-    inference = infer_upstream_repository_default(
-        repository_uri, config.harbor_origin)
+    origin = config.local_registry_origin_for_repository(repository_uri)
+    if origin is None:
+        inference = {
+            "method": "strip-harbor-project",
+            "status": "unavailable",
+            "reasonCode": "repository_inference_unavailable",
+            "defaultRepositoryPath": None,
+        }
+    else:
+        inference = infer_upstream_repository_default(repository_uri, origin)
     repository_inference: dict[str, Any] = {
         "method": inference["method"],
         "status": inference["status"],

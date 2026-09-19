@@ -33,6 +33,7 @@ from urllib.parse import urlsplit
 from .config import Config, ConfigError, load_config
 from .config_facade import (
     BATCH_FAMILY_CONFIG_ATTRS,
+    VERIFY_UPSTREAM_WORKER_CONFIG_ATTRS,
     ConfigFacadeIncomplete,
     config_facade_incomplete_diagnostic,
     require_config_facade,
@@ -2386,6 +2387,7 @@ class Worker:
         append-only declaration and the digest-presence origin atomically with
         the operation terminal state.
         """
+        require_config_facade(self._config, VERIFY_UPSTREAM_WORKER_CONFIG_ATTRS)
         from .operations.upstream_verifier import (
             verify_upstream_digest,
             origin_status_for_outcome,
@@ -2441,16 +2443,24 @@ class Worker:
             except UpstreamRepositoryPathError as exc:
                 return _runtime_blocked_result(exc.code)
             # declaration_method is server-derived, never client-reported
-            # (design §9.2).
-            suggestion = infer_upstream_repository_default(
-                target_uri, self._config.harbor_origin)
-            if (suggestion.get("status") == "suggested"
-                    and suggestion.get("defaultRepositoryPath") == final_path):
-                declaration_method = "user-accepted-inference"
-                inference_method = "strip-harbor-project"
-            else:
+            # (design §9.2).  The local OCI origin resolver returns None when
+            # the Artifact authority does not match (or matches ambiguously),
+            # in which case the inference is unavailable and the path is
+            # classified user-entered — the inferrer is never called with a
+            # None origin.
+            origin = self._config.local_registry_origin_for_repository(target_uri)
+            if origin is None:
                 declaration_method = "user-entered"
                 inference_method = None
+            else:
+                suggestion = infer_upstream_repository_default(target_uri, origin)
+                if (suggestion.get("status") == "suggested"
+                        and suggestion.get("defaultRepositoryPath") == final_path):
+                    declaration_method = "user-accepted-inference"
+                    inference_method = "strip-harbor-project"
+                else:
+                    declaration_method = "user-entered"
+                    inference_method = None
 
         # ---- 4. optional targets are a pure range-narrower ---------------
         targets = entry.get("allowed_target_repositories", [])
@@ -2617,15 +2627,19 @@ class Worker:
                 )
             except UpstreamRepositoryPathError as exc:
                 return None, exc.code
-            suggestion = infer_upstream_repository_default(
-                target_uri, self._config.harbor_origin)
-            if (suggestion.get("status") == "suggested"
-                    and suggestion.get("defaultRepositoryPath") == final_path):
-                declaration_method = "user-accepted-inference"
-                inference_method = "strip-harbor-project"
-            else:
+            origin = self._config.local_registry_origin_for_repository(target_uri)
+            if origin is None:
                 declaration_method = "user-entered"
                 inference_method = None
+            else:
+                suggestion = infer_upstream_repository_default(target_uri, origin)
+                if (suggestion.get("status") == "suggested"
+                        and suggestion.get("defaultRepositoryPath") == final_path):
+                    declaration_method = "user-accepted-inference"
+                    inference_method = "strip-harbor-project"
+                else:
+                    declaration_method = "user-entered"
+                    inference_method = None
 
         targets = entry.get("allowed_target_repositories", [])
         if targets and target_uri not in targets:
@@ -4637,9 +4651,11 @@ class _V2WorkerConfig:
     """
 
     # Runtime load-bearing contract: every attribute the v2 batch/eligibility
-    # consumers require from this facade.  Asserted at Worker startup and
-    # before the batch execution path reads the facade.
-    CONFIG_FACADE_CONTRACT_ATTRS = BATCH_FAMILY_CONFIG_ATTRS
+    # consumers AND the verify-upstream Worker consumer require from this
+    # facade.  Asserted at Worker startup and before the verify-upstream
+    # execution path reads the facade.
+    CONFIG_FACADE_CONTRACT_ATTRS = (
+        BATCH_FAMILY_CONFIG_ATTRS | VERIFY_UPSTREAM_WORKER_CONFIG_ATTRS)
 
     def __getattr__(self, name: str) -> Any:
         """Fail closed for any attribute the facade does not provide.
@@ -4740,6 +4756,10 @@ class _V2WorkerConfig:
         )
         self.request_timeout_seconds = doc.limits.request_timeout_seconds
         self.sync_max_response_bytes = doc.limits.max_response_bytes
+        # The bounded manifest size for a verify-upstream fetch is the
+        # server-fixed ``limits.max_response_bytes`` (v2 config only — an HTTP
+        # client can never set it).
+        self.evidence_max_manifest_bytes = doc.limits.max_response_bytes
         # v2 has no Harbor management surface; the batch scan-platform resolver
         # and child-operation ops_config fail closed with these unset rather
         # than reading a v1 provider.
@@ -4749,8 +4769,10 @@ class _V2WorkerConfig:
         self.harbor_origin = None
         self.evidence_oci_repositories: list = []
         self.sync_applications: list = []
-        self.trusted_upstreams: list = []
-        self.user_declared_upstreams_enabled = False
+        self.trusted_upstreams: list = list(ops.trusted_upstreams)
+        # U3: v2 derives the user-declared path gate from the presence of a
+        # configured registry-level upstream (no separate writable switch).
+        self.user_declared_upstreams_enabled = bool(self.trusted_upstreams)
 
         # The validated v2 document the repository-selection handler
         # re-validates its synthesized target set against.  Only held when the
@@ -4890,18 +4912,48 @@ class _V2WorkerConfig:
             )
         )
 
+    def trusted_upstream_by_id(self, policy_id: str) -> dict[str, Any] | None:
+        """Resolve a trusted upstream selector id to its normalized entry.
+
+        Unknown ids return ``None``; the verify-upstream handler treats that as
+        a configuration error (``upstream_not_configured``), never as
+        "verify against anything".
+        """
+        for entry in self.trusted_upstreams:
+            if entry["id"] == policy_id:
+                return entry
+        return None
+
+    def trusted_upstream_base_url(self, entry: dict[str, Any]) -> str:
+        """Build the server-fixed base URL for a trusted upstream registry."""
+        scheme = "http" if entry.get("allow_http") else "https"
+        return f"{scheme}://{entry['registry']}"
+
+    def local_registry_origin_for_repository(
+        self, repository_uri: str,
+    ) -> str | None:
+        """Return the local generic-OCI adapter origin for a Repository URI.
+
+        U1 resolver: local OCI adapter predicate is ``kind == "oci"`` and
+        ``registry_origin is not None`` (Harbor excluded); the Artifact's
+        canonical URI authority must match exactly one distinct configured
+        origin, else ``None`` (unavailable/ambiguous; no cross-source
+        fallback).
+        """
+        from .upstream_config import resolve_local_registry_origin
+        return resolve_local_registry_origin(self._doc.adapters, repository_uri)
+
     def trusted_upstream_options_for_repository(
         self, repository_uri: str,
     ) -> list:
-        """v2 carries no trusted-upstream surface.
+        """Return every configured registry-level upstream option (v2).
 
-        The trusted-upstream capability was deferred by decision, so the Worker
-        facade exposes exactly zero selector options for every Repository.  The
-        gap calculator therefore reports the upstream-origin dimension as
-        ``not_applicable`` (``upstream_not_configured``) rather than inventing a
-        pending gap, and ``verify-upstream`` is never eligible.
+        v2 has no per-repository narrowing face: any declared trusted registry
+        is selectable for every in-scope Artifact (U4/U5).  The entries are
+        full normalized dicts; the eligibility layer shapes the bounded,
+        non-secret selector options.
         """
-        return []
+        return list(self.trusted_upstreams)
 
 
 def main() -> None:

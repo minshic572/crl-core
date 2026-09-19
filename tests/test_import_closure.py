@@ -159,7 +159,8 @@ crl.evidence_discovery
 crl.evidence_importer crl.evidence_target_source crl.imports crl.legacy_022_single_source
 crl.operation_eligibility crl.operations.queue
 crl.operations.trusted_build_result crl.project_scope
-crl.registry_presence crl.scope_repositories crl.sync crl.worker
+crl.registry_presence crl.scope_repositories crl.sync crl.upstream_config
+crl.worker
 """.split())
 
 _C = frozenset("""

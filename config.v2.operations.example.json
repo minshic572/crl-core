@@ -51,9 +51,20 @@
     "allowed_operation_types": [
       "generate-artifact-sbom",
       "scan-artifact-vulnerabilities",
-      "verify-artifact"
+      "verify-artifact",
+      "verify-upstream"
     ],
     "allow_tool_operations": true,
+    "trusted_upstreams": [
+      {
+        "id": "local-oci-upstream",
+        "registry": "127.0.0.1:5000",
+        "allow_http": true,
+        "require_digest_match": true,
+        "auth_realm_origin": "http://127.0.0.1:5001",
+        "repository_inference": {"mode": "strip-harbor-project"}
+      }
+    ],
     "tool": {
       "trivy_server_url": "http://127.0.0.1:4954",
       "timeout_seconds": 900,

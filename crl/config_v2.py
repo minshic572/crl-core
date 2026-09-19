@@ -78,6 +78,10 @@ from .adapters.v2_capability_matrix import (
     v2_declares_capability,
     v2_implementations,
 )
+from .upstream_config import (
+    TRUSTED_UPSTREAM_KNOWN_KEYS_V2,
+    validate_trusted_upstreams,
+)
 
 CONFIG_VERSION_V2 = 2
 
@@ -569,6 +573,11 @@ class OperationsV2:
     verifier: VerifierSettingsV2
     signing: SigningSettingsV2
     artifact_evidence_batches: ArtifactEvidenceBatchSettingsV2
+    # Registry-level (user-declared) trusted upstream declarations.  Entries
+    # carry the normalized internal shape (including the internal
+    # ``token_realm_origin`` key) on the read-only/Worker facades; the raw
+    # config spelling is validated and renamed by the shared pure validator.
+    trusted_upstreams: tuple[dict[str, Any], ...] = ()
 
     @property
     def declares_completion(self) -> bool:
@@ -1322,7 +1331,7 @@ def _validate_and_collect_env_selectors(
 
 _OPERATIONS_KNOWN_KEYS = frozenset({
     "allowed_operation_types", "allow_tool_operations", "tool", "verifier",
-    "signing", "artifact_evidence_batches",
+    "signing", "artifact_evidence_batches", "trusted_upstreams",
 })
 _TOOL_KNOWN_KEYS = frozenset({
     "trivy_server_url", "timeout_seconds", "output_max_bytes",
@@ -1484,11 +1493,10 @@ def _parse_batch_settings(value: Any) -> ArtifactEvidenceBatchSettingsV2:
 
 def _validate_operations_cross(ops: OperationsV2) -> None:
     types = set(ops.allowed_operation_types)
-    if "verify-upstream" in types:
+    if "verify-upstream" in types and not ops.trusted_upstreams:
         raise ConfigV2Error(
-            "config_v2.operations.allowed_operation_types must not list "
-            "'verify-upstream': configuration v2 has no trusted-upstream "
-            "binding surface"
+            "config_v2.operations: listing 'verify-upstream' requires at "
+            "least one operations.trusted_upstreams entry"
         )
     if "attest-crl-observation" in types and not ops.signing.enabled:
         raise ConfigV2Error(
@@ -1544,6 +1552,17 @@ def _parse_operations(value: Any) -> OperationsV2:
         raise ConfigV2Error("config_v2.operations must be an object")
     _validate_no_unknown_keys(value, _OPERATIONS_KNOWN_KEYS, "operations")
     _reject_secret_like_operations(value, "operations")
+    trusted_upstreams = tuple(validate_trusted_upstreams(
+        value.get("trusted_upstreams"),
+        allowed_keys=TRUSTED_UPSTREAM_KNOWN_KEYS_V2,
+        rename_map={"auth_realm_origin": "token_realm_origin"},
+        realm_key="auth_realm_origin",
+        allow_fixed=False,
+        allow_targets=False,
+        harbor_origin=None,
+        field_prefix="operations.trusted_upstreams",
+        error=lambda message: ConfigV2Error(f"config_v2.{message}"),
+    ))
     ops = OperationsV2(
         allowed_operation_types=_parse_allowed_operation_types(
             value.get("allowed_operation_types", [])),
@@ -1556,6 +1575,7 @@ def _parse_operations(value: Any) -> OperationsV2:
         signing=_parse_signing_settings(value.get("signing")),
         artifact_evidence_batches=_parse_batch_settings(
             value.get("artifact_evidence_batches")),
+        trusted_upstreams=trusted_upstreams,
     )
     _validate_operations_cross(ops)
     return ops

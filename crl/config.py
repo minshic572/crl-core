@@ -38,9 +38,12 @@ from .spki import (
     spki_algorithm_oid,
 )
 from .shared import (
-    UpstreamRepositoryPathError,
     validate_external_link_href,
-    validate_upstream_repository_path,
+)
+from .upstream_config import (
+    _SECRET_KEY_PATTERNS,
+    resolve_fixed_harbor_origin,
+    validate_trusted_upstreams,
 )
 
 # ---------------------------------------------------------------------------
@@ -154,12 +157,6 @@ _VALID_LINK_RELS = frozenset({"provider-ui", "repository-ui"})
 
 # Allowed auth types for OCI registries.
 _VALID_OCI_AUTH_TYPES = frozenset({"none", "basic", "bearer_static_env"})
-
-# Secret-like key names that must not appear in JSON config.
-_SECRET_KEY_PATTERNS = frozenset({
-    "token", "password", "secret", "authorization", "cookie",
-    "bearer_token", "access_token",
-})
 
 # Valid evidence states
 _VALID_EVIDENCE_STATES = frozenset({
@@ -445,150 +442,6 @@ def _validate_oci_repository_path(value: str, field_path: str) -> str:
     if len(stripped) > 512:
         raise ConfigError(f"{field_path} exceeds maximum length of 512")
     return stripped
-
-
-def _validate_registry_host(value: str, field_path: str) -> str:
-    """Validate an OCI registry host as ``host[:port]`` — no scheme, no path.
-
-    Accepts a DNS name, an IPv4 literal, or a bracketed IPv6 literal, with an
-    optional ``:port`` (1-65535).  Rejects userinfo, path separators, control
-    characters and any URL-scheme prefix.  Returns the canonical ``host[:port]``.
-    """
-    if not isinstance(value, str):
-        raise ConfigError(f"{field_path} must be a string")
-    stripped = value.strip()
-    if not stripped:
-        raise ConfigError(f"{field_path} must not be empty")
-    if len(stripped) > 253:
-        raise ConfigError(f"{field_path} exceeds maximum length of 253")
-    if any(ord(ch) < 0x20 for ch in stripped):
-        raise ConfigError(f"{field_path} contains control characters")
-    if "://" in stripped or stripped.lower().startswith(("http://", "https://")):
-        raise ConfigError(f"{field_path} must be a bare host[:port], not a URL")
-    if "/" in stripped or "\\" in stripped:
-        raise ConfigError(f"{field_path} must not contain path separators")
-    if "@" in stripped:
-        raise ConfigError(f"{field_path} must not contain userinfo")
-
-    host = stripped
-    if ":" in stripped:
-        host, sep, port_raw = stripped.rpartition(":")
-        if not sep or not host:
-            raise ConfigError(f"{field_path} has an invalid port")
-        try:
-            port = int(port_raw)
-        except ValueError:
-            raise ConfigError(f"{field_path} has a non-numeric port")
-        if port < 1 or port > 65535:
-            raise ConfigError(f"{field_path} port out of range: {port}")
-
-    if host.startswith("[") and host.endswith("]"):
-        # Bracketed IPv6 literal — check the inner chars are hex/colon.
-        inner = host[1:-1]
-        if not inner or any(ch not in "0123456789abcdefABCDEF:" for ch in inner):
-            raise ConfigError(f"{field_path} has an invalid IPv6 literal")
-    else:
-        if any(ch.isspace() for ch in host):
-            raise ConfigError(f"{field_path} must not contain whitespace")
-        for label in host.split("."):
-            if not label:
-                raise ConfigError(f"{field_path} has an invalid host name")
-            if not all(ch.isalnum() or ch in "-_" for ch in label):
-                raise ConfigError(f"{field_path} has an invalid host name")
-    return stripped
-
-
-def _validate_token_realm_origin(value: str, field_path: str) -> str:
-    """Validate an explicit token realm origin like ``https://auth.docker.io``.
-
-    The value must be a bare ``scheme://host[:port]`` origin with no userinfo,
-    no path, no query and no fragment.  This lets an operator explicitly allow
-    a cross-origin token realm (e.g. Docker Hub's ``auth.docker.io``) for a
-    trusted upstream registry.  Returns the canonical ``scheme://host[:port]``.
-    """
-    if not isinstance(value, str):
-        raise ConfigError(f"{field_path} must be a string")
-    stripped = value.strip()
-    if not stripped:
-        raise ConfigError(f"{field_path} must not be empty")
-    if any(ord(ch) < 0x20 for ch in stripped):
-        raise ConfigError(f"{field_path} contains control characters")
-    if len(stripped) > 253:
-        raise ConfigError(f"{field_path} exceeds maximum length of 253")
-
-    try:
-        parsed = urlsplit(stripped)
-    except ValueError:
-        raise ConfigError(f"{field_path} is not a valid URL")
-    if parsed.scheme not in ("http", "https"):
-        raise ConfigError(f"{field_path} scheme must be http or https")
-    if parsed.username or parsed.password:
-        raise ConfigError(f"{field_path} must not contain userinfo")
-    if parsed.path not in ("", "/"):
-        raise ConfigError(f"{field_path} must not contain a path")
-    if parsed.query or parsed.fragment:
-        raise ConfigError(f"{field_path} must not contain query or fragment")
-    if not parsed.hostname:
-        raise ConfigError(f"{field_path} must contain a host")
-
-    origin = f"{parsed.scheme}://{parsed.hostname}"
-    if parsed.port is not None:
-        origin += f":{parsed.port}"
-    return origin
-
-
-def _normalize_oci_target_uri(value: str, field_path: str) -> str:
-    """Validate a canonical ``oci://<authority>/<project>/<repository>`` URI.
-
-    Mirrors the canonical form produced by ``shared.oci_repository_uri`` so a
-    configured target can be compared against the sync Harbor allowlist exactly.
-    Requires at least two path segments, no userinfo, no query/fragment, no
-    control characters, and lowercase DNS-safe segments.  Returns the canonical
-    form or raises ``ConfigError``.
-    """
-    if not isinstance(value, str):
-        raise ConfigError(f"{field_path} must be a string")
-    stripped = value.strip()
-    if not stripped:
-        raise ConfigError(f"{field_path} must not be empty")
-    if any(ord(ch) < 0x20 for ch in stripped):
-        raise ConfigError(f"{field_path} contains control characters")
-    if len(stripped) > 1024:
-        raise ConfigError(f"{field_path} exceeds maximum length of 1024")
-    try:
-        parsed = urlsplit(stripped)
-    except ValueError:
-        raise ConfigError(f"{field_path} is not a valid URI")
-    if parsed.scheme != "oci":
-        raise ConfigError(f"{field_path} must use the oci:// scheme")
-    if parsed.username is not None or parsed.password is not None:
-        raise ConfigError(f"{field_path} must not contain userinfo")
-    if not parsed.hostname:
-        raise ConfigError(f"{field_path} must include a registry host")
-    if parsed.query or parsed.fragment:
-        raise ConfigError(f"{field_path} must not contain a query or fragment")
-    try:
-        if parsed.port is not None and (parsed.port < 1 or parsed.port > 65535):
-            raise ConfigError(f"{field_path} port out of range: {parsed.port}")
-    except ValueError:
-        raise ConfigError(f"{field_path} has an invalid port")
-    path = parsed.path
-    if not path.startswith("/") or "//" in path:
-        raise ConfigError(f"{field_path} has an invalid path")
-    segments = [seg for seg in path.split("/") if seg != ""]
-    if len(segments) < 2:
-        raise ConfigError(
-            f"{field_path} must include a project and repository path"
-        )
-    for seg in segments:
-        if seg in (".", ".."):
-            raise ConfigError(f"{field_path} must not contain '.' or '..' segments")
-        if not seg.islower() or not all(ch.isalnum() or ch in "._-" for ch in seg):
-            raise ConfigError(
-                f"{field_path}: each path segment must be lowercase and "
-                f"DNS-safe"
-            )
-    return f"oci://{parsed.netloc}/{path.lstrip('/')}"
 
 
 def _validate_gitea_repository_item(item: dict[str, Any], index: int) -> dict[str, str]:
@@ -1459,92 +1312,7 @@ def _validate_signing_config(
     }
 
 
-def _oci_uri_belongs_to_harbor_origin(uri: str, harbor_origin: str) -> bool:
-    """True when a canonical ``oci://`` URI belongs to the fixed Harbor origin.
-
-    Compares the scheme authority (host + effective port) of the OCI URI with
-    the authority of the server-fixed Harbor origin.  This is the Phase G6
-    replacement for "must be a legacy sync target": a trusted-upstream target
-    is still a server exact limit, but it must be a canonical URI under the
-    fixed Harbor origin — a static list alone never authorizes an Artifact.
-    """
-    try:
-        parsed_uri = urlsplit(uri)
-        parsed_origin = urlsplit(harbor_origin)
-    except ValueError:
-        return False
-    if parsed_uri.scheme != "oci":
-        return False
-    if parsed_origin.scheme not in ("http", "https"):
-        return False
-    if parsed_uri.hostname is None or parsed_origin.hostname is None:
-        return False
-
-    uri_authority = parsed_uri.hostname
-    if parsed_uri.port is not None:
-        uri_authority = f"{uri_authority}:{parsed_uri.port}"
-    origin_authority = parsed_origin.hostname
-    if parsed_origin.port is not None:
-        origin_authority = f"{origin_authority}:{parsed_origin.port}"
-    return uri_authority == origin_authority
-
-
 # ---- Phase B: trusted upstream config validation ---------------------------
-
-def _validate_registry_authority_shape(value: str, field_path: str) -> None:
-    """Reject dot-less, non-localhost, non-IP registry authorities.
-
-    A bare DNS hostname without a dot is indistinguishable from an OCI
-    repository namespace in the client-declared path grammar (design §5), so
-    the trusted-upstream ``registry`` authority must never be such an
-    ambiguous name.  ``localhost``, bracketed IPv6 literals and IPv4 literals
-    are unambiguous loopback/PoC authorities and are accepted.
-    """
-    host = value
-    if ":" in value:
-        host, _sep, _port = value.rpartition(":")
-    if host.startswith("[") and host.endswith("]"):
-        return  # bracketed IPv6 literal
-    if host == "localhost":
-        return
-    if all(ch.isdigit() or ch == "." for ch in host) and host.count(".") == 3:
-        return  # IPv4 literal
-    if "." not in host:
-        raise ConfigError(
-            f"{field_path}: dot-less registry authority is ambiguous with an "
-            f"OCI repository namespace and is not supported"
-        )
-
-
-def _upstream_config_sha256(
-    *,
-    id: str,
-    mode: str,
-    registry: str,
-    allow_http: bool,
-    repository: str | None,
-    allowed_target_repositories: list[str],
-    token_realm_origin: str | None,
-) -> str:
-    """Canonical upstream-config fingerprint (design §8.1).
-
-    Computed over exactly the eight non-secret identity fields; never includes
-    credentials, token realm secrets or any value that could be client-derived.
-    """
-    payload = {
-        "id": id,
-        "mode": mode,
-        "registry": registry,
-        "allow_http": allow_http,
-        "repository": repository,
-        "allowed_target_repositories": allowed_target_repositories,
-        "token_realm_origin": token_realm_origin,
-        "require_digest_match": True,
-    }
-    raw = json.dumps(payload, sort_keys=True, separators=(",", ":"))
-    return hashlib.sha256(raw.encode("utf-8")).hexdigest()
-
-
 def _validate_trusted_upstreams_config(
     raw: dict[str, Any],
     harbor_origin: str,
@@ -1574,221 +1342,17 @@ def _validate_trusted_upstreams_config(
     current/future managed Artifact and must only be created by an explicit,
     reviewed admin config change — never by a migration, converter or default.
     """
-    tu_raw = raw.get("trusted_upstreams")
-    if tu_raw is None:
-        return []
-
-    if not isinstance(tu_raw, list):
-        raise ConfigError("'trusted_upstreams' must be a list")
-    if len(tu_raw) > 100:
-        raise ConfigError("'trusted_upstreams' must not exceed 100 entries")
-
-    parsed_entries: list[dict[str, Any]] = []
-    seen_ids: set[str] = set()
-
-    for i, entry in enumerate(tu_raw):
-        if not isinstance(entry, dict):
-            raise ConfigError(
-                f"trusted_upstreams[{i}] must be an object"
-            )
-        for key in entry:
-            if key not in _TRUSTED_UPSTREAM_KNOWN_KEYS:
-                raise ConfigError(
-                    f"unknown field 'trusted_upstreams[{i}].{key}'"
-                )
-
-        pid = _require_str(entry, "id")
-        if not _SIGNER_ID_RE.match(pid):
-            raise ConfigError(
-                "trusted_upstreams.id must be 1-64 characters "
-                "matching [A-Za-z0-9._-]"
-            )
-        if pid in seen_ids:
-            raise ConfigError(
-                f"trusted_upstreams[{i}].id '{pid}' is duplicated"
-            )
-        seen_ids.add(pid)
-
-        registry = _validate_registry_host(
-            entry.get("registry", ""),
-            f"trusted_upstreams[{i}].registry",
-        )
-        _validate_registry_authority_shape(
-            registry, f"trusted_upstreams[{i}].registry")
-
-        allow_http_raw = entry.get("allow_http", False)
-        if not isinstance(allow_http_raw, bool):
-            raise ConfigError(
-                f"trusted_upstreams[{i}].allow_http must be a boolean "
-                f"(true/false), got {allow_http_raw!r}"
-            )
-        allow_http = allow_http_raw
-
-        token_realm_raw = entry.get("token_realm_origin")
-        if token_realm_raw is not None:
-            if not isinstance(token_realm_raw, str):
-                raise ConfigError(
-                    f"trusted_upstreams[{i}].token_realm_origin must be a "
-                    f"string, got {token_realm_raw!r}"
-                )
-            token_realm_origin = _validate_token_realm_origin(
-                token_realm_raw,
-                f"trusted_upstreams[{i}].token_realm_origin",
-            )
-        else:
-            token_realm_origin = None
-
-        require_digest_match_raw = entry.get("require_digest_match", True)
-        if not isinstance(require_digest_match_raw, bool):
-            raise ConfigError(
-                f"trusted_upstreams[{i}].require_digest_match must be a "
-                f"boolean (true/false), got {require_digest_match_raw!r}"
-            )
-        if not require_digest_match_raw:
-            raise ConfigError(
-                f"trusted_upstreams[{i}]: Phase B only supports "
-                f"require_digest_match=true"
-            )
-
-        # ---- mode derivation (fixed vs user-declared) --------------------
-        # A present-but-blank ``repository`` is ambiguous and is rejected
-        # instead of being silently treated as "absent".  An explicit null is
-        # equivalent to absent (user-declared).
-        repository_raw = entry.get("repository")
-        if "repository" in entry and repository_raw is not None:
-            if not isinstance(repository_raw, str):
-                raise ConfigError(
-                    f"trusted_upstreams[{i}].repository must be a string, "
-                    f"got {type(repository_raw).__name__}"
-                )
-            if not repository_raw.strip():
-                raise ConfigError(
-                    f"trusted_upstreams[{i}].repository must not be blank "
-                    f"when present"
-                )
-        if repository_raw is not None and repository_raw:
-            mode = "fixed"
-            try:
-                repository = validate_upstream_repository_path(
-                    repository_raw, configured_registry=registry,
-                )
-            except UpstreamRepositoryPathError as exc:
-                raise ConfigError(
-                    f"trusted_upstreams[{i}].repository: {exc}") from None
-        else:
-            mode = "user-declared"
-            repository = None
-
-        # ---- repository_inference -----------------------------------------
-        # Only ``{"mode": "strip-harbor-project"}`` is accepted; any custom
-        # template/regex/expression or unknown key is a ConfigError.
-        inference_raw = entry.get("repository_inference")
-        if inference_raw is not None:
-            if not isinstance(inference_raw, dict):
-                raise ConfigError(
-                    f"trusted_upstreams[{i}].repository_inference must be "
-                    f"an object"
-                )
-            for key in inference_raw:
-                if key != "mode":
-                    raise ConfigError(
-                        f"unknown field "
-                        f"'trusted_upstreams[{i}].repository_inference.{key}'"
-                    )
-            inference_mode_raw = inference_raw.get("mode")
-            if inference_mode_raw != "strip-harbor-project":
-                raise ConfigError(
-                    f"trusted_upstreams[{i}].repository_inference.mode must "
-                    f"be 'strip-harbor-project'"
-                )
-            if mode == "fixed":
-                raise ConfigError(
-                    f"trusted_upstreams[{i}]: fixed upstream entries must "
-                    f"not set repository_inference"
-                )
-            repository_inference_mode = "strip-harbor-project"
-        else:
-            repository_inference_mode = (
-                "none" if mode == "fixed" else "strip-harbor-project"
-            )
-
-        # ---- allowed_target_repositories ----------------------------------
-        targets_raw = entry.get("allowed_target_repositories", [])
-        if not isinstance(targets_raw, list):
-            raise ConfigError(
-                f"trusted_upstreams[{i}].allowed_target_repositories "
-                f"must be a list"
-            )
-        if mode == "fixed" and not targets_raw:
-            raise ConfigError(
-                f"trusted_upstreams[{i}].allowed_target_repositories "
-                f"must not be empty in fixed mode"
-            )
-        if len(targets_raw) > 100:
-            raise ConfigError(
-                f"trusted_upstreams[{i}].allowed_target_repositories "
-                f"must not exceed 100 entries"
-            )
-
-        targets: list[str] = []
-        seen_targets: set[str] = set()
-        for j, target in enumerate(targets_raw):
-            norm = _normalize_oci_target_uri(
-                target,
-                f"trusted_upstreams[{i}].allowed_target_repositories[{j}]",
-            )
-            if not _oci_uri_belongs_to_harbor_origin(norm, harbor_origin):
-                raise ConfigError(
-                    f"trusted_upstreams[{i}].allowed_target_repositories[{j}] "
-                    f"'{norm}' is not a canonical repository under the "
-                    f"fixed Harbor origin"
-                )
-            if norm in seen_targets:
-                raise ConfigError(
-                    f"trusted_upstreams[{i}].allowed_target_repositories[{j}] "
-                    f"duplicates '{norm}'"
-                )
-            seen_targets.add(norm)
-            targets.append(norm)
-
-        # Secret-value scan — a value longer than 20 chars that smells like a
-        # token/password/secret must not be inlined in the JSON config.
-        for key in ("id", "registry", "repository"):
-            val = entry.get(key, "")
-            if isinstance(val, str) and len(val) > 20:
-                val_lower = val.lower()
-                for pattern in _SECRET_KEY_PATTERNS:
-                    if pattern in val_lower:
-                        raise ConfigError(
-                            f"trusted_upstreams[{i}].{key} appears to "
-                            f"contain a secret value — use env vars, not "
-                            f"inline values"
-                        )
-
-        upstream_config_sha256 = _upstream_config_sha256(
-            id=pid,
-            mode=mode,
-            registry=registry,
-            allow_http=allow_http,
-            repository=repository,
-            allowed_target_repositories=targets,
-            token_realm_origin=token_realm_origin,
-        )
-
-        parsed_entries.append({
-            "id": pid,
-            "mode": mode,
-            "registry": registry,
-            "allow_http": allow_http,
-            "repository": repository,
-            "allowed_target_repositories": targets,
-            "require_digest_match": True,
-            "token_realm_origin": token_realm_origin,
-            "repository_inference_mode": repository_inference_mode,
-            "upstream_config_sha256": upstream_config_sha256,
-        })
-
-    return parsed_entries
+    return validate_trusted_upstreams(
+        raw.get("trusted_upstreams"),
+        allowed_keys=_TRUSTED_UPSTREAM_KNOWN_KEYS,
+        rename_map={},
+        realm_key="token_realm_origin",
+        allow_fixed=True,
+        allow_targets=True,
+        harbor_origin=harbor_origin,
+        field_prefix="trusted_upstreams",
+        error=ConfigError,
+    )
 
 
 # ---- Phase 1: trusted vendors config validation ----------------------------
@@ -3128,6 +2692,19 @@ class Config:
         """
         scheme = "http" if entry.get("allow_http") else "https"
         return f"{scheme}://{entry['registry']}"
+
+    def local_registry_origin_for_repository(
+        self, repository_uri: str,
+    ) -> str | None:
+        """Return the local registry origin for one Artifact Repository URI.
+
+        v1 has a single fixed Harbor origin: the equivalent U1 resolver returns
+        that origin only on an exact authority match, else ``None`` (the
+        callers then treat the inference as unavailable).  This is
+        byte-for-byte equivalent to the legacy direct authority gate inside
+        ``infer_upstream_repository_default``.
+        """
+        return resolve_fixed_harbor_origin(repository_uri, self.harbor_origin)
 
     def configured_source_origins(self) -> dict[str, str]:
         """Opaque server-configured source-to-origin mapping.

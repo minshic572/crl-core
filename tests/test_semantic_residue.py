@@ -65,7 +65,8 @@ crl.policy_validation crl.project_scope crl.provenance crl.registry_presence
 crl.sbom_validator crl.scope_config_inventory crl.scope_config_operator
 crl.scope_config_pages crl.scope_config_render crl.scope_config_session
 crl.scope_repositories crl.shared crl.spki crl.sync crl.sync_state
-crl.validation crl.vendor_background crl.vendor_verifier crl.verifier_client
+crl.upstream_config crl.validation crl.vendor_background crl.vendor_verifier
+crl.verifier_client
 crl.worker
 """.split())
 

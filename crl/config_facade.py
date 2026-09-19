@@ -40,6 +40,7 @@ BATCH_FAMILY_CONFIG_ATTRS: frozenset[str] = frozenset({
     "harbor_origin",
     "harbor_password",
     "harbor_username",
+    "local_registry_origin_for_repository",
     "ops_allow_tool_operations",
     "ops_allowed_operation_types",
     "ops_artifact_evidence_batches_max_active_child_operations",
@@ -60,6 +61,7 @@ BATCH_FAMILY_CONFIG_ATTRS: frozenset[str] = frozenset({
 # attributes than the Worker facade.
 READ_ONLY_BATCH_CONFIG_ATTRS: frozenset[str] = frozenset({
     "harbor_origin",
+    "local_registry_origin_for_repository",
     "ops_allow_tool_operations",
     "ops_allowed_operation_types",
     "ops_enabled",
@@ -68,6 +70,36 @@ READ_ONLY_BATCH_CONFIG_ATTRS: frozenset[str] = frozenset({
     "trusted_upstream_options_for_repository",
     "trusted_upstreams",
     "trusted_vendors",
+})
+
+# The complete Verify-Upstream Worker consumer contract: every attribute the
+# verify-upstream Worker path (``_handle_verify_upstream``,
+# ``_upstream_execution_snapshot``) reads from the config facade, including the
+# local OCI origin resolver and the manifest size bound.  Asserted at Worker
+# startup and again at the verify-upstream dispatch use point.
+VERIFY_UPSTREAM_WORKER_CONFIG_ATTRS: frozenset[str] = frozenset({
+    "trusted_upstreams",
+    "trusted_upstream_by_id",
+    "trusted_upstream_base_url",
+    "trusted_upstream_options_for_repository",
+    "user_declared_upstreams_enabled",
+    "local_registry_origin_for_repository",
+    "evidence_max_manifest_bytes",
+    "request_timeout_seconds",
+    "ops_enabled",
+    "ops_allowed_operation_types",
+})
+
+# The read-only (API/preview) Verify-Upstream consumer contract: the
+# eligibility and create paths, minimized to exactly what those consumers read
+# (no by_id/base_url/manifest-size Worker-only attributes).
+VERIFY_UPSTREAM_READ_ONLY_CONFIG_ATTRS: frozenset[str] = frozenset({
+    "trusted_upstreams",
+    "trusted_upstream_options_for_repository",
+    "user_declared_upstreams_enabled",
+    "local_registry_origin_for_repository",
+    "ops_enabled",
+    "ops_allowed_operation_types",
 })
 
 

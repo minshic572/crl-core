@@ -62,6 +62,25 @@ HTTP 仅允许字面 loopback（`127.0.0.1` / `::1`），固定服务 path 前�
 示例：`config.v2.developer-alpha.example.json` 给出 `operations` 的**关闭态**，
 `config.v2.operations.example.json` 给出**开启态**（工具/端点/verifier）。
 
+#### `operations.trusted_upstreams`（verify-upstream）
+
+可信上游声明固定在 `operations` 块内，默认全关；条目只有六个原始字段：
+`id`/`registry`/`allow_http`/`require_digest_match`/`auth_realm_origin`/
+`repository_inference`。`auth_realm_origin` 是 v2 的**原始**字段名（归一化内部键仍为
+`token_realm_origin`，与 v1 归一化形状一致）；`repository_inference` 只接受
+`{"mode": "strip-harbor-project"}`。v2 无逐仓库收窄面：任一已声明的可信注册表对**所有在
+scope 内**的 Artifact 可选，但上游配置**不是**授权条件——授权仍只由 `scope_repositories`
+决定。
+
+- **条件门（单向）**：列出 `verify-upstream` 时必须存在 ≥1 条 `trusted_upstreams` 条目，
+  否则文档校验拒绝；有条目但未列出 `verify-upstream` 时条目惰性存在、不拒绝文档。
+- **`repositoryPath` 在 v2 必填**：`verify-upstream` POST 必须由客户端显式提交非空
+  `repositoryPath`；缺失、空串或纯空白 → 稳定 `400 repository_path_required`，零 Operation、
+  零网络、零副作用。eligibility 的 `defaultRepositoryPath` 只是零授权 UI 建议，服务端**不得**
+  据此自动补齐路径。
+- registry/scheme/token realm/header/credential 与 digest 全部只来自服务端固定配置与
+  Artifact；客户端不能提供或改写。Secret 不进入样例、日志、异常、数据库或 API。
+
 ## 文档
 
 - `PRODUCT-SCOPE.md` / `CORE-DOMAIN-MODEL.md`：产品与领域合同。
