@@ -26,6 +26,7 @@ import os
 import re
 import signal
 import sys
+from bisect import bisect_left
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
@@ -94,6 +95,16 @@ _OCI_OPERATION_TYPES = frozenset({
     "generate-artifact-sbom", "scan-artifact-vulnerabilities",
     "attest-crl-observation",
 })
+
+# Tier 0 periodic observation (design R3 §3): a fixed, non-configurable in-memory
+# Worker cadence — no scheduler, process, thread, Operation or persistent state.
+# It runs only from the main loop's idle branch, is bounded per round, and yields
+# after each Repository once an Operation is queued (best effort; the pending
+# Operation waits at most one bounded step).  The in-memory resume key is a
+# canonical Repository identity, so the sweep continues from the first
+# unattempted Repository on a later interval as the scope grows.
+_TIER0_PERIODIC_REFRESH_INTERVAL_SECONDS = 3600.0
+_TIER0_PERIODIC_REFRESH_MAX_REPOSITORIES = 256
 
 
 # ---------------------------------------------------------------------------
@@ -485,6 +496,12 @@ class Worker:
         self._succeeded_count = 0
         self._failed_count = 0
         self._blocked_count = 0
+        # Tier 0 periodic observation timing is process-memory only (design
+        # §2.9): the first refresh is a full interval after Worker startup and a
+        # crash/restart simply resets it — never a DB-derived immediate catch-up.
+        import time as _time
+        self._tier0_periodic_last_refresh = _time.monotonic()
+        self._tier0_periodic_resume: str | None = None
 
         # Validate required env vars.
         if not config.ops_enabled:
@@ -616,6 +633,13 @@ class Worker:
             # the Worker is idle (RR-01): the coordinator either completes the
             # incomplete materialization or terminates the Batch.
             self._reconcile_artifact_evidence_batches()
+            # The idle branch is the single periodic Tier 0 trigger: no queued
+            # Operation and ``claim_next`` returned None.  The sweep is
+            # best-effort and time-gated: reconciliation may refill the queue
+            # just after this point, in which case at most one Repository is
+            # observed before the sweep yields.  It is never invoked from the
+            # HTTP request thread (design R3 §1/§2.2/§3).
+            self._maybe_run_tier0_periodic_refresh()
             self._stop_worker_run(
                 run_id, start_claimed, start_succeeded,
                 start_failed, start_blocked,
@@ -1881,39 +1905,18 @@ class Worker:
         entries = payload.get("entries")
         if not isinstance(adapter_id, str) or not isinstance(entries, list):
             return
-        adapter = getattr(doc, "adapter_by_id", {}).get(adapter_id)
-        if adapter is None or adapter.kind not in ("oci", "harbor"):
-            return
 
-        from .collectors.oci_named_resolve import OciNamedResolver
-        from .config_v2_assembly import assemble_operator_adapter
-        from .registry_presence import (
-            OciNamedResolverObservationSource,
-            observe_repository,
-        )
         from .scope_repositories import (
             ScopePersistenceError,
-            repository_is_in_scope,
             scope_repository_uri,
         )
 
-        try:
-            auth = assemble_operator_adapter(
-                doc, adapter_id, _EnvSecretResolver())
-            limits = doc.limits
-            named = OciNamedResolver(
-                adapter=adapter,
-                auth=auth,
-                timeout_seconds=limits.request_timeout_seconds,
-                max_response_bytes=limits.max_response_bytes,
-                max_attempts=limits.max_attempts,
-            )
-        except Exception:
+        source = self._build_tier0_observation_source(doc, adapter_id)
+        if source is None:
             # No usable server-fixed registry access: the confirmation step is
             # skipped entirely, leaving the Repository ``unknown`` (never
             # ``absent``).  The inclusion itself remains valid.
             return
-        source = OciNamedResolverObservationSource(named)
         observed_at = utcnow()
 
         for entry in entries:
@@ -1934,15 +1937,53 @@ class Worker:
                 # already rolled back, so no half-state is committed.
                 continue
 
+    def _build_tier0_observation_source(
+        self, doc: Any, adapter_id: str,
+    ) -> Any:
+        """Assemble the read-only Tier 0 source for one adapter, or ``None``.
+
+        Shared by the post-inclusion confirmation and the periodic refresh so
+        both triggers use the exact same server-fixed origin/credential
+        assembly path (U2).  Any missing or undecodable source fails closed
+        with ``None``: the caller skips the adapter's Repositories and leaves
+        them ``unknown`` — never ``absent`` and never a partial write.
+        """
+        adapter = getattr(doc, "adapter_by_id", {}).get(adapter_id)
+        if adapter is None or adapter.kind not in ("oci", "harbor"):
+            return None
+        from .collectors.oci_named_resolve import OciNamedResolver
+        from .config_v2_assembly import assemble_operator_adapter
+        from .registry_presence import OciNamedResolverObservationSource
+
+        try:
+            auth = assemble_operator_adapter(
+                doc, adapter_id, _EnvSecretResolver())
+            limits = doc.limits
+            named = OciNamedResolver(
+                adapter=adapter,
+                auth=auth,
+                timeout_seconds=limits.request_timeout_seconds,
+                max_response_bytes=limits.max_response_bytes,
+                max_attempts=limits.max_attempts,
+            )
+        except Exception:
+            return None
+        return OciNamedResolverObservationSource(named)
+
     def _observe_one_repository(
         self,
         repository_uri: str,
         adapter_id: str,
         source: Any,
         observed_at: str,
-        operation_id: str,
+        operation_id: str | None,
     ) -> None:
-        """Run and persist one Tier 0 observation in its own transaction."""
+        """Run and persist one Tier 0 observation in its own transaction.
+
+        Shared verbatim by the post-inclusion confirmation (non-NULL
+        ``operation_id``) and the periodic refresh (NULL), so authorization,
+        transaction boundary, classification and projection are identical.
+        """
         from .registry_presence import observe_repository
         from .scope_repositories import repository_is_in_scope
 
@@ -2000,6 +2041,160 @@ class Worker:
             "AND (last_seen_at IS NULL OR last_seen_at <= ?)",
             (observed_at, repository_uri, *digests, observed_at),
         )
+
+    # ----------------------------------------------------------------
+    # Periodic Tier 0 refresh (fixed in-memory cadence)
+    # ----------------------------------------------------------------
+
+    def _maybe_run_tier0_periodic_refresh(self) -> None:
+        """Run one periodic Tier 0 sweep when the in-memory period elapsed.
+
+        Called only from the idle branch of ``run_once`` when ``claim_next``
+        returned None.  The queue may be refilled just after that point (for
+        example by batch reconciliation), so the sweep observes at most one
+        Repository and then yields; it is never invoked from the HTTP request
+        thread (design R3 §1/§2.2/§3/§2.7).  The start timestamp is stamped
+        before the work so a slow sweep cannot immediately retrigger; the
+        cadence lives only in process memory, so a restart resets it and the
+        next sweep is a full interval later — never a DB-derived catch-up
+        (design §2.9, CE5).
+
+        A sweep failure never changes an Operation, never leaves half-state and
+        never crashes the Worker (design §2.6, CE3): the whole routine is
+        absorbed into a stable, de-valued diagnostic.
+        """
+        import time
+
+        now = time.monotonic()
+        if (now - self._tier0_periodic_last_refresh
+                < _TIER0_PERIODIC_REFRESH_INTERVAL_SECONDS):
+            return
+        self._tier0_periodic_last_refresh = now
+        try:
+            self._run_tier0_periodic_refresh()
+        except Exception as exc:
+            print(
+                json.dumps({
+                    "event": "tier0_periodic_refresh_error",
+                    "errorCode": "tier0_periodic_refresh_error",
+                    "diagnostic": type(exc).__name__,
+                }, ensure_ascii=False),
+                file=sys.stderr,
+            )
+
+    def _run_tier0_periodic_refresh(self) -> None:
+        """Sweep the in-scope Repositories via the shared observation path.
+
+        Runs only from the idle branch and processes the window **in Repository
+        order** (never regrouped by adapter), one entry at a time; after each
+        entry it checks the queue and, if an Operation is now queued, ends the
+        round early so the pending Operation is claimed after at most one
+        bounded step (design R3 §2.2/§2.6, CE7).  The in-memory resume key stores
+        only the canonical ``repository_uri`` (never the mutable ``adapter_id``,
+        which is used solely for source assembly), so an early yield or a
+        completed window continues from the first unattempted Repository — even
+        when the scope is appended to between rounds (best effort; scope growth
+        before the resume key is covered on wrap).  Each Repository is
+        observed in its own transaction through :meth:`_observe_one_repository`
+        with ``source_operation_id`` NULL (design §2/§3).  An adapter's
+        server-fixed source is assembled lazily and cached for the sweep; an
+        entry whose adapter cannot be assembled is still counted as attempted
+        (skipped) so the resume key passes over it and its Repositories stay
+        ``unknown`` (U2 fail-closed).
+        """
+        doc = getattr(self._config, "scope_document", None)
+        if doc is None:
+            return
+        repositories = self._load_scope_repositories_for_refresh()
+        if not repositories:
+            return
+        total = len(repositories)
+        window, start = self._tier0_periodic_window(repositories)
+        observed_at = utcnow()
+        sources: dict[str, Any] = {}
+        attempted = 0
+        for repository_uri, adapter_id in window:
+            if adapter_id not in sources:
+                sources[adapter_id] = self._build_tier0_observation_source(
+                    doc, adapter_id)
+            source = sources[adapter_id]
+            if source is not None:
+                try:
+                    self._observe_one_repository(
+                        repository_uri, adapter_id, source, observed_at, None)
+                except Exception:
+                    # A single Repository failure rolls back its own
+                    # transaction and must not block the remaining ones.
+                    pass
+            # An unassemblable adapter's entry is still "attempted" (skipped)
+            # so the resume key passes over it instead of stalling on it.
+            attempted += 1
+            # Per-Repository yield: once an Operation is queued, end the round
+            # so the pending Operation is claimed; the rest is left to a later
+            # interval (design R3 §2.2/§2.6, CE7).
+            if self._has_queued_tasks():
+                self._set_tier0_resume_key(repositories, start, attempted)
+                return
+        self._set_tier0_resume_key(repositories, start, attempted)
+
+    def _set_tier0_resume_key(
+        self,
+        repositories: list[tuple[str, str]],
+        start: int,
+        attempted: int,
+    ) -> None:
+        """Store the canonical ``repository_uri`` of the first unattempted entry.
+
+        Both a completed window and an early per-Repository yield advance by the
+        number of window entries attempted (observed, failed, or skipped as an
+        unassemblable adapter).  Only the stable Repository URI is stored, never
+        the mutable ``adapter_id``, so a legal re-inclusion that rebinds the
+        same URI to another adapter still resumes at that URI (design R3 §2.2,
+        CE7).
+        """
+        self._tier0_periodic_resume = repositories[
+            (start + attempted) % len(repositories)][0]
+
+    def _load_scope_repositories_for_refresh(self) -> list[tuple[str, str]]:
+        """Read-only, deterministic ``(repository_uri, adapter_id)`` list.
+
+        Enumeration is the only scope read here: authorization is re-decided
+        per Repository inside the observation transaction, so a Repository
+        that leaves scope between this read and the write is skipped (CE6).
+        """
+        with open_connection(self._db_path) as conn:
+            rows = conn.execute(
+                "SELECT repository_uri, adapter_id FROM scope_repositories "
+                "ORDER BY repository_uri ASC, adapter_id ASC",
+            ).fetchall()
+        return [(row["repository_uri"], row["adapter_id"]) for row in rows]
+
+    def _tier0_periodic_window(
+        self, repositories: list[tuple[str, str]],
+    ) -> tuple[list[tuple[str, str]], int]:
+        """Return the bounded window in Repository order and its start index.
+
+        The window starts at the first entry whose canonical Repository URI is
+        at or after the in-memory resume key (or at the head when the key is
+        absent or past the end) and wraps.  Positioning compares only the URI,
+        never the mutable ``adapter_id``; entries are still processed in this
+        exact order and are never regrouped by adapter, so the attempt count
+        maps one-to-one onto window positions (design R3 §2.2, CE7).
+        """
+        total = len(repositories)
+        if total == 0:
+            return [], 0
+        limit = _TIER0_PERIODIC_REFRESH_MAX_REPOSITORIES
+        size = min(limit, total)
+        start = 0
+        resume = self._tier0_periodic_resume
+        if resume is not None:
+            start = bisect_left(repositories, resume, key=lambda entry: entry[0])
+            if start >= total:
+                start = 0
+        window = [repositories[(start + offset) % total]
+                  for offset in range(size)]
+        return window, start
 
     # ----------------------------------------------------------------
     # Handler: verify-artifact
