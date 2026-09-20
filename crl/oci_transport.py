@@ -787,10 +787,12 @@ class OciTransport:
         request is sent.  Only the matched entry's own credential is usable
         (``none`` explicitly authorizes anonymous exchange).  Every mismatch
         fails closed with ``token_realm_not_configured`` and ZERO network
-        requests.  The realm request uses a separate no-redirect, no-Cookie,
-        no-environment-proxy opener; its bounded response yields a memory-only
-        short-lived token that is only ever sent to this Registry's exact
-        Origin (the cached bearer is consumed by :meth:`_do_single_get`).
+        requests.  The realm request uses the same no-redirect, no-Cookie
+        opener as the content requests: it follows the standard environment
+        proxy variables (``HTTP_PROXY``/``HTTPS_PROXY``/``NO_PROXY``).  Its
+        bounded response yields a memory-only short-lived token that is only
+        ever sent to this Registry's exact Origin (the cached bearer is
+        consumed by :meth:`_do_single_get`).
         """
         assert self._token_realm_entries is not None
         www_auth = _header_lookup(response_headers, "WWW-Authenticate")
@@ -871,7 +873,7 @@ class OciTransport:
         # explicitly configured anonymous exchange.  Registry credentials are
         # never reused for a realm exchange.
 
-        opener = _build_no_redirect_no_proxy_opener()
+        opener = _build_no_redirect_opener()
         try:
             resp = opener.open(token_req, timeout=self._timeout)
         except urllib.error.HTTPError as exc:
@@ -1163,27 +1165,6 @@ def _build_no_redirect_opener() -> urllib.request.OpenerDirector:
             raise urllib.error.URLError("redirect was rejected")
 
     return urllib.request.build_opener(
-        NoRedirectHandler(),
-        urllib.request.HTTPHandler(),
-        urllib.request.HTTPSHandler(context=ssl.create_default_context()),
-    )
-
-
-def _build_no_redirect_no_proxy_opener() -> urllib.request.OpenerDirector:
-    """P2-C realm-request opener: no redirects, no environment proxy, no
-    Cookie handler.  Authorization is never followed across redirects and
-    host-system proxy credentials are never consulted."""
-
-    class NoRedirectHandler(urllib.request.HTTPRedirectHandler):
-        def redirect_request(self, req, fp, code, msg, headers, newurl):
-            try:
-                fp.close()
-            except Exception:
-                pass
-            raise urllib.error.URLError("redirect was rejected")
-
-    return urllib.request.build_opener(
-        urllib.request.ProxyHandler({}),
         NoRedirectHandler(),
         urllib.request.HTTPHandler(),
         urllib.request.HTTPSHandler(context=ssl.create_default_context()),
