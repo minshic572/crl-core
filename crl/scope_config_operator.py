@@ -1,37 +1,43 @@
-"""Standalone loopback operator entrypoint — P2-I (R2 §3, §6).
+"""Scope console — merged into the 8090 API process at ``/scope``.
 
-Independent ``http.server`` process (single-threaded serial request
-handling): NEVER merged into the read-only Web/API run plane and
-never reusing its handler/route table.  Loopback-only bind
-(``127.0.0.1``; anything else fails closed at startup), default port 8081.
+Formerly the standalone loopback ``http.server`` operator tool; the
+standalone listener is retired and this module is now mounted by
+``python -m crl.api`` as the server-rendered selection console.  It keeps its
+own request gates and its own frozen response headers and does not reuse the
+read-only API's JSON route table.
 
-Frozen route/method surface (task contract_invariants.method_surface):
+Frozen route/method surface (relative to the ``/scope`` mount prefix):
 
-- POST-only (network or session mutation):
-  ``/inventory`` (enumerate/refetch), ``/select``, ``/resolve``,
-  ``/confirm``, ``/clear`` — exact Host/Origin check plus CSRF token.
+- POST-only (session mutation or bounded read-only Provider inventory/resolve
+  over the server-fixed, explicitly selected adapter):
+  ``/scope/inventory`` (enumerate/refetch), ``/scope/select``,
+  ``/scope/resolve``, ``/scope/confirm``, ``/scope/clear`` — exact Host/Origin
+  check plus CSRF token.
 - GET-only (idempotent rendering of in-memory state, zero network, zero
-  mutation): ``/``, ``/candidates``, ``/preview``, ``/diff``, ``/export``,
-  ``/status``.  Any query string on a GET is refused (405).
+  mutation): ``/scope``, ``/scope/candidates``, ``/scope/preview``,
+  ``/scope/diff``, ``/scope/export``, ``/scope/status``.  Any query string on a
+  GET is refused (405).
 - Anything else: unknown path → 404; wrong method on a known route → 405.
 
-Every response carries the frozen headers from
-:mod:`crl.scope_config_pages`.  Zero server-side persistence: candidates
-live in one :class:`OperatorSession`; the only bytes leaving the process
-are rendered pages and the explicit JSON download.
+Every response carries the frozen headers from :mod:`crl.scope_config_pages`.
+Zero server-side session persistence: candidates live in one
+:class:`OperatorSession`; the only bytes leaving the process are rendered pages
+and the explicit JSON download.  Scope writes still happen ONLY in the Worker
+transaction; the request thread only enqueues the Operation.
 """
 
 from __future__ import annotations
 
 import hashlib
 import hmac
+import io
 import json
 import os
 import re
 import sys
 import time
 from dataclasses import dataclass
-from http.server import BaseHTTPRequestHandler, HTTPServer
+from http.server import BaseHTTPRequestHandler
 from typing import Any, NoReturn
 from urllib.parse import urlsplit
 
@@ -45,7 +51,6 @@ from .collectors.oci_named_resolve import (
     OciNamedResolver,
 )
 from .config_v2 import ConfigV2Error, ValidatedConfigDocument
-from .config_v2 import validate_and_build_config_v2
 from .config_v2_assembly import (
     OperatorScopedAuth,
     RoleAssembly,
@@ -53,9 +58,13 @@ from .config_v2_assembly import (
     assemble_operator_adapter,
     assemble_operator_metadata,
 )
-from .scope_config_inventory import run_harbor_inventory
+from .scope_config_inventory import (
+    WALK_SOFT_BUDGET_SECONDS,
+    run_harbor_inventory,
+)
 from .shared import utcnow
 from .scope_config_pages import (
+    MOUNT_PREFIX,
     SECURITY_HEADERS,
     candidates_page,
     confirm_form,
@@ -143,10 +152,20 @@ MULTIPART_FIELDS_MAX = 4
 MULTIPART_FIELD_NAME_LENGTH_MAX = 64
 MULTIPART_SINGLE_FIELD_HEADERS_BYTES_MAX = 2048
 MULTIPART_ALLOWED_FIELDS = frozenset({"csrf_token", "repositories_file"})
-LISTEN_BACKLOG = 8
-DEFAULT_PORT = 8081
-READ_WEB_DEFAULT_PORT = 8080
 URLENCODED_PAIRS_MAX = 20000
+
+# Inbound request-read total deadline D (design §4 / I-6): from the point the
+# handler becomes observable, the request line + headers + body must be read
+# in full within D seconds or the connection is closed with zero side effects
+# and the single request thread returns to accept.  D does NOT bound the
+# processing segment.  Frozen in tests (10-30s window; coder-chosen).
+SCOPE_REQUEST_READ_DEADLINE_SECONDS = 10
+
+# The console is served by the API process under one fixed mount prefix; the
+# canonical constant lives beside the page links (crl.scope_config_pages).
+# API-legal loopback bind domain (the mounted constructor accepts the same
+# host surface as the API, including 8080).
+LOOPBACK_BINDS = frozenset({"127.0.0.1", "::1"})
 
 # Browser-submitted infrastructure fields are never legitimate input.
 FORBIDDEN_BODY_FIELDS = frozenset({
@@ -408,7 +427,11 @@ def parse_manual_lines(
 
 @dataclass(slots=True)
 class OperatorRuntime:
-    """Startup-frozen operator runtime (no per-request configuration)."""
+    """Startup-frozen console runtime (no per-request configuration).
+
+    Built by the API startup from the single-read raw v2 document and its
+    already-validated document; the console never re-reads or re-validates.
+    """
 
     doc: ValidatedConfigDocument
     base_raw: dict[str, Any]
@@ -416,13 +439,16 @@ class OperatorRuntime:
     resolver: SecretResolver
     listen_host: str
     port: int
-    timeout_budget_seconds: int
     session: OperatorSession
     data_dir: str
 
     @property
+    def host_header(self) -> str:
+        return _host_header(self.listen_host, self.port)
+
+    @property
     def origin(self) -> str:
-        return f"http://{self.listen_host}:{self.port}"
+        return f"http://{self.host_header}"
 
     def registry_adapters(self) -> list[tuple[str, str, str]]:
         """Declared Registry adapters: (id, implementation, origin)."""
@@ -441,34 +467,39 @@ class OperatorRuntime:
         return sorted(app.slug for app in self.doc.applications)
 
 
+def _host_header(host: str, port: int) -> str:
+    """Format a Host header value, bracketing IPv6 literals."""
+    literal = f"[{host}]" if ":" in host else host
+    return f"{literal}:{port}"
+
+
 def _fail_startup(reason: str) -> "NoReturn":
     raise SystemExit(f"scope_config_operator: {reason}")
 
 
 def build_runtime(
     *,
+    doc: ValidatedConfigDocument,
     base_raw: dict[str, Any],
     resolver: SecretResolver,
-    listen_host: str = "127.0.0.1",
-    port: int = DEFAULT_PORT,
-    timeout_budget_seconds: int = 300,
+    listen_host: str,
+    port: int,
+    data_dir: str,
 ) -> OperatorRuntime:
-    """Validate the document and assemble the operator role (startup)."""
-    if listen_host != "127.0.0.1":
+    """Assemble the mounted console runtime (mounted-runtime seam).
+
+    Consumes the API-parsed listen host/port/data dir, the already-validated
+    document and the same single-read raw document.  It does NOT read a file
+    or re-validate the document; host/port follow the API's legal domain.
+    """
+    if listen_host not in LOOPBACK_BINDS:
         _fail_startup(
-            "listen_host must be 127.0.0.1 (loopback-only tool)")
-    if not isinstance(port, int) or not 0 <= port <= 65535:
+            "listen_host must be 127.0.0.1 or ::1 (loopback-only tool)")
+    if isinstance(port, bool) or not isinstance(port, int) \
+            or not 0 <= port <= 65535:
         _fail_startup("port must be an int in 0..65535 (0 = ephemeral)")
-    if port == READ_WEB_DEFAULT_PORT:
-        _fail_startup(
-            "operator port must differ from the read-only Web default 8080")
-    if not isinstance(timeout_budget_seconds, int) \
-            or not 1 <= timeout_budget_seconds <= 1800:
-        _fail_startup("timeout budget must be an int in 1..1800 seconds")
-    try:
-        doc = validate_and_build_config_v2(base_raw)
-    except ConfigV2Error as exc:
-        _fail_startup(f"invalid v2 document: {exc.args[0]}")
+    if not isinstance(base_raw, dict):
+        _fail_startup("base_raw must be the startup raw document object")
     try:
         assembly = assemble_operator_metadata(doc)
     except ConfigV2Error as exc:
@@ -480,16 +511,95 @@ def build_runtime(
         resolver=resolver,
         listen_host=listen_host,
         port=port,
-        timeout_budget_seconds=timeout_budget_seconds,
         session=OperatorSession(csrf_token=new_csrf_token()),
-        data_dir=doc.runtime.data_dir,
+        data_dir=data_dir or doc.runtime.data_dir,
     )
 
 
-class OperatorHandler(BaseHTTPRequestHandler):
-    """Single-threaded management handler (server binds the runtime)."""
+class _ReadDeadlineRawIO(io.RawIOBase):
+    """Raw socket reader that re-arms the request-read deadline per recv.
 
-    runtime: OperatorRuntime  # set by run_operator_server
+    Re-computing the remaining time before every socket read is what makes
+    the total read deadline hold against a slow drip-feed: a fixed per-read
+    idle timeout would be reset by each dribble.
+    """
+
+    def __init__(self, raw: Any, sock: Any, handler: Any) -> None:
+        self._raw = raw
+        self._sock = sock
+        self._handler = handler
+
+    def readable(self) -> bool:
+        return True
+
+    def readinto(self, buffer: Any) -> int:
+        remaining = (
+            self._handler._request_read_deadline_at - time.monotonic())
+        if remaining <= 0:
+            raise TimeoutError("request read deadline exceeded")
+        self._sock.settimeout(remaining)
+        try:
+            return self._raw.readinto(buffer)
+        except TimeoutError:
+            raise TimeoutError("request read deadline exceeded") from None
+        finally:
+            # The deadline bounds the read segment only; processing and
+            # response writes must not inherit a (possibly tiny) timeout.
+            self._sock.settimeout(None)
+
+    def close(self) -> None:
+        try:
+            self._raw.close()
+        finally:
+            super().close()
+
+
+class ReadDeadlineHandlerMixin:
+    """Enforce the inbound request-read total deadline D (design §4 / I-6).
+
+    From the point this handler becomes observable, request line + headers +
+    body must be read within ``read_deadline_seconds``; otherwise the read
+    raises and the connection is closed with zero side effects.  D does not
+    bound the processing segment.
+    """
+
+    read_deadline_seconds = SCOPE_REQUEST_READ_DEADLINE_SECONDS
+
+    def setup(self) -> None:
+        super().setup()
+        self._request_read_deadline_at = (
+            time.monotonic() + self.read_deadline_seconds)
+        buffered = self.rfile
+        detach = getattr(buffered, "detach", None)
+        if detach is None:
+            return
+        try:
+            raw = detach()
+        except (AttributeError, ValueError):
+            return
+        # Keep the detached wrapper alive: its own close is a no-op once
+        # detached, so no second socket owner is created.
+        self._detached_rfile = buffered
+        self.rfile = io.BufferedReader(
+            _ReadDeadlineRawIO(raw, self.connection, self), buffer_size=8192)
+
+    def handle(self) -> None:
+        try:
+            super().handle()
+        except TimeoutError:
+            self.close_connection = True
+
+
+class ScopeConsoleMixin:
+    """Mounted scope-console request handling (single-threaded).
+
+    The API handler routes every ``/scope`` (or ``/scope/...``) request here
+    before its own route/method gate; this mixin decides the result with its
+    own frozen route table and response headers.  It never writes scope
+    authority: the request thread only enqueues Operation rows.
+    """
+
+    runtime: OperatorRuntime
     server_version = "ScopeConfigOperator/1.0"
 
     # -- response helpers -------------------------------------------------
@@ -526,7 +636,18 @@ class OperatorHandler(BaseHTTPRequestHandler):
 
     # -- request entry ------------------------------------------------------
 
-    def do_GET(self) -> None:
+    def scope_dispatch(self, method: str) -> None:
+        """Serve one mounted request under the console's own route table."""
+        if method == "GET":
+            self._scope_run_get()
+        elif method == "POST":
+            self._scope_run_post()
+        else:
+            self._refused(
+                OPERATOR_METHOD_NOT_ALLOWED,
+                "only GET and POST are served", 405)
+
+    def _scope_run_get(self) -> None:
         try:
             self._handle_get()
         except OperatorError as exc:
@@ -545,7 +666,7 @@ class OperatorHandler(BaseHTTPRequestHandler):
             except (BrokenPipeError, ConnectionResetError):
                 pass
 
-    def do_POST(self) -> None:
+    def _scope_run_post(self) -> None:
         try:
             self._handle_post()
         except _DuplicateSubmission:
@@ -555,7 +676,7 @@ class OperatorHandler(BaseHTTPRequestHandler):
         except (BrokenPipeError, ConnectionResetError):
             pass
         except Exception:
-            # Same fail-closed catch-all as do_GET (see above).
+            # Same fail-closed catch-all as the GET path (see above).
             try:
                 self._refused(
                     OPERATOR_INPUT_REJECTED, "internal processing failure",
@@ -563,37 +684,22 @@ class OperatorHandler(BaseHTTPRequestHandler):
             except (BrokenPipeError, ConnectionResetError):
                 pass
 
-    def do_PUT(self) -> None:
-        self._refused(OPERATOR_METHOD_NOT_ALLOWED,
-                       "only GET and POST are served", 405)
-
-    def do_DELETE(self) -> None:
-        self._refused(OPERATOR_METHOD_NOT_ALLOWED,
-                       "only GET and POST are served", 405)
-
-    def do_PATCH(self) -> None:
-        self._refused(OPERATOR_METHOD_NOT_ALLOWED,
-                       "only GET and POST are served", 405)
-
-    def do_HEAD(self) -> None:
-        self._refused(OPERATOR_METHOD_NOT_ALLOWED,
-                       "only GET and POST are served", 405)
-
-    def do_OPTIONS(self) -> None:
-        self._refused(OPERATOR_METHOD_NOT_ALLOWED,
-                       "only GET and POST are served", 405)
-
     # -- gates ----------------------------------------------------------------
 
     def _split_path(self) -> tuple[str, str]:
         parsed = urlsplit(self.path)
-        return parsed.path, parsed.query
+        path = parsed.path
+        if path == MOUNT_PREFIX:
+            path = "/"
+        elif path.startswith(MOUNT_PREFIX + "/"):
+            path = path[len(MOUNT_PREFIX):]
+        path = path.rstrip("/") or "/"
+        return path, parsed.query
 
     def _require_host(self) -> None:
         runtime = self.runtime
-        expected = f"{runtime.listen_host}:{runtime.port}"
         host = self.headers.get("Host", "")
-        if host != expected:
+        if host != runtime.host_header:
             raise OperatorError(
                 OPERATOR_ORIGIN_REJECTED,
                 "Host must exactly match the loopback origin", 403)
@@ -1014,7 +1120,6 @@ class OperatorHandler(BaseHTTPRequestHandler):
                     max_response_bytes=limits.max_response_bytes,
                     page_size=limits.page_size,
                     max_pages=limits.max_pages,
-                    timeout_budget_seconds=self.runtime.timeout_budget_seconds,
                 )
             except AdapterContractError as exc:
                 code = exc.args[0] if exc.args else OPERATOR_INPUT_REJECTED
@@ -1366,7 +1471,7 @@ class OperatorHandler(BaseHTTPRequestHandler):
         budget = InventoryBudget(
             max_requests=1000,
             deadline_monotonic=(
-                time.monotonic() + self.runtime.timeout_budget_seconds),
+                time.monotonic() + WALK_SOFT_BUDGET_SECONDS),
         )
         named = OciNamedResolver(
             adapter=adapter,
@@ -1724,8 +1829,43 @@ class OperatorHandler(BaseHTTPRequestHandler):
             self.send_header(name, value)
         self.send_header("Content-Type", "text/html; charset=utf-8")
         self.send_header("Content-Length", "0")
-        self.send_header("Location", location)
+        self.send_header("Location", f"{MOUNT_PREFIX}{location}")
         self.end_headers()
+
+
+class OperatorHandler(ReadDeadlineHandlerMixin, ScopeConsoleMixin,
+                      BaseHTTPRequestHandler):
+    """Console handler serving the frozen surface under ``/scope``.
+
+    The production mount is the API's ``_Handler`` (see ``crl.api``), which
+    routes ``/scope`` to this mixin; this concrete class keeps the console
+    directly instantiable for tests and remains the importable module
+    implementation.  It defines no bind path — the standalone 8081 listener
+    is retired.
+    """
+
+    runtime: OperatorRuntime
+
+    def do_GET(self) -> None:
+        self.scope_dispatch("GET")
+
+    def do_POST(self) -> None:
+        self.scope_dispatch("POST")
+
+    def do_PUT(self) -> None:
+        self.scope_dispatch("PUT")
+
+    def do_DELETE(self) -> None:
+        self.scope_dispatch("DELETE")
+
+    def do_PATCH(self) -> None:
+        self.scope_dispatch("PATCH")
+
+    def do_HEAD(self) -> None:
+        self.scope_dispatch("HEAD")
+
+    def do_OPTIONS(self) -> None:
+        self.scope_dispatch("OPTIONS")
 
 
 class _DuplicateSubmission(Exception):
@@ -1883,76 +2023,24 @@ class _EnvSecretResolver:
         return value if isinstance(value, str) and value else None
 
 
-def load_base_document(path: str) -> dict[str, Any]:
-    """Read and JSON-parse the startup v2 document (bounded, read-only)."""
-    try:
-        with open(path, "rb") as handle:
-            raw = handle.read(4 * 1024 * 1024 + 1)
-    except OSError as exc:
-        _fail_startup(f"cannot read config document: {exc.strerror}")
-    if len(raw) > 4 * 1024 * 1024:
-        _fail_startup("config document exceeds 4MiB")
-    try:
-        import json as _json
-        doc = _json.loads(raw.decode("utf-8"))
-    except (UnicodeDecodeError, ValueError):
-        _fail_startup("config document is not valid UTF-8 JSON")
-    if not isinstance(doc, dict):
-        _fail_startup("config document must be a JSON object")
-    return doc
-
-
-def run_operator_server(runtime: OperatorRuntime) -> None:
-    """Bind loopback and serve the frozen surface until interrupted."""
-    handler = OperatorHandler
-    handler.runtime = runtime
-    try:
-        server = HTTPServer(
-            (runtime.listen_host, runtime.port), handler,
-            bind_and_activate=False,
-        )
-        server.request_queue_size = LISTEN_BACKLOG
-        server.server_bind()
-        server.server_activate()
-    except OSError as exc:
-        _fail_startup(f"cannot bind {runtime.listen_host}:{runtime.port}: "
-                      f"{exc.strerror or exc}")
-    print(  # noqa: T201 - startup line, no selectors or values
-        f"scope_config_operator listening on "
-        f"{runtime.listen_host}:{runtime.port}")
-    try:
-        server.serve_forever(poll_interval=0.1)
-    except KeyboardInterrupt:
-        pass
-    finally:
-        server.server_close()
-        runtime.session.clear()
+# Stable, value-free retirement notice for the retired standalone listener.
+SCOPE_CONSOLE_MERGED_MESSAGE = (
+    "scope_config_operator: the standalone 8081 listener is retired; "
+    "the scope console is served by crl.api at /scope"
+)
 
 
 def main(argv: list[str] | None = None) -> int:
-    """CLI entrypoint: ``python -m crl.scope_config_operator --config …``."""
-    import argparse
-    parser = argparse.ArgumentParser(
-        prog="crl.scope_config_operator",
-        description="Loopback explicit-scope configuration assistant "
-                    "(candidate fragments only; zero persistence).",
-    )
-    parser.add_argument("--config", required=True,
-                        help="startup v2 document path (read-only)")
-    parser.add_argument("--port", type=int, default=DEFAULT_PORT)
-    parser.add_argument("--listen-host", default="127.0.0.1")
-    parser.add_argument("--timeout-budget", type=int, default=300)
-    args = parser.parse_args(argv)
-    base_raw = load_base_document(args.config)
-    runtime = build_runtime(
-        base_raw=base_raw,
-        resolver=_EnvSecretResolver(),
-        listen_host=args.listen_host,
-        port=args.port,
-        timeout_budget_seconds=args.timeout_budget,
-    )
-    run_operator_server(runtime)
-    return 0
+    """Retired standalone entrypoint: never binds a listening socket.
+
+    ``python -m crl.scope_config_operator`` is kept only as an importable,
+    non-listening compatibility stub.  It opens no socket, resolves no
+    selector, and exits non-zero with a stable, Secret-free notice pointing at
+    the merged 8090 ``/scope`` console.
+    """
+    del argv
+    print(SCOPE_CONSOLE_MERGED_MESSAGE, file=sys.stderr)
+    return 2
 
 
 if __name__ == "__main__":

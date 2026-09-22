@@ -32,14 +32,24 @@ SECURITY_HEADERS = (
 HTML_CONTENT_TYPE = "text/html; charset=utf-8"
 JSON_DOWNLOAD_TYPE = "application/json"
 
-# Static long-operation copy (R1a A-1): the operator serves requests on a
-# single thread, so one inventory walk occupies the only request thread for
-# minutes.  This is static guidance text only — no live in-flight busy
-# response is claimed anywhere.
+# The console is mounted by the API process under a single path prefix; every
+# form action and internal link is an absolute same-origin /scope/... path.
+MOUNT_PREFIX = "/scope"
+
+# Static long-operation copy (R1a A-1, updated by the 8090 merge): the console
+# shares the API's single request thread, so one inventory walk occupies it
+# for minutes.  Inbound request reads are capped by the process read deadline;
+# the walk itself stops starting new logical GETs once it passes the soft walk
+# budget and returns a non-authoritative partial.  Completion time is NOT
+# bounded (accepted residual).  This is static guidance text only — no live
+# in-flight busy response is claimed anywhere.
 LONG_OPERATION_NOTE = (
-    "Inventory walks the registry serially on the single operator thread "
-    "and may take several minutes; submit Refetch once and wait instead "
-    "of resubmitting."
+    "The scope console runs on the API's single request thread: inventory "
+    "walks the registry serially and may occupy that thread for minutes. "
+    "Inbound request reads are capped by the server read deadline; a walk "
+    "stops starting new logical requests once it passes the soft walk budget "
+    "and returns a non-authoritative partial. Completion time is not bounded; "
+    "submit Refetch once and wait instead of resubmitting."
 )
 
 
@@ -70,7 +80,7 @@ def error_page(code: str, reason: str, *, status_note: str = "") -> str:
         f"<p>Error code: <code>{_esc(code)}</code></p>\n"
         f"<p>Reason: {_esc(reason)}</p>\n"
         f"{extra}"
-        f"<p><a href=\"/\">Back to start</a></p>\n",
+        f"<p><a href=\"{MOUNT_PREFIX}/\">Back to start</a></p>\n",
     )
 
 
@@ -99,7 +109,8 @@ def start_page(
     """Adapter/application choice (GET /): no network, no mutation."""
     note = f"<p>{_esc(notice)}</p>\n" if notice else ""
     forward = (
-        "<p><a href=\"/candidates\">Continue to candidates</a></p>\n"
+        f"<p><a href=\"{MOUNT_PREFIX}/candidates\">Continue to candidates</a>"
+        f"</p>\n"
         if show_continue else ""
     )
     options = "\n".join(
@@ -119,7 +130,7 @@ def start_page(
         f"anywhere until an administrator downloads and reviews the output."
         f"</p>\n{note}{forward}"
         f"<h2>1. Choose adapter and application</h2>\n"
-        f"<form method=\"post\" action=\"/select\">\n"
+        f"<form method=\"post\" action=\"{MOUNT_PREFIX}/select\">\n"
         f"{_hidden_csrf(csrf_token)}"
         f"<p><label>Registry adapter<br>\n"
         f"<select name=\"adapter_id\">\n{options}\n</select></label></p>\n"
@@ -149,13 +160,13 @@ def inventory_groups_fragment(
     parts = [
         f"<h2>2. Harbor inventory (project grouping is display only)</h2>\n",
         f"<p>{_esc(LONG_OPERATION_NOTE)}</p>\n",
-        f"<form method=\"post\" action=\"/inventory\">\n"
+        f"<form method=\"post\" action=\"{MOUNT_PREFIX}/inventory\">\n"
         f"{_hidden_csrf(csrf_token)}"
         f"{idem}"
         f"<p><button type=\"submit\" name=\"refetch\" value=\"1\">"
         f"Refetch inventory</button></p>\n"
         f"</form>\n",
-        f"<form method=\"post\" action=\"/select\">\n"
+        f"<form method=\"post\" action=\"{MOUNT_PREFIX}/select\">\n"
         f"{_hidden_csrf(csrf_token)}",
     ]
     for project, rows, error in groups:
@@ -179,7 +190,8 @@ def inventory_groups_fragment(
         "<p><label>Withdraw a repository from the selection<br>\n"
         "<input type=\"text\" name=\"withdraw\" size=\"48\"></label></p>\n"
         "<p><button type=\"submit\">Update selection</button></p>\n"
-        "<p>After updating, continue to <a href=\"/preview\">preview</a> "
+        f"<p>After updating, continue to "
+        f"<a href=\"{MOUNT_PREFIX}/preview\">preview</a> "
         "to review the candidate diff.</p>\n"
         "</form>\n")
     return "".join(parts)
@@ -228,7 +240,7 @@ def manual_page(
         f"<p>Adapter: {_esc(adapter_id)}; "
         f"application: {_esc(application)}</p>\n{note}"
         f"<h2>2. Manual repository input (no catalog probing)</h2>\n"
-        f"<form method=\"post\" action=\"/select\">\n"
+        f"<form method=\"post\" action=\"{MOUNT_PREFIX}/select\">\n"
         f"{_hidden_csrf(csrf_token)}"
         f"<p><label>Single repository path<br>\n"
         f"<input type=\"text\" name=\"single\" size=\"64\"></label></p>\n"
@@ -237,7 +249,7 @@ def manual_page(
         f"</label></p>\n"
         f"<p><button type=\"submit\">Import single/bulk</button></p>\n"
         f"</form>\n"
-        f"<form method=\"post\" action=\"/select\" "
+        f"<form method=\"post\" action=\"{MOUNT_PREFIX}/select\" "
         f"enctype=\"multipart/form-data\">\n"
         f"{_hidden_csrf(csrf_token)}"
         f"<p><label>Repository file (text, one path per line)<br>\n"
@@ -266,7 +278,7 @@ def resolve_page(
         f"origin: {_esc(origin)}</p>\n",
         note,
         "<h2>3. Resolve tags to digests (explicit action only)</h2>\n",
-        "<form method=\"post\" action=\"/resolve\">\n",
+        f"<form method=\"post\" action=\"{MOUNT_PREFIX}/resolve\">\n",
         _hidden_csrf(csrf_token),
         _hidden_idempotency(idempotency_token),
     ]
@@ -294,7 +306,8 @@ def resolve_page(
         "<p><button type=\"submit\">Apply</button></p>\n"
         "</form>\n")
     parts.append(
-        "<p>Next: <a href=\"/preview\">Continue to preview</a></p>\n")
+        f"<p>Next: <a href=\"{MOUNT_PREFIX}/preview\">"
+        "Continue to preview</a></p>\n")
     parts.append(groups_fragment)
     return page("Scope configuration operator", "".join(parts))
 
@@ -311,7 +324,7 @@ def confirm_form(
         f"<h2>4. Confirm selection</h2>\n"
         f"<p>{repos} repositories / {tags} tags / {digests} digests "
         f"selected.</p>\n"
-        f"<form method=\"post\" action=\"/confirm\">\n"
+        f"<form method=\"post\" action=\"{MOUNT_PREFIX}/confirm\">\n"
         f"{_hidden_csrf(csrf_token)}"
         f"{_hidden_idempotency(idempotency_token)}"
         f"<input type=\"hidden\" name=\"version\" value=\"{version}\">\n"
@@ -320,7 +333,7 @@ def confirm_form(
         f"it as a download-only candidate.</label></p>\n"
         f"<p><button type=\"submit\">Confirm</button></p>\n"
         f"</form>\n"
-        f"<form method=\"post\" action=\"/clear\">\n"
+        f"<form method=\"post\" action=\"{MOUNT_PREFIX}/clear\">\n"
         f"{_hidden_csrf(csrf_token)}"
         f"<p><button type=\"submit\">Clear session</button></p>\n"
         f"</form>\n"
@@ -335,7 +348,7 @@ def preview_page(
     note = f"<p>{_esc(notice)}</p>\n" if notice else ""
     report = "".join(f"<li>{_esc(line)}</li>\n" for line in report_lines)
     download = (
-        "<p>Next: <a href=\"/export\">Download export</a></p>\n"
+        f"<p>Next: <a href=\"{MOUNT_PREFIX}/export\">Download export</a></p>\n"
         if export_ready else ""
     )
     return page(
@@ -365,7 +378,7 @@ def candidates_page(
         "Scope configuration operator",
         f"{context}{note}{groups_fragment}"
         f"<h2>Current candidates</h2>\n<ul>\n{report}</ul>\n"
-        f"<p><a href=\"/\">Back to start</a></p>\n",
+        f"<p><a href=\"{MOUNT_PREFIX}/\">Back to start</a></p>\n",
     )
 
 
@@ -383,8 +396,8 @@ def status_page(detail: dict | None, notice: str | None = None) -> str:
             "Scope configuration operator",
             f"{note}<h2>Sync operation</h2>\n"
             f"<p>No sync Operation was enqueued in this session.</p>\n"
-            f"<p><a href=\"/preview\">Back to preview</a> · "
-            f"<a href=\"/\">Back to start</a></p>\n",
+            f"<p><a href=\"{MOUNT_PREFIX}/preview\">Back to preview</a> · "
+            f"<a href=\"{MOUNT_PREFIX}/\">Back to start</a></p>\n",
         )
     events = detail.get("events", [])
     rows = "".join(
@@ -406,7 +419,7 @@ def status_page(detail: dict | None, notice: str | None = None) -> str:
         f"<p>Created: {_esc(detail.get('createdAt'))}; "
         f"updated: {_esc(detail.get('updatedAt'))}</p>\n"
         f"<h3>Recent events</h3>\n<ul>\n{rows}</ul>\n"
-        f"<p><a href=\"/status\">Refresh</a> · "
-        f"<a href=\"/preview\">Back to preview</a> · "
-        f"<a href=\"/\">Back to start</a></p>\n",
+        f"<p><a href=\"{MOUNT_PREFIX}/status\">Refresh</a> · "
+        f"<a href=\"{MOUNT_PREFIX}/preview\">Back to preview</a> · "
+        f"<a href=\"{MOUNT_PREFIX}/\">Back to start</a></p>\n",
     )

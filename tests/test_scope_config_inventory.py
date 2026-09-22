@@ -43,6 +43,7 @@ from crl.config_v2_assembly import OperatorScopedAuth
 from crl.http_transport import BoundedHTTPTransport
 from crl.scope_config_inventory import (
     CountingTransport,
+    WALK_SOFT_BUDGET_SECONDS,
     run_harbor_inventory,
 )
 from crl.scope_config_session import OperatorSession, new_csrf_token
@@ -454,7 +455,7 @@ class OrchestrationTests(unittest.TestCase):
                 password="synthetic-operator-pass"),
             session=self.session,
             timeout_seconds=5, max_response_bytes=1 << 20,
-            page_size=10, max_pages=4, timeout_budget_seconds=60)
+            page_size=10, max_pages=4)
         params.update(overrides)
         return run_harbor_inventory(**params)
 
@@ -519,7 +520,7 @@ class OrchestrationTests(unittest.TestCase):
                 auth=OperatorScopedAuth(adapter_id="harbor.obs"),
                 session=self.session,
                 timeout_seconds=5, max_response_bytes=1 << 20,
-                page_size=10, max_pages=4, timeout_budget_seconds=60)
+                page_size=10, max_pages=4)
 
     def test_counting_transport_cap(self):
         transport = CountingTransport(max_requests=1)
@@ -538,6 +539,103 @@ class OrchestrationTests(unittest.TestCase):
         notices = self._run(self._doc())
         self.assertTrue(any("authoritative" in n for n in notices))
         self.assertEqual(self.session.candidates, {})
+
+
+class _StepClock:
+    """Deterministic monotonic clock: first value, then last value forever."""
+
+    def __init__(self, values: list[float]) -> None:
+        self._values = list(values)
+
+    def __call__(self) -> float:
+        if len(self._values) > 1:
+            return self._values.pop(0)
+        return self._values[0]
+
+
+class WalkSoftBudgetTests(unittest.TestCase):
+    """SCOPE-CE-BUDGET (soft semantics): B stops new logical GETs, not time.
+
+    The inventory walk observes :data:`WALK_SOFT_BUDGET_SECONDS` at the
+    existing pre-action checkpoints.  A fake monotonic clock crossing B before
+    the first checkpoint must stop the walk with a non-authoritative partial
+    and zero Provider requests.  The residual is explicit: an action already
+    admitted before B keeps its own pagination and completion time is
+    unbounded (see design §5.2); these tests never assert a time bound.
+    """
+
+    def setUp(self):
+        self.fake = FakeHarbor()
+        self.addCleanup(self.fake.close)
+        self.session = OperatorSession(csrf_token=new_csrf_token())
+
+    def _doc(self):
+        return validate_and_build_config_v2({
+            "config_version": 2,
+            "runtime": {"data_dir": "data", "listen_host": "127.0.0.1",
+                        "listen_port": 8080},
+            "limits": {"request_timeout_seconds": 5,
+                       "max_response_bytes": 1 << 20,
+                       "max_pages": 4, "page_size": 10, "max_attempts": 1},
+            "adapters": [
+                {"id": "harbor.obs", "implementation": "builtin.harbor.v1",
+                 "registry_origin": self.fake.origin, "allow_http": True,
+                 "registry_credential": {"type": "none"},
+                 "token_realms": []},
+            ],
+            "applications": [{"slug": "shop"}],
+            "targets": [],
+            "verification_policies": [],
+        })
+
+    def _run(self, doc, time_fn):
+        return run_harbor_inventory(
+            adapter=doc.adapter_by_id["harbor.obs"],
+            auth=OperatorScopedAuth(
+                adapter_id="harbor.obs",
+                username="synthetic-operator-user",
+                password="synthetic-operator-pass"),
+            session=self.session,
+            timeout_seconds=5, max_response_bytes=1 << 20,
+            page_size=10, max_pages=4, time_fn=time_fn)
+
+    def _serve_basic(self):
+        self.fake.projects_pages = {1: (200, [_project("team")])}
+        self.fake.repos_pages = {("team", 1): (200, [_repo("team", "app")])}
+        self.fake.artifacts_pages = {
+            ("team", "app", 1): (200, [_artifact("a" * 64, ["stable"])])}
+
+    def test_soft_budget_constant_is_frozen(self):
+        # B is a fixed named code constant (300s), not a configuration key.
+        self.assertEqual(WALK_SOFT_BUDGET_SECONDS, 300)
+
+    def _crossing_clock(self) -> "_StepClock":
+        return _StepClock([0.0, float(WALK_SOFT_BUDGET_SECONDS) + 1.0])
+
+    def test_budget_checkpoint_stops_new_logical_get_and_is_partial(self):
+        self._serve_basic()
+        notices = self._run(self._doc(), self._crossing_clock())
+        # No logical GET (project/repository/tag) was started.
+        self.assertEqual(self.fake.requests, [])
+        self.assertTrue(any("partial" in n for n in notices), notices)
+        self.assertEqual(self.session.candidates, {})
+        self.assertEqual(self.session.tag_options, {})
+
+    def test_disabling_budget_checkpoint_breaks_the_counterexample(self):
+        # Sensitivity control: with the pre-action checkpoint disabled the same
+        # fake clock no longer stops the walk, so a new logical GET starts.
+        self._serve_basic()
+        from crl.collectors.harbor_inventory import HarborInventoryReader
+
+        original = HarborInventoryReader._consume
+        HarborInventoryReader._consume = lambda self, budget: None
+        try:
+            self._run(self._doc(), self._crossing_clock())
+        finally:
+            HarborInventoryReader._consume = original
+        self.assertTrue(
+            self.fake.requests,
+            "disabling the soft-budget checkpoint must start a logical GET")
 
 
 if __name__ == "__main__":

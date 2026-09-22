@@ -153,7 +153,7 @@ class FormSemanticsTests(unittest.TestCase):
     def test_resolve_form_posts_with_idempotency(self):
         html_text = resolve_page(
             "a", "b", "c", [("team/app", ("t",), None)], "csrf", "IDEM")
-        self.assertIn("action=\"/resolve\"", html_text)
+        self.assertIn("action=\"/scope/resolve\"", html_text)
         self.assertIn("name=\"idempotency_token\" value=\"IDEM\"", html_text)
         self.assertIn("name=\"tags:team/app\"", html_text)
 
@@ -169,12 +169,12 @@ class R1aFirstRunAndGuidanceTests(unittest.TestCase):
             [("oci.x", "impl", "http://127.0.0.1:1")], ["example"], "csrf",
             show_continue=True)
         self.assertIn("Continue to candidates", guided)
-        self.assertIn("href=\"/candidates\"", guided)
+        self.assertIn("href=\"/scope/candidates\"", guided)
 
     def test_empty_inventory_page_is_first_run_entry_with_refetch(self):
         html_text = inventory_page("oci.x", "example", [], "csrf")
         self.assertIn("Refetch inventory", html_text)
-        self.assertIn("action=\"/inventory\"", html_text)
+        self.assertIn("action=\"/scope/inventory\"", html_text)
         self.assertIn(_esc(LONG_OPERATION_NOTE), html_text)
 
     def test_fragment_carries_long_operation_note_and_preview_guidance(self):
@@ -183,7 +183,7 @@ class R1aFirstRunAndGuidanceTests(unittest.TestCase):
         self.assertIn("Refetch inventory", fragment)
         self.assertIn(_esc(LONG_OPERATION_NOTE), fragment)
         self.assertIn("Update selection", fragment)
-        self.assertIn("href=\"/preview\"", fragment)
+        self.assertIn("href=\"/scope/preview\"", fragment)
         self.assertNotIn("idempotency_token", fragment)
 
     def test_fragment_refetch_carries_idempotency_token_when_given(self):
@@ -226,13 +226,13 @@ class ForwardLinkTests(unittest.TestCase):
         html_text = resolve_page(
             "a", "b", "c", [("team/app", ("t",), None)], "csrf", "idem")
         self.assertIn("Continue to preview", html_text)
-        self.assertIn("href=\"/preview\"", html_text)
+        self.assertIn("href=\"/scope/preview\"", html_text)
 
     def test_preview_shows_export_link_only_when_ready(self):
-        self.assertNotIn("href=\"/export\"", preview_page([], ""))
+        self.assertNotIn("href=\"/scope/export\"", preview_page([], ""))
         ready = preview_page([], "", export_ready=True)
         self.assertIn("Download export", ready)
-        self.assertIn("href=\"/export\"", ready)
+        self.assertIn("href=\"/scope/export\"", ready)
 
 
 if __name__ == "__main__":

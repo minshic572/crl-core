@@ -10,6 +10,11 @@ the per-action request cap precisely; exhaustion fails the walk closed
 (partial, never authoritative).  Credential values arrive as an action-local
 scoped projection and stay in locals — never in pages, logs, exceptions, or
 session state.
+
+The walk budget is the fixed named code constant
+:data:`WALK_SOFT_BUDGET_SECONDS` (soft target, no config key): at an existing
+pre-action checkpoint the walk stops starting new logical GETs and returns a
+non-authoritative partial.  It is not a completion-time bound.
 """
 
 from __future__ import annotations
@@ -38,6 +43,14 @@ INVENTORY_CAPABILITY_MISSING = "inventory_capability_missing"
 
 # Per-action network budget (task numeric_bounds).
 HTTP_REQUESTS_PER_RUN_MAX = 1000
+
+# Walk soft budget B (design §5.1; fixed named code constant, no config key).
+# The inventory walk stops starting NEW logical GETs (including their
+# pagination) once an existing pre-action checkpoint observes this soft
+# target, and returns a non-authoritative partial.  B is a soft target, not
+# a completion-time bound: an action already admitted before B keeps its own
+# pagination and completion time stays unbounded (accepted residual).
+WALK_SOFT_BUDGET_SECONDS = 300
 
 
 class CountingTransport(BoundedHTTPTransport):
@@ -119,7 +132,6 @@ def run_harbor_inventory(
     max_response_bytes: int,
     page_size: int,
     max_pages: int,
-    timeout_budget_seconds: int,
     max_requests: int = HTTP_REQUESTS_PER_RUN_MAX,
     time_fn: Callable[[], float] | None = None,
 ) -> list[str]:
@@ -141,7 +153,7 @@ def run_harbor_inventory(
         max_response_bytes=max_response_bytes,
         max_requests=max_requests,
     )
-    deadline = clock() + timeout_budget_seconds
+    deadline = clock() + WALK_SOFT_BUDGET_SECONDS
     budget = InventoryBudget(
         max_requests=max_requests, deadline_monotonic=deadline)
     reader = HarborInventoryReader(

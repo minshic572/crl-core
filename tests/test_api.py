@@ -3,6 +3,7 @@ Tests for the HTTP API — health, summary, static UI, error handling, security.
 """
 
 import http.client
+import ast
 import json
 import os
 import sqlite3
@@ -334,6 +335,137 @@ class APITestCase(unittest.TestCase):
         html_str = raw.decode("utf-8", errors="replace")
         script_count = html_str.count("<script")
         self.assertLessEqual(script_count, 2)
+
+
+_API_PY = Path(__file__).resolve().parent.parent / "crl" / "api.py"
+
+# Frozen token-protected handler set, derived mechanically from the actual
+# ``_ops_check_admin_token(self)`` call points (design §6.1).
+FROZEN_TOKEN_HANDLERS = frozenset({
+    "_create_operation",
+    "_cancel_operation",
+    "_artifact_evidence_batches_preview",
+    "_artifact_evidence_batches_create",
+    "_artifact_evidence_batch_cancel",
+})
+
+
+def derive_admin_token_handlers(source: str) -> frozenset[str]:
+    """Return the enclosing function names of every admin-token call point."""
+    tree = ast.parse(source)
+    handlers: set[str] = set()
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.FunctionDef):
+            continue
+        for child in ast.walk(node):
+            if (isinstance(child, ast.Call)
+                    and isinstance(child.func, ast.Name)
+                    and child.func.id == "_ops_check_admin_token"):
+                handlers.add(node.name)
+    return frozenset(handlers)
+
+
+class AdminTokenRouteSetTests(unittest.TestCase):
+    """SCOPE-CE-TOKEN-BYPASS: the five Admin Token gates stay intact."""
+
+    # (method, path, body, request headers) for the frozen protected set.
+    ROUTES = (
+        ("POST", "/api/v1/operations",
+         b'{"operationType":"verify-artifact",'
+         b'"target":{"kind":"ociArtifact","artifactId":"a"}}'),
+        ("POST", "/api/v1/operations/op-nope/cancel", b"{}"),
+        ("POST", "/api/v1/artifact-evidence-batches/preview",
+         b'{"mode":"fill-gaps","artifactIds":["a"]}'),
+        ("POST", "/api/v1/artifact-evidence-batches", b"{}"),
+        ("POST", "/api/v1/artifact-evidence-batches/aeb-" + "0" * 64
+         + "/cancel", b"{}"),
+    )
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.config = TestConfig(self._tmp.name)
+        from crl.database import connect, migrate
+        conn = connect(self.config.db_path)
+        migrate(conn)
+        conn.close()
+        from crl.api import _load_static_files, create_server
+        _load_static_files()
+        self.server = create_server(self.config, self.config.db_path)
+        self._thread = threading.Thread(
+            target=self.server.serve_forever, daemon=True)
+        self._thread.start()
+        self.addCleanup(self._thread.join, 2)
+        self.addCleanup(self.server.server_close)
+        self.addCleanup(self.server.shutdown)
+        self.host = self.config.listen_host
+        self.port = self.server.server_address[1]
+
+    def _post(self, path: str, body: bytes, headers: dict) -> tuple:
+        conn = http.client.HTTPConnection(self.host, self.port, timeout=5)
+        self.addCleanup(conn.close)
+        conn.request("POST", path, body=body, headers=headers)
+        response = conn.getresponse()
+        data = response.read()
+        parsed = None
+        if data:
+            try:
+                parsed = json.loads(data)
+            except json.JSONDecodeError:
+                parsed = None
+        return response.status, parsed
+
+    def _write_counts(self) -> tuple[int, int]:
+        conn = sqlite3.connect(self.config.db_path)
+        try:
+            ops = conn.execute(
+                "SELECT COUNT(*) FROM operations").fetchone()[0]
+            scope = conn.execute(
+                "SELECT COUNT(*) FROM scope_repositories").fetchone()[0]
+        finally:
+            conn.close()
+        return ops, scope
+
+    def test_derived_call_points_equal_frozen_expected(self):
+        source = _API_PY.read_text(encoding="utf-8")
+        self.assertEqual(
+            derive_admin_token_handlers(source), FROZEN_TOKEN_HANDLERS)
+
+    def test_removal_control_changes_the_derivation(self):
+        source = _API_PY.read_text(encoding="utf-8")
+        mutated = source.replace(
+            "_ops_check_admin_token(self)", "_ops_check_admin_token_removed(self)",
+            1)
+        self.assertNotEqual(mutated, source)
+        self.assertNotEqual(
+            derive_admin_token_handlers(mutated), FROZEN_TOKEN_HANDLERS)
+        self.assertNotIn(
+            "removed(self)",
+            _API_PY.read_text(encoding="utf-8"))
+
+    def test_each_protected_route_rejects_without_token_zero_writes(self):
+        before = self._write_counts()
+        for method, path, body in self.ROUTES:
+            with self.subTest(path=path):
+                status, parsed = self._post(
+                    path, body, {"Content-Type": "application/json"})
+                self.assertEqual(status, 401, path)
+                self.assertEqual(
+                    parsed["error"]["code"], "admin_token_required", path)
+        self.assertEqual(self._write_counts(), before)
+        self.assertEqual(before, (0, 0))
+
+    def test_wrong_token_is_rejected_with_invalid_code(self):
+        before = self._write_counts()
+        for _method, path, body in self.ROUTES:
+            with self.subTest(path=path):
+                status, parsed = self._post(
+                    path, body, {"Content-Type": "application/json",
+                                 "X-CRL-Admin-Token": "wrong-token"})
+                self.assertEqual(status, 403, path)
+                self.assertEqual(
+                    parsed["error"]["code"], "admin_token_invalid", path)
+        self.assertEqual(self._write_counts(), before)
 
 
 if __name__ == "__main__":

@@ -14,9 +14,11 @@ import hashlib
 import json as _jsonmod
 import os
 import re
+import socket
 import sys
 import tempfile
 import threading
+import time
 import unittest
 import urllib.parse
 from http.server import BaseHTTPRequestHandler, HTTPServer, ThreadingHTTPServer
@@ -26,6 +28,7 @@ json = _jsonmod  # module-level json alias (helpers below use json.dumps)
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from crl.config_v2_assembly import DictSecretResolver
+from crl.config_v2 import validate_and_build_config_v2
 from crl.database import connect, migrate
 from crl.collectors.oci_named_resolve import (
     INVENTORY_PARTIAL, OCI_MANIFEST_OR_TAG_NOT_FOUND,
@@ -35,6 +38,7 @@ from crl.collectors.oci_named_resolve import (
 from crl.config_v2_assembly import OperatorScopedAuth
 from crl.oci_transport import OciTransportError
 from crl.scope_config_operator import (
+    GET_ROUTES,
     OPERATOR_BODY_TOO_LARGE,
     OPERATOR_CSRF_REJECTED,
     OPERATOR_FORBIDDEN_FIELD,
@@ -44,10 +48,14 @@ from crl.scope_config_operator import (
     OPERATOR_SESSION_EXPIRED,
     OPERATOR_UNKNOWN_ADAPTER,
     OPERATOR_VERSION_CONFLICT,
+    POST_ROUTES,
+    SCOPE_CONSOLE_MERGED_MESSAGE,
+    SCOPE_REQUEST_READ_DEADLINE_SECONDS,
     SELF_CHECK_FAILED_CODE,
     OperatorHandler,
     RepositoryCandidate,
     build_runtime,
+    main as scope_operator_main,
 )
 
 
@@ -229,10 +237,12 @@ class OperatorHttpCase(unittest.TestCase):
             **dict(base_raw.get("runtime", {})),
             "data_dir": self._data_dir,
         }
+        doc = validate_and_build_config_v2(base_raw)
         runtime = build_runtime(
+            doc=doc,
             base_raw=base_raw,
             resolver=resolver or DictSecretResolver({}),
-            listen_host="127.0.0.1", port=0, timeout_budget_seconds=60)
+            listen_host="127.0.0.1", port=0, data_dir=self._data_dir)
         # Per-server handler/runtime binding: the shared ``OperatorHandler``
         # class attribute is cross-test state and can leak a runtime between
         # concurrently-finishing loopback servers.
@@ -927,25 +937,52 @@ class SelectionSyncEnqueueTests(OperatorHttpCase):
 
 
 class StartupGateTests(unittest.TestCase):
-    """S0: entrypoint fail-closed gates (no server started)."""
+    """S0: mounted-constructor fail-closed gates (no server started)."""
+
+    def _doc(self, raw=None):
+        return validate_and_build_config_v2(raw or _base_doc())
 
     def test_non_loopback_listen_host_refused(self):
         with self.assertRaises(SystemExit):
             build_runtime(
-                base_raw=_base_doc(), resolver=DictSecretResolver({}),
-                listen_host="0.0.0.0", port=8081)
+                doc=self._doc(), base_raw=_base_doc(),
+                resolver=DictSecretResolver({}),
+                listen_host="0.0.0.0", port=8081, data_dir="data")
 
-    def test_read_web_default_port_refused(self):
+    def test_api_legal_port_domain_accepts_8080(self):
+        # The mounted console follows the API legal host/port domain; 8080 is
+        # no longer excluded (only the host surface is loopback-only).
+        runtime = build_runtime(
+            doc=self._doc(), base_raw=_base_doc(),
+            resolver=DictSecretResolver({}),
+            listen_host="127.0.0.1", port=8080, data_dir="data")
+        self.assertEqual(runtime.port, 8080)
+
+    def test_ipv6_loopback_host_accepted(self):
+        runtime = build_runtime(
+            doc=self._doc(), base_raw=_base_doc(),
+            resolver=DictSecretResolver({}),
+            listen_host="::1", port=8090, data_dir="data")
+        self.assertEqual(runtime.host_header, "[::1]:8090")
+        self.assertEqual(runtime.origin, "http://[::1]:8090")
+
+    def test_out_of_range_port_refused(self):
         with self.assertRaises(SystemExit):
             build_runtime(
-                base_raw=_base_doc(), resolver=DictSecretResolver({}),
-                listen_host="127.0.0.1", port=8080)
+                doc=self._doc(), base_raw=_base_doc(),
+                resolver=DictSecretResolver({}),
+                listen_host="127.0.0.1", port=70000, data_dir="data")
 
-    def test_invalid_document_refused(self):
-        with self.assertRaises(SystemExit):
-            build_runtime(
-                base_raw={"config_version": 2}, resolver=DictSecretResolver({}),
-                listen_host="127.0.0.1", port=0)
+    def test_mounted_constructor_does_not_revalidate_document(self):
+        # The mounted seam consumes an already-validated document; it performs
+        # no second read/validate of the raw document (SCOPE-CE-CONFIG-ONCE).
+        doc = self._doc()
+        runtime = build_runtime(
+            doc=doc, base_raw={"not": "a validated document"},
+            resolver=DictSecretResolver({}),
+            listen_host="127.0.0.1", port=0, data_dir="data")
+        self.assertIs(runtime.doc, doc)
+        self.assertEqual(runtime.base_raw, {"not": "a validated document"})
 
 
 class HarborInventoryHttpTests(OperatorHttpCase):
@@ -1071,7 +1108,7 @@ class HarborInventoryHttpTests(OperatorHttpCase):
         self._post("/select", [("repo", "team/app")])
         status, _h, body = self._get("/candidates")
         self.assertEqual(status, 200)
-        self.assertIn(b'action="/resolve"', body)
+        self.assertIn(b'action="/scope/resolve"', body)
         self.assertIn(b"Tags to resolve", body)
         self.assertIn(b'name="tags:team/app"', body)
         self.assertNotIn(b'name="tags:team/other"', body)
@@ -1082,14 +1119,14 @@ class HarborInventoryHttpTests(OperatorHttpCase):
         self._post("/select", [("repo", "team/app")])
         status, _h, body = self._get("/candidates")
         self.assertEqual(status, 200)
-        self.assertIn(b'href="/preview"', body)
+        self.assertIn(b'href="/scope/preview"', body)
         self._post("/resolve", [("tags:team/app", "stable")])
         version = self.runtime.session.version
         self._post("/confirm", [("version", str(version)),
                                 ("confirm_ack", "on")])
         status, _h, body = self._get("/preview")
         self.assertEqual(status, 200)
-        self.assertIn(b'href="/export"', body)
+        self.assertIn(b'href="/scope/export"', body)
 
     def test_harbor_auto_and_manual_identity_merges_with_lineage(self):
         self._choose()
@@ -1175,6 +1212,13 @@ class HarborInventoryHttpTests(OperatorHttpCase):
         # Startup loads only public adapter metadata; the selected POST
         # performs the scoped secret assembly.
         runtime = build_runtime(
+                doc=validate_and_build_config_v2(_base_doc(
+                    targets=[],
+                    harbor_origin="http://127.0.0.1:5199",
+                    harbor_credential={
+                        "type": "basic_env",
+                        "username_env": "CRL_H_U",
+                        "password_env": "CRL_H_P"})),
                 base_raw=_base_doc(
                     targets=[],
                     harbor_origin="http://127.0.0.1:5199",
@@ -1183,7 +1227,7 @@ class HarborInventoryHttpTests(OperatorHttpCase):
                         "username_env": "CRL_H_U",
                         "password_env": "CRL_H_P"}),
                 resolver=DictSecretResolver({}),
-                listen_host="127.0.0.1", port=0)
+                listen_host="127.0.0.1", port=0, data_dir="data")
         self.assertIsNotNone(runtime)
 
 
@@ -1443,8 +1487,9 @@ class R1aFirstRunAndInventoryGuardTests(OperatorHttpCase):
         self.assertSecurityHeaders(headers)
         # Zero-checkbox dead end is gone: Refetch path is present.
         self.assertIn(b"Refetch inventory", body)
-        self.assertIn(b"action=\"/inventory\"", body)
-        self.assertIn(b"serially on the single operator thread", body)
+        self.assertIn(b"action=\"/scope/inventory\"", body)
+        self.assertIn(b"single request thread", body)
+        self.assertIn(b"soft walk budget", body)
         self.assertIn(b"idempotency_token", body)
 
     def test_no_context_candidates_has_no_refetch(self):
@@ -1459,13 +1504,13 @@ class R1aFirstRunAndInventoryGuardTests(OperatorHttpCase):
         _s, _h, after = self._get("/")
         self.assertEqual(_s, 200)
         self.assertIn(b"Continue to candidates", after)
-        self.assertIn(b"href=\"/candidates\"", after)
+        self.assertIn(b"href=\"/scope/candidates\"", after)
 
     def test_candidates_fragment_guides_update_to_preview(self):
         self._choose()
         _s, _h, body = self._get("/candidates")
         self.assertIn(b"Update selection", body)
-        self.assertIn(b"href=\"/preview\"", body)
+        self.assertIn(b"href=\"/scope/preview\"", body)
 
     def test_inventory_duplicate_token_performs_zero_extra_walks(self):
         self._choose()
@@ -1482,7 +1527,7 @@ class R1aFirstRunAndInventoryGuardTests(OperatorHttpCase):
         # zero state change.
         self.assertEqual(status, 303)
         self.assertEqual(
-            dict(headers).get("Location"), "/candidates")
+            dict(headers).get("Location"), "/scope/candidates")
         self.assertEqual(len(calls), 1)
         self.assertEqual(self._digest(), mid)
 
@@ -1541,7 +1586,7 @@ class R1aFirstRunAndInventoryGuardTests(OperatorHttpCase):
         self.assertEqual(status, 200)
         self.assertSecurityHeaders(headers)
         self.assertNotIn(b"Refetch inventory", body)
-        self.assertNotIn(b"action=\"/inventory\"", body)
+        self.assertNotIn(b"action=\"/scope/inventory\"", body)
         self.assertEqual(self._digest(), before)
 
     def test_generic_inventory_runs_zero_walks_with_token(self):
@@ -1620,6 +1665,433 @@ class R1aFirstRunAndInventoryGuardTests(OperatorHttpCase):
         self.assertEqual(first, second)
         self.assertEqual(len(calls), 2)
         self.assertEqual(self._digest(), before)
+
+
+# ---------------------------------------------------------------------------
+# Merged 8090 console: mounted /scope surface, single read, read deadline,
+# 8081 retirement and the navigation entry.
+# ---------------------------------------------------------------------------
+
+FROZEN_SCOPE_GET_ROUTES = frozenset({
+    "/", "/candidates", "/preview", "/diff", "/export", "/status",
+})
+FROZEN_SCOPE_POST_ROUTES = frozenset({
+    "/inventory", "/select", "/resolve", "/confirm", "/clear",
+})
+
+
+def reconcile_scope_route_table(
+    get_routes, post_routes,
+) -> None:
+    """Mechanical route-table reconciliation (fails on any removal/rename)."""
+    if frozenset(get_routes) != FROZEN_SCOPE_GET_ROUTES:
+        raise AssertionError(
+            f"scope GET routes drifted: "
+            f"{sorted(frozenset(get_routes) ^ FROZEN_SCOPE_GET_ROUTES)}")
+    if frozenset(post_routes) != FROZEN_SCOPE_POST_ROUTES:
+        raise AssertionError(
+            f"scope POST routes drifted: "
+            f"{sorted(frozenset(post_routes) ^ FROZEN_SCOPE_POST_ROUTES)}")
+
+
+class _MountedScopeHarness(unittest.TestCase):
+    """Shared live 8090 harness: API plus mounted /scope console."""
+
+    def setUp(self):
+        from tests.test_api import TestConfig
+        from crl.api import _load_static_files, create_server
+
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        conn = connect(os.path.join(self._tmp.name, "crl.db"))
+        migrate(conn)
+        conn.close()
+        self.cfg = TestConfig(self._tmp.name)
+        self.raw = _base_doc()
+        self.raw["runtime"] = {
+            **dict(self.raw.get("runtime", {})),
+            "data_dir": self._tmp.name,
+        }
+        self.doc = validate_and_build_config_v2(self.raw)
+        self.runtime = build_runtime(
+            doc=self.doc, base_raw=self.raw,
+            resolver=DictSecretResolver({}),
+            listen_host="127.0.0.1", port=0, data_dir=self._tmp.name)
+        _load_static_files()
+        self.server = create_server(
+            self.cfg, self.cfg.db_path, scope_runtime=self.runtime)
+        self.runtime.port = self.server.server_address[1]
+        self._thread = threading.Thread(
+            target=self.server.serve_forever,
+            kwargs={"poll_interval": 0.02}, daemon=True)
+        self._thread.start()
+        self.addCleanup(self._thread.join, 5)
+        self.addCleanup(self.server.server_close)
+        self.addCleanup(self.server.shutdown)
+        self.host = "127.0.0.1"
+        self.port = self.runtime.port
+        self.origin = f"http://127.0.0.1:{self.port}"
+
+    def _req(self, method, path, *, body=b"", headers=None):
+        conn = http.client.HTTPConnection(self.host, self.port, timeout=10)
+        self.addCleanup(conn.close)
+        conn.request(method, path, body=body, headers=headers or {})
+        response = conn.getresponse()
+        data = response.read()
+        return response.status, dict(response.getheaders()), data
+
+    def _host_headers(self):
+        return {"Host": f"127.0.0.1:{self.port}"}
+
+    def _row_counts(self):
+        conn = connect(self.cfg.db_path)
+        try:
+            ops = conn.execute(
+                "SELECT COUNT(*) AS n FROM operations").fetchone()["n"]
+            scope = conn.execute(
+                "SELECT COUNT(*) AS n FROM scope_repositories").fetchone()["n"]
+        finally:
+            conn.close()
+        return ops, scope
+
+    # -- route/method matrix + reconciliation ------------------------------
+
+
+class MountedScopeConsoleTests(_MountedScopeHarness):
+    """The console mounted beside the API on one 8090 listener."""
+
+    def test_route_matrix_and_api_surface_unchanged(self):
+        for path in FROZEN_SCOPE_GET_ROUTES:
+            status, headers, _b = self._req(
+                "GET", f"/scope{path}" if path != "/" else "/scope",
+                headers=self._host_headers())
+            self.assertNotIn(status, (404, 405), path)
+            lowered = {k.lower(): v for k, v in headers.items()}
+            self.assertEqual(lowered.get("x-frame-options"), "DENY")
+            self.assertIn("default-src 'none'",
+                          lowered.get("content-security-policy", ""))
+        for path in ("/scope", "/scope/candidates", "/scope/preview",
+                     "/scope/diff", "/scope/export", "/scope/status"):
+            self.assertEqual(
+                self._req("HEAD", path, headers=self._host_headers())[0], 405)
+            self.assertEqual(
+                self._req("GET", path + "?query=1",
+                          headers=self._host_headers())[0], 405)
+        for path in FROZEN_SCOPE_POST_ROUTES:
+            self.assertEqual(
+                self._req("GET", f"/scope{path}",
+                          headers=self._host_headers())[0], 405)
+            self.assertNotIn(
+                self._req("POST", f"/scope{path}", headers=self._host_headers())[0],
+                (404, 405))
+            for method in ("PUT", "PATCH", "DELETE", "OPTIONS"):
+                self.assertEqual(
+                    self._req(method, f"/scope{path}",
+                              headers=self._host_headers())[0], 405)
+        for method in ("GET", "POST"):
+            self.assertEqual(
+                self._req(method, "/scope/unknown",
+                          headers=self._host_headers())[0], 404)
+        for method in ("PUT", "PATCH", "DELETE", "OPTIONS"):
+            self.assertEqual(
+                self._req(method, "/scope/unknown",
+                          headers=self._host_headers())[0], 405)
+        self.assertEqual(
+            self._req("GET", "/scope", headers=self._host_headers())[0], 200)
+        self.assertEqual(
+            self._req("GET", "/scope/", headers=self._host_headers())[0], 200)
+        # /api/v1/* projections keep their own route/method semantics.
+        self.assertEqual(self._req("GET", "/api/v1/healthz")[0], 200)
+        self.assertEqual(self._req("POST", "/api/v1/healthz")[0], 405)
+        self.assertEqual(self._req("GET", "/api/v1/nonexistent")[0], 404)
+
+    def test_route_table_reconciles_and_removal_control_fails(self):
+        reconcile_scope_route_table(GET_ROUTES, POST_ROUTES)
+        for mutated_get, mutated_post in (
+            (GET_ROUTES - {"/status"}, POST_ROUTES),
+            (GET_ROUTES, POST_ROUTES - {"/confirm"}),
+            (GET_ROUTES | {"/ghost"}, POST_ROUTES),
+        ):
+            with self.assertRaises(AssertionError):
+                reconcile_scope_route_table(mutated_get, mutated_post)
+
+    def test_scope_pages_emit_prefixed_links_and_never_reach_api(self):
+        status, _h, body = self._req(
+            "GET", "/scope", headers=self._host_headers())
+        self.assertEqual(status, 200)
+        self.assertIn(b'action="/scope/select"', body)
+        self.assertNotIn(b'action="/select"', body)
+        import crl.scope_config_operator as opmod
+        with open(opmod.__file__, encoding="utf-8") as handle:
+            source = handle.read()
+        self.assertNotIn("_ops_check_admin_token", source)
+        self.assertNotIn("/api/v1/", source)
+
+    # -- protocol + read deadline ------------------------------------------
+
+    def test_protocol_http_1_0_and_connection_closed_after_response(self):
+        from crl.api import _Handler
+        self.assertEqual(_Handler.protocol_version, "HTTP/1.0")
+        sock = socket.create_connection((self.host, self.port), timeout=5)
+        self.addCleanup(sock.close)
+        sock.settimeout(5)
+        request = (
+            f"GET /api/v1/healthz HTTP/1.1\r\nHost: {self.host}:{self.port}\r\n"
+            f"Connection: keep-alive\r\n\r\n".encode())
+        sock.sendall(request)
+        data = b""
+        while True:
+            chunk = sock.recv(4096)
+            if not chunk:
+                break
+            data += chunk
+        self.assertTrue(data.startswith(b"HTTP/1.0 "), data[:20])
+
+    def test_read_deadline_constant_frozen(self):
+        self.assertEqual(SCOPE_REQUEST_READ_DEADLINE_SECONDS, 10)
+        self.assertTrue(
+            10 <= SCOPE_REQUEST_READ_DEADLINE_SECONDS <= 30)
+
+    def test_idle_and_trickle_connections_closed_within_deadline(self):
+        deadline = SCOPE_REQUEST_READ_DEADLINE_SECONDS
+
+        idle = socket.create_connection((self.host, self.port),
+                                        timeout=deadline + 5)
+        self.addCleanup(idle.close)
+        idle.settimeout(deadline + 5)
+        started = time.monotonic()
+        self.assertEqual(idle.recv(1), b"")
+        idle_elapsed = time.monotonic() - started
+        self.assertGreaterEqual(idle_elapsed, deadline - 1.0)
+        self.assertLessEqual(idle_elapsed, deadline + 3.0)
+
+        trickle = socket.create_connection((self.host, self.port),
+                                           timeout=deadline + 5)
+        self.addCleanup(trickle.close)
+        trickle.settimeout(deadline + 5)
+        started = time.monotonic()
+        sent = 0
+        closed = False
+        try:
+            while sent < deadline + 5:
+                trickle.sendall(b"G")
+                sent += 1
+                time.sleep(1.0)
+                if time.monotonic() - started > deadline + 3.0:
+                    break
+        except OSError:
+            closed = True
+        trickle_elapsed = time.monotonic() - started
+        if not closed:
+            try:
+                closed = trickle.recv(1) == b""
+            except OSError:
+                closed = True
+        self.assertTrue(closed, "trickle connection was not closed")
+        self.assertLessEqual(trickle_elapsed, deadline + 4.0)
+        self.assertLess(sent, deadline + 5)
+        # A later normal request is served.
+        self.assertEqual(self._req("GET", "/api/v1/healthz")[0], 200)
+
+
+class ScopeConfigOnceTests(unittest.TestCase):
+    """SCOPE-CE-CONFIG-ONCE: the console uses the startup raw document."""
+
+    def test_console_uses_startup_raw_document_after_file_replacement(self):
+        from crl.worker import _load_startup_config
+        from crl.api import _load_static_files, create_server
+        from tests.test_api import TestConfig
+
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        path = os.path.join(tmp.name, "config.json")
+        raw_a = _base_doc()
+        raw_a["runtime"] = {
+            **dict(raw_a.get("runtime", {})), "data_dir": tmp.name}
+        with open(path, "w", encoding="utf-8") as handle:
+            _jsonmod.dump(raw_a, handle)
+        doc_a, _sha, raw_loaded = _load_startup_config(path)
+        runtime = build_runtime(
+            doc=doc_a, base_raw=raw_loaded,
+            resolver=DictSecretResolver({}),
+            listen_host="127.0.0.1", port=0, data_dir=tmp.name)
+
+        raw_b = _base_doc()
+        raw_b["runtime"] = {
+            **dict(raw_b.get("runtime", {})), "data_dir": tmp.name}
+        for adapter in raw_b["adapters"]:
+            adapter["id"] = adapter["id"] + ".changed"
+        for application in raw_b["applications"]:
+            application["slug"] = "changed"
+        with open(path, "w", encoding="utf-8") as handle:
+            _jsonmod.dump(raw_b, handle)
+
+        conn = connect(os.path.join(tmp.name, "crl.db"))
+        migrate(conn)
+        conn.close()
+        cfg = TestConfig(tmp.name)
+        _load_static_files()
+        server = create_server(cfg, cfg.db_path, scope_runtime=runtime)
+        runtime.port = server.server_address[1]
+        thread = threading.Thread(
+            target=server.serve_forever,
+            kwargs={"poll_interval": 0.02}, daemon=True)
+        thread.start()
+        self.addCleanup(thread.join, 5)
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        host = {"Host": f"127.0.0.1:{runtime.port}"}
+
+        def get(path):
+            conn_ = http.client.HTTPConnection(
+                "127.0.0.1", runtime.port, timeout=10)
+            self.addCleanup(conn_.close)
+            conn_.request("GET", path, headers=host)
+            response = conn_.getresponse()
+            data = response.read()
+            return response.status, data
+
+        status, body = get("/scope")
+        self.assertEqual(status, 200)
+        self.assertIn(b"harbor.obs (", body)
+        self.assertNotIn(b"changed", body)
+        # The console holds the same raw object the startup loader produced.
+        self.assertIs(runtime.base_raw, raw_loaded)
+        self.assertEqual(get("/scope/preview")[0], 200)
+        self.assertEqual(get("/scope/diff")[0], 200)
+
+
+class ScopeOriginZeroSideEffectTests(_MountedScopeHarness):
+    """SCOPE-CE-ORIGIN: /scope gates fail closed with zero Operations."""
+
+    def test_origin_csrf_host_gates_fail_closed_and_succeed_when_open(self):
+        csrf = self.runtime.session.csrf_token
+        urlencoded = "application/x-www-form-urlencoded"
+        ops_before, scope_before = self._row_counts()
+        # Wrong Origin -> refused before body/CSRF, zero Operation.
+        status, _h, body = self._req(
+            "POST", "/scope/select",
+            body=f"csrf_token={csrf}&adapter_id=harbor.obs&application=shop"
+                 .encode(),
+            headers={**self._host_headers(), "Origin": "http://evil",
+                     "Content-Type": urlencoded})
+        self.assertEqual(status, 403)
+        self.assertIn(OPERATOR_ORIGIN_REJECTED.encode(), body)
+        # Missing CSRF with correct Origin -> refused (shape gate), zero
+        # Operation; a present-but-wrong CSRF value reaches the constant-time
+        # compare and is refused there.
+        status, _h, body = self._req(
+            "POST", "/scope/select", body=b"adapter_id=harbor.obs",
+            headers={**self._host_headers(), "Origin": self.origin,
+                     "Content-Type": urlencoded})
+        self.assertIn(status, (400, 403))
+        status, _h, body = self._req(
+            "POST", "/scope/select",
+            body=b"csrf_token=wrong&adapter_id=harbor.obs&application=shop",
+            headers={**self._host_headers(), "Origin": self.origin,
+                     "Content-Type": urlencoded})
+        self.assertEqual(status, 403)
+        self.assertIn(OPERATOR_CSRF_REJECTED.encode(), body)
+        # Wrong Host -> refused.
+        status, _h, body = self._req(
+            "POST", "/scope/select",
+            body=f"csrf_token={csrf}&adapter_id=harbor.obs&application=shop"
+                 .encode(),
+            headers={"Host": "example.com", "Origin": self.origin,
+                     "Content-Type": urlencoded})
+        self.assertEqual(status, 403)
+        self.assertEqual(self._row_counts(), (ops_before, scope_before))
+        # Gates open: the same mutation succeeds.
+        status, headers, _b = self._req(
+            "POST", "/scope/select",
+            body=f"csrf_token={csrf}&adapter_id=harbor.obs&application=shop"
+                 .encode(),
+            headers={**self._host_headers(), "Origin": self.origin,
+                     "Content-Type": urlencoded})
+        self.assertEqual(status, 303)
+
+
+class ScopeWriteThreadTests(_MountedScopeHarness):
+    """SCOPE-CE-WRITE-THREAD: the request thread never writes scope rows."""
+
+    def test_confirm_enqueues_operation_without_scope_write(self):
+        csrf = self.runtime.session.csrf_token
+        urlencoded = "application/x-www-form-urlencoded"
+
+        def post(path, body):
+            return self._req(
+                "POST", path, body=body.encode(),
+                headers={**self._host_headers(), "Origin": self.origin,
+                         "Content-Type": urlencoded})
+
+        self.assertEqual(post(
+            "/scope/select",
+            f"csrf_token={csrf}&adapter_id=harbor.obs&application=shop")[0], 303)
+        self.assertEqual(post(
+            "/scope/select", f"csrf_token={csrf}&single=team/app")[0], 303)
+        self.assertEqual(post(
+            "/scope/resolve", f"csrf_token={csrf}&tags:team/app=stable")[0], 303)
+        ops_before, scope_before = self._row_counts()
+        self.assertEqual(scope_before, 0)
+        version = self.runtime.session.version
+        self.assertEqual(post(
+            "/scope/confirm",
+            f"csrf_token={csrf}&version={version}&confirm_ack=on")[0], 303)
+        ops_after, scope_after = self._row_counts()
+        self.assertEqual(ops_after, ops_before + 1)
+        self.assertEqual(scope_after, 0)
+
+
+class RetiredStandaloneEntrypointTests(unittest.TestCase):
+    """SCOPE-CE-RETIRE: the retired entrypoint never binds a socket."""
+
+    def test_retired_entrypoint_does_not_bind(self):
+        original = socket.socket.bind
+        binds: list = []
+
+        def _record(sock_self, *args, **kwargs):
+            binds.append(args)
+            return original(sock_self, *args, **kwargs)
+
+        socket.socket.bind = _record
+        try:
+            code = scope_operator_main([])
+        finally:
+            socket.socket.bind = original
+        self.assertNotEqual(code, 0)
+        self.assertEqual(binds, [])
+
+    def test_retirement_notice_is_stable_and_points_at_scope(self):
+        import contextlib
+        import io as _io
+        err = _io.StringIO()
+        with contextlib.redirect_stderr(err):
+            code = scope_operator_main([])
+        self.assertNotEqual(code, 0)
+        self.assertEqual(err.getvalue().strip(), SCOPE_CONSOLE_MERGED_MESSAGE)
+        self.assertIn("/scope", err.getvalue())
+        self.assertNotIn("listening", err.getvalue())
+
+
+class NavigationEntryTests(unittest.TestCase):
+    """The SPA nav gains a sibling /scope entry with full-page jump semantics."""
+
+    _STATIC = os.path.join(
+        os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+        "crl", "static")
+
+    def test_index_has_sibling_scope_entry(self):
+        with open(os.path.join(self._STATIC, "index.html"),
+                  encoding="utf-8") as handle:
+            html = handle.read()
+        self.assertIn('href="/scope"', html)
+        self.assertIn('class="nav-scope"', html)
+
+    def test_app_js_does_not_spa_wire_the_scope_entry(self):
+        with open(os.path.join(self._STATIC, "app.js"),
+                  encoding="utf-8") as handle:
+            script = handle.read()
+        self.assertNotIn("nav-scope", script)
 
 
 if __name__ == "__main__":

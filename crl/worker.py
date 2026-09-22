@@ -4766,14 +4766,16 @@ class Worker:
 _MAX_STARTUP_CONFIG_BYTES = 134217728
 
 
-def _load_startup_config(path: str | None) -> tuple[Any, str]:
+def _load_startup_config(path: str | None) -> tuple[Any, str, dict[str, Any]]:
     """Read the config file exactly once, bounded, and classify it.
 
-    Returns ``(config, raw_config_sha256)`` where ``config`` is either the
-    legacy :class:`~crl.config.Config` or an immutable
-    :class:`~crl.config_v2.ValidatedConfigDocument``.  The SHA-256 is over
-    exactly the bytes read and is the DSR-2 bootstrap raw-config witness for
-    configuration v2 documents.
+    Returns ``(config, raw_config_sha256, raw_document)`` where ``config`` is
+    either the legacy :class:`~crl.config.Config` or an immutable
+    :class:`~crl.config_v2.ValidatedConfigDocument`, and ``raw_document`` is
+    the same parsed JSON object the classification consumed.  Every consumer
+    (API, Worker, mounted ``/scope`` console) shares this one read; none
+    re-reads or re-validates.  The SHA-256 is over exactly the bytes read and
+    is the DSR-2 bootstrap raw-config witness for configuration v2 documents.
     """
     from .config_v2 import (
         ConfigV2Error,
@@ -4805,34 +4807,10 @@ def _load_startup_config(path: str | None) -> tuple[Any, str]:
             doc = validate_and_build_config_v2(raw)
         except ConfigV2Error as exc:
             raise ConfigError(str(exc)) from None
-        return doc, raw_sha
+        return doc, raw_sha, raw
     from .config import Config
 
-    return Config.from_raw_document(path, raw), raw_sha
-
-
-def _read_raw_config_document(path: str | None) -> dict[str, Any] | None:
-    """Re-read the startup document as the raw target-synthesis base.
-
-    Bounded exactly like :func:`_load_startup_config`; returns ``None`` on any
-    read/parse failure so the Worker simply cannot run a selection sync without
-    its own base document.  No secret value is ever read: the document carries
-    selector names only.
-    """
-    if path is None:
-        path = os.environ.get("CRL_CONFIG", "config.json")
-    try:
-        with open(path, "rb") as fh:
-            data = fh.read(_MAX_STARTUP_CONFIG_BYTES + 1)
-    except OSError:
-        return None
-    if len(data) > _MAX_STARTUP_CONFIG_BYTES:
-        return None
-    try:
-        raw = json.loads(data.decode("utf-8"))
-    except (UnicodeDecodeError, ValueError):
-        return None
-    return raw if isinstance(raw, dict) else None
+    return Config.from_raw_document(path, raw), raw_sha, raw
 
 
 class _V2WorkerConfig:
@@ -5181,7 +5159,7 @@ def main() -> None:
 
     # Load config with the shared single-read auto-classification seam.
     try:
-        loaded, raw_sha = _load_startup_config(args.config)
+        loaded, raw_sha, raw_document = _load_startup_config(args.config)
     except ConfigError as exc:
         print(json.dumps({"error": "config_error",
                           "message": str(exc)}), file=sys.stderr)
@@ -5215,7 +5193,7 @@ def main() -> None:
         config = _V2WorkerConfig(
             loaded, data_dir=data_dir, admin_token=admin_token,
             raw_config_sha256=raw_sha,
-            raw_document=_read_raw_config_document(args.config),
+            raw_document=raw_document,
         )
     else:
         config = loaded

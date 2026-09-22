@@ -84,6 +84,11 @@ from .policy_validation import (
 )
 from .shared import utcnow as _utcnow
 from .shared import parse_canonical_oci_repository_uri as _parse_oci_uri
+from .scope_config_operator import (
+    ReadDeadlineHandlerMixin,
+    ScopeConsoleMixin,
+    SCOPE_REQUEST_READ_DEADLINE_SECONDS,
+)
 from .operations.queue import (
     create_operation, cancel_operation,
     ERR_ADMIN_TOKEN_INVALID, ERR_ADMIN_TOKEN_REQUIRED,
@@ -345,12 +350,21 @@ _COMMIT_SHA_40_64_RE = re.compile(r"^[0-9a-f]{40}$|^[0-9a-f]{64}$")
 # Request handler
 # ---------------------------------------------------------------------------
 
-class _Handler(BaseHTTPRequestHandler):
+class _Handler(ReadDeadlineHandlerMixin, BaseHTTPRequestHandler):
     """Request handler with security headers, body limits, and safe errors."""
 
     config: Config = None       # type: ignore[assignment]
     db_path: str = ""            # type: ignore[assignment]
     objects_dir: str = ""        # type: ignore[assignment]
+
+    # Mounted scope-console runtime (set by ``create_server`` when the API is
+    # started from a configuration v2 document).  ``None`` keeps ``/scope``
+    # unmounted for the legacy v1 config path and for read-only test servers.
+    scope_runtime: Any = None
+
+    # Inbound request-read total deadline D, frozen for the whole 8090 process
+    # (API and /scope alike): request line + headers + body must arrive in D.
+    read_deadline_seconds = SCOPE_REQUEST_READ_DEADLINE_SECONDS
 
     @property
     def _allowed_origins(self) -> list[str]:
@@ -373,6 +387,8 @@ class _Handler(BaseHTTPRequestHandler):
 
     def do_GET(self) -> None:
         try:
+            if self._dispatch_scope("GET"):
+                return
             self._check_content_length()
             self._route("GET")
         except _HttpError as exc:
@@ -382,6 +398,8 @@ class _Handler(BaseHTTPRequestHandler):
 
     def do_HEAD(self) -> None:
         try:
+            if self._dispatch_scope("HEAD"):
+                return
             self._check_content_length()
             self._route("HEAD")
         except _HttpError as exc:
@@ -391,6 +409,8 @@ class _Handler(BaseHTTPRequestHandler):
 
     def do_POST(self) -> None:
         try:
+            if self._dispatch_scope("POST"):
+                return
             self._check_content_length()
             self._route("POST")
         except _HttpError as exc:
@@ -399,13 +419,45 @@ class _Handler(BaseHTTPRequestHandler):
             self._internal_error()
 
     def do_PUT(self) -> None:
+        if self._dispatch_scope("PUT"):
+            return
         self._method_not_allowed("PUT")
 
     def do_PATCH(self) -> None:
+        if self._dispatch_scope("PATCH"):
+            return
         self._method_not_allowed("PATCH")
 
     def do_DELETE(self) -> None:
+        if self._dispatch_scope("DELETE"):
+            return
         self._method_not_allowed("DELETE")
+
+    def do_OPTIONS(self) -> None:
+        # The scope console answers OPTIONS with its own 405.  For every other
+        # path the retained surface is unchanged (OPTIONS was never served).
+        if self._dispatch_scope("OPTIONS"):
+            return
+        self.send_error(501, "Unsupported method ('OPTIONS')")
+
+    # ---- mounted scope console ------------------------------------------
+
+    def _dispatch_scope(self, method: str) -> bool:
+        """Route ``/scope`` and ``/scope/...`` to the mounted console.
+
+        Returns ``True`` when the request was served by the console.  Runs
+        before the API content-length and route/method gates so the console's
+        own frozen method matrix (405/404) and security headers apply.
+        """
+        runtime = self.scope_runtime
+        if runtime is None:
+            return False
+        path = self.path.split("?", 1)[0]
+        if path != "/scope" and not path.startswith("/scope/"):
+            return False
+        self.runtime = runtime
+        self.scope_dispatch(method)
+        return True
 
     # ---- content-length enforcement -------------------------------------
 
@@ -5498,20 +5550,24 @@ def _fail_closed_decision(
 # Server factory
 # ---------------------------------------------------------------------------
 
-def create_server(config: Config, db_path: str) -> HTTPServer:
+def create_server(
+    config: Config, db_path: str, scope_runtime: Any = None,
+) -> HTTPServer:
     """Create an HTTPServer bound to ``config.listen_host:config.listen_port``.
 
     Each HTTP request opens its own independent SQLite connection via
     ``database.open_connection()``.  The connection is closed when the
-    request completes.
+    request completes.  When *scope_runtime* is supplied (configuration v2),
+    the same single listener additionally serves the ``/scope`` console.
     """
 
-    class BoundHandler(_Handler):
+    class BoundHandler(_Handler, ScopeConsoleMixin):
         pass
 
     BoundHandler.config = config
     BoundHandler.db_path = db_path
     BoundHandler.objects_dir = config.objects_dir
+    BoundHandler.scope_runtime = scope_runtime
 
     return HTTPServer((config.listen_host, config.listen_port), BoundHandler)
 
@@ -5806,11 +5862,20 @@ class _V2ReadOnlyConfig:
         return list(self.trusted_upstreams)
 
 
-def _main_v2(doc: ValidatedConfigDocument) -> None:
-    """Serve the read-only API from a configuration v2 document.
+def _main_v2(
+    doc: ValidatedConfigDocument,
+    raw_document: dict[str, Any] | None = None,
+    raw_sha256: str = "",
+) -> None:
+    """Serve the read-only API and the ``/scope`` console from a v2 document.
 
-    The Web role resolves no Provider/Verifier/Signer/Worker secret: there is
-    no background sync/evidence loop and every write/ops path stays disabled.
+    The Web role resolves no Worker/Verifier/Signer secret.  The one bounded
+    exception is the ``/scope`` console's server-fixed, read-only Provider
+    inventory/resolve calls for the explicitly selected adapter; every scope
+    write still happens only in the Worker transaction.  The console consumes
+    the SAME single-read raw document and validated document the API loaded —
+    it never re-reads or re-validates.
+
     The bind is enforced loopback-only (``127.0.0.1`` / ``::1``); any other
     value — including the legacy ``0.0.0.0`` default — is refused here and by
     the Developer Alpha launcher.
@@ -5830,6 +5895,19 @@ def _main_v2(doc: ValidatedConfigDocument) -> None:
         doc, data_dir=data_dir, listen_host=listen_host, listen_port=listen_port,
     )
 
+    # The raw SHA is the loader's bootstrap witness; the console seam consumes
+    # the raw document, never a second read or re-validation.
+    del raw_sha256
+    from .scope_config_operator import _EnvSecretResolver, build_runtime
+    scope_runtime = build_runtime(
+        doc=doc,
+        base_raw=raw_document if isinstance(raw_document, dict) else {},
+        resolver=_EnvSecretResolver(),
+        listen_host=listen_host,
+        port=listen_port,
+        data_dir=data_dir,
+    )
+
     _load_static_files()
     db_conn = connect(config.db_path)
     try:
@@ -5842,10 +5920,10 @@ def _main_v2(doc: ValidatedConfigDocument) -> None:
     finally:
         db_conn.close()
 
-    server = create_server(config, config.db_path)
+    server = create_server(config, config.db_path, scope_runtime=scope_runtime)
     print(f"Control Plane {config.listen_host}:{config.listen_port}")
     print(f"Data directory: {config.data_dir}")
-    print("[main] read-only Web (configuration v2; no background sync)")
+    print("[main] read-only Web + /scope console (configuration v2)")
     try:
         server.serve_forever()
     except KeyboardInterrupt:
@@ -5867,13 +5945,13 @@ def main() -> None:
 
     try:
         from .worker import _load_startup_config
-        loaded, _raw_sha = _load_startup_config(args.config)
+        loaded, _raw_sha, raw_document = _load_startup_config(args.config)
     except (ConfigError, ConfigV2Error) as exc:
         print(f"CONFIG ERROR: {exc}", file=sys.stderr)
         sys.exit(1)
 
     if isinstance(loaded, ValidatedConfigDocument):
-        _main_v2(loaded)
+        _main_v2(loaded, raw_document, _raw_sha)
         return
 
     config = loaded
