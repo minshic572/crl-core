@@ -81,6 +81,9 @@ CRL 是一个多源软件供应链安全证据管理平台。它围绕不可变�
 
 - 管理员显式选择精确 Repository 并创建 Operation；Worker 在成功事务中写入范围权威；
   HTTP 请求线程不得直接改范围。
+- 选择台是 8090 Web 平面的 `/scope` 模块（由 `python -m crl.api` 提供），与只读 API 共用
+  单一监听；独立 8081 监听外壳已退役。选择台的只读 Provider inventory/resolve 是请求线程
+  内具名有界例外，确认仍只入队 Operation。
 - 候选不代表可信，不自动扩大运行时范围。
 - 可选的"发现未知仓库"界面只读 Provider inventory（中性化为 `observed_repositories`），
   其发现结果不参与授权与确认。
@@ -113,7 +116,7 @@ CRL Core 的构建、运行或正确性依赖。
 | 分类 | 内容 |
 | --- | --- |
 | Core | 规范身份、原始 Evidence、对象存储、验证、关联、缺口、Operation、只读 API/UI、Signer（CRL 自身观测 attestation） |
-| Operator tooling | 独立配置界面、Repository 候选、配置生成与人工评审辅助 |
+| Operator tooling | 并入 8090 Web 平面的 `/scope` 选择台模块、Repository 候选、配置生成与人工评审辅助 |
 | Built-in provider | Gitea、GitHub、通用 OCI Distribution、Harbor 的采集和传输实现 |
 | Optional capability | 本地 Syft/Trivy、外部 CI Dispatch、Harbor 原生摘要 |
 | Provider extension | Harbor Project/Policy 管理（非 Core 授权前提）、Provider 深链、可选发现来源 `observed_repositories` |

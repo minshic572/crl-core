@@ -55,7 +55,9 @@ crl-core 是 CyberResilienceLaboratory（CRL）的**最小核心**实现：多�
 - 观察、授权、发现合法证据、验证通过、Policy 接受、Operation 成功、下游放行互不推导；
   `unknown` ≠ `absent`。
 - HTTP 请求线程只解析、校验、入队 Operation；同步、扫描、Shell、签名、验证、长任务只由 Worker
-  执行，白名单参数数组、`shell=False`。
+  执行，白名单参数数组、`shell=False`。有界例外：8090 的 `/scope` 选择台在请求线程内、仅对
+  服务端固定且显式选中的 Registry/OCI 适配器执行只读 Provider inventory/resolve；范围写入仍
+  只由 Worker 完成，不泛化为「普通 API 请求可联网/长任务」。
 - 来源标识、凭据、Header 与重定向策略只来自服务端固定配置；Secret 不进入样例、日志、异常、
   数据库、API、Fixture、CLI JSON 或 Git diff。
 - 未经明确任务授权，不修改或启动本地集成环境组件。

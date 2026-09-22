@@ -38,8 +38,15 @@ crl-core **不提供**从归档 CRL 数据库的升级路径；检测到其它�
   （`sync-repository-selection`）Operation 的启动门。**默认不设置 = 关闭（fail-closed）**；
   仅当值严格等于 `1` 时，v2 配置下的 Worker 与 API 才允许认领/创建纳入 Operation。
   （该变量此前名为 `CRL_REPOSITORY_SCOPE_OPERATIONS_ENABLED`，仅更名、语义不变。）
-- `CRL_ADMIN_TOKEN`：v2 API/Operator 创建 Operation 所需的 Admin Token。启用上述门后，
-  缺失或空值一律 fail-closed 拒绝创建。
+- `CRL_ADMIN_TOKEN`：v2 **JSON 写 API**（`/api/v1/operations`、
+  `/api/v1/artifact-evidence-batches*`）创建 Operation 所需的 Admin Token。启用上述门后，
+  缺失或空值一律 fail-closed 拒绝创建。选择台 `/scope` 的 confirm 沿用原有 loopback +
+  精确 Host/Origin + CSRF 门，不消费该 Token（该行为是独立选择台的既有语义，范围写入仍
+  只由 Worker 完成）。
+
+选择台（原独立 8081 服务）现并入 8090：`python3.11 -m crl.api --config <v2>.json` 在
+`/scope` 前缀提供选择台页面，`/api/v1/*` 与静态 UI 不变。`python -m crl.scope_config_operator`
+仅保留为不监听、不 bind 的兼容桩（非零退出）。
 
 ```bash
 CRL_REPOSITORY_SELECTION_OPERATIONS_ENABLED=1 CRL_ADMIN_TOKEN=... \

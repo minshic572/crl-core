@@ -28,7 +28,10 @@ crl-core 是 CyberResilienceLaboratory（CRL）的**最小核心**实现：多�
 - **确认与发现分离**：确认（范围内已知仓库 = 标准 OCI `tags/list` + tag→digest 闭环）属 Tier 0；
   发现（注册表内未知仓库 = Provider 原生枚举）只作可选只读来源，不参与授权与确认。
 - **写路径**：HTTP 请求线程只解析、校验、入队 Operation；同步、扫描、Shell、签名、验证、长任务
-  只由 Worker 执行，白名单参数数组、`shell=False`。
+  只由 Worker 执行，白名单参数数组、`shell=False`。**有界例外**：8090 的 `/scope` 选择台在
+  HTTP 请求线程内、仅对服务端固定的、显式选中的 Registry/OCI 适配器执行只读 Provider
+  inventory/resolve（Tier 0/确认型只读）；范围写入仍只由 Worker 完成，绝不泛化为「普通 API
+  请求可联网/长任务」。
 - **Provider 观察只读**：Base URL/Origin/Credential/Header/重定向只来自服务端固定配置，客户端
   不可覆盖。
 - **Secret 边界**：Secret 不进入样例、日志、异常、SQLite、API、Fixture、CLI JSON 或 Git diff。
@@ -37,9 +40,12 @@ crl-core 是 CyberResilienceLaboratory（CRL）的**最小核心**实现：多�
 
 - 配置主路径是 v2（`config_version: 2`，Tier 2 补全由顶层 `operations` 块声明，默认全关）；
   v1 兼容路径保留且语义不变。
-- 入口沿用 `python -m crl.api` / `python -m crl.worker` 命名；另有 `crl.sync`、
-  `crl.scope_config_operator`。
-- 保留 B9 的 v1 配置加载器与 CLI（`crl.config`）与 8081 选择工具；本阶段不改造。
+- 入口沿用 `python -m crl.api` / `python -m crl.worker` 命名；另有 `crl.sync`。
+- **选择台并入 8090**：原独立 8081 服务端渲染选择台现由 `python -m crl.api` 在 `/scope`
+  前缀下提供；独立 8081 监听入口退役。`python -m crl.scope_config_operator` 仅保留为
+  不监听、不 bind 的兼容桩（非零退出并提示已并入 8090）。8090 单一监听同时提供既有
+  `/api/v1/*` 面与 `/scope` 模块。
+- 保留 B9 的 v1 配置加载器与 CLI（`crl.config`）；选择台不再有独立监听配置面。
 - crl-core **不携带** `crl.legacy_config_report`：该工具用于从归档 A 遗留配置/数据库迁移
   的报告，而 crl-core 明确拒绝 A lineage，故在 crl-core 无对象；B9 的"保留"由 A 归档满足。
 
