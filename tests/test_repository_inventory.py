@@ -1,9 +1,10 @@
 """Repository-inventory capability wiring tests — P2-I M2 (S0/S1).
 
-Frozen wiring rule: exactly ``builtin.harbor.v1`` serves automatic
-enumeration; every other implementation fails closed with
-``inventory_capability_missing``.  Paging/budget/result validation plus
-budget-exhaustion semantics.  No network, no files.
+Frozen wiring rule: ``builtin.harbor.v1`` and
+``builtin.oci-distribution.v1`` serve automatic enumeration; every other
+implementation fails closed with ``inventory_capability_missing``.
+Paging/budget/result validation plus budget-exhaustion semantics.  No
+network, no files.
 """
 
 from __future__ import annotations
@@ -19,6 +20,7 @@ from crl.adapters.repository_inventory import (
     AUTHORITY_AUTHORITATIVE,
     AUTHORITY_PARTIAL,
     HARBOR_REPOSITORY_INVENTORY_IMPLEMENTATION,
+    OCI_REPOSITORY_INVENTORY_IMPLEMENTATION,
     REPOSITORY_INVENTORY_CAPABILITY,
     InventoryBudget,
     InventoryPaging,
@@ -33,15 +35,19 @@ class WiringTests(unittest.TestCase):
         self.assertEqual(
             REPOSITORY_INVENTORY_CAPABILITY, "repository_inventory")
 
-    def test_only_harbor_implementation_wired(self):
+    def test_wired_implementations_frozen(self):
         self.assertTrue(implementation_supports_repository_inventory(
             "builtin.harbor.v1"))
+        self.assertTrue(implementation_supports_repository_inventory(
+            "builtin.oci-distribution.v1"))
         self.assertEqual(
             HARBOR_REPOSITORY_INVENTORY_IMPLEMENTATION, "builtin.harbor.v1")
+        self.assertEqual(
+            OCI_REPOSITORY_INVENTORY_IMPLEMENTATION,
+            "builtin.oci-distribution.v1")
 
-    def test_oci_and_sources_are_manual_only(self):
+    def test_unknown_implementations_fail_closed(self):
         for implementation in (
-                "builtin.oci-distribution.v1",
                 "builtin.github.v1",
                 "builtin.gitea.v1",
                 "builtin.unknown.v9"):

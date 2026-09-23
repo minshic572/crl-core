@@ -128,6 +128,7 @@ class FakeOciRegistryHttp:
         self.manifests: dict[str, tuple] = {}
         self.request_paths: list[str] = []
         self.tags_status = 200
+        self.catalog_status = 200
         self.manifest_status = 200
         self.tags_error_body = b""
         self.manifest_error_body = b""
@@ -163,9 +164,31 @@ class FakeOciRegistryHttp:
         self.tags[name] = sorted(set(self.tags[name]))
 
     def _handle(self, handler):
-        path = urllib.parse.urlsplit(handler.path).path
+        parsed = urllib.parse.urlsplit(handler.path)
+        path = parsed.path
         with self.lock:
             self.request_paths.append(path)
+        if path == "/v2/_catalog":
+            if self.catalog_status != 200:
+                handler.send_response(self.catalog_status)
+                handler.send_header("Content-Length", "0")
+                handler.end_headers()
+                return
+            query = urllib.parse.parse_qs(parsed.query)
+            size = int(query.get("n", ["50"])[0])
+            last = query.get("last", [""])[0]
+            names = sorted(self.tags)
+            if last and last in names:
+                names = names[names.index(last) + 1:]
+            page = names[:size]
+            body = _jsonmod.dumps(
+                {"repositories": page}).encode()
+            handler.send_response(200)
+            handler.send_header("Content-Type", "application/json")
+            handler.send_header("Content-Length", str(len(body)))
+            handler.end_headers()
+            handler.wfile.write(body)
+            return
         parts = path.strip("/").split("/")
         if len(parts) < 4 or parts[0] != "v2":
             handler.send_response(404)
@@ -465,10 +488,17 @@ class RouteMethodSurfaceTests(OperatorHttpCase):
             self.assertRefused(status, body, OPERATOR_METHOD_NOT_ALLOWED)
 
 
-    def test_inventory_on_manual_only_adapter_is_capability_missing(self):
-        # Generic OCI never gains an enumeration provider (M2+): the
-        # request fails closed with zero session change and zero catalog
-        # traffic (no-catalog proof lives in the M3 S3 set).
+    def test_inventory_on_unwired_adapter_is_capability_missing(self):
+        # The route keeps its fail-closed capability branch: an adapter the
+        # predicate does not wire refuses with zero session change and zero
+        # network.  All declared Registry adapters are wired today, so the
+        # predicated-off branch is exercised by disabling the predicate seam.
+        import crl.scope_config_operator as opmod
+        original = opmod.implementation_supports_repository_inventory
+        opmod.implementation_supports_repository_inventory = lambda impl: False
+        self.addCleanup(
+            setattr, opmod, "implementation_supports_repository_inventory",
+            original)
         self._choose(adapter="oci.shop")
         before = self._digest()
         status, _h, body = self._post("/inventory", [])
@@ -1256,6 +1286,55 @@ class OciManualFlowHttpTests(OperatorHttpCase):
     def setUp(self):
         self._spawn_oci()
 
+    def test_oci_catalog_enumeration_flat_and_source(self):
+        status, _h, _b = self._post("/inventory", [])
+        self.assertEqual(status, 303)
+        candidates = self.runtime.session.candidates
+        self.assertEqual(
+            sorted(c.repository for c in candidates.values()),
+            ["team/app", "team/other"])
+        for candidate in candidates.values():
+            self.assertEqual(candidate.source, "oci-catalog")
+            self.assertEqual(candidate.completeness, "partial")
+            self.assertFalse(candidate.selected)
+            self.assertEqual(candidate.display, ())
+        self.assertEqual(self.runtime.session.project_errors, {})
+        self.assertTrue(any("_catalog" in p
+                            for p in self.oci_registry.request_paths))
+        status, _headers, body = self._get("/candidates")
+        self.assertEqual(status, 200)
+        self.assertNotIn(b"Project:", body)
+        self.assertNotIn(b"0 projects", body)
+        self.assertIn(b"Refetch inventory", body)
+        self.assertIn(b"repositories=2", body)
+        self.assertNotIn(b"inventory authoritative", body)
+        status, _headers, preview = self._get("/preview")
+        self.assertEqual(status, 200)
+        self.assertIn(b"source=oci-catalog", preview)
+        self.assertIn(b"completeness=partial", preview)
+
+    def test_oci_catalog_unavailable_is_partial_not_authoritative(self):
+        self.oci_registry.catalog_status = 404
+        status, _h, _b = self._post("/inventory", [])
+        self.assertEqual(status, 303)
+        self.assertEqual(self.runtime.session.candidates, {})
+        status, _headers, body = self._get("/candidates")
+        self.assertEqual(status, 200)
+        self.assertIn(b"catalog_endpoint_unavailable", body)
+        self.assertNotIn(b"inventory authoritative", body)
+
+    def test_oci_enumeration_does_not_default_select_tags(self):
+        self._post("/inventory", [])
+        key = (self.oci_registry.origin, "team/app")
+        self.assertIn(key, self.runtime.session.candidates)
+        self.assertFalse(self.runtime.session.candidates[key].selected)
+        before = self._digest()
+        status, _h, body = self._post("/resolve", [("resolve_now", "1")])
+        self.assertEqual(status, 400)
+        self.assertRefused(status, body, OPERATOR_INPUT_REJECTED)
+        self.assertEqual(self._digest(), before)
+        self.assertFalse(self.runtime.session.candidates[key].selected)
+
     def test_manual_import_no_catalog(self):
         self._post("/select", [("single", "team/app")])
         # Whole-batch refusal: an invalid line rejects the batch and the
@@ -1458,7 +1537,7 @@ class OciManualFlowHttpTests(OperatorHttpCase):
 class R1aFirstRunAndInventoryGuardTests(OperatorHttpCase):
     """R1a A-1/A-2 (S0-S2): fresh-session entry plus inventory token guard.
 
-    The inventory walk is stubbed at the ``run_harbor_inventory`` boundary
+    The inventory walk is stubbed at the ``run_inventory`` boundary
     (call counting only, zero network): duplicate submissions under one
     token must perform zero additional walks with a deterministic redirect,
     and a failed walk must release the token with a stable refusal code.
@@ -1472,9 +1551,9 @@ class R1aFirstRunAndInventoryGuardTests(OperatorHttpCase):
             calls.append(1)
             return behavior(kwargs["session"], calls)
 
-        previous = opmod.run_harbor_inventory
-        opmod.run_harbor_inventory = _fake
-        self.addCleanup(setattr, opmod, "run_harbor_inventory", previous)
+        previous = opmod.run_inventory
+        opmod.run_inventory = _fake
+        self.addCleanup(setattr, opmod, "run_inventory", previous)
         return calls
 
     def _ok_walk(self):
@@ -1559,7 +1638,16 @@ class R1aFirstRunAndInventoryGuardTests(OperatorHttpCase):
         self.assertEqual(status, 303)
         self.assertEqual(len(calls), 1)
 
+    def _disable_wiring(self):
+        import crl.scope_config_operator as opmod
+        original = opmod.implementation_supports_repository_inventory
+        opmod.implementation_supports_repository_inventory = lambda impl: False
+        self.addCleanup(
+            setattr, opmod, "implementation_supports_repository_inventory",
+            original)
+
     def test_capability_missing_releases_claimed_token(self):
+        self._disable_wiring()
         self._choose(adapter="oci.shop")
         token = "idem-" + "4" * 16
         before = self._digest()
@@ -1577,21 +1665,25 @@ class R1aFirstRunAndInventoryGuardTests(OperatorHttpCase):
 
     # -- r5 remediation vectors (F-H1/F-H2) --------------------------------
 
-    def test_generic_fresh_candidates_has_no_harbor_refetch(self):
-        # F-H1: a manual-only adapter keeps its pre-r4 report rendering;
-        # no Harbor inventory form is advertised and GET stays read-only.
+    def test_generic_fresh_candidates_offers_catalog_refetch(self):
+        # F-H1 (r4 supersede): generic OCI now has a catalog enumeration
+        # entry; a fresh session renders the Refetch path and GET stays
+        # read-only (zero network, zero mutation).
         self._choose(adapter="oci.shop")
         before = self._digest()
         status, headers, body = self._get("/candidates")
         self.assertEqual(status, 200)
         self.assertSecurityHeaders(headers)
-        self.assertNotIn(b"Refetch inventory", body)
-        self.assertNotIn(b"action=\"/scope/inventory\"", body)
+        self.assertIn(b"Refetch inventory", body)
+        self.assertIn(b"action=\"/scope/inventory\"", body)
+        self.assertNotIn(b"Harbor inventory", body)
+        self.assertNotIn(b"Project:", body)
         self.assertEqual(self._digest(), before)
 
-    def test_generic_inventory_runs_zero_walks_with_token(self):
+    def test_unwired_inventory_runs_zero_walks_with_token(self):
         # F-H1/F-H2: capability-missing refusal performs zero walks and
         # holds no token, so the same-value retry repeats the refusal.
+        self._disable_wiring()
         self._choose(adapter="oci.shop")
         calls = self._ok_walk()
         token = "idem-" + "5" * 16

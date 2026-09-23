@@ -197,6 +197,56 @@ def inventory_groups_fragment(
     return "".join(parts)
 
 
+def inventory_flat_fragment(
+    rows: list[tuple[str, tuple[str, ...], bool]],
+    csrf_token: str,
+    *,
+    idempotency_token: str | None = None,
+) -> str:
+    """Flat inventory selection fragment for a generic OCI catalog walk.
+
+    ``rows`` is ``[(repository, tags, selected)]`` with no project grouping
+    and no per-repository inline error: the generic catalog path only has a
+    whole-table partial judgement.  Boxes default unchecked; previously
+    selected rows stay checked (explicit administrator state).
+    """
+    idem = _hidden_idempotency(idempotency_token) \
+        if idempotency_token else ""
+    parts = [
+        "<h2>2. Repositories (flat namespace; display only)</h2>\n",
+        f"<p>{_esc(LONG_OPERATION_NOTE)}</p>\n",
+        f"<form method=\"post\" action=\"{MOUNT_PREFIX}/inventory\">\n"
+        f"{_hidden_csrf(csrf_token)}"
+        f"{idem}"
+        f"<p><button type=\"submit\" name=\"refetch\" value=\"1\">"
+        f"Refetch inventory</button></p>\n"
+        f"</form>\n",
+        f"<form method=\"post\" action=\"{MOUNT_PREFIX}/select\">\n"
+        f"{_hidden_csrf(csrf_token)}",
+        "<ul>\n",
+    ]
+    for repository, tags, selected in rows:
+        checked = " checked" if selected else ""
+        tag_text = ", ".join(tags[:20])
+        if len(tags) > 20:
+            tag_text += f", … ({len(tags)} total)"
+        parts.append(
+            f"<li><label><input type=\"checkbox\" name=\"repo\" "
+            f"value=\"{_esc(repository)}\"{checked}> "
+            f"{_esc(repository)}</label><br>\n"
+            f"<span>Tags: {_esc(tag_text)}</span></label></li>\n")
+    parts.append("</ul>\n")
+    parts.append(
+        "<p><label>Withdraw a repository from the selection<br>\n"
+        "<input type=\"text\" name=\"withdraw\" size=\"48\"></label></p>\n"
+        "<p><button type=\"submit\">Update selection</button></p>\n"
+        f"<p>After updating, continue to "
+        f"<a href=\"{MOUNT_PREFIX}/preview\">preview</a> "
+        "to review the candidate diff.</p>\n"
+        "</form>\n")
+    return "".join(parts)
+
+
 def inventory_page(
     adapter_id: str,
     application: str,
@@ -206,19 +256,27 @@ def inventory_page(
     notice: str | None = None,
     *,
     idempotency_token: str | None = None,
+    flat: bool = False,
 ) -> str:
-    """Harbor inventory grouped by project with unchecked boxes.
+    """Inventory entry page with unchecked boxes.
 
     ``groups`` is ``[(project, [(repository, tags, selected)], error)]``
     where ``error`` is an optional per-project frozen code shown inline.
     Also serves the fresh-session first-run entry: with empty ``groups``
     the Refetch form plus the static long-operation note still render,
-    so a new session always has a UI path to start inventory.
+    so a new session always has a UI path to start inventory.  ``flat``
+    swaps the Harbor project grouping for the generic-OCI flat namespace.
     """
     note = f"<p>{_esc(notice)}</p>\n" if notice else ""
     context = (
         f"<p>Adapter: {_esc(adapter_id)}; "
         f"application: {_esc(application)}</p>\n")
+    if flat:
+        rows = [row for _project, group, _error in groups for row in group]
+        fragment = inventory_flat_fragment(
+            rows, csrf_token, idempotency_token=idempotency_token)
+        return page(
+            "Scope configuration operator", context + note + fragment)
     return page(
         "Scope configuration operator",
         context + note + inventory_groups_fragment(

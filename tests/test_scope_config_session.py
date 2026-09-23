@@ -69,10 +69,29 @@ class CandidateValidationTests(unittest.TestCase):
             _candidate(selected_digests=("sha256:a", "sha256:a"))
 
     def test_known_sources_cover_all_paths(self):
+        from crl.scope_config_session import SOURCE_OCI_CATALOG
+        self.assertEqual(SOURCE_OCI_CATALOG, "oci-catalog")
         self.assertEqual(
             KNOWN_SOURCES,
             {"harbor-inventory", "manual-single", "manual-batch",
-             "manual-file"})
+             "manual-file", "oci-catalog"})
+
+    def test_oci_catalog_source_legal_catalog_unknown(self):
+        candidate = _candidate(source="oci-catalog")
+        self.assertEqual(candidate.source, "oci-catalog")
+        with self.assertRaises(ValueError):
+            _candidate(source="catalog")
+
+    def test_removing_oci_catalog_whitelist_fails_catalog_candidates(self):
+        import crl.scope_config_session as session_mod
+        original = session_mod.KNOWN_SOURCES
+        session_mod.KNOWN_SOURCES = original - {"oci-catalog"}
+        try:
+            with self.assertRaises(ValueError):
+                _candidate(source="oci-catalog")
+        finally:
+            session_mod.KNOWN_SOURCES = original
+        self.assertEqual(_candidate(source="oci-catalog").source, "oci-catalog")
 
 
 class MergeTests(unittest.TestCase):

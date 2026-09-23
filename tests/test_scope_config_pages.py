@@ -22,6 +22,7 @@ from crl.scope_config_pages import (
     candidates_page,
     confirm_form,
     error_page,
+    inventory_flat_fragment,
     inventory_groups_fragment,
     inventory_page,
     manual_page,
@@ -192,6 +193,25 @@ class R1aFirstRunAndGuidanceTests(unittest.TestCase):
         self.assertIn(
             "name=\"idempotency_token\" value=\"IDEM\"", fragment)
         self.assertIn("Refetch inventory", fragment)
+
+    def test_flat_fragment_has_no_project_grouping_or_zero_projects(self):
+        fragment = inventory_flat_fragment(
+            [("team/app", ("stable",), False)], "csrf",
+            idempotency_token="IDEM")
+        self.assertIn("Refetch inventory", fragment)
+        self.assertIn("team/app", fragment)
+        self.assertIn("name=\"idempotency_token\" value=\"IDEM\"", fragment)
+        self.assertNotIn("Project:", fragment)
+        self.assertNotIn("0 projects", fragment)
+        self.assertIn("flat namespace", fragment)
+        self.assertIn("href=\"/scope/preview\"", fragment)
+
+    def test_flat_inventory_page_first_run_has_no_harbor_header(self):
+        html_text = inventory_page(
+            "oci.x", "example", [], "csrf", flat=True)
+        self.assertIn("Refetch inventory", html_text)
+        self.assertNotIn("Harbor inventory", html_text)
+        self.assertNotIn("Project:", html_text)
 
     def test_new_copy_has_no_script_style_handlers_or_external_links(self):
         bodies = [

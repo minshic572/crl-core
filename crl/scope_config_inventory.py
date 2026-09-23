@@ -25,6 +25,7 @@ from typing import Any, Callable
 from .adapters.capabilities import AdapterContractError
 from .adapters.repository_inventory import (
     AUTHORITY_AUTHORITATIVE,
+    OCI_REPOSITORY_INVENTORY_IMPLEMENTATION,
     InventoryBudget,
     implementation_supports_repository_inventory,
 )
@@ -33,10 +34,14 @@ from .collectors.harbor_inventory import (
     HarborInventoryReader,
     map_transport_error,
 )
+from .collectors.oci_catalog_inventory import (
+    OciCatalogInventoryReader,
+    StaticRegistryReadSeam,
+)
 from .config_v2 import AdapterV2
 from .config_v2_assembly import OperatorScopedAuth
 from .http_transport import BoundedHTTPTransport, TransportError
-from .scope_config_session import OperatorSession
+from .scope_config_session import SELECTION_ENTRIES_MAX, OperatorSession
 
 # Frozen codes reused here (canonical definitions live beside use).
 INVENTORY_CAPABILITY_MISSING = "inventory_capability_missing"
@@ -103,8 +108,13 @@ def build_operator_transport(
     timeout_seconds: int,
     max_response_bytes: int,
     max_requests: int = HTTP_REQUESTS_PER_RUN_MAX,
+    apply_auth: bool = True,
 ) -> CountingTransport:
-    """Build the operator's read-only transport for one adapter binding."""
+    """Build the operator's read-only transport for one adapter binding.
+
+    ``apply_auth=False`` defers credential injection to the registry read
+    seam (the OCI catalog walk's single auth injector).
+    """
     transport = CountingTransport(
         timeout_seconds=timeout_seconds,
         max_response_bytes=max_response_bytes,
@@ -113,6 +123,8 @@ def build_operator_transport(
     )
     if auth.adapter_id != adapter.id:
         raise AdapterContractError("operator scoped auth adapter mismatch")
+    if not apply_auth:
+        return transport
     try:
         if auth.username is not None and auth.password is not None:
             transport.authorize_harbor(auth.username, auth.password)
@@ -123,7 +135,39 @@ def build_operator_transport(
     return transport
 
 
-def run_harbor_inventory(
+def build_oci_read_seam(
+    *,
+    adapter: AdapterV2,
+    auth: OperatorScopedAuth,
+    transport: CountingTransport,
+    time_fn: Callable[[], float] | None = None,
+) -> StaticRegistryReadSeam:
+    """The single server-side construction point of the registry read seam.
+
+    Stage 2 (realm-aware) replaces only this factory's returned seam; the
+    catalog/tags paging, partial semantics, implementation dispatch and
+    session merge stay unchanged.
+    """
+    return StaticRegistryReadSeam(
+        origin=adapter.registry_origin or "",
+        adapter=adapter,
+        auth=auth,
+        transport=transport,
+        time_fn=time_fn,
+    )
+
+
+def _oci_capacity_guard(implementation: str) -> bool:
+    """Whether the OCI-only capacity semantics apply (H1 provider guard)."""
+    return implementation == OCI_REPOSITORY_INVENTORY_IMPLEMENTATION
+
+
+def _oci_accept_capacity(session: OperatorSession) -> int:
+    """Remaining new-identity capacity for the OCI-branch preflight."""
+    return SELECTION_ENTRIES_MAX - len(session.candidates)
+
+
+def run_inventory(
     *,
     adapter: AdapterV2,
     auth: OperatorScopedAuth,
@@ -135,12 +179,15 @@ def run_harbor_inventory(
     max_requests: int = HTTP_REQUESTS_PER_RUN_MAX,
     time_fn: Callable[[], float] | None = None,
 ) -> list[str]:
-    """Enumerate Harbor inventory into the session; return notice lines.
+    """Enumerate the selected adapter's inventory into the session.
 
-    Raises :class:`AdapterContractError` for programming errors (unsupported
+    Dispatches by ``adapter.implementation``: ``builtin.harbor.v1`` keeps its
+    existing behavior unchanged; ``builtin.oci-distribution.v1`` walks the
+    optional catalog endpoint through the single read seam.  Raises
+    :class:`AdapterContractError` for programming errors (unsupported
     implementation, bad credential shape).  Provider pessimism surfaces as
-    notice lines plus session display state — never as exceptions and
-    never with provider text.
+    notice lines plus session display state — never as exceptions and never
+    with provider text.
     """
     clock = time_fn or time.monotonic
     if not implementation_supports_repository_inventory(
@@ -152,18 +199,27 @@ def run_harbor_inventory(
         timeout_seconds=timeout_seconds,
         max_response_bytes=max_response_bytes,
         max_requests=max_requests,
+        apply_auth=(
+            adapter.implementation != OCI_REPOSITORY_INVENTORY_IMPLEMENTATION),
     )
     deadline = clock() + WALK_SOFT_BUDGET_SECONDS
     budget = InventoryBudget(
         max_requests=max_requests, deadline_monotonic=deadline)
-    reader = HarborInventoryReader(
-        transport=transport,
-        base_url=origin,
-        origin=origin,
-        page_size=page_size,
-        max_pages=max_pages,
-        time_fn=clock,
-    )
+    if adapter.implementation == OCI_REPOSITORY_INVENTORY_IMPLEMENTATION:
+        seam = build_oci_read_seam(
+            adapter=adapter, auth=auth, transport=transport, time_fn=clock)
+        reader: Any = OciCatalogInventoryReader(
+            seam=seam, page_size=page_size, max_pages=max_pages,
+            time_fn=clock)
+    else:
+        reader = HarborInventoryReader(
+            transport=transport,
+            base_url=origin,
+            origin=origin,
+            page_size=page_size,
+            max_pages=max_pages,
+            time_fn=clock,
+        )
     try:
         result, options, project_errors, stats = reader.read(budget)
     except TransportError as exc:
@@ -172,6 +228,20 @@ def run_harbor_inventory(
             {}, [f"inventory failed: {code} "
                  f"(projects={0} repositories={0})"])
         return [f"inventory failed: {code}"]
+    if _oci_capacity_guard(adapter.implementation):
+        return _merge_oci_inventory(session, result, options, stats)
+    return _merge_harbor_inventory(
+        session, result, options, project_errors, stats)
+
+
+def _merge_harbor_inventory(
+    session: OperatorSession,
+    result: Any,
+    options: dict[tuple[str, str], tuple[tuple[str, ...], bool]],
+    project_errors: dict[str, str],
+    stats: dict[str, int],
+) -> list[str]:
+    """Existing Harbor merge (unchanged): candidates, grouped options, notices."""
     # Persist the exact observed candidate before rendering any checkbox.
     # Selection actions later modify only explicit selector fields.
     for candidate in result.candidates:
@@ -204,4 +274,39 @@ def run_harbor_inventory(
     for project in sorted(project_errors):
         notices.append(f"project {project}: {project_errors[project]}")
     session.set_inventory_display(project_errors, notices)
+    return notices
+
+
+def _merge_oci_inventory(
+    session: OperatorSession,
+    result: Any,
+    options: dict[tuple[str, str], tuple[tuple[str, ...], bool]],
+    stats: dict[str, int],
+) -> list[str]:
+    """OCI-only merge: no-partial-write capacity preflight, flat partial notice."""
+    existing = set(session.candidates)
+    remaining = _oci_accept_capacity(session)
+    accepted: list[Any] = []
+    overflow = False
+    for candidate in result.candidates:
+        if candidate.identity in existing:
+            accepted.append(candidate)
+        elif remaining > 0:
+            accepted.append(candidate)
+            remaining -= 1
+        else:
+            overflow = True
+    for candidate in accepted:
+        session.upsert_candidate(candidate)
+    for candidate in accepted:
+        tags, complete = options.get(candidate.identity, ((), False))
+        session.set_tag_options(candidate.identity, tags, complete)
+    code = INVENTORY_PARTIAL if overflow else (
+        result.error or INVENTORY_PARTIAL)
+    notices = [
+        f"inventory partial ({code}): "
+        f"repositories={stats['repositories']}, "
+        f"skipped={stats['skipped']}"
+    ]
+    session.set_inventory_display({}, notices)
     return notices

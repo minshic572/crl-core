@@ -43,6 +43,7 @@ from urllib.parse import urlsplit
 
 from .adapters.capabilities import AdapterContractError
 from .adapters.repository_inventory import (
+    OCI_REPOSITORY_INVENTORY_IMPLEMENTATION,
     InventoryBudget,
     implementation_supports_repository_inventory,
 )
@@ -60,7 +61,7 @@ from .config_v2_assembly import (
 )
 from .scope_config_inventory import (
     WALK_SOFT_BUDGET_SECONDS,
-    run_harbor_inventory,
+    run_inventory,
 )
 from .shared import utcnow
 from .scope_config_pages import (
@@ -69,6 +70,7 @@ from .scope_config_pages import (
     candidates_page,
     confirm_form,
     error_page,
+    inventory_flat_fragment,
     inventory_groups_fragment,
     inventory_page,
     manual_page,
@@ -819,11 +821,12 @@ class ScopeConsoleMixin:
         # inventory entry so a new session always has a UI path to start
         # inventory — but only when the selected adapter is wired for
         # automatic enumeration (frozen repository-inventory capability
-        # predicate).  A manual-only adapter (e.g. generic OCI) keeps its
-        # pre-r4 report rendering: no Harbor form is advertised and no
-        # catalog endpoint is touched.  Any history (options, errors,
-        # candidates, withdraw log, resolve state, inventory notices)
-        # keeps the report page so no recorded line is ever hidden.
+        # predicate, now {builtin.harbor.v1, builtin.oci-distribution.v1}).
+        # An adapter outside that set fails closed: no inventory form is
+        # advertised and no catalog endpoint is touched.  Any history
+        # (options, errors, candidates, withdraw log, resolve state,
+        # inventory notices) keeps the report page so no recorded line is
+        # ever hidden.
         if not session.tag_options and not session.project_errors \
                 and not session.candidates and not session.withdrawn_log \
                 and not session.resolve_errors \
@@ -841,10 +844,13 @@ class ScopeConsoleMixin:
                         session.csrf_token,
                         notice=session.last_notice,
                         idempotency_token=_new_idempotency_token(),
+                        flat=adapter.implementation
+                        == OCI_REPOSITORY_INVENTORY_IMPLEMENTATION,
                     ))
                     return
         fragment = _inventory_groups_fragment(
-            session, _new_idempotency_token())
+            session, _new_idempotency_token(),
+            flat=_is_oci_catalog_adapter(self.runtime, session))
         if not rows:
             self._page(200, candidates_page(
                 session.adapter_id, session.application,
@@ -1100,19 +1106,18 @@ class ScopeConsoleMixin:
                     "adapter is not a declared Registry")
             if not implementation_supports_repository_inventory(
                     adapter.implementation):
-                # Generic OCI (and any future manual-only adapter): no
-                # enumeration provider is wired; fail closed without
-                # touching any catalog endpoint and without changing the
-                # session.  No walk started, so the attempt is
-                # unsuccessful and the claimed token (if any) is released
-                # by the finally below.
+                # An adapter not wired for automatic enumeration (neither
+                # Harbor nor generic OCI): fail closed without touching any
+                # catalog endpoint and without changing the session.  No walk
+                # started, so the attempt is unsuccessful and the claimed
+                # token (if any) is released by the finally below.
                 self._page(200, error_page(
                     INVENTORY_CAPABILITY_MISSING,
                     "no enumeration provider is wired for this adapter"))
                 return
             limits = self.runtime.doc.limits
             try:
-                notices = run_harbor_inventory(
+                notices = run_inventory(
                     adapter=adapter,
                     auth=self._scoped_auth(adapter_id),
                     session=session,
@@ -1875,8 +1880,26 @@ class _DuplicateSubmission(Exception):
 def _inventory_groups_fragment(
     session: OperatorSession,
     idempotency_token: str | None = None,
+    *,
+    flat: bool = False,
 ) -> str:
-    """Build the grouped inventory fragment from session display state."""
+    """Build the inventory fragment from session display state.
+
+    Generic OCI sessions render a flat namespace (no ``Project:`` grouping,
+    no per-project inline errors); Harbor sessions keep their grouped view.
+    """
+    if flat:
+        rows: list[tuple[str, tuple[str, ...], bool]] = []
+        for (origin, repo) in sorted(
+                set(session.tag_options) | set(session.candidates)):
+            _ = origin
+            tags, _complete = session.tag_options.get(
+                (origin, repo), ((), True))
+            candidate = session.candidates.get((origin, repo))
+            selected = bool(candidate and candidate.selected)
+            rows.append((repo, tags, selected))
+        return inventory_flat_fragment(
+            rows, session.csrf_token, idempotency_token=idempotency_token)
     if not session.tag_options and not session.project_errors:
         return ""
     by_project: dict[str, list[tuple[str, tuple[str, ...], bool]]] = {}
@@ -1904,6 +1927,16 @@ def _inventory_groups_fragment(
     ]
     return inventory_groups_fragment(groups, session.csrf_token,
                                      idempotency_token=idempotency_token)
+
+
+def _is_oci_catalog_adapter(
+    runtime: OperatorRuntime, session: OperatorSession,
+) -> bool:
+    if session.adapter_id is None:
+        return False
+    adapter = runtime.doc.adapter_by_id.get(session.adapter_id)
+    return adapter is not None and (
+        adapter.implementation == OCI_REPOSITORY_INVENTORY_IMPLEMENTATION)
 
 
 def _single(fields: dict[str, list[str]], name: str) -> str | None:

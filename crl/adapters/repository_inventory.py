@@ -6,10 +6,11 @@ capability WITHOUT touching the frozen v2 implementation matrix
 (:mod:`crl.adapters.v2_capability_matrix` stays read-only) and without
 importing any transport, client, database, discovery, or API module.
 
-Wiring rule (frozen): exactly one built-in implementation,
-``builtin.harbor.v1``, serves automatic enumeration in this MVP.  Every
-other implementation — including ``builtin.oci-distribution.v1`` — serves
-manual paths only; an enumeration request against one fails closed with
+Wiring rule (frozen): exactly two built-in implementations serve automatic
+enumeration — ``builtin.harbor.v1`` (Harbor project/repository API) and
+``builtin.oci-distribution.v1`` (Distribution-compatible optional
+``/v2/_catalog`` catalog walk).  Every other implementation serves manual
+paths only; an enumeration request against one fails closed with
 ``inventory_capability_missing`` and never probes a catalog endpoint.
 """
 
@@ -24,8 +25,13 @@ from .capabilities import AdapterContractError
 # string (not a Capability enum member): the frozen v2 matrix is untouched.
 REPOSITORY_INVENTORY_CAPABILITY = "repository_inventory"
 
-# The single built-in implementation wired for automatic enumeration.
+# The built-in implementations wired for automatic enumeration.
 HARBOR_REPOSITORY_INVENTORY_IMPLEMENTATION = "builtin.harbor.v1"
+OCI_REPOSITORY_INVENTORY_IMPLEMENTATION = "builtin.oci-distribution.v1"
+REPOSITORY_INVENTORY_IMPLEMENTATIONS = frozenset({
+    HARBOR_REPOSITORY_INVENTORY_IMPLEMENTATION,
+    OCI_REPOSITORY_INVENTORY_IMPLEMENTATION,
+})
 
 # Completeness vocabulary for one enumeration result.
 AUTHORITY_AUTHORITATIVE = "authoritative"
@@ -35,15 +41,16 @@ AUTHORITY_PARTIAL = "partial"
 def implementation_supports_repository_inventory(implementation: Any) -> bool:
     """Whether *implementation* serves automatic repository enumeration.
 
-    True only for ``builtin.harbor.v1``.  Every other string — including
-    other registered built-ins and unknown selectors — returns False so
-    callers fail closed with ``inventory_capability_missing``.  Non-string
-    input is a programming error and raises.
+    True only for the frozen set ``{builtin.harbor.v1,
+    builtin.oci-distribution.v1}``.  Every other string — including other
+    registered built-ins and unknown selectors — returns False so callers
+    fail closed with ``inventory_capability_missing``.  Non-string input is a
+    programming error and raises.
     """
     if not isinstance(implementation, str) or not implementation:
         raise AdapterContractError(
             "implementation selector must be a non-empty string")
-    return implementation == HARBOR_REPOSITORY_INVENTORY_IMPLEMENTATION
+    return implementation in REPOSITORY_INVENTORY_IMPLEMENTATIONS
 
 
 @dataclass(slots=True, frozen=True)

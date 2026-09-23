@@ -284,6 +284,20 @@ class SelectionReportTests(unittest.TestCase):
         self.assertIn("completeness=partial", text)
         self.assertIn("error=inventory_partial", text)
 
+    def test_report_carries_oci_catalog_source(self):
+        candidate = _candidate(
+            source="oci-catalog", completeness="partial",
+            error=None, selected=True)
+        lines = selection_report(
+            selected=[candidate],
+            excluded_lines=[], withdrawn_lines=[], collision_lines=[],
+            redrift_lines=[], resolved_at=None,
+        )
+        text = "\n".join(lines)
+        self.assertIn("source=oci-catalog", text)
+        self.assertIn("completeness=partial", text)
+        self.assertNotIn("harbor-inventory", text)
+
 
 class FollowTargetGeneratorTests(unittest.TestCase):
     """C-1: pure follow-target generator shape and determinism.
