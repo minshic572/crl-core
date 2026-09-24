@@ -27,8 +27,9 @@ importer/engine surface and the generic-OCI factory, never Harbor clients,
 from __future__ import annotations
 
 import hashlib
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
+from typing import Any, Callable
 from urllib.parse import urlsplit
 
 from .adapters.capabilities import Capability
@@ -53,6 +54,7 @@ from .adapters.oci_v2_factory import (
 )
 from .config_v2 import ValidatedConfigDocument
 from .config_v2_assembly import SecretResolver
+from .database import open_connection
 from .configured_oci_targets import (
     ConfiguredOciEvidenceTargetSource,
     GenericOciTargetFacts,
@@ -80,6 +82,13 @@ ERR_PLAN_HAS_VERIFICATION_BINDING = "plan_verification_binding_unsupported"
 # Compatibility persistence label added to every bridge result so reports
 # can never present this path as generic multi-source persistence.
 PERSISTENCE_LABEL = "legacy-022-single-source-compatibility"
+
+# Follow-repository import fail-closed codes (value-free).  A follow target is
+# imported ONLY from a complete ``tags/list`` enumeration; any non-complete
+# enumeration (over-limit, unfinished paging, provider/transport error,
+# truncated entries or a tag that does not resolve) imports nothing.
+ERR_FOLLOW_ENUMERATION_UNAVAILABLE = "follow_enumeration_unavailable"
+ERR_FOLLOW_ENUMERATION_INCOMPLETE = "follow_tag_enumeration_incomplete"
 
 
 class Legacy022PersistenceError(ValueError):
@@ -412,6 +421,7 @@ def build_generic_oci_registry_batch(
     facts: GenericOciTargetFacts,
     *,
     observed_at: str | None = None,
+    allow_empty_selectors: bool = False,
 ) -> RegistryImportBatch:
     """Drive configured Digest/Tag resolution and build the canonical batch.
 
@@ -427,7 +437,7 @@ def build_generic_oci_registry_batch(
     if binding.target_key != facts.target_key:
         raise Legacy022PersistenceError(
             "target_binding_mismatch")
-    if not facts.digests and not facts.tags:
+    if not facts.digests and not facts.tags and not allow_empty_selectors:
         raise Legacy022PersistenceError(
             "target_has_no_selectors")
     adapter = binding.adapter
@@ -632,12 +642,92 @@ def build_generic_oci_registry_batch(
     )
 
 
+def make_follow_tag_enumerator(
+    doc: ValidatedConfigDocument,
+    adapter_id: str,
+    resolver: SecretResolver,
+) -> Callable[[str], tuple[tuple[str, ...], str | None]] | None:
+    """Build the read-only ``tags/list`` enumerator for one follow target.
+
+    Reuses the existing named resolver (``OciNamedResolver``) assembled through
+    the same server-fixed ``assemble_operator_adapter`` path as the Worker's
+    Tier 0 source: the registry origin and credentials come ONLY from the
+    validated document, never from the caller.  Returns ``None`` when the
+    adapter is unknown/not an OCI registry or credential assembly fails, so the
+    caller fails the follow import closed instead of importing a partial set.
+    """
+    from .collectors.oci_named_resolve import OciNamedResolver
+    from .config_v2_assembly import assemble_operator_adapter
+
+    adapter = doc.adapter_by_id.get(adapter_id)
+    if adapter is None or adapter.kind not in ("oci", "harbor"):
+        return None
+    limits = doc.limits
+    try:
+        auth = assemble_operator_adapter(doc, adapter_id, resolver)
+        named = OciNamedResolver(
+            adapter=adapter,
+            auth=auth,
+            timeout_seconds=limits.request_timeout_seconds,
+            max_response_bytes=limits.max_response_bytes,
+            max_attempts=limits.max_attempts,
+        )
+    except Exception:
+        return None
+
+    def enumerate_tags(repository: str) -> tuple[tuple[str, ...], str | None]:
+        tags, complete, error = named.list_tags(repository)
+        if error is not None or not complete:
+            return (), ERR_FOLLOW_ENUMERATION_INCOMPLETE
+        return tuple(tags), None
+
+    return enumerate_tags
+
+
+def _fail_run_best_effort(
+    db_path: str, collector: str, target_key: str, run_id: str,
+    error_code: str, error_message: str,
+) -> None:
+    """Best-effort terminal write; never raises out of the ledger finalizer."""
+    try:
+        fail_sync_run(
+            db_path, collector, target_key, run_id, error_code, error_message)
+    except Exception:
+        pass
+
+
+def _finalize_running_run(
+    db_path: str, collector: str, target_key: str, run_id: str,
+) -> None:
+    """Fail a still-``running`` sync run so it is never left non-terminal.
+
+    Reads the run status on its own short connection and only updates a run
+    that is still ``running``; an already ``succeeded``/``failed`` run is left
+    untouched.  Never raises.
+    """
+    try:
+        with open_connection(db_path) as conn:
+            row = conn.execute(
+                "SELECT status FROM sync_runs WHERE id = ?", (run_id,)
+            ).fetchone()
+        if row is not None and row["status"] == "running":
+            _fail_run_best_effort(
+                db_path, collector, target_key, run_id,
+                "oci_target_import_failed",
+                "generic OCI target import did not terminate")
+    except Exception:
+        pass
+
+
 def import_configured_oci_target(
     db_path: str,
     binding: GenericOciAdapterBinding,
     facts: GenericOciTargetFacts,
     *,
     collector: str = GENERIC_OCI_COLLECTOR,
+    follow_tag_enumerator: (
+        Callable[[str], tuple[tuple[str, ...], str | None]] | None
+    ) = None,
 ) -> dict:
     """Import one configured generic-OCI target atomically into Migration 022.
 
@@ -645,8 +735,25 @@ def import_configured_oci_target(
     bound adapter, builds the canonical batch and commits it via the existing
     normalized importer.  On any failure the run is marked failed and nothing
     beyond existing 022 semantics is written.
+
+    A ``follow_repository_tags`` target first enumerates the repository's
+    CURRENT tags through the read-only named resolver and imports only a
+    COMPLETE enumeration: over-limit, unfinished paging, provider/transport
+    error, truncation or any tag that fails to resolve fails the run closed and
+    imports no partial tag set.
     """
-    if not facts.digests and not facts.tags:
+    is_follow = bool(facts.follow_repository_tags)
+    if is_follow:
+        if follow_tag_enumerator is None:
+            return {
+                "status": "failed",
+                "errorCode": ERR_FOLLOW_ENUMERATION_UNAVAILABLE,
+                "errorMessage": (
+                    "no server-fixed registry access is available to "
+                    "enumerate the repository tags"),
+                "persistence": PERSISTENCE_LABEL,
+            }
+    elif not facts.digests and not facts.tags:
         fail_summary = {
             "status": "failed",
             "errorCode": "oci_target_has_no_selectors",
@@ -656,49 +763,97 @@ def import_configured_oci_target(
         return fail_summary
     run_id = make_run_id(collector, facts.target_key)
     begin_sync_run(db_path, collector, facts.target_key, run_id)
+    # B3: every exit path after ``begin_sync_run`` must terminate the run
+    # ledger as ``succeeded``/``failed`` with a stable error_code.  The body
+    # maps bounded failures explicitly and the ``finally`` fails a still
+    # ``running`` run (e.g. a BaseException escape), so a permanent ``running``
+    # row is impossible.
     try:
-        batch = build_generic_oci_registry_batch(binding, facts)
-    except (Legacy022PersistenceError, OciManifestResolutionError,
-            AdapterContractError) as exc:
-        code = getattr(exc, "code", None) or (
-            str(exc).split(":")[0] if isinstance(exc, Legacy022PersistenceError)
-            else "oci_target_import_failed"
-        )
-        fail_sync_run(
+        if is_follow:
+            enumerated, error = follow_tag_enumerator(facts.repository)
+            if error is not None:
+                fail_sync_run(
+                    db_path, collector, facts.target_key, run_id, error,
+                    "follow repository tag enumeration was incomplete",
+                )
+                return {
+                    "status": "failed",
+                    "errorCode": error,
+                    "errorMessage": (
+                        "follow repository tag enumeration was incomplete"),
+                    "runId": run_id,
+                    "persistence": PERSISTENCE_LABEL,
+                }
+            facts = replace(
+                facts, tags=tuple(enumerated), follow_repository_tags=False)
+        try:
+            batch = build_generic_oci_registry_batch(
+                binding, facts, allow_empty_selectors=is_follow)
+            if is_follow and (
+                batch.authority is not SnapshotAuthority.AUTHORITATIVE
+                or len(batch.tags) != len(facts.tags)
+            ):
+                raise Legacy022PersistenceError(
+                    ERR_FOLLOW_ENUMERATION_INCOMPLETE)
+        except (Legacy022PersistenceError, OciManifestResolutionError,
+                AdapterContractError) as exc:
+            code = getattr(exc, "code", None) or (
+                str(exc).split(":")[0]
+                if isinstance(exc, Legacy022PersistenceError)
+                else "oci_target_import_failed"
+            )
+            fail_sync_run(
+                db_path, collector, facts.target_key, run_id,
+                code if code else "oci_target_import_failed",
+                "generic OCI target import failed",
+            )
+            return {
+                "status": "failed",
+                "errorCode": code,
+                "errorMessage": "generic OCI target import failed",
+                "runId": run_id,
+                "persistence": PERSISTENCE_LABEL,
+            }
+        try:
+            imported, quarantined, total = import_registry_batch(
+                db_path,
+                batch,
+                binding.descriptor,
+                run_id=run_id,
+                collector=collector,
+                pages_fetched=batch.stats.pages_fetched,
+                records_seen=batch.stats.records_seen,
+            )
+        except Exception:
+            fail_sync_run(
+                db_path, collector, facts.target_key, run_id,
+                "registry_batch_import_failed",
+                "canonical registry batch import failed",
+            )
+            return {
+                "status": "failed",
+                "errorCode": "registry_batch_import_failed",
+                "errorMessage": "canonical registry batch import failed",
+                "runId": run_id,
+                "persistence": PERSISTENCE_LABEL,
+            }
+    except Exception:
+        # Bounded normalization of any unexpected escape: the run is failed
+        # with a stable code instead of being left ``running``.
+        _fail_run_best_effort(
             db_path, collector, facts.target_key, run_id,
-            code if code else "oci_target_import_failed",
-            "generic OCI target import failed",
-        )
+            "oci_target_import_failed",
+            "generic OCI target import failed unexpectedly")
         return {
             "status": "failed",
-            "errorCode": code,
+            "errorCode": "oci_target_import_failed",
             "errorMessage": "generic OCI target import failed",
             "runId": run_id,
             "persistence": PERSISTENCE_LABEL,
         }
-    try:
-        imported, quarantined, total = import_registry_batch(
-            db_path,
-            batch,
-            binding.descriptor,
-            run_id=run_id,
-            collector=collector,
-            pages_fetched=batch.stats.pages_fetched,
-            records_seen=batch.stats.records_seen,
-        )
-    except Exception:
-        fail_sync_run(
-            db_path, collector, facts.target_key, run_id,
-            "registry_batch_import_failed",
-            "canonical registry batch import failed",
-        )
-        return {
-            "status": "failed",
-            "errorCode": "registry_batch_import_failed",
-            "errorMessage": "canonical registry batch import failed",
-            "runId": run_id,
-            "persistence": PERSISTENCE_LABEL,
-        }
+    finally:
+        _finalize_running_run(
+            db_path, collector, facts.target_key, run_id)
     return {
         "status": (
             "succeeded_with_warnings" if quarantined else "succeeded"),
@@ -857,8 +1012,16 @@ def run_generic_oci_single_source_discovery(
     )
 
     # One generic OCI binding per run: canonical Artifact/Tag import first,
-    # then the compatibility-persisted discovery run(s).
-    import_summary = import_configured_oci_target(db_path, binding, facts)
+    # then the compatibility-persisted discovery run(s).  A follow target
+    # enumerates its current tags through the server-fixed named resolver.
+    follow_enumerator = (
+        make_follow_tag_enumerator(doc, subject_adapter, resolver)
+        if facts.follow_repository_tags else None
+    )
+    import_summary = import_configured_oci_target(
+        db_path, binding, facts,
+        follow_tag_enumerator=follow_enumerator,
+    )
     if import_summary.get("status") == "failed":
         merged = dict(import_summary)
         merged.setdefault("discovery", None)

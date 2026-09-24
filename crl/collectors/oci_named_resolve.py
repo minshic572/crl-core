@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import base64
 import json
+import re
 import socket
 import ssl
 import time
@@ -132,16 +133,29 @@ class OciNamedResolver:
 
         Returns ``(tags, complete, error)``.  Endpoint status and bounded
         OCI error bodies map to mutually exclusive stable outcomes.
+
+        Pagination completeness is carried by the trusted protocol: a page is
+        complete only when it declares NO ``Link`` ``rel="next"``.  A declared
+        ``rel=next`` must yield exactly one well-formed target — a bare
+        relation without a target, an unclosed/empty target, a
+        repeated/conflicting next, an unbalanced-quote header, a cross-origin
+        or cross-repository target, or exhausting :data:`TAG_LIST_PAGES_MAX`
+        while a next is still pending all fail closed (``complete=false``,
+        ``INVENTORY_PARTIAL``) and never import a partial tag set.
         """
         _require_repository(repository)
+        origin = (self._adapter.registry_origin or "").rstrip("/")
+        if not origin:
+            return (), False, INVENTORY_PARTIAL
         tags: list[str] = []
-        last = ""
         complete = True
         error: str | None = None
+        url = _tag_list_url(origin, repository)
+        seen_urls: set[str] = {url}
         for _page in range(TAG_LIST_PAGES_MAX):
             try:
                 self._consume(budget)
-                page, has_more = self._fetch_tag_page(repository, last)
+                page, next_url = self._fetch_tag_page(url, repository)
             except OciBudgetExceeded:
                 return tuple(sorted(set(tags))), False, INVENTORY_PARTIAL
             except OciTransportError as exc:
@@ -152,7 +166,6 @@ class OciNamedResolver:
                     return (), False, mapped
                 return (
                     tuple(sorted(set(tags))), False, map_oci_error(code))
-            valid_page = [e for e in page if isinstance(e, str) and e]
             for entry in page:
                 if not isinstance(entry, str) or not entry:
                     complete = False
@@ -162,10 +175,17 @@ class OciNamedResolver:
                     complete = False
                     continue
                 tags.append(entry)
-            if not has_more:
+            if next_url is None:
                 break
-            last = valid_page[-1] if valid_page else ""
+            if next_url in seen_urls:
+                complete = False
+                error = INVENTORY_PARTIAL
+                break
+            seen_urls.add(next_url)
+            url = next_url
         else:
+            # The page bound was exhausted while a next link was still
+            # pending: the enumeration is incomplete, never a clean success.
             complete = False
         unique = sorted(set(tags))
         if len(unique) > TAGS_PER_REPOSITORY_MAX:
@@ -177,18 +197,17 @@ class OciNamedResolver:
         return tuple(unique), complete, error
 
     def _fetch_tag_page(
-        self, repository: str, last: str,
-    ) -> tuple[list[str], bool]:
-        """Fetch one tags/list page; raise OciTransportError on failure."""
-        origin = (self._adapter.registry_origin or "").rstrip("/")
-        if not origin:
-            raise OciTransportError(
-                "bad_config", "registry origin is missing")
-        query = f"n={TAG_LIST_PAGE_SIZE}"
-        if last:
-            from urllib.parse import quote as _quote
-            query += f"&last={_quote(last, safe='')}"
-        url = f"{origin}/v2/{repository}/tags/list?{query}"
+        self, url: str, repository: str,
+    ) -> tuple[list[str], str | None]:
+        """Fetch one tags/list page; raise OciTransportError on failure.
+
+        Returns ``(names, next_url_or_None)`` where *next_url* is the
+        validated same-origin ``Link`` ``rel="next"`` target, or ``None`` when
+        the page is the last one.  The complete response read and JSON parse
+        are inside the exception mapping, so a body-phase timeout / connection
+        reset / invalid body is normalized to :class:`OciTransportError`
+        instead of escaping the frozen transport error taxonomy.
+        """
         request = urllib.request.Request(url, method="GET")
         request.add_header("Accept", "application/json")
         request.add_header("User-Agent", "CRL-ScopeConfig-Operator/1.0")
@@ -225,30 +244,53 @@ class OciNamedResolver:
             raise OciTransportError(
                 "network_unreachable", f"network error: {str(exc)[:64]}")
         with response:
-            chunks: list[bytes] = []
-            total = 0
-            while True:
-                chunk = response.read(
-                    min(65536, self._max_bytes - total + 1))
-                if not chunk:
-                    break
-                total += len(chunk)
-                if total > self._max_bytes:
-                    raise OciTransportError(
-                        "response_too_large", "tags/list exceeded size bound")
-                chunks.append(chunk)
             try:
-                data = json.loads(b"".join(chunks).decode("utf-8"))
-            except (ValueError, UnicodeDecodeError):
+                chunks: list[bytes] = []
+                total = 0
+                while True:
+                    chunk = response.read(
+                        min(65536, self._max_bytes - total + 1))
+                    if not chunk:
+                        break
+                    total += len(chunk)
+                    if total > self._max_bytes:
+                        raise OciTransportError(
+                            "response_too_large",
+                            "tags/list exceeded size bound")
+                    chunks.append(chunk)
+                try:
+                    data = json.loads(b"".join(chunks).decode("utf-8"))
+                except (ValueError, UnicodeDecodeError):
+                    raise OciTransportError(
+                        "invalid_json", "tags/list is not valid JSON")
+            except OciTransportError:
+                raise
+            except socket.timeout:
                 raise OciTransportError(
-                    "invalid_json", "tags/list is not valid JSON")
+                    "network_timeout", "response read timed out")
+            except urllib.error.URLError as exc:
+                reason = str(exc.reason) if exc.reason else "unknown"
+                if "timeout" in reason.lower():
+                    raise OciTransportError(
+                        "network_timeout", "response read timed out")
+                raise OciTransportError(
+                    "network_unreachable", f"network error: {reason[:64]}")
+            except OSError as exc:
+                raise OciTransportError(
+                    "network_unreachable",
+                    f"response read failed: {str(exc)[:64]}")
+            except Exception:
+                raise OciTransportError(
+                    "network_unreachable", "response read failed")
+            link_values = response.headers.get_all("Link") or []
         if not isinstance(data, dict) or not isinstance(
                 data.get("tags"), list):
             raise OciTransportError(
                 "unexpected_json_shape", "tags/list shape is unsupported")
         names = data["tags"]
-        has_more = len(names) >= TAG_LIST_PAGE_SIZE
-        return names, has_more
+        next_url = _next_page_url(
+            link_values, url, self._adapter.registry_origin or "", repository)
+        return names, next_url
 
     # -- digest resolution (P2-C cross-checks) -------------------------------------
 
@@ -361,6 +403,211 @@ def _require_repository(repository: str) -> None:
     if not isinstance(repository, str) or not repository \
             or len(repository) > 512:
         raise AdapterContractError("repository must be a bounded string")
+
+
+def _tag_list_url(origin: str, repository: str) -> str:
+    """Build the first ``tags/list`` page URL for one repository."""
+    return f"{origin}/v2/{repository}/tags/list?n={TAG_LIST_PAGE_SIZE}"
+
+
+_REL_NEXT_RE = re.compile(r'rel\s*=\s*"?\s*next\s*"?', re.IGNORECASE)
+
+
+def _iter_link_parts(raw: str) -> list[str]:
+    """Split one ``Link`` header value on commas outside ``<...>``."""
+    parts: list[str] = []
+    depth = 0
+    current: list[str] = []
+    for ch in raw:
+        if ch == "<":
+            depth += 1
+        elif ch == ">" and depth > 0:
+            depth -= 1
+        if ch == "," and depth == 0:
+            parts.append("".join(current))
+            current = []
+        else:
+            current.append(ch)
+    parts.append("".join(current))
+    return parts
+
+
+def _iter_param_segments(text: str) -> list[str]:
+    """Split link-params on semicolons outside quoted strings."""
+    segments: list[str] = []
+    quoted = False
+    current: list[str] = []
+    for ch in text:
+        if ch == '"':
+            quoted = not quoted
+        elif ch == ";" and not quoted:
+            segments.append("".join(current))
+            current = []
+            continue
+        current.append(ch)
+    segments.append("".join(current))
+    return segments
+
+
+def _link_relation_tokens(part: str) -> tuple[bool, set[str]]:
+    """Return ``(is_declaration, relation tokens)`` for one ``Link`` part.
+
+    A *declaration* is a part that names a ``rel`` parameter, whether it is a
+    well-formed link-value (``<`` URI-Reference ``>`` followed by ``;``
+    parameters) or a bare relation without an angle-bracket target.  Relation
+    tokens come from the ``rel`` parameter VALUE only (the value of ``title``
+    or any other parameter is never a relation).  The ``rel`` separator accepts
+    ``=`` and the common provider ``:`` form.
+    """
+    stripped = part.strip()
+    if not stripped:
+        return False, set()
+    end = stripped.find(">")
+    if stripped.startswith("<") and end >= 0:
+        params = stripped[end + 1:]
+    elif stripped.startswith("<"):
+        params = stripped[1:]
+    else:
+        params = stripped
+    tokens: set[str] = set()
+    for segment in _iter_param_segments(params):
+        segment = segment.strip()
+        if not segment:
+            continue
+        colon = segment.find(":")
+        equals = segment.find("=")
+        if equals >= 0 and (colon < 0 or equals < colon):
+            separator = equals
+        elif colon >= 0:
+            separator = colon
+        else:
+            continue
+        name = segment[:separator].strip().lower()
+        if name != "rel":
+            continue
+        value = segment[separator + 1:].strip()
+        if len(value) >= 2 and value[0] == '"' and value[-1] == '"':
+            value = value[1:-1].strip()
+        tokens.update(value.lower().split())
+    return True, tokens
+
+
+def _declared_next_target(part: str) -> tuple[bool, str | None]:
+    """Return ``(declares_next, target)`` for one ``Link`` part.
+
+    *declares_next* is true when the part names a ``rel`` parameter whose
+    VALUE contains the ``next`` relation token; *target* is the angle-bracket
+    target when one can be extracted, else ``None``.  A declaring part with
+    ``None`` is a malformed declaration the caller must fail closed on —
+    never a silent "no next".
+    """
+    is_declaration, tokens = _link_relation_tokens(part)
+    if not is_declaration or "next" not in tokens:
+        return False, None
+    start = part.find("<")
+    if start < 0:
+        return True, None
+    end = part.find(">", start + 1)
+    if end < 0:
+        return True, None
+    target = part[start + 1:end].strip()
+    return True, (target or None)
+
+
+def _unique_next_target(link_values: list[str]) -> str | None:
+    """Return the single declared ``rel=next`` target, or ``None``.
+
+    A ``Link`` header that declares ``rel=next`` — via the ``rel`` parameter
+    value, whether spelled ``rel=next`` or ``rel:next`` — must yield EXACTLY
+    ONE well-formed target.  A bare relation without a target, an unclosed or
+    empty target, a repeated/conflicting next relation, or an unbalanced-quote
+    header fails closed (:class:`OciTransportError` ``malformed_link``).
+    Only the complete absence of a ``rel=next`` declaration means "last page".
+    """
+    declared = False
+    targets: list[str] = []
+    for raw in link_values:
+        if not isinstance(raw, str):
+            continue
+        if raw.count('"') % 2 != 0:
+            raise OciTransportError(
+                "malformed_link", "Link header has unbalanced quotes")
+        for part in _iter_link_parts(raw):
+            declares, target = _declared_next_target(part)
+            if not declares:
+                continue
+            declared = True
+            if target is None:
+                raise OciTransportError(
+                    "malformed_link", "rel=next has no valid target")
+            targets.append(target)
+    if not declared:
+        return None
+    if len(targets) != 1:
+        raise OciTransportError(
+            "malformed_link", "multiple rel=next targets")
+    return targets[0]
+
+
+def _effective_port(parsed: Any) -> int | None:
+    """Return the explicit port or the scheme default (80/443)."""
+    if parsed.port is not None:
+        return parsed.port
+    if parsed.scheme == "http":
+        return 80
+    if parsed.scheme == "https":
+        return 443
+    return None
+
+
+def _next_page_url(
+    link_values: list[str], request_url: str, origin: str, repository: str,
+) -> str | None:
+    """Validate a page's ``Link`` ``rel="next"`` target, or ``None``.
+
+    A valid target must resolve to the SAME origin as the adapter and to the
+    EXACT ``/v2/<repository>/tags/list`` endpoint of the initially requested
+    repository.  A malformed, cross-origin or cross-repository target fails
+    closed (:class:`OciTransportError`) instead of being followed.
+    """
+    target = _unique_next_target(link_values)
+    if target is None:
+        return None
+    return _resolve_same_origin(target, request_url, origin, repository)
+
+
+def _resolve_same_origin(
+    target: str, request_url: str, origin: str, repository: str,
+) -> str:
+    from urllib.parse import urljoin, urlsplit
+
+    try:
+        resolved = urljoin(request_url, target)
+        parsed = urlsplit(resolved)
+        base = urlsplit(origin)
+        parsed_host = parsed.hostname
+        base_host = base.hostname
+        parsed_port = _effective_port(parsed)
+        base_port = _effective_port(base)
+    except (ValueError, TypeError):
+        raise OciTransportError(
+            "malformed_link", "pagination Link is malformed") from None
+    if parsed.scheme not in ("http", "https") or not parsed_host:
+        raise OciTransportError(
+            "malformed_link", "pagination Link is malformed")
+    if parsed.fragment:
+        raise OciTransportError(
+            "malformed_link", "pagination Link has a fragment")
+    if (parsed.scheme, parsed_host, parsed_port) != (
+            base.scheme, base_host, base_port):
+        raise OciTransportError(
+            "malformed_link", "pagination Link is cross-origin")
+    if parsed.path != f"/v2/{repository}/tags/list":
+        raise OciTransportError(
+            "malformed_link",
+            "pagination Link is not the requested repository tags/list "
+            "endpoint")
+    return resolved
 
 
 def _http_status_code(status: int) -> str:

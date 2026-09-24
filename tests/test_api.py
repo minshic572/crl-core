@@ -347,6 +347,7 @@ FROZEN_TOKEN_HANDLERS = frozenset({
     "_artifact_evidence_batches_preview",
     "_artifact_evidence_batches_create",
     "_artifact_evidence_batch_cancel",
+    "_artifact_sync_evidence",
 })
 
 
@@ -379,6 +380,9 @@ class AdminTokenRouteSetTests(unittest.TestCase):
         ("POST", "/api/v1/artifact-evidence-batches", b"{}"),
         ("POST", "/api/v1/artifact-evidence-batches/aeb-" + "0" * 64
          + "/cancel", b"{}"),
+        # v0.1 scope-discovery-sync: the Artifact evidence-sync write route.
+        ("POST", "/api/v1/artifacts/art-" + "0" * 64
+         + "/sync-evidence", b"{}"),
     )
 
     def setUp(self):

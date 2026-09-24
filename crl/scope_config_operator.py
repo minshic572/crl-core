@@ -8,11 +8,12 @@ read-only API's JSON route table.
 
 Frozen route/method surface (relative to the ``/scope`` mount prefix):
 
-- POST-only (session mutation or bounded read-only Provider inventory/resolve
-  over the server-fixed, explicitly selected adapter):
+- POST-only (session mutation or bounded read-only Provider inventory over
+  the server-fixed, explicitly selected adapter):
   ``/scope/inventory`` (enumerate/refetch), ``/scope/select``,
-  ``/scope/resolve``, ``/scope/confirm``, ``/scope/clear`` — exact Host/Origin
-  check plus CSRF token.
+  ``/scope/confirm``, ``/scope/clear`` — exact Host/Origin check plus CSRF
+  token.  Confirmation is repository-level: each selected repository is
+  followed for all of its current tags (no tag/digest selection step).
 - GET-only (idempotent rendering of in-memory state, zero network, zero
   mutation): ``/scope``, ``/scope/candidates``, ``/scope/preview``,
   ``/scope/diff``, ``/scope/export``, ``/scope/status``.  Any query string on a
@@ -47,10 +48,6 @@ from .adapters.repository_inventory import (
     InventoryBudget,
     implementation_supports_repository_inventory,
 )
-from .collectors.oci_named_resolve import (
-    INVENTORY_PARTIAL,
-    OciNamedResolver,
-)
 from .config_v2 import ConfigV2Error, ValidatedConfigDocument
 from .config_v2_assembly import (
     OperatorScopedAuth,
@@ -76,7 +73,6 @@ from .scope_config_pages import (
     manual_page,
     page,
     preview_page,
-    resolve_page,
     start_page,
     status_page,
 )
@@ -87,10 +83,8 @@ from .scope_config_render import (
     OutputLimitError,
     SelfCheckError,
     make_target_key,
-    normalize_digest,
     normalize_repository,
-    normalize_tag,
-    render_candidate_targets,
+    render_follow_candidate_targets,
     render_full_document,
     resolve_collection_adapter,
     selection_report,
@@ -107,10 +101,8 @@ from .scope_config_session import (
 )
 from .database import open_connection
 from .operations.queue import (
-    SELECTION_DIGESTS_PER_TARGET_MAX,
     SELECTION_OPERATION_TYPE,
     SELECTION_REQUEST_SCHEMA,
-    SELECTION_TAGS_PER_TARGET_MAX,
     SELECTION_TARGET_KIND,
     SELECTION_TARGET_URI,
     create_operation,
@@ -137,11 +129,6 @@ OUTPUT_LIMIT_EXCEEDED = "output_limit_exceeded"
 OPERATOR_QUEUE_UNAVAILABLE = "operator_queue_unavailable"
 OPERATOR_NO_COLLECT_ADAPTER = "operator_no_collect_adapter"
 OPERATOR_ENQUEUE_FAILED = "operator_enqueue_failed"
-
-_OCI_NOT_FOUND_CODES = frozenset({
-    "oci_repository_not_found",
-    "oci_manifest_or_tag_not_found",
-})
 
 # ---------------------------------------------------------------------------
 # Frozen numeric bounds (task numeric_bounds)
@@ -183,18 +170,12 @@ POST_FIELD_SHAPES = {
         "csrf_token": 1, "adapter_id": "?", "application": "?",
         "repo": "*", "withdraw": "?", "single": "?", "bulk": "?",
     },
-    "/resolve": {"csrf_token": 1, "idempotency_token": "?",
-                 "resolve_now": "?"},
     "/confirm": {
         "csrf_token": 1, "idempotency_token": "?",
         "version": "?", "confirm_ack": "?",
     },
     "/clear": {"csrf_token": 1},
 }
-# Per-repository selection inputs on /resolve use "tags:<repo>" /
-# "digests:<repo>" field names plus "list_tags:<repo>" refresh flags
-# (validated structurally below).
-RESOLVE_FIELD_PREFIXES = ("tags:", "digests:", "list_tags:")
 
 GET_ROUTES = frozenset({
     "/", "/candidates", "/preview", "/diff", "/export", "/status",
@@ -225,7 +206,6 @@ def parse_urlencoded(
 
     Unknown fields → ``operator_forbidden_field`` when infrastructure-ish,
     else ``operator_input_rejected``; cardinality violations likewise.
-    ``tags:``/``digests:`` prefixed fields pass through for /resolve.
     """
     try:
         text = body.decode("utf-8")
@@ -251,8 +231,7 @@ def parse_urlencoded(
                 OPERATOR_FORBIDDEN_FIELD,
                 "browser-submitted infrastructure field rejected")
         known = name in shape
-        prefixed = name.startswith(RESOLVE_FIELD_PREFIXES) and ":" in name
-        if not known and not prefixed:
+        if not known:
             raise OperatorError(
                 OPERATOR_INPUT_REJECTED,
                 f"unexpected form field '{name[:32]}'")
@@ -777,7 +756,7 @@ class ScopeConsoleMixin:
         return resolved if resolved is not None else (session.adapter_id or "")
 
     def _report_lines(self, session: OperatorSession) -> list[str]:
-        _targets, excluded, collisions = render_candidate_targets(
+        _targets, excluded = render_follow_candidate_targets(
             list(session.candidates.values()),
             adapter_id=self._collection_adapter_id(session),
             application=session.application or "",
@@ -792,29 +771,12 @@ class ScopeConsoleMixin:
             selected=list(session.candidates.values()),
             excluded_lines=excluded,
             withdrawn_lines=withdrawn,
-            collision_lines=collisions,
-            redrift_lines=sorted(session.resolution_lines.values()),
-            resolved_at=session.last_resolution_at,
-        ) + [
-            f"resolution_error {origin}/{repository}: {code}"
-            for (origin, repository), code
-            in sorted(session.resolve_errors.items())
-        ]
+            collision_lines=[],
+            redrift_lines=[],
+            resolved_at=None,
+        )
 
     def _get_candidates(self, session: OperatorSession) -> None:
-        rows: list[tuple[str, tuple[str, ...], str | None]] = []
-        origin = ""
-        if session.adapter_id is not None:
-            origin = _origin_of_adapter(
-                self.runtime, session.adapter_id) or ""
-        for (repo_origin, repo) in sorted(session.candidates):
-            if not session.candidates[(repo_origin, repo)].selected:
-                continue
-            tags, _complete = session.tag_options.get(
-                (repo_origin, repo), ((), True))
-            rows.append(
-                (repo, tags,
-                 session.resolve_errors.get((repo_origin, repo))))
         # R1a A-1: a fresh session (context chosen, zero inventory or
         # selection history) previously rendered the dead-end candidates
         # page with no Refetch path.  Wire it to the existing first-run
@@ -824,9 +786,8 @@ class ScopeConsoleMixin:
         # predicate, now {builtin.harbor.v1, builtin.oci-distribution.v1}).
         # An adapter outside that set fails closed: no inventory form is
         # advertised and no catalog endpoint is touched.  Any history
-        # (options, errors, candidates, withdraw log, resolve state,
-        # inventory notices) keeps the report page so no recorded line is
-        # ever hidden.
+        # (options, errors, candidates, withdraw log, inventory notices)
+        # keeps the report page so no recorded line is ever hidden.
         if not session.tag_options and not session.project_errors \
                 and not session.candidates and not session.withdrawn_log \
                 and not session.resolve_errors \
@@ -851,23 +812,15 @@ class ScopeConsoleMixin:
         fragment = _inventory_groups_fragment(
             session, _new_idempotency_token(),
             flat=_is_oci_catalog_adapter(self.runtime, session))
-        if not rows:
-            self._page(200, candidates_page(
-                session.adapter_id, session.application,
-                self._report_lines(session),
-                notice=session.last_notice,
-                groups_fragment=fragment,
-            ))
-            return
-        self._page(200, resolve_page(
-            session.adapter_id or "", session.application or "", origin,
-            rows, session.csrf_token, _new_idempotency_token(),
+        self._page(200, candidates_page(
+            session.adapter_id, session.application,
+            self._report_lines(session),
             notice=session.last_notice,
             groups_fragment=fragment,
         ))
 
     def _get_preview(self, session: OperatorSession) -> None:
-        targets, _excluded, _collisions = render_candidate_targets(
+        targets, _excluded = render_follow_candidate_targets(
             list(session.candidates.values()),
             adapter_id=self._collection_adapter_id(session),
             application=session.application or "",
@@ -877,11 +830,8 @@ class ScopeConsoleMixin:
         new_text = render_full_document(self.runtime.base_raw, targets)
         fragment = ""
         if targets:
-            repos = len(targets)
-            tags = sum(len(t["locator"]["tags"]) for t in targets)
-            digests = sum(len(t["locator"]["digests"]) for t in targets)
             fragment = confirm_form(
-                (repos, tags, digests), session.csrf_token,
+                len(targets), session.csrf_token,
                 session.version, _new_idempotency_token(),
             )
         self._page(200, preview_page(
@@ -892,7 +842,7 @@ class ScopeConsoleMixin:
                           and session.confirmed_version == session.version)))
 
     def _get_diff(self, session: OperatorSession) -> None:
-        targets, _excluded, _collisions = render_candidate_targets(
+        targets, _excluded = render_follow_candidate_targets(
             list(session.candidates.values()),
             adapter_id=self._collection_adapter_id(session),
             application=session.application or "",
@@ -910,7 +860,7 @@ class ScopeConsoleMixin:
                 OPERATOR_INPUT_REJECTED,
                 "export requires a confirmed, current selection")
             return
-        targets, _excluded, _collisions = render_candidate_targets(
+        targets, _excluded = render_follow_candidate_targets(
             list(session.candidates.values()),
             adapter_id=self._collection_adapter_id(session),
             application=session.application or "",
@@ -1011,8 +961,6 @@ class ScopeConsoleMixin:
             self._post_inventory(session, fields)
         elif path == "/select":
             self._post_select(session, fields, body, content_type)
-        elif path == "/resolve":
-            self._post_resolve(session, fields)
         elif path == "/confirm":
             self._post_confirm(session, fields)
         elif path == "/clear":
@@ -1327,130 +1275,6 @@ class ScopeConsoleMixin:
             f"operator manual-import adapter={session.adapter_id} "
             f"accepted={len(seen)} errors={len(errors)}")
 
-    def _post_resolve(
-        self, session: OperatorSession, fields: dict[str, list[str]],
-    ) -> None:
-        # Pure selection recording plus explicit network actions: named
-        # tag-list refresh (list_tags:<repo>) and tag→digest resolution
-        # (resolve_now) over explicitly named repositories only.
-        adapter_id, _application = self._context_or_reject(session)
-        self._known_adapter(adapter_id)
-        self._consume_idempotency(session, fields)
-        updated = 0
-        resolve_now = False
-        list_targets: list[str] = []
-        tagged_repos: list[str] = []
-        for name, values in fields.items():
-            if name in ("csrf_token", "idempotency_token"):
-                continue
-            if name.startswith("tags:"):
-                repo = name[len("tags:"):]
-                try:
-                    path = normalize_repository(repo)
-                except RenderInputError as exc:
-                    raise OperatorError(
-                        OPERATOR_INPUT_REJECTED, exc.reason)
-                tags: list[str] = []
-                for value in values:
-                    for chunk in value.split(","):
-                        chunk = chunk.strip()
-                        if not chunk:
-                            continue
-                        try:
-                            tags.append(normalize_tag(chunk))
-                        except RenderInputError as exc:
-                            raise OperatorError(
-                                OPERATOR_INPUT_REJECTED, exc.reason)
-                self._record_selection(session, path, tags, [])
-                if path not in tagged_repos:
-                    tagged_repos.append(path)
-                updated += 1
-            elif name.startswith("digests:"):
-                repo = name[len("digests:"):]
-                try:
-                    path = normalize_repository(repo)
-                except RenderInputError as exc:
-                    raise OperatorError(
-                        OPERATOR_INPUT_REJECTED, exc.reason)
-                digests: list[str] = []
-                for value in values:
-                    for chunk in value.split(","):
-                        chunk = chunk.strip()
-                        if not chunk:
-                            continue
-                        try:
-                            digests.append(normalize_digest(chunk))
-                        except RenderInputError as exc:
-                            raise OperatorError(
-                                OPERATOR_INPUT_REJECTED, exc.reason)
-                self._record_selection(session, path, [], digests)
-                updated += 1
-            elif name.startswith("list_tags:"):
-                repo = name[len("list_tags:"):]
-                try:
-                    path = normalize_repository(repo)
-                except RenderInputError as exc:
-                    raise OperatorError(
-                        OPERATOR_INPUT_REJECTED, exc.reason)
-                if [v for v in values if v.strip() not in ("", "1")]:
-                    raise OperatorError(
-                        OPERATOR_INPUT_REJECTED,
-                        "list_tags flag must be '1' or empty")
-                if any(v.strip() == "1" for v in values):
-                    list_targets.append(path)
-                updated += 1
-            elif name == "resolve_now":
-                if [v for v in values if v.strip() not in ("", "1")]:
-                    raise OperatorError(
-                        OPERATOR_INPUT_REJECTED,
-                        "resolve_now must be '1' or empty")
-                resolve_now = any(v.strip() == "1" for v in values)
-            else:
-                raise OperatorError(
-                    OPERATOR_INPUT_REJECTED,
-                    f"unexpected form field '{name[:32]}'")
-        if list_targets:
-            self._refresh_tag_options(session, list_targets)
-            updated += len(list_targets)
-        if resolve_now:
-            if not tagged_repos:
-                # Resolve the CURRENT selection: every candidate that has
-                # at least one selected tag participates (explicit button,
-                # never an implicit network action on other rows).
-                origin = _origin_of_adapter(
-                    self.runtime, session.adapter_id or "")
-                tagged_repos = sorted(
-                    repo for (repo_origin, repo), candidate
-                    in session.candidates.items()
-                    if repo_origin == origin and candidate.selected_tags)
-            if not tagged_repos:
-                raise OperatorError(
-                    OPERATOR_INPUT_REJECTED,
-                    "resolve_now requires at least one selected tag")
-            resolved, row_errors = self._resolve_selected_tags(
-                session, tagged_repos)
-            updated += resolved
-            session.last_notice = (
-                f"Resolved {resolved} repositories"
-                + (f"; row errors: {'; '.join(row_errors[:3])}"
-                   if row_errors else "."))
-            print(  # noqa: T201 - stdout-only sanitized operational log
-                f"operator resolve-now adapter={session.adapter_id} "
-                f"repos={resolved} errors={len(row_errors)}")
-            self._redirect("/candidates")
-            return
-        if not updated:
-            raise OperatorError(
-                OPERATOR_INPUT_REJECTED,
-                "resolve requires tags:<repo>, digests:<repo>, "
-                "list_tags:<repo>, or resolve_now inputs")
-        session.last_notice = (
-            f"Recorded explicit selectors for {updated} repositories.")
-        print(  # noqa: T201 - stdout-only sanitized operational log
-            f"operator resolve adapter={session.adapter_id} "
-            f"repos={updated}")
-        self._redirect("/candidates")
-
     def _scoped_auth(self, adapter_id: str) -> OperatorScopedAuth:
         try:
             return assemble_operator_adapter(
@@ -1460,201 +1284,6 @@ class ScopeConsoleMixin:
             if code == "operator_unknown_adapter":
                 raise OperatorError(OPERATOR_UNKNOWN_ADAPTER, "adapter is not a declared Registry")
             raise OperatorError(OPERATOR_INPUT_REJECTED, code)
-
-    def _named_resolver(
-        self, session: OperatorSession,
-    ) -> tuple[Any, Any]:
-        """Build the per-request named resolver plus run budget."""
-        from .adapters.repository_inventory import InventoryBudget
-        adapter = self.runtime.doc.adapter_by_id.get(
-            session.adapter_id or "")
-        if adapter is None:
-            raise OperatorError(
-                OPERATOR_UNKNOWN_ADAPTER,
-                "adapter is not a declared Registry")
-        limits = self.runtime.doc.limits
-        budget = InventoryBudget(
-            max_requests=1000,
-            deadline_monotonic=(
-                time.monotonic() + WALK_SOFT_BUDGET_SECONDS),
-        )
-        named = OciNamedResolver(
-            adapter=adapter,
-            auth=self._scoped_auth(session.adapter_id or ""),
-            timeout_seconds=limits.request_timeout_seconds,
-            max_response_bytes=limits.max_response_bytes,
-            max_attempts=limits.max_attempts,
-        )
-        return named, budget
-
-    def _refresh_tag_options(
-        self, session: OperatorSession, repos: list[str],
-    ) -> None:
-        named, budget = self._named_resolver(session)
-        origin = _origin_of_adapter(self.runtime, session.adapter_id or "")
-        if origin is None:
-            raise OperatorError(
-                OPERATOR_UNKNOWN_ADAPTER,
-                "adapter is not a declared Registry")
-        for path in repos:
-            key = (origin, path)
-            tags, complete, error = named.list_tags(path, budget)
-            project = session.option_projects.get(key, "")
-            session.set_tag_options(key, tags, complete, project=project)
-            session.apply_resolution(
-                key, error=error, lines={}, resolved_at=None)
-            if error in _OCI_NOT_FOUND_CODES:
-                candidate = session.candidates.get(key)
-                if candidate is not None and candidate.selected:
-                    session.candidates[key] = RepositoryCandidate(
-                        registry_origin=candidate.registry_origin,
-                        repository=candidate.repository,
-                        source=candidate.source,
-                        observed_at=candidate.observed_at,
-                        completeness=candidate.completeness,
-                        display=candidate.display,
-                        error=candidate.error,
-                        selected_tags=candidate.selected_tags,
-                        selected_digests=candidate.selected_digests,
-                        selected=False,
-                        resolved_at=candidate.resolved_at,
-                    )
-                    session._mutated()
-        session.last_notice = (
-            f"Tag options refreshed for {len(repos)} repositories.")
-        print(  # noqa: T201 - stdout-only sanitized operational log
-            f"operator tag-options adapter={session.adapter_id} "
-            f"repos={len(repos)}")
-
-    def _resolve_selected_tags(
-        self, session: OperatorSession, repos: list[str],
-    ) -> tuple[int, list[str]]:
-        """Resolve selected tags to verified digests (explicit action).
-
-        Returns ``(resolved_repo_count, row_error_notes)``.  Each tag in the
-        candidate's current selection resolves to a P2-C cross-checked
-        digest before it enters the selection.
-        """
-        if not repos:
-            raise OperatorError(
-                OPERATOR_INPUT_REJECTED,
-                "resolve_now requires at least one named tags:<repo>")
-        named, budget = self._named_resolver(session)
-        origin = _origin_of_adapter(self.runtime, session.adapter_id or "")
-        if origin is None:
-            raise OperatorError(
-                OPERATOR_UNKNOWN_ADAPTER,
-                "adapter is not a declared Registry")
-        resolved = 0
-        row_errors: list[str] = []
-        resolved_at = utcnow()
-        for path in repos:
-            key = (origin, path)
-            candidate = session.candidates.get(key)
-            if candidate is None:
-                row_errors.append(f"{path}: not in selection")
-                session.apply_resolution(
-                    key, error=OPERATOR_INPUT_REJECTED,
-                    lines={}, resolved_at=None)
-                continue
-            lines: dict[tuple[str, str, str], str] = {}
-            new_digests: list[str] = []
-            row_error: str | None = None
-            for tag in candidate.selected_tags:
-                digest, error = named.resolve_tag(path, tag, budget)
-                if digest is None:
-                    if row_error is None:
-                        row_error = error or INVENTORY_PARTIAL
-                    continue
-                new_digests.append(digest)
-                previous = session.remember_resolution(
-                    (origin, path, tag), digest)
-                if previous is not None and previous != digest:
-                    lines[(origin, path, tag)] = (
-                        f"tag_redrifted {tag}: {previous} -> {digest}")
-                elif previous is None:
-                    lines[(origin, path, tag)] = (
-                        f"{tag}: newly_resolved {digest}")
-            if new_digests:
-                merged = RepositoryCandidate(
-                    registry_origin=candidate.registry_origin,
-                    repository=candidate.repository,
-                    source=candidate.source,
-                    observed_at=candidate.observed_at,
-                    completeness=candidate.completeness,
-                    display=candidate.display,
-                    error=candidate.error,
-                    selected_tags=candidate.selected_tags,
-                    selected_digests=tuple(sorted(set(
-                        candidate.selected_digests) | set(new_digests))),
-                    selected=candidate.selected,
-                    resolved_at=resolved_at,
-                )
-                session.candidates[key] = merged
-                session._mutated()
-                resolved += 1
-            if row_error is not None:
-                row_errors.append(f"{path}: {row_error}")
-                if row_error in _OCI_NOT_FOUND_CODES:
-                    session.candidates[key] = RepositoryCandidate(
-                        registry_origin=candidate.registry_origin,
-                        repository=candidate.repository,
-                        source=candidate.source,
-                        observed_at=candidate.observed_at,
-                        completeness=candidate.completeness,
-                        display=candidate.display,
-                        error=candidate.error,
-                        selected_tags=candidate.selected_tags,
-                        selected_digests=candidate.selected_digests,
-                        selected=False,
-                        resolved_at=candidate.resolved_at,
-                    )
-                    session._mutated()
-            session.apply_resolution(
-                key, error=row_error, lines=lines,
-                resolved_at=resolved_at if new_digests else None)
-        return resolved, row_errors
-
-    def _record_selection(
-        self, session: OperatorSession, path: str,
-        tags: list[str], digests: list[str],
-    ) -> None:
-        origin = _origin_of_adapter(self.runtime, session.adapter_id or "")
-        if origin is None:
-            raise OperatorError(
-                OPERATOR_UNKNOWN_ADAPTER, "adapter is not a declared Registry")
-        key = (origin, path)
-        existing = session.candidates.get(key)
-        if existing is None:
-            session.upsert_candidate(RepositoryCandidate(
-                registry_origin=origin,
-                repository=path,
-                source="manual-single",
-                observed_at=utc_observed_at(),
-                completeness="partial",
-                error=None,
-                selected_tags=tuple(sorted(set(tags))),
-                selected_digests=tuple(sorted(set(digests))),
-                selected=True,
-            ))
-            return
-        merged = RepositoryCandidate(
-            registry_origin=existing.registry_origin,
-            repository=existing.repository,
-            source=existing.source,
-            observed_at=existing.observed_at,
-            completeness=existing.completeness,
-            display=existing.display,
-            error=existing.error,
-            selected_tags=tuple(sorted(
-                set(existing.selected_tags) | set(tags))),
-            selected_digests=tuple(sorted(
-                set(existing.selected_digests) | set(digests))),
-            selected=True,
-            resolved_at=existing.resolved_at,
-        )
-        session.candidates[key] = merged
-        session._mutated()
 
     def _consume_idempotency(
         self, session: OperatorSession, fields: dict[str, list[str]],
@@ -1687,18 +1316,7 @@ class ScopeConsoleMixin:
             raise OperatorError(
                 OPERATOR_INPUT_REJECTED,
                 "confirmation requires the ack checkbox")
-        blocked = [
-            (key, code) for key, code in session.resolve_errors.items()
-            if code in _OCI_NOT_FOUND_CODES
-            and (session.candidates.get(key) is not None)
-            and session.candidates[key].selected
-        ]
-        if blocked:
-            raise OperatorError(
-                OPERATOR_INPUT_REJECTED,
-                "known-not-found selection cannot be confirmed: "
-                + "; ".join(code for _key, code in sorted(blocked)))
-        targets, excluded, _collisions = render_candidate_targets(
+        targets, excluded = render_follow_candidate_targets(
             list(session.candidates.values()),
             adapter_id=self._collection_adapter_id(session),
             application=session.application or "",
@@ -1709,7 +1327,7 @@ class ScopeConsoleMixin:
                 OPERATOR_INPUT_REJECTED,
                 "nothing to confirm: "
                 + ("; ".join(excluded[:3]) if excluded
-                   else "no selectors chosen"))
+                   else "no repositories selected"))
         # v0.1 Slice 1: enqueue one sync-repository-selection Operation.  The
         # request thread only writes the queue (operations/operation_events);
         # it never runs discovery, opens the registry or writes a business
@@ -1742,29 +1360,28 @@ class ScopeConsoleMixin:
         collect_adapter: str,
         token: str,
     ) -> str:
-        """Create one idempotent sync-repository-selection Operation.
+        """Create one idempotent sync-repository-selection follow Operation.
 
         The request is built ONLY from the server-resolved collect adapter and
-        the rendered selection (repository/tags/digests/application); no
-        origin, URL, header or credential field is ever accepted.  The
-        idempotency key derives from the submitted token plus the selection
-        content hash, so a repeat submission yields exactly one Operation.
+        the rendered selection (repository/application, followed for all of its
+        current tags); no origin, URL, header or credential field is ever
+        accepted.  The idempotency key derives from the submitted token plus the
+        selection content hash, so a repeat submission yields exactly one
+        Operation.
         """
         selection_targets: list[dict[str, Any]] = []
         for target in targets:
             locator = target.get("locator") or {}
-            tags = list(locator.get("tags") or [])
-            digests = list(locator.get("digests") or [])
-            if len(tags) > SELECTION_TAGS_PER_TARGET_MAX \
-                    or len(digests) > SELECTION_DIGESTS_PER_TARGET_MAX:
+            if not locator.get("follow_repository_tags"):
                 raise OperatorError(
                     OPERATOR_INPUT_REJECTED,
-                    "selection exceeds the per-target selector limit")
+                    "selection target is not a follow-repository target")
             selection_targets.append({
                 "repository": locator.get("repository"),
-                "tags": tags,
-                "digests": digests,
+                "tags": [],
+                "digests": [],
                 "application": target.get("application"),
+                "followRepositoryTags": True,
             })
         selection_request = {
             "schema": SELECTION_REQUEST_SCHEMA,

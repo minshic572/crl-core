@@ -415,11 +415,17 @@ def _pure_normalize_selection_request(request: Any) -> dict[str, Any]:
     """Pure structural normalization of a repository-selection request.
 
     The typed request (v0.1 Slice 1 §4) is exactly
-    ``{schema, adapterId, targets:[{repository,tags,digests,application}]}``.
-    Unknown fields, a wrong schema, empty/over-limit selectors and any
-    credential/origin/url/header field are rejected.  Returns the canonical
-    (sorted, deduplicated) form used for the idempotency identity and stored
-    ``request_json``.  The adapter's existence/collectability is checked
+    ``{schema, adapterId, targets:[{repository,tags,digests,application,
+    followRepositoryTags?}]}``.  Unknown fields, a wrong schema, empty/over-limit
+    selectors and any credential/origin/url/header field are rejected.  A
+    target is either an explicit selector set (at least one tag or digest) or a
+    follow target (``followRepositoryTags=true`` with empty tags/digests).  Each
+    canonical Repository URI may appear at most once per request, regardless of
+    ``application`` (a duplicate is rejected fail-closed).
+    Returns the canonical (sorted, deduplicated) form used for the idempotency
+    identity and stored ``request_json``.  ``followRepositoryTags`` is written
+    ONLY when true so an explicit target's canonical form is byte-identical to
+    the pre-follow contract.  The adapter's existence/collectability is checked
     against server config by the creation caller and re-checked by the Worker.
     """
     if not isinstance(request, dict):
@@ -442,12 +448,17 @@ def _pure_normalize_selection_request(request: Any) -> dict[str, Any]:
             f"{ERR_INVALID_TARGET}: too many targets "
             f"(max {SELECTION_TARGETS_MAX})")
     canonical_targets: list[dict[str, Any]] = []
-    seen: set[tuple[str, str, tuple, tuple]] = set()
+    # B2: one request may name each canonical Repository URI at most once,
+    # regardless of application.  The adapterId pins the registry origin, so
+    # the normalized repository path is the canonical Repository URI identity
+    # within a request; a duplicate is a fail-closed 400 with zero writes.
+    seen_repositories: set[str] = set()
     for entry in raw_targets:
         if not isinstance(entry, dict):
             raise ValueError(f"{ERR_INVALID_TARGET}: target must be an object")
         for key in entry:
-            if key not in ("repository", "tags", "digests", "application"):
+            if key not in ("repository", "tags", "digests", "application",
+                           "followRepositoryTags"):
                 raise ValueError(
                     f"{ERR_INVALID_TARGET}: unknown target field '{key}'")
         repository = _normalize_selection_repository(entry.get("repository"))
@@ -469,21 +480,34 @@ def _pure_normalize_selection_request(request: Any) -> dict[str, Any]:
                 raise ValueError(
                     f"{ERR_INVALID_TARGET}: digest is invalid") from None
         digests = tuple(sorted(set(digests_list)))
-        if not tags and not digests:
+        follow_raw = entry.get("followRepositoryTags", False)
+        if not isinstance(follow_raw, bool):
+            raise ValueError(
+                f"{ERR_INVALID_TARGET}: followRepositoryTags must be a boolean")
+        if follow_raw:
+            if tags or digests:
+                raise ValueError(
+                    f"{ERR_INVALID_TARGET}: followRepositoryTags requires "
+                    f"empty tags and digests")
+        elif not tags and not digests:
             raise ValueError(
                 f"{ERR_INVALID_TARGET}: a target must select a tag or digest")
+        if repository in seen_repositories:
+            raise ValueError(
+                f"{ERR_INVALID_TARGET}: repository appears more than once "
+                f"in the request")
+        seen_repositories.add(repository)
         application = _normalize_selection_application(
             entry.get("application"))
-        identity = (repository, application, tags, digests)
-        if identity in seen:
-            raise ValueError(f"{ERR_INVALID_TARGET}: duplicate target")
-        seen.add(identity)
-        canonical_targets.append({
+        canonical_entry: dict[str, Any] = {
             "repository": repository,
             "tags": list(tags),
             "digests": list(digests),
             "application": application,
-        })
+        }
+        if follow_raw:
+            canonical_entry["followRepositoryTags"] = True
+        canonical_targets.append(canonical_entry)
     canonical_targets.sort(
         key=lambda t: (t["repository"], t["application"]))
     canonical = {

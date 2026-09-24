@@ -371,6 +371,38 @@ def _sanitize_selection_error_code(value: Any) -> str | None:
     return None
 
 
+def _newly_included_scope_entries(
+    conn: Any,
+    managed_entries: list[tuple[str, str]],
+) -> list[tuple[str, str]]:
+    """Return the canonical (repository_uri, application) entries not in scope.
+
+    Runs on the terminal transaction's own connection BEFORE the scope rows
+    are inserted, so it observes exactly the pre-Operation authoritative state.
+    *managed_entries* is already deduplicated by canonical Repository URI, so
+    the trigger set contains each newly included Repository exactly once even
+    if a duplicate URI were ever delivered (defense in depth, B2/I6).
+    """
+    canonical_uris = [uri for uri, _application in managed_entries]
+    if not canonical_uris:
+        return []
+    placeholders = ",".join("?" for _ in canonical_uris)
+    rows = conn.execute(
+        "SELECT repository_uri FROM scope_repositories "
+        f"WHERE repository_uri IN ({placeholders})",
+        canonical_uris,
+    ).fetchall()
+    existing = {row["repository_uri"] for row in rows}
+    result: list[tuple[str, str]] = []
+    seen: set[str] = set()
+    for uri, application in managed_entries:
+        if uri in existing or uri in seen:
+            continue
+        seen.add(uri)
+        result.append((uri, application))
+    return result
+
+
 def _encode_selection_result(
     payload: dict[str, Any], max_bytes: int,
 ) -> str:
@@ -875,6 +907,11 @@ class Worker:
 
         # Write terminal state — verifier handler returns extra fields for
         # atomic writing in the same transaction.
+        # Tier 0 discriminator: the repositories this Operation newly includes
+        # (pre-INSERT difference inside the terminal transaction), captured
+        # here so only they are confirmed after commit.  Empty for every other
+        # Operation and for a re-run over already-managed repositories.
+        newly_included_entries: list[tuple[str, str]] = []
         with open_connection(self._db_path) as conn:
             conn.execute("BEGIN IMMEDIATE")
             try:
@@ -1271,13 +1308,29 @@ class Worker:
                     )
                     scope_payload = result["scope_persistence"]
                     try:
-                        managed_entries = [
-                            (scope_repository_uri(
-                                scope_payload.get("registry_origin", ""),
-                                repository), application)
-                            for repository, application
-                            in scope_payload.get("entries", [])
-                        ]
+                        registry_origin = scope_payload.get("registry_origin", "")
+                        raw_entries = list(scope_payload.get("entries", []))
+                        # B2: the scope write and the Tier 0 trigger set are
+                        # both keyed by the canonical Repository URI (first
+                        # occurrence wins), so a duplicate URI confirms exactly
+                        # once and the application result is deterministic.
+                        managed_entries: list[tuple[str, str]] = []
+                        seen_uris: set[str] = set()
+                        for repository, application in raw_entries:
+                            canonical = scope_repository_uri(
+                                registry_origin, repository)
+                            if canonical in seen_uris:
+                                continue
+                            seen_uris.add(canonical)
+                            managed_entries.append((canonical, application))
+                        # Tier 0 discriminator (B2/I6): BEFORE the INSERT,
+                        # read which of these canonical Repository URIs are
+                        # already managed on this same connection.  Only the
+                        # difference is newly included and eligible for a
+                        # one-time confirmation; the request body never
+                        # participates.
+                        newly_included_entries = _newly_included_scope_entries(
+                            conn, managed_entries)
                         record_managed_repositories(
                             conn,
                             adapter_id=scope_payload.get("adapter_id", ""),
@@ -1286,6 +1339,7 @@ class Worker:
                             managed_at=utcnow(),
                         )
                     except ScopePersistenceError as exc:
+                        newly_included_entries = []
                         result = {
                             "status": "failed",
                             "error_code": exc.code,
@@ -1352,7 +1406,8 @@ class Worker:
         # be rolled back or failed because a registry observation is partial.
         if op_type == "sync-repository-selection" \
                 and result.get("status") == "succeeded":
-            self._run_tier0_observations(claimed["id"], result)
+            self._run_tier0_observations(
+                claimed["id"], result, newly_included_entries)
 
         if result.get("status") == "succeeded":
             self._succeeded_count += 1
@@ -1616,6 +1671,27 @@ class Worker:
             suffix += 1
         return key
 
+    @staticmethod
+    def _selection_locator(entry: dict[str, Any]) -> dict[str, Any]:
+        """Synthesize the v2 locator for one canonical selection target.
+
+        A follow target (``followRepositoryTags=true``) keeps its empty
+        tags/digests and adds ``follow_repository_tags=true``; an explicit
+        target keeps the pre-follow shape byte-for-byte.  The existing
+        ``include_index_children=false``/``max_index_children=16`` are always
+        preserved.
+        """
+        locator: dict[str, Any] = {
+            "repository": entry["repository"],
+            "tags": list(entry["tags"]),
+            "digests": list(entry["digests"]),
+            "include_index_children": False,
+            "max_index_children": 16,
+        }
+        if entry.get("followRepositoryTags"):
+            locator["follow_repository_tags"] = True
+        return locator
+
     def _handle_sync_repository_selection(
         self, claimed: dict[str, Any],
     ) -> dict[str, Any]:
@@ -1719,13 +1795,7 @@ class Worker:
                 "kind": "oci_repository",
                 "application": entry["application"],
                 "adapter": adapter_id,
-                "locator": {
-                    "repository": entry["repository"],
-                    "tags": list(entry["tags"]),
-                    "digests": list(entry["digests"]),
-                    "include_index_children": False,
-                    "max_index_children": 16,
-                },
+                "locator": self._selection_locator(entry),
                 "evidence_sources": [{"adapter": adapter_id}],
                 "verification_bindings": [],
             }
@@ -1867,14 +1937,18 @@ class Worker:
 
     def _run_tier0_observations(
         self, operation_id: str, result: dict[str, Any],
+        newly_included: list[tuple[str, str]],
     ) -> None:
-        """Confirm each Repository included by a selection Operation once.
+        """Confirm each newly included Repository of a selection Operation once.
 
         This is the production trigger for the Tier 0 observation closed loop
         (``crl.registry_presence.observe_repository``): it runs only from the
         Worker, only after the selection Operation has reached its terminal
         ``succeeded`` state and its authoritative ``scope_repositories`` rows
-        are committed, and never from the HTTP request thread.
+        are committed, and never from the HTTP request thread.  *newly_included*
+        is the canonical-Repository-URI pre-INSERT difference computed in the
+        terminal transaction, so a re-run over already-managed repositories
+        confirms nothing and a duplicate URI (defense in depth) confirms once.
 
         Guarantees (design §3.2/§3.3/§3.4, P1–P4):
 
@@ -1901,15 +1975,9 @@ class Worker:
         if doc is None:
             return
         adapter_id = payload.get("adapter_id")
-        registry_origin = payload.get("registry_origin")
-        entries = payload.get("entries")
+        entries = newly_included
         if not isinstance(adapter_id, str) or not isinstance(entries, list):
             return
-
-        from .scope_repositories import (
-            ScopePersistenceError,
-            scope_repository_uri,
-        )
 
         source = self._build_tier0_observation_source(doc, adapter_id)
         if source is None:
@@ -1922,12 +1990,7 @@ class Worker:
         for entry in entries:
             if not isinstance(entry, (list, tuple)) or not entry:
                 continue
-            repository = entry[0]
-            try:
-                canonical = scope_repository_uri(
-                    registry_origin or "", repository)
-            except ScopePersistenceError:
-                continue
+            canonical = entry[0]
             try:
                 self._observe_one_repository(
                     canonical, adapter_id, source, observed_at, operation_id)

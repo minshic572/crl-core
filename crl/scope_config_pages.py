@@ -318,70 +318,21 @@ def manual_page(
     )
 
 
-def resolve_page(
-    adapter_id: str,
-    application: str,
-    origin: str,
-    rows: list[tuple[str, tuple[str, ...], str | None]],
-    csrf_token: str,
-    idempotency_token: str,
-    notice: str | None = None,
-    groups_fragment: str = "",
-) -> str:
-    """Tag/digest resolution form (explicit resolve button, never default)."""
-    note = f"<p>{_esc(notice)}</p>\n" if notice else ""
-    parts = [
-        f"<p>Adapter: {_esc(adapter_id)}; "
-        f"application: {_esc(application)}; "
-        f"origin: {_esc(origin)}</p>\n",
-        note,
-        "<h2>3. Resolve tags to digests (explicit action only)</h2>\n",
-        f"<form method=\"post\" action=\"{MOUNT_PREFIX}/resolve\">\n",
-        _hidden_csrf(csrf_token),
-        _hidden_idempotency(idempotency_token),
-    ]
-    for repository, tags, row_error in rows:
-        err = (f"<p>Resolve error: <code>{_esc(row_error)}</code></p>\n"
-               if row_error else "")
-        parts.append(
-            f"<h3>{_esc(repository)}</h3>\n{err}"
-            f"<p>Known tags: {_esc(', '.join(tags))}</p>\n"
-            f"<p><label>Tags to resolve (comma separated)<br>\n"
-            f"<input type=\"text\" name=\"tags:{_esc(repository)}\" "
-            f"size=\"64\"></label></p>\n"
-            f"<p><label>Explicit digests (comma separated "
-            f"sha256:… values)<br>\n"
-            f"<input type=\"text\" name=\"digests:{_esc(repository)}\" "
-            f"size=\"64\"></label></p>\n"
-            f"<p><label><input type=\"checkbox\" "
-            f"name=\"list_tags:{_esc(repository)}\" value=\"1\"> "
-            f"Refresh tag options from the registry "
-            f"(explicit named list only)</label></p>\n")
-    parts.append(
-        "<p><label><input type=\"checkbox\" name=\"resolve_now\" "
-        "value=\"1\"> Resolve the selected tags to digests now "
-        "(verified manifest fetch per tag)</label></p>\n"
-        "<p><button type=\"submit\">Apply</button></p>\n"
-        "</form>\n")
-    parts.append(
-        f"<p>Next: <a href=\"{MOUNT_PREFIX}/preview\">"
-        "Continue to preview</a></p>\n")
-    parts.append(groups_fragment)
-    return page("Scope configuration operator", "".join(parts))
-
-
 def confirm_form(
-    counts: tuple[int, int, int],
+    repos: int,
     csrf_token: str,
     version: int,
     idempotency_token: str,
 ) -> str:
-    """Confirmation gate fragment (embedded in the preview page)."""
-    repos, tags, digests = counts
+    """Confirmation gate fragment (embedded in the preview page).
+
+    v0.1 scope-discovery-sync: confirmation is repository-level (each selected
+    repository is followed for all of its CURRENT tags), so only the repository
+    count is shown — tags/digests are no longer a selection input.
+    """
     return (
         f"<h2>4. Confirm selection</h2>\n"
-        f"<p>{repos} repositories / {tags} tags / {digests} digests "
-        f"selected.</p>\n"
+        f"<p>{repos} repositories selected (all current tags of each).</p>\n"
         f"<form method=\"post\" action=\"{MOUNT_PREFIX}/confirm\">\n"
         f"{_hidden_csrf(csrf_token)}"
         f"{_hidden_idempotency(idempotency_token)}"

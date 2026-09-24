@@ -28,7 +28,6 @@ from crl.scope_config_pages import (
     manual_page,
     page,
     preview_page,
-    resolve_page,
     start_page,
 )
 
@@ -79,8 +78,6 @@ class EscapingTests(unittest.TestCase):
                            [("proj", [(HOSTILE, (HOSTILE,), False)], HOSTILE)],
                            "csrf", notice=HOSTILE),
             manual_page("oci.x", "example", "csrf", [HOSTILE]),
-            resolve_page("oci.x", "example", "http://127.0.0.1:1",
-                         [(HOSTILE, (HOSTILE,), None)], "csrf", "idem"),
             preview_page([HOSTILE], "diff " + HOSTILE),
             preview_page([HOSTILE], "diff " + HOSTILE),
             candidates_page("oci.x", "example", [HOSTILE]),
@@ -93,9 +90,8 @@ class EscapingTests(unittest.TestCase):
             start_page([("a", "b", "c")], ["app"], "csrf"),
             inventory_page("a", "b", [], "csrf"),
             manual_page("a", "b", "csrf", []),
-            resolve_page("a", "b", "c", [], "csrf", "idem"),
-            confirm_form((0, 0, 0), "csrf", 0, "idem"),
-            preview_page([], "", confirm_form((0, 0, 0), "csrf", 0, "x")),
+            confirm_form(0, "csrf", 0, "idem"),
+            preview_page([], "", confirm_form(0, "csrf", 0, "x")),
             preview_page([], ""),
             candidates_page(None, None, []),
         ]
@@ -141,22 +137,31 @@ class FormSemanticsTests(unittest.TestCase):
         self.assertNotIn("checked", html_text)
 
     def test_confirm_requires_ack_checkbox_and_version(self):
-        html_text = confirm_form((2, 3, 4), "csrf", 7, "idem")
-        self.assertIn("2 repositories / 3 tags / 4 digests", html_text)
+        html_text = confirm_form(2, "csrf", 7, "idem")
+        self.assertIn("2 repositories selected", html_text)
         self.assertIn("name=\"confirm_ack\"", html_text)
         self.assertIn("name=\"version\" value=\"7\"", html_text)
+        self.assertNotIn("name=\"tags:", html_text)
+        self.assertNotIn("name=\"digests:", html_text)
+        self.assertNotIn("resolve", html_text)
 
     def test_file_form_uses_multipart(self):
         html_text = manual_page("a", "b", "csrf", [])
         self.assertIn("enctype=\"multipart/form-data\"", html_text)
         self.assertIn("name=\"repositories_file\"", html_text)
 
-    def test_resolve_form_posts_with_idempotency(self):
-        html_text = resolve_page(
-            "a", "b", "c", [("team/app", ("t",), None)], "csrf", "IDEM")
-        self.assertIn("action=\"/scope/resolve\"", html_text)
-        self.assertIn("name=\"idempotency_token\" value=\"IDEM\"", html_text)
-        self.assertIn("name=\"tags:team/app\"", html_text)
+    def test_no_resolve_form_remains(self):
+        bodies = [
+            confirm_form(1, "csrf", 1, "IDEM"),
+            preview_page([], ""),
+            candidates_page("a", "b", []),
+        ]
+        for html_text in bodies:
+            self.assertNotIn("/scope/resolve", html_text)
+            self.assertNotIn("resolve_now", html_text)
+            self.assertNotIn("list_tags", html_text)
+            self.assertNotIn("tags:", html_text)
+            self.assertNotIn("digests:", html_text)
 
 
 class R1aFirstRunAndGuidanceTests(unittest.TestCase):
@@ -240,13 +245,12 @@ class R1aFirstRunAndGuidanceTests(unittest.TestCase):
 
 
 class ForwardLinkTests(unittest.TestCase):
-    """A-2: resolve -> preview, and preview -> export once confirmed."""
+    """A-2: candidates -> preview, and preview -> export once confirmed."""
 
-    def test_resolve_page_links_to_preview(self):
-        html_text = resolve_page(
-            "a", "b", "c", [("team/app", ("t",), None)], "csrf", "idem")
-        self.assertIn("Continue to preview", html_text)
-        self.assertIn("href=\"/scope/preview\"", html_text)
+    def test_candidates_page_keeps_repository_only_selection(self):
+        html_text = candidates_page("a", "b", ["selected a/team/app"])
+        self.assertNotIn("/scope/resolve", html_text)
+        self.assertNotIn("name=\"tags:", html_text)
 
     def test_preview_shows_export_link_only_when_ready(self):
         self.assertNotIn("href=\"/scope/export\"", preview_page([], ""))

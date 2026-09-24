@@ -1853,7 +1853,34 @@
       html += renderEvidenceOperationAction(op, pendingActionKey);
       html += "</div>";
     });
+    html += renderSyncEvidenceAction(data, pendingActionKey);
     artifactEvidenceOperations.innerHTML = html;
+  }
+
+  // v0.1 scope-discovery-sync: repository-level "sync external evidence"
+  // action.  It is NOT one of the five G5 completion entries (the eligibility
+  // snapshot stays exactly five): it re-runs the repository's registry
+  // discovery to import newly published external evidence.  Disabled when the
+  // repository is not in scope or no Admin Token is connected.
+  function renderSyncEvidenceAction(data, pendingActionKey) {
+    var scope = (data && data.scope) || {};
+    var inScope = scope.effective === true;
+    var disabled = !!pendingActionKey || !adminTokenHas() || !inScope;
+    var label = "Sync evidence";
+    if (pendingActionKey === "sync-evidence") label = "In progress…";
+    var html = '<div class="evidence-op-row" data-evidence-row="sync-evidence">';
+    html += "<h4>Sync external evidence (registry import)</h4>";
+    html += '<p class="obs-note">Re-runs this repository&rsquo;s registry discovery to ' +
+      "import newly published external evidence (attestations, SBOM referrers). " +
+      "This is external evidence import, not CRL-generated evidence completion.</p>";
+    html += "<dl><dt>Eligibility</dt><dd>" +
+      badge(inScope ? "Repository in scope" : "Repository not in scope",
+            inScope ? "success" : "warning") + "</dd></dl>";
+    html += '<div class="form-actions">';
+    html += '<button type="button" class="btn" data-sync-evidence="1"' +
+      (disabled ? " disabled" : "") + ">" + escHtml(label) + "</button>";
+    html += "</div></div>";
+    return html;
   }
 
   function renderEvidenceOperationAction(op, pendingActionKey) {
@@ -2091,6 +2118,70 @@
           "The result is uncertain. Retry reuses the same idempotency key.", err);
       }
     });
+  }
+
+  // v0.1 scope-discovery-sync: enqueue one repository-level follow Operation
+  // that re-imports external evidence.  A fresh Idempotency-Key is generated
+  // for each explicit action; an uncertain-outcome retry reuses the SAME key
+  // so the server collapses it to one Operation.  The request body is empty —
+  // the server derives adapter/application from the authoritative scope row.
+  function submitSyncEvidence() {
+    if (!adminTokenHas()) {
+      renderEvidenceStatusError("Connect the admin token first.");
+      return;
+    }
+    var data = eligibilityDraft.data;
+    var art = data && data.artifact;
+    if (!data || !art || validateEligibilitySnapshot(data)) {
+      renderEvidenceStatusError(
+        "The eligibility snapshot is invalid or stale; please reopen the panel.");
+      return;
+    }
+    if (!data.scope || data.scope.effective !== true) {
+      renderEvidenceStatusError("The artifact repository is not in scope.");
+      return;
+    }
+    var actionKey = "sync-evidence";
+    if (eligibilityDraft.submit && eligibilityDraft.submit.actionKey === actionKey) {
+      return;
+    }
+    stopEligibilityPolling();
+    var seq = nextSubmitSeq();
+    var key = eligibilityDraft.idempotencyKeys[actionKey] || generateIdempotencyKey();
+    eligibilityDraft.idempotencyKeys[actionKey] = key;
+    var submit = {
+      seq: seq,
+      generation: eligibilityDraft.generation,
+      artifactId: art.id,
+      operationType: actionKey,
+      actionKey: actionKey,
+      key: key,
+    };
+    eligibilityDraft.submit = submit;
+    renderEvidenceOperations(data);
+    if (artifactEvidenceStatus) artifactEvidenceStatus.innerHTML = "";
+    adminFetchJSON("/api/v1/artifacts/" + encodeURIComponent(String(art.id)) +
+                   "/sync-evidence", "POST", {}, { idempotencyKey: key })
+      .then(function (result) {
+        if (!isSubmitCurrent(submit)) return;
+        eligibilityDraft.idempotencyKeys[actionKey] = null;
+        trackEvidenceCompletionOperation(result.data, submit);
+      })
+      .catch(function (err) {
+        if (!isSubmitCurrent(submit)) return;
+        eligibilityDraft.submit = null;
+        eligibilityDraft.idempotencyKeys[actionKey] = key;
+        renderEvidenceOperations(eligibilityDraft.data);
+        var definite = err && typeof err.status === "number" &&
+          err.status >= 400 && err.status < 500;
+        if (definite) {
+          renderEvidenceStatusError(
+            operationErrorCopy(err.code) || err.message, err);
+        } else {
+          renderEvidenceStatusError(
+            "The result is uncertain. Retry reuses the same idempotency key.", err);
+        }
+      });
   }
 
   // Phase 2: show a stable, sanitized field-level hint under the repository
@@ -2858,6 +2949,11 @@
   if (artifactEvidenceOperations && artifactEvidenceOperations.addEventListener) {
     artifactEvidenceOperations.addEventListener("click", function (e) {
       var t = e.target;
+      var syncBtn = drillDownClosest(t, artifactEvidenceOperations, "data-sync-evidence");
+      if (syncBtn) {
+        submitSyncEvidence();
+        return;
+      }
       var btn = drillDownClosest(t, artifactEvidenceOperations, "data-evidence-op");
       if (!btn) return;
       var opType = btn.getAttribute("data-evidence-op");
@@ -4114,10 +4210,12 @@
       renderEvidenceGaps: renderEvidenceGaps,
       renderEvidenceOperations: renderEvidenceOperations,
       renderEvidenceOperationAction: renderEvidenceOperationAction,
+      renderSyncEvidenceAction: renderSyncEvidenceAction,
       buildEvidenceCompletionPayload: buildEvidenceCompletionPayload,
       openArtifactEvidenceCompletion: openArtifactEvidenceCompletion,
       backToArtifactsList: backToArtifactsList,
       submitEvidenceCompletionOperation: submitEvidenceCompletionOperation,
+      submitSyncEvidence: submitSyncEvidence,
       refreshEvidenceAdminState: refreshEvidenceAdminState,
       // Artifact Evidence Batch Completion (Phase C) helpers (pure + event
       // flow) — used by the Node test sandbox.

@@ -246,6 +246,8 @@ _OPERATION_ELIGIBILITY_SUFFIX = "/operation-eligibility"
 _UPSTREAM_ORIGIN_DECLARATIONS_SUFFIX = "/upstream-origin-declarations"
 # External-Origin Phase 6 — read-only Origin path history.
 _ORIGIN_PATHS_SUFFIX = "/origin-paths"
+# v0.1 scope-discovery-sync — Artifact-level external-evidence sync (write).
+_SYNC_EVIDENCE_SUFFIX = "/sync-evidence"
 
 # SLSA Provenance read-only API (docs/SLSA-PROVENANCE-READ-API-DESIGN.md).
 _PROVENANCE_PREFIX = "/api/v1/provenance/"
@@ -496,6 +498,13 @@ class _Handler(ReadDeadlineHandlerMixin, BaseHTTPRequestHandler):
             pass  # Allow any method through the initial check.
         elif path.startswith(_ARTIFACT_EVIDENCE_BATCHES_PREFIX):
             pass  # batch detail / items / cancel sub-routes (method checked below)
+        elif path.startswith(_ARTIFACTS_SUB_ROUTES_PREFIX) \
+                and path.endswith(_SYNC_EVIDENCE_SUFFIX):
+            # POST-only write sub-route; the dispatch branch re-checks it.
+            if method != "POST":
+                raise _HttpError(405, "method_not_allowed",
+                                 f"{method} is not allowed for {path}",
+                                 headers={"Allow": "POST"})
         else:
             allowed = _ALLOWED_METHODS.get(path, _FALLBACK_ALLOWED)
             if method not in allowed:
@@ -617,6 +626,20 @@ class _Handler(ReadDeadlineHandlerMixin, BaseHTTPRequestHandler):
                 else:
                     raise _HttpError(404, "not_found",
                                      "the requested path was not found")
+            # v0.1 scope-discovery-sync Artifact evidence sync:
+            # /api/v1/artifacts/{artifactId}/sync-evidence
+            elif (path.startswith(_ARTIFACTS_SUB_ROUTES_PREFIX)
+                  and path.endswith(_SYNC_EVIDENCE_SUFFIX)
+                  and len(path) > (_ARTIFACTS_SUB_ROUTES_PREFIX_LEN
+                                   + len(_SYNC_EVIDENCE_SUFFIX))):
+                art_id = path[_ARTIFACTS_SUB_ROUTES_PREFIX_LEN:
+                              -len(_SYNC_EVIDENCE_SUFFIX)]
+                if method == "POST":
+                    _artifact_sync_evidence(self, art_id)
+                else:
+                    raise _HttpError(405, "method_not_allowed",
+                                     f"{method} is not allowed for {path}",
+                                     headers={"Allow": "POST"})
             # External-Origin Phase 6 Artifact detail:
             # /api/v1/artifacts/{artifactId}
             elif (path.startswith(_ARTIFACTS_SUB_ROUTES_PREFIX)
@@ -4695,6 +4718,159 @@ def _create_operation(self, body: bool) -> None:  # type: ignore[no-untyped-def]
 
     status_code = 201 if result["created"] else 200
     self._json_response(status_code, result["operation"], body)
+
+
+# --------------- POST /api/v1/artifacts/{id}/sync-evidence --------
+
+_SYNC_EVIDENCE_BODY_FIELDS = frozenset({"idempotencyKey"})
+
+
+def _artifact_sync_evidence(self, artifact_id: str) -> None:  # type: ignore[no-untyped-def]
+    """POST /api/v1/artifacts/{artifactId}/sync-evidence — enqueue discovery.
+
+    v0.1 scope-discovery-sync: re-runs the Artifact's repository discovery by
+    enqueueing ONE ``sync-repository-selection`` follow Operation.  The request
+    thread only parses/validates and writes the queue — zero network, zero
+    scope write.  The Repository MUST already be in ``scope_repositories`` and
+    its ``adapterId``/``application`` come ONLY from that authoritative row.
+    The effective idempotency key is the client key when supplied, else derived
+    deterministically from the canonical follow request content (never the
+    content-free selection-family auto key).
+    """
+    if not artifact_id or len(artifact_id) > 128:
+        raise _HttpError(400, "bad_request", "invalid artifact ID")
+    if "/" in artifact_id or ".." in artifact_id:
+        raise _HttpError(400, "bad_request", "invalid artifact ID")
+
+    _ops_check_admin_token(self)
+    if not _ops_enabled(self.config):
+        raise _HttpError(503, ERR_OPERATIONS_DISABLED,
+                         "Operations are disabled in local config")
+    from .operations.queue import SELECTION_OPERATION_TYPE
+    if not self.config.ops_operation_type_allowed(SELECTION_OPERATION_TYPE):
+        raise _HttpError(
+            503, ERR_OPERATION_TYPE_DISABLED,
+            f"operation type '{SELECTION_OPERATION_TYPE}' is not enabled "
+            f"in config")
+
+    payload = _read_json_body(self)
+    if not isinstance(payload, dict):
+        raise _HttpError(400, "bad_request", "request body must be an object")
+    for key in payload:
+        if key not in _SYNC_EVIDENCE_BODY_FIELDS:
+            raise _HttpError(400, "bad_request",
+                             "unknown field for sync-evidence")
+
+    client_key = self.headers.get("Idempotency-Key")
+    if not client_key:
+        client_key = payload.get("idempotencyKey")
+    if isinstance(client_key, str):
+        client_key = client_key.strip() or None
+
+    doc = getattr(self.config, "scope_document", None)
+    if doc is None:
+        raise _HttpError(503, ERR_OPERATION_TYPE_DISABLED,
+                         "repository selection operations are not enabled")
+
+    from .project_scope import scope_row_for_repository
+    from .operations.queue import (
+        SELECTION_REQUEST_SCHEMA,
+        SELECTION_TARGET_KIND,
+        SELECTION_TARGET_URI,
+        require_collectable_selection_adapter,
+    )
+
+    try:
+        with database.open_connection(self.db_path) as conn:
+            row = conn.execute(
+                "SELECT repository_uri FROM artifacts WHERE id = ?",
+                (artifact_id,),
+            ).fetchone()
+            if row is None:
+                raise _HttpError(404, "not_found", "artifact not found")
+            try:
+                repository_uri = _parse_oci_uri(row["repository_uri"])
+            except ValueError:
+                raise _HttpError(503, "database_unavailable",
+                                 "the artifact projection is invalid")
+            scope_row = scope_row_for_repository(conn, repository_uri)
+            if scope_row is None:
+                raise _HttpError(403, "repository_not_in_scope",
+                                 "the artifact repository is not in scope")
+            adapter_id = scope_row["adapter_id"]
+            application = scope_row["application"]
+    except _HttpError:
+        raise
+    except Exception:
+        raise _HttpError(503, "database_unavailable",
+                         "could not resolve the artifact repository")
+
+    try:
+        require_collectable_selection_adapter(doc, adapter_id)
+    except ValueError:
+        raise _HttpError(503, "selection_adapter_unavailable",
+                         "the repository adapter is not collect-capable")
+
+    from urllib.parse import urlsplit as _urlsplit
+    repository_path = _urlsplit(repository_uri).path.lstrip("/")
+    selection_request = {
+        "schema": SELECTION_REQUEST_SCHEMA,
+        "adapterId": adapter_id,
+        "targets": [{
+            "repository": repository_path,
+            "tags": [],
+            "digests": [],
+            "application": application,
+            "followRepositoryTags": True,
+        }],
+    }
+    if client_key is None:
+        content_hash = hashlib.sha256(
+            json.dumps(selection_request, sort_keys=True).encode("utf-8")
+        ).hexdigest()
+        effective_key = hashlib.sha256(
+            f"sync-evidence|{content_hash}".encode("utf-8")
+        ).hexdigest()
+    else:
+        effective_key = client_key
+
+    with database.open_connection(self.db_path) as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            result = create_operation(
+                conn,
+                operation_type=SELECTION_OPERATION_TYPE,
+                target={"kind": SELECTION_TARGET_KIND,
+                        "uri": SELECTION_TARGET_URI},
+                requested_by="api",
+                idempotency_key=effective_key,
+                ops_config={},
+                selection_request=selection_request,
+                selection_document=doc,
+            )
+            conn.commit()
+        except ValueError as exc:
+            conn.rollback()
+            msg = str(exc)
+            code = "bad_request"
+            status = 400
+            if msg.startswith(ERR_IDEMPOTENCY_CONFLICT):
+                status = 409
+                code = ERR_IDEMPOTENCY_CONFLICT
+            elif msg.startswith(ERR_INVALID_TARGET):
+                status = 400
+                code = ERR_INVALID_TARGET
+            elif msg.startswith(ERR_INVALID_IDEMPOTENCY_KEY):
+                status = 400
+                code = ERR_INVALID_IDEMPOTENCY_KEY
+            raise _HttpError(status, code, msg)
+        except Exception:
+            conn.rollback()
+            raise
+
+    status_code = 201 if result["created"] else 200
+    self._json_response(status_code, result["operation"], True)
+
 
 # --------------- POST /api/v1/operations/{id}/cancel -------------
 

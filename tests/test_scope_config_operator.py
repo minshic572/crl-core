@@ -203,10 +203,21 @@ class FakeOciRegistryHttp:
                 handler.wfile.write(self.tags_error_body)
                 return
             name = path[len("/v2/"):-len("/tags/list")]
-            body = _jsonmod.dumps(
-                {"name": name, "tags": self.tags.get(name, [])}).encode()
+            tags = sorted(self.tags.get(name, []))
+            query = urllib.parse.parse_qs(parsed.query)
+            size = int(query.get("n", ["100"])[0])
+            last = query.get("last", [""])[0]
+            if last:
+                tags = [tag for tag in tags if tag > last]
+            has_more = len(tags) > size
+            page = tags[:size]
+            body = _jsonmod.dumps({"name": name, "tags": page}).encode()
             handler.send_response(200)
             handler.send_header("Content-Type", "application/json")
+            if has_more and page:
+                nxt = (f"/v2/{name}/tags/list?n={size}"
+                       f"&last={urllib.parse.quote(page[-1], safe='')}")
+                handler.send_header("Link", f'<{nxt}>; rel="next"')
             handler.send_header("Content-Length", str(len(body)))
             handler.end_headers()
             handler.wfile.write(body)
@@ -389,7 +400,7 @@ class OperatorHttpCase(unittest.TestCase):
         self._choose(adapter="oci.shop")
         self._post("/select", [("single", "team/app")])
         status, _headers, body = self._post(
-            "/resolve", [("list_tags:team/app", "1")])
+            "/inventory", [("refetch", "1")])
         self.assertEqual(status, 400)
         self.assertIn(b"operator_input_rejected", body)
 
@@ -447,14 +458,35 @@ class RouteMethodSurfaceTests(OperatorHttpCase):
         self.assertIn(b"oci.shop", body)
 
     def test_get_on_action_routes_is_405_without_state_change(self):
-        for path in ("/inventory", "/select", "/resolve", "/confirm",
-                     "/clear"):
+        for path in ("/inventory", "/select", "/confirm", "/clear"):
             before = self._digest()
             status, headers, body = self._get(path)
             self.assertEqual(status, 405, path)
             self.assertSecurityHeaders(headers)
             self.assertRefused(status, body, OPERATOR_METHOD_NOT_ALLOWED)
             self.assertEqual(self._digest(), before)
+
+    def test_removed_resolve_route_is_unknown_for_get_and_post(self):
+        # CE-REMOVE-RESOLVE: the whole /scope/resolve page and its POST action
+        # (tags:/digests:/list_tags:/resolve_now) are gone; the path is now an
+        # unknown route for both methods, with zero state change.
+        before = self._digest()
+        for method in ("GET", "POST"):
+            status, _headers, body = self._request(
+                method, "/resolve",
+                body=b"resolve_now=1" if method == "POST" else b"",
+                headers=({"Content-Type":
+                          "application/x-www-form-urlencoded",
+                          "Content-Length": "12"} if method == "POST"
+                         else None))
+            self.assertEqual(status, 404, method)
+            self.assertRefused(status, body, OPERATOR_INPUT_REJECTED)
+        for field in ("tags:team/app", "digests:team/app",
+                      "list_tags:team/app", "resolve_now"):
+            status, _h, _b = self._post(
+                "/select", [(field, "sha256:" + "0" * 64)])
+            self.assertEqual(status, 400, field)
+        self.assertEqual(self._digest(), before)
 
     def test_post_on_render_routes_is_405_without_state_change(self):
         for path in ("/", "/candidates", "/preview", "/diff", "/export",
@@ -759,50 +791,24 @@ class SelectFlowTests(OperatorHttpCase):
         self.assertEqual(self.runtime.session.candidates, {})
 
 
-class ResolveConfirmExportTests(OperatorHttpCase):
-    """S1: resolve selection inputs, confirm gate, export download."""
+class FollowConfirmExportTests(OperatorHttpCase):
+    """S1: repository-level follow selection, confirm gate, export download."""
 
-    def _select_repo_with_tags(self):
+    def _select_repo(self):
         self._choose(adapter="oci.shop")
         self._post("/select", [("single", "team/app")])
-        status, _h, _b = self._post(
-            "/resolve",
-            [("tags:team/app", "stable, edge"),
-             ("digests:team/app", "sha256:" + "a" * 64)])
-        self.assertEqual(status, 303)
-        candidate = self.runtime.session.candidates[
-            ("http://127.0.0.1:5200", "team/app")]
-        self.assertEqual(candidate.selected_tags, ("edge", "stable"))
-        self.assertEqual(
-            candidate.selected_digests, ("sha256:" + "a" * 64,))
 
-    def test_resolve_bad_tag_rejected_without_state_change(self):
-        self._choose(adapter="oci.shop")
-        self._post("/select", [("single", "team/app")])
-        before = self._digest()
-        status, _h, body = self._post(
-            "/resolve", [("tags:team/app", "has space")])
-        self.assertEqual(status, 400)
-        self.assertRefused(status, body, OPERATOR_INPUT_REJECTED)
-        self.assertEqual(self._digest(), before)
-
-    def test_resolve_idempotency_dup_is_noop(self):
-        self._choose(adapter="oci.shop")
-        self._post("/select", [("single", "team/app")])
-        token = "idem-" + "1" * 16
-        status, _h, _b = self._post(
-            "/resolve",
-            [("idempotency_token", token), ("tags:team/app", "stable")])
-        self.assertEqual(status, 303)
-        mid = self._digest()
-        status, _h, _b = self._post(
-            "/resolve",
-            [("idempotency_token", token), ("tags:team/app", "other")])
-        self.assertEqual(status, 303)
-        self.assertEqual(self._digest(), mid)
+    def test_candidates_page_has_no_tag_selection_step(self):
+        self._select_repo()
+        status, _h, body = self._get("/candidates")
+        self.assertEqual(status, 200)
+        self.assertNotIn(b"/scope/resolve", body)
+        self.assertNotIn(b"resolve_now", body)
+        self.assertNotIn(b"tags:team/app", body)
+        self.assertNotIn(b"digests:team/app", body)
 
     def test_confirm_requires_ack_and_version(self):
-        self._select_repo_with_tags()
+        self._select_repo()
         version = self.runtime.session.version
         status, _h, body = self._post(
             "/confirm", [("version", str(version))])
@@ -829,13 +835,13 @@ class ResolveConfirmExportTests(OperatorHttpCase):
         self.assertRefused(status, body, OPERATOR_INPUT_REJECTED)
 
     def test_export_requires_confirmation(self):
-        self._select_repo_with_tags()
+        self._select_repo()
         status, _h, body = self._get("/export")
         self.assertEqual(status, 400)
         self.assertRefused(status, body, OPERATOR_INPUT_REJECTED)
 
     def test_export_download_deterministic_with_headers(self):
-        self._select_repo_with_tags()
+        self._select_repo()
         version = self.runtime.session.version
         self._post("/confirm", [("version", str(version)),
                                 ("confirm_ack", "on")])
@@ -850,14 +856,20 @@ class ResolveConfirmExportTests(OperatorHttpCase):
                           lowered.get("content-disposition", ""))
         self.assertEqual(first[2], second[2])
         self.assertIn(b"oci:team--app", first[2])
+        # The exported candidate is a follow target: tags/digests empty and
+        # follow_repository_tags true (never a baked preview tag list).
+        exported = json.loads(first[2].decode("utf-8"))
+        target = next(t for t in exported["targets"]
+                      if t["key"] == "oci:team--app")
+        self.assertEqual(target["locator"]["tags"], [])
+        self.assertEqual(target["locator"]["digests"], [])
+        self.assertTrue(target["locator"]["follow_repository_tags"])
 
     def test_export_self_check_failure_closed(self):
         targets = [_target(f"base-{i}", "oci.shop", f"base/repo{i}")
                    for i in range(256)]
         self._spawn(_base_doc(targets=targets))
-        self._choose(adapter="oci.shop")
-        self._post("/select", [("single", "team/app")])
-        self._post("/resolve", [("tags:team/app", "stable")])
+        self._select_repo()
         version = self.runtime.session.version
         self._post("/confirm", [("version", str(version)),
                                 ("confirm_ack", "on")])
@@ -872,7 +884,6 @@ class SelectionSyncEnqueueTests(OperatorHttpCase):
     def _select_and_confirm(self, adapter="oci.shop", token=None):
         self._choose(adapter=adapter)
         self._post("/select", [("single", "team/app")])
-        self._post("/resolve", [("tags:team/app", "stable")])
         version = self.runtime.session.version
         fields = [("version", str(version)), ("confirm_ack", "on")]
         if token is not None:
@@ -917,7 +928,9 @@ class SelectionSyncEnqueueTests(OperatorHttpCase):
                          "crl-repository-selection-sync-v1")
         self.assertEqual(request["adapterId"], "oci.shop")
         self.assertEqual(request["targets"][0]["repository"], "team/app")
-        self.assertEqual(request["targets"][0]["tags"], ["stable"])
+        self.assertEqual(request["targets"][0]["tags"], [])
+        self.assertEqual(request["targets"][0]["digests"], [])
+        self.assertTrue(request["targets"][0]["followRepositoryTags"])
         # The request thread wrote only the queue: no business-table row and
         # no discovery happened.
         self.assertEqual(self._business_counts(), before)
@@ -928,6 +941,18 @@ class SelectionSyncEnqueueTests(OperatorHttpCase):
         op_id = self.runtime.session.last_operation_id
         self.assertIn(op_id.encode(), body)
         self.assertIn(b"queued", body)
+
+    def test_ce_follow_not_baked_into_confirmed_request(self):
+        # CE-FOLLOW-NOT-BAKED: the enqueued request carries only the follow
+        # shape (empty tags/digests); any preview-time tag list is never
+        # baked into the stored Operation.
+        status, _h, _b = self._select_and_confirm(token="not-baked-token")
+        self.assertEqual(status, 303)
+        request = json.loads(self._rows()[0]["request_json"])["request"]
+        target = request["targets"][0]
+        self.assertEqual(target["tags"], [])
+        self.assertEqual(target["digests"], [])
+        self.assertTrue(target["followRepositoryTags"])
 
     def test_confirm_is_idempotent_for_one_token(self):
         token = "idem-" + "2" * 16
@@ -950,8 +975,7 @@ class SelectionSyncEnqueueTests(OperatorHttpCase):
                            if a["id"] != "oci.registry"]
         self._spawn(doc)
         self._choose(adapter="harbor.obs")
-        self._post("/select", [("repo", "team/app")])
-        self._post("/resolve", [("tags:team/app", "stable")])
+        self._post("/select", [("single", "team/app")])
         version = self.runtime.session.version
         status, _h, body = self._post(
             "/confirm", [("version", str(version)),
@@ -1127,9 +1151,10 @@ class HarborInventoryHttpTests(OperatorHttpCase):
         status, _h, _b = self._post("/select", [("repo", "team/app")])
         self.assertEqual(status, 303)
 
-    def test_resolve_page_available_for_subset_selection(self):
-        # MT-F07: two enumerated repositories, only one selected, must still
-        # expose the resolve form (previously blocked until all were checked).
+    def test_candidates_page_for_subset_selection_has_no_resolve_step(self):
+        # MT-F07: two enumerated repositories, only one selected; the console
+        # goes straight from repository selection to preview — no tag/digest
+        # resolve form is rendered for any row.
         self.harbor_state["repos"]["team"] = [
             {"id": 2, "name": "team/app"}, {"id": 4, "name": "team/other"}]
         self._choose()
@@ -1138,10 +1163,9 @@ class HarborInventoryHttpTests(OperatorHttpCase):
         self._post("/select", [("repo", "team/app")])
         status, _h, body = self._get("/candidates")
         self.assertEqual(status, 200)
-        self.assertIn(b'action="/scope/resolve"', body)
-        self.assertIn(b"Tags to resolve", body)
-        self.assertIn(b'name="tags:team/app"', body)
-        self.assertNotIn(b'name="tags:team/other"', body)
+        self.assertNotIn(b'action="/scope/resolve"', body)
+        self.assertNotIn(b'name="tags:team/app"', body)
+        self.assertIn(b'href="/scope/preview"', body)
 
     def test_forward_links_resolve_to_preview_and_export(self):
         self._choose()
@@ -1150,7 +1174,6 @@ class HarborInventoryHttpTests(OperatorHttpCase):
         status, _h, body = self._get("/candidates")
         self.assertEqual(status, 200)
         self.assertIn(b'href="/scope/preview"', body)
-        self._post("/resolve", [("tags:team/app", "stable")])
         version = self.runtime.session.version
         self._post("/confirm", [("version", str(version)),
                                 ("confirm_ack", "on")])
@@ -1203,11 +1226,10 @@ class HarborInventoryHttpTests(OperatorHttpCase):
         self._choose()
         self._post("/inventory", [])
         self._post("/select", [("repo", "team/app")])
-        self._post("/resolve", [("tags:team/app", "stable")])
         before = self.runtime.session.digest()
         self._post("/inventory", [])
         candidate = next(iter(self.runtime.session.candidates.values()))
-        self.assertEqual(candidate.selected_tags, ("stable",))
+        self.assertTrue(candidate.selected)
         self.assertIsNotNone(before)
 
     def test_inventory_401_records_notice_without_candidates(self):
@@ -1329,8 +1351,9 @@ class OciManualFlowHttpTests(OperatorHttpCase):
         self.assertIn(key, self.runtime.session.candidates)
         self.assertFalse(self.runtime.session.candidates[key].selected)
         before = self._digest()
+        # The retired resolve action is an unknown route with zero change.
         status, _h, body = self._post("/resolve", [("resolve_now", "1")])
-        self.assertEqual(status, 400)
+        self.assertEqual(status, 404)
         self.assertRefused(status, body, OPERATOR_INPUT_REJECTED)
         self.assertEqual(self._digest(), before)
         self.assertFalse(self.runtime.session.candidates[key].selected)
@@ -1357,81 +1380,19 @@ class OciManualFlowHttpTests(OperatorHttpCase):
             [p for p in self.oci_registry.request_paths if "_catalog" in p],
             [])
 
-    def test_tag_list_refresh_is_named_only(self):
+    def test_selection_never_calls_the_registry(self):
+        # The confirm path is repository-level and never probes the registry
+        # on the request thread: no tags/list and no catalog call happen when
+        # a repository is selected, previewed and confirmed.
         self._post("/select", [("single", "team/app")])
-        status, _h, _b = self._post(
-            "/resolve", [("list_tags:team/app", "1")])
-        self.assertEqual(status, 303)
-        key = next(iter(self.runtime.session.tag_options))
-        self.assertEqual(self.runtime.session.tag_options[key][0],
-                         ("edge", "stable"))
-        paths = self.oci_registry.request_paths
-        self.assertTrue(any("team/app/tags/list" in p for p in paths))
-        self.assertFalse(any("_catalog" in p for p in paths))
-
-    def test_real_oci_request_error_taxonomy(self):
-        error = lambda code: _jsonmod.dumps({
-            "errors": [{"code": code, "message": "synthetic"}]}).encode()
-        self.oci_registry.tags_status = 404
-        self.oci_registry.tags_error_body = error("NAME_UNKNOWN")
-        self._post("/select", [("single", "team/missing")])
-        self._post("/resolve", [("list_tags:team/missing", "1")])
-        key = (self.oci_registry.origin, "team/missing")
-        self.assertEqual(
-            self.runtime.session.resolve_errors[key], OCI_REPOSITORY_NOT_FOUND)
-
-        self.oci_registry.tags_status = 405
-        self.oci_registry.tags_error_body = error("NAME_UNKNOWN")
-        self._post("/resolve", [("list_tags:team/app", "1")])
-        key = (self.oci_registry.origin, "team/app")
-        self.assertEqual(
-            self.runtime.session.resolve_errors[key], OCI_TAGS_LIST_UNSUPPORTED)
-
-        self.oci_registry.tags_status = 200
-        self.oci_registry.manifest_status = 405
-        self.oci_registry.manifest_error_body = error("MANIFEST_UNKNOWN")
-        self._post("/select", [("single", "team/app")])
-        self._post("/resolve", [("tags:team/app", "stable")])
-        self._post("/resolve", [("resolve_now", "1")])
-        self.assertEqual(
-            self.runtime.session.resolve_errors[key],
-            OCI_MANIFEST_RESOLUTION_UNSUPPORTED)
-        self.oci_registry.manifest_status = 404
-        self.oci_registry.manifest_error_body = error("MANIFEST_UNKNOWN")
-        self._post("/resolve", [("resolve_now", "1")])
-        self.assertEqual(
-            self.runtime.session.resolve_errors[key],
-            OCI_MANIFEST_OR_TAG_NOT_FOUND)
-        self.oci_registry.manifest_error_body = b"{}"
-        self._post("/resolve", [("resolve_now", "1")])
-        self.assertEqual(
-            self.runtime.session.resolve_errors[key], INVENTORY_PARTIAL)
-
-    def test_manifest_not_found_is_not_confirmable_or_exportable(self):
-        error = _jsonmod.dumps({
-            "errors": [{"code": "MANIFEST_UNKNOWN", "message": "synthetic"}]}
-        ).encode()
-        self.oci_registry.manifest_status = 404
-        self.oci_registry.manifest_error_body = error
-        self._post("/select", [("single", "team/app")])
-        self._post("/resolve", [("tags:team/app", "stable")])
-        self._post("/resolve", [("resolve_now", "1")])
-        key = (self.oci_registry.origin, "team/app")
-        self.assertEqual(
-            self.runtime.session.resolve_errors[key],
-            OCI_MANIFEST_OR_TAG_NOT_FOUND)
-        self.assertFalse(self.runtime.session.candidates[key].selected)
-        status, _headers, preview = self._get("/preview")
-        self.assertEqual(status, 200)
-        self.assertIn(OCI_MANIFEST_OR_TAG_NOT_FOUND.encode(), preview)
         version = self.runtime.session.version
-        status, _headers, body = self._post(
+        status, _h, _b = self._post(
             "/confirm", [("version", str(version)), ("confirm_ack", "on")])
-        self.assertEqual(status, 400)
-        self.assertIn(b"operator_input_rejected", body)
-        status, _headers, body = self._get("/export")
-        self.assertEqual(status, 400)
-        self.assertIn(b"operator_input_rejected", body)
+        self.assertEqual(status, 303)
+        paths = self.oci_registry.request_paths
+        self.assertFalse(any("tags/list" in p for p in paths))
+        self.assertFalse(any("_catalog" in p for p in paths))
+        self.assertFalse(any("manifests" in p for p in paths))
 
     def test_real_loopback_oci_timeout_maps_to_inventory_partial(self):
         self.oci_registry.manifest_sleep_seconds = 0.1
@@ -1446,57 +1407,6 @@ class OciManualFlowHttpTests(OperatorHttpCase):
         digest, error = resolver.resolve_tag("team/app", "stable")
         self.assertIsNone(digest)
         self.assertEqual(error, INVENTORY_PARTIAL)
-
-    def test_resolve_now_records_digests_and_redrift_lines(self):
-        self._post("/select", [("single", "team/app")])
-        self._post("/resolve", [("tags:team/app", "stable")])
-        # First resolution: stable -> A.
-        body_a, media = _oci_manifest(docker=True, annotation="a")
-        self.oci_registry.put_repo("team/app", {"stable": (body_a, media)})
-        status, _h, _b = self._post(
-            "/resolve", [("resolve_now", "1")])
-        self.assertEqual(status, 303)
-        hex_a = _sha256_hex(body_a)
-        # Registry drift: stable now points at B.
-        body_b, media = _oci_manifest(docker=True, annotation="b")
-        self.oci_registry.put_repo("team/app", {"stable": (body_b, media)})
-        status, _h, _b = self._post(
-            "/resolve", [("resolve_now", "1")])
-        self.assertEqual(status, 303)
-        candidate = next(iter(self.runtime.session.candidates.values()))
-        hex_b = _sha256_hex(body_b)
-        self.assertIn(f"sha256:{hex_b}", candidate.selected_digests)
-        report_lines = self.runtime.session.resolution_lines
-        self.assertTrue(any(
-            v.startswith("tag_redrifted stable: sha256:")
-            and v.endswith(f"-> sha256:{hex_b}")
-            for v in report_lines.values()))
-        self.assertIsNotNone(self.runtime.session.last_resolution_at)
-
-    def test_resolve_now_newly_resolved(self):
-        self._post("/select", [("single", "team/app")])
-        self._post("/resolve", [("tags:team/app", "edge")])
-        self._post("/resolve", [("resolve_now", "1")])
-        lines = self.runtime.session.resolution_lines
-        self.assertTrue(any(v.startswith("edge: newly_resolved sha256:")
-                            for v in lines.values()))
-
-    def test_resolve_now_missing_repo_shows_error(self):
-        # An unresolvable named repository fails the ROW inline (stable
-        # code, no traceback, selection otherwise unchanged) rather than
-        # aborting the whole action.
-        self._post("/select", [("single", "team/missing")])
-        self._post("/resolve", [("tags:team/missing", "stable")])
-        status, _h, _b = self._post(
-            "/resolve", [("resolve_now", "1")])
-        self.assertEqual(status, 303)
-        key = next(iter(self.runtime.session.candidates))
-        error = self.runtime.session.resolve_errors.get(key)
-        self.assertIsNotNone(error)
-        status, _h, body = self._get("/candidates")
-        self.assertEqual(status, 200)
-        self.assertIn(error.encode(), body)
-        self.assertNotIn(b"Traceback", body)
 
     def test_withdrawn_candidate_display_only(self):
         self._post("/select", [("single", "team/app")])
@@ -1517,19 +1427,21 @@ class OciManualFlowHttpTests(OperatorHttpCase):
         candidate = next(iter(self.runtime.session.candidates.values()))
         self.assertEqual(candidate.source, "manual-batch+manual-single")
 
-    def test_canary_digest_and_repo_never_escape_to_export(self):
+    def test_canary_repo_and_provider_text_never_escape_to_export(self):
         self._post("/select", [("single", "team/app")])
-        self._post("/resolve", [("digests:team/app",
-                                 "sha256:" + "c" * 64)])
         version = self.runtime.session.version
         self._post("/confirm", [("version", str(version)),
                                 ("confirm_ack", "on")])
         status, _headers, body = self._get("/export")
         self.assertEqual(status, 200)
-        # Canary digest above resolves against nothing here but the
-        # selection still exported the explicit digest verbatim; assert
-        # no secret/host text and no provider body enters the download.
-        self.assertIn(b"sha256:" + b"c" * 64, body)
+        # The exported candidate is the follow target (repository only); no
+        # secret/host text and no provider body enters the download.
+        exported = json.loads(body.decode("utf-8"))
+        target = next(t for t in exported["targets"]
+                      if t["key"] == "oci:team--app")
+        self.assertEqual(target["locator"]["tags"], [])
+        self.assertEqual(target["locator"]["digests"], [])
+        self.assertTrue(target["locator"]["follow_repository_tags"])
         for forbidden in (b"Traceback", b"Authorization", b"Bearer"):
             self.assertNotIn(forbidden, body)
 
@@ -1768,7 +1680,7 @@ FROZEN_SCOPE_GET_ROUTES = frozenset({
     "/", "/candidates", "/preview", "/diff", "/export", "/status",
 })
 FROZEN_SCOPE_POST_ROUTES = frozenset({
-    "/inventory", "/select", "/resolve", "/confirm", "/clear",
+    "/inventory", "/select", "/confirm", "/clear",
 })
 
 
@@ -2121,8 +2033,6 @@ class ScopeWriteThreadTests(_MountedScopeHarness):
             f"csrf_token={csrf}&adapter_id=harbor.obs&application=shop")[0], 303)
         self.assertEqual(post(
             "/scope/select", f"csrf_token={csrf}&single=team/app")[0], 303)
-        self.assertEqual(post(
-            "/scope/resolve", f"csrf_token={csrf}&tags:team/app=stable")[0], 303)
         ops_before, scope_before = self._row_counts()
         self.assertEqual(scope_before, 0)
         version = self.runtime.session.version
