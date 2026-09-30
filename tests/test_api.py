@@ -194,6 +194,67 @@ class APITestCase(unittest.TestCase):
         self.assertEqual(status, 200)
         self.assertIn("javascript", hdrs.get("Content-Type", ""))
 
+    # ---- CE-ARTIFACT-HIDE ------------------------------------------------
+
+    def test_ce_artifact_hide_absent_is_front_end_only_and_digest_reachable(
+            self):
+        """The artifact list hides ``absent`` rows in the front end only.
+
+        The API still returns the absent Artifact (list and direct ``?digest``
+        lookup), and the hide is a client-side filter behind an explicit,
+        default-checked toggle — never an API query parameter and never a
+        deletion.
+        """
+        static = Path(__file__).resolve().parent.parent / "crl" / "static"
+        with open(static / "index.html", encoding="utf-8") as handle:
+            index_html = handle.read()
+        with open(static / "app.js", encoding="utf-8") as handle:
+            app_js = handle.read()
+        self.assertIn('id="artifact-hide-absent"', index_html)
+        self.assertIn('id="artifact-hide-absent" checked', index_html)
+        self.assertIn('art.registryPresence === "absent"', app_js)
+        self.assertIn("hideAbsent", app_js)
+        # The list request never carries a hide parameter (front-end filter).
+        self.assertNotIn("hideAbsent=", app_js)
+        self.assertNotIn("hide_absent", app_js)
+
+        digest_hex = "b" * 64
+        repository_uri = "oci://harbor.example:5080/team/hidden"
+        artifact_id = "art-" + "b" * 64
+        conn = sqlite3.connect(self.config.db_path)
+        conn.row_factory = sqlite3.Row
+        try:
+            conn.execute(
+                "INSERT INTO artifacts (id, repository_uri, "
+                "digest_algorithm, digest_hex, artifact_kind, last_seen_at) "
+                "VALUES (?, ?, 'sha256', ?, 'ociImage', NULL)",
+                (artifact_id, repository_uri, digest_hex))
+            conn.execute(
+                "INSERT INTO repository_observations (id, repository_uri, "
+                "adapter_id, observed_at, completeness, baseline_advancing, "
+                "detail_code) VALUES (?, ?, 'builtin.harbor.v1', "
+                "'2026-01-01T00:00:00+00:00', 'complete', 1, "
+                "'authoritative_absent')",
+                ("ro-" + "b" * 64, repository_uri))
+            conn.commit()
+            status, body, _, _ = self._request("GET", "/api/v1/artifacts")
+            self.assertEqual(status, 200)
+            listed = [a for a in body["artifacts"]
+                      if a["digest"] == f"sha256:{digest_hex}"]
+            self.assertEqual(len(listed), 1)
+            self.assertEqual(listed[0]["registryPresence"], "absent")
+            status, body, _, _ = self._request(
+                "GET", f"/api/v1/artifacts?digest={digest_hex}")
+            self.assertEqual(status, 200)
+            self.assertIn(f"sha256:{digest_hex}",
+                          [a["digest"] for a in body["artifacts"]])
+        finally:
+            conn.execute("DELETE FROM repository_observations WHERE id = ?",
+                         ("ro-" + "b" * 64,))
+            conn.execute("DELETE FROM artifacts WHERE id = ?", (artifact_id,))
+            conn.commit()
+            conn.close()
+
     # ---- unknown route --------------------------------------------------
 
     def test_unknown_route_404(self):

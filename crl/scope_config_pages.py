@@ -106,7 +106,13 @@ def start_page(
     *,
     show_continue: bool = False,
 ) -> str:
-    """Adapter/application choice (GET /): no network, no mutation."""
+    """Adapter choice (GET /): no network, no mutation.
+
+    v0.1 scope-grouped-selection: the first step chooses the adapter only; the
+    application is a per-group input on the candidates page.  ``applications``
+    is retained for call-site compatibility and is not rendered here.
+    """
+    del applications
     note = f"<p>{_esc(notice)}</p>\n" if notice else ""
     forward = (
         f"<p><a href=\"{MOUNT_PREFIX}/candidates\">Continue to candidates</a>"
@@ -119,46 +125,57 @@ def start_page(
         f"</option>"
         for adapter_id, implementation, origin in adapters
     )
-    apps = "\n".join(
-        f"<option value=\"{_esc(slug)}\">{_esc(slug)}</option>"
-        for slug in applications
-    )
     return page(
         "Scope configuration operator",
         f"<p>Explicit-scope configuration assistant. This tool only builds "
         f"candidate configuration fragments in memory; nothing is written "
         f"anywhere until an administrator downloads and reviews the output."
         f"</p>\n{note}{forward}"
-        f"<h2>1. Choose adapter and application</h2>\n"
+        f"<h2>1. Choose adapter</h2>\n"
         f"<form method=\"post\" action=\"{MOUNT_PREFIX}/select\">\n"
         f"{_hidden_csrf(csrf_token)}"
         f"<p><label>Registry adapter<br>\n"
         f"<select name=\"adapter_id\">\n{options}\n</select></label></p>\n"
-        f"<p><label>Application<br>\n"
-        f"<select name=\"application\">\n{apps}\n</select></label></p>\n"
         f"<p><button type=\"submit\">Choose</button></p>\n"
         f"</form>\n",
     )
 
 
-def inventory_groups_fragment(
-    groups: list[tuple[str, list[tuple[str, tuple[str, ...], bool]],
-                       str | None]],
+def _application_datalist(applications: list[str]) -> str:
+    options = "\n".join(
+        f"<option value=\"{_esc(slug)}\"></option>" for slug in applications)
+    return f"<datalist id=\"scope-applications\">\n{options}\n</datalist>\n"
+
+
+def inventory_prefix_fragment(
+    nodes: list[dict],
     csrf_token: str,
+    applications: list[str],
     *,
     idempotency_token: str | None = None,
+    scope_projection_ok: bool = True,
 ) -> str:
-    """Inventory selection fragment (shared by the grouped view).
+    """Prefix-folded inventory fragment with per-group application inputs.
 
-    ``groups`` is ``[(project, [(repository, tags, selected)], error)]``
-    where ``error`` is an optional per-project frozen code shown inline.
-    Repository boxes default unchecked; previously selected rows stay
-    checked (explicit administrator state, never a default-select-all).
+    *nodes* is the display-only path-prefix tree: each node carries its
+    ``prefix``/``depth``, subtree ``included``/``not_included`` counts, the
+    group ``application`` input value and the node's direct ``repos`` rows.
+    Counts and folding are display only — every selection is an explicit
+    per-repository value and no prefix ever authorizes.  Each node renders its
+    own form so the group application input and the checked rows bind
+    unambiguously; repository boxes default unchecked.  Already-included rows
+    stay visible and re-selectable: an explicit re-confirmation of that exact
+    URI under a (possibly new) application, never a removal.
     """
     idem = _hidden_idempotency(idempotency_token) \
         if idempotency_token else ""
+    degradation = "" if scope_projection_ok else (
+        "<p>The authoritative scope projection is unavailable; the included "
+        "counts below are fail-closed and may be incomplete. Selection that "
+        "depends on them is refused.</p>\n")
     parts = [
-        f"<h2>2. Harbor inventory (project grouping is display only)</h2>\n",
+        "<h2>2. Repositories by path prefix (display only)</h2>\n",
+        degradation,
         f"<p>{_esc(LONG_OPERATION_NOTE)}</p>\n",
         f"<form method=\"post\" action=\"{MOUNT_PREFIX}/inventory\">\n"
         f"{_hidden_csrf(csrf_token)}"
@@ -166,121 +183,84 @@ def inventory_groups_fragment(
         f"<p><button type=\"submit\" name=\"refetch\" value=\"1\">"
         f"Refetch inventory</button></p>\n"
         f"</form>\n",
-        f"<form method=\"post\" action=\"{MOUNT_PREFIX}/select\">\n"
-        f"{_hidden_csrf(csrf_token)}",
+        _application_datalist(applications),
     ]
-    for project, rows, error in groups:
+    for node in nodes:
+        prefix = node["prefix"]
+        depth = node["depth"]
+        label = prefix if prefix else "(root)"
+        suggested = prefix.rsplit("/", 1)[-1] if prefix else "default"
+        indent = "&nbsp;" * (depth * 2)
         parts.append(
-            f"<h3>Project: {_esc(project)} ({len(rows)} repositories)</h3>\n")
-        if error:
-            parts.append(f"<p>Project error: <code>{_esc(error)}</code></p>\n")
-        parts.append("<ul>\n")
-        for repository, tags, selected in rows:
-            checked = " checked" if selected else ""
-            tag_text = ", ".join(tags[:20])
-            if len(tags) > 20:
-                tag_text += f", … ({len(tags)} total)"
+            f"<h3>{indent}Prefix: {_esc(label)} "
+            f"({node['included']} included, "
+            f"{node['not_included']} not included)</h3>\n")
+        parts.append(
+            f"<form method=\"post\" action=\"{MOUNT_PREFIX}/select\">\n"
+            f"{_hidden_csrf(csrf_token)}"
+            f"<input type=\"hidden\" name=\"group\" "
+            f"value=\"{_esc(prefix)}\">\n"
+            f"<p><label>Application for this group (blank = default)<br>\n"
+            f"<input type=\"text\" name=\"application\" size=\"32\" "
+            f"value=\"{_esc(node['application'])}\" "
+            f"placeholder=\"{_esc(suggested)}\" "
+            f"list=\"scope-applications\"></label></p>\n")
+        for repo in node["repos"]:
+            repository = repo["repository"]
+            checked = " checked" if repo["selected"] else ""
+            marker = " (already included; re-confirm only)" \
+                if repo["included"] else ""
+            tag_text = ", ".join(repo["tags"][:20])
+            if len(repo["tags"]) > 20:
+                tag_text += f", … ({len(repo['tags'])} total)"
             parts.append(
-                f"<li><label><input type=\"checkbox\" name=\"repo\" "
+                f"<p><label><input type=\"checkbox\" name=\"repo\" "
                 f"value=\"{_esc(repository)}\"{checked}> "
-                f"{_esc(repository)}</label><br>\n"
-                f"<span>Tags: {_esc(tag_text)}</span></label></li>\n")
-        parts.append("</ul>\n")
-    parts.append(
-        "<p><label>Withdraw a repository from the selection<br>\n"
-        "<input type=\"text\" name=\"withdraw\" size=\"48\"></label></p>\n"
-        "<p><button type=\"submit\">Update selection</button></p>\n"
-        f"<p>After updating, continue to "
-        f"<a href=\"{MOUNT_PREFIX}/preview\">preview</a> "
-        "to review the candidate diff.</p>\n"
-        "</form>\n")
-    return "".join(parts)
-
-
-def inventory_flat_fragment(
-    rows: list[tuple[str, tuple[str, ...], bool]],
-    csrf_token: str,
-    *,
-    idempotency_token: str | None = None,
-) -> str:
-    """Flat inventory selection fragment for a generic OCI catalog walk.
-
-    ``rows`` is ``[(repository, tags, selected)]`` with no project grouping
-    and no per-repository inline error: the generic catalog path only has a
-    whole-table partial judgement.  Boxes default unchecked; previously
-    selected rows stay checked (explicit administrator state).
-    """
-    idem = _hidden_idempotency(idempotency_token) \
-        if idempotency_token else ""
-    parts = [
-        "<h2>2. Repositories (flat namespace; display only)</h2>\n",
-        f"<p>{_esc(LONG_OPERATION_NOTE)}</p>\n",
-        f"<form method=\"post\" action=\"{MOUNT_PREFIX}/inventory\">\n"
-        f"{_hidden_csrf(csrf_token)}"
-        f"{idem}"
-        f"<p><button type=\"submit\" name=\"refetch\" value=\"1\">"
-        f"Refetch inventory</button></p>\n"
-        f"</form>\n",
-        f"<form method=\"post\" action=\"{MOUNT_PREFIX}/select\">\n"
-        f"{_hidden_csrf(csrf_token)}",
-        "<ul>\n",
-    ]
-    for repository, tags, selected in rows:
-        checked = " checked" if selected else ""
-        tag_text = ", ".join(tags[:20])
-        if len(tags) > 20:
-            tag_text += f", … ({len(tags)} total)"
+                f"{_esc(repository)}{_esc(marker)}</label><br>\n"
+                f"<span>Tags: {_esc(tag_text)}</span></p>\n")
         parts.append(
-            f"<li><label><input type=\"checkbox\" name=\"repo\" "
-            f"value=\"{_esc(repository)}\"{checked}> "
-            f"{_esc(repository)}</label><br>\n"
-            f"<span>Tags: {_esc(tag_text)}</span></label></li>\n")
-    parts.append("</ul>\n")
+            f"<p><button type=\"submit\" name=\"select_group\" value=\"1\">"
+            f"Select all not-included under this prefix "
+            f"({node['not_included']})</button> "
+            f"<button type=\"submit\">Update selection</button></p>\n"
+            "</form>\n")
     parts.append(
+        f"<form method=\"post\" action=\"{MOUNT_PREFIX}/select\">\n"
+        f"{_hidden_csrf(csrf_token)}"
         "<p><label>Withdraw a repository from the selection<br>\n"
         "<input type=\"text\" name=\"withdraw\" size=\"48\"></label></p>\n"
-        "<p><button type=\"submit\">Update selection</button></p>\n"
+        "<p><button type=\"submit\">Withdraw</button></p>\n"
+        "</form>\n"
         f"<p>After updating, continue to "
         f"<a href=\"{MOUNT_PREFIX}/preview\">preview</a> "
-        "to review the candidate diff.</p>\n"
-        "</form>\n")
+        "to review the candidate diff.</p>\n")
     return "".join(parts)
 
 
 def inventory_page(
     adapter_id: str,
-    application: str,
-    groups: list[tuple[str, list[tuple[str, tuple[str, ...], bool]],
-                       str | None]],
+    nodes: list[dict],
     csrf_token: str,
+    applications: list[str],
     notice: str | None = None,
     *,
     idempotency_token: str | None = None,
-    flat: bool = False,
+    scope_projection_ok: bool = True,
 ) -> str:
-    """Inventory entry page with unchecked boxes.
+    """Inventory entry page with unchecked boxes and prefix folding.
 
-    ``groups`` is ``[(project, [(repository, tags, selected)], error)]``
-    where ``error`` is an optional per-project frozen code shown inline.
-    Also serves the fresh-session first-run entry: with empty ``groups``
-    the Refetch form plus the static long-operation note still render,
-    so a new session always has a UI path to start inventory.  ``flat``
-    swaps the Harbor project grouping for the generic-OCI flat namespace.
+    Also serves the fresh-session first-run entry: with empty ``nodes`` the
+    Refetch form plus the static long-operation note still render, so a new
+    session always has a UI path to start inventory.
     """
     note = f"<p>{_esc(notice)}</p>\n" if notice else ""
-    context = (
-        f"<p>Adapter: {_esc(adapter_id)}; "
-        f"application: {_esc(application)}</p>\n")
-    if flat:
-        rows = [row for _project, group, _error in groups for row in group]
-        fragment = inventory_flat_fragment(
-            rows, csrf_token, idempotency_token=idempotency_token)
-        return page(
-            "Scope configuration operator", context + note + fragment)
+    context = f"<p>Adapter: {_esc(adapter_id)}</p>\n"
     return page(
         "Scope configuration operator",
-        context + note + inventory_groups_fragment(
-            groups, csrf_token, idempotency_token=idempotency_token))
+        context + note + inventory_prefix_fragment(
+            nodes, csrf_token, applications,
+            idempotency_token=idempotency_token,
+            scope_projection_ok=scope_projection_ok))
 
 
 def manual_page(
@@ -372,16 +352,13 @@ def preview_page(
 
 def candidates_page(
     adapter_id: str | None,
-    application: str | None,
     report_lines: list[str],
     notice: str | None = None,
     groups_fragment: str = "",
 ) -> str:
     """Read-only rendering of the current in-memory selection state."""
     note = f"<p>{_esc(notice)}</p>\n" if notice else ""
-    context = (
-        f"<p>Adapter: {_esc(adapter_id or '(none)')}; "
-        f"application: {_esc(application or '(none)')}</p>\n")
+    context = f"<p>Adapter: {_esc(adapter_id or '(none)')}</p>\n"
     report = "".join(f"<li>{_esc(line)}</li>\n" for line in report_lines)
     return page(
         "Scope configuration operator",

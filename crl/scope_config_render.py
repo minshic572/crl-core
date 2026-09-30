@@ -219,6 +219,7 @@ def render_follow_candidate_targets(
     adapter_id: str,
     application: str,
     taken_keys: set[str],
+    row_applications: dict[tuple[str, str], str] | None = None,
 ) -> tuple[list[dict[str, Any]], list[str]]:
     """Build ``follow_repository_tags=true`` target dicts for selected repos.
 
@@ -230,6 +231,11 @@ def render_follow_candidate_targets(
     documents).  It reuses the same deterministic target-key, application,
     adapter, evidence_sources and empty verification_bindings rules as
     :func:`render_candidate_targets`.
+
+    v0.1 scope-grouped-selection: when *row_applications* is given, each
+    target's application is that row's explicit binding (falling back to
+    *application*, which callers set to the literal ``default``); the
+    application is never derived from a path prefix.
 
     Returns ``(targets, excluded_lines)``.  Only selected candidates with a
     valid repository are emitted; an unselected or unrenderable candidate is
@@ -258,10 +264,14 @@ def render_follow_candidate_targets(
             excluded.append(
                 f"key_collisions: {key} assigned for {where}")
         assigned.add(key)
+        row_application = application
+        if row_applications is not None:
+            row_application = (
+                row_applications.get(candidate.identity, "") or application)
         targets.append({
             "key": key,
             "kind": "oci_repository",
-            "application": application,
+            "application": row_application,
             "adapter": adapter_id,
             "locator": {
                 "repository": repository,
@@ -276,6 +286,20 @@ def render_follow_candidate_targets(
         })
     targets.sort(key=lambda t: t["key"])
     return targets, excluded
+
+
+def directory_prefix(repository: str) -> str:
+    """The application group prefix of a repository path ('' at the root)."""
+    index = repository.rfind("/")
+    return repository[:index] if index >= 0 else ""
+
+
+def prefix_ancestors(prefix: str) -> list[str]:
+    """``''`` plus every successive path prefix of *prefix* (root first)."""
+    if not prefix:
+        return [""]
+    parts = prefix.split("/")
+    return [""] + ["/".join(parts[:i]) for i in range(1, len(parts) + 1)]
 
 
 def render_full_document(

@@ -338,6 +338,21 @@ class FollowTargetGeneratorTests(unittest.TestCase):
         self.assertEqual(target["evidence_sources"], [{"adapter": "oci.shop"}])
         self.assertEqual(target["verification_bindings"], [])
 
+    def test_follow_target_row_applications_override_per_row(self):
+        first = _candidate("team/app")
+        second = _candidate("team/web")
+        targets, excluded = render_follow_candidate_targets(
+            [first, second], adapter_id="oci.shop", application="default",
+            taken_keys=set(),
+            row_applications={
+                first.identity: "shop",
+                second.identity: "default",
+            })
+        self.assertEqual(excluded, [])
+        by_repo = {t["locator"]["repository"]: t["application"]
+                   for t in targets}
+        self.assertEqual(by_repo, {"team/app": "shop", "team/web": "default"})
+
     def test_follow_targets_sort_and_are_deterministic(self):
         first = _candidate("zeta/app")
         second = _candidate("alpha/app")

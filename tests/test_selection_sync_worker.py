@@ -48,7 +48,10 @@ from crl.registry_presence import (
     latest_baseline,
     repository_presence,
 )
-from crl.scope_repositories import scope_repository_uri
+from crl.scope_repositories import (
+    repository_is_in_scope,
+    scope_repository_uri,
+)
 from crl.worker import Worker, _V2WorkerConfig
 
 MEDIA_MANIFEST = "application/vnd.oci.image.manifest.v1+json"
@@ -1163,6 +1166,158 @@ class FollowRequestAndImportTests(unittest.TestCase):
         self.assertIsNotNone(run)
         self.assertEqual(run["status"], "failed")
         self.assertIsNotNone(run["error_code"])
+
+
+class GroupedSelectionCounterexampleTests(unittest.TestCase):
+    """CE-GROUP-NO-PREFIX-AUTH / CE-APP-RECORRECT / CE-PARTIAL-HONEST.
+
+    The console's prefix grouping never authorizes: the enqueued targets are
+    explicit canonical Repository URIs, so a same-prefix repository that
+    appears later is not in scope.  Re-confirming one URI with a new
+    application updates the single scope row and the derived artifact, and a
+    partial observation never produces ``absent``.
+    """
+
+    def setUp(self):
+        self._tmpdir = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmpdir.cleanup)
+        self.data_dir = Path(self._tmpdir.name) / "data"
+        self.data_dir.mkdir(parents=True)
+        self.db_path = str(self.data_dir / "crl.db")
+        conn = connect(self.db_path)
+        migrate(conn)
+        conn.close()
+        self.registry = FakeOciRegistry()
+        self.addCleanup(self.registry.close)
+        self._env = unittest.mock.patch.dict(
+            os.environ,
+            {"CRL_REPOSITORY_SELECTION_OPERATIONS_ENABLED": "1"},
+        )
+        self._env.start()
+        self.addCleanup(self._env.stop)
+
+    def _raw_doc(self) -> dict:
+        return {
+            "config_version": 2,
+            "runtime": {"data_dir": str(self.data_dir),
+                        "listen_host": "127.0.0.1", "listen_port": 8080},
+            "limits": {"request_timeout_seconds": 5,
+                       "max_response_bytes": 1 << 20,
+                       "max_pages": 4, "page_size": 10, "max_attempts": 2},
+            "adapters": [{
+                "id": "oci.default",
+                "implementation": "builtin.oci-distribution.v1",
+                "registry_origin": self.registry.origin,
+                "allow_http": True,
+                "registry_credential": {"type": "none"},
+                "token_realms": [],
+            }],
+            "applications": [{"slug": APPLICATION}, {"slug": "default"}],
+            "targets": [],
+            "verification_policies": [],
+        }
+
+    def _config(self, raw: dict) -> _V2WorkerConfig:
+        doc = validate_and_build_config_v2(raw)
+        return _V2WorkerConfig(
+            doc, data_dir=str(self.data_dir), admin_token="t",
+            raw_config_sha256="a" * 64, raw_document=raw)
+
+    def _enqueue(self, targets: list[dict], key: str) -> str:
+        request = {
+            "schema": "crl-repository-selection-sync-v1",
+            "adapterId": "oci.default",
+            "targets": targets,
+        }
+        with open_connection(self.db_path) as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                result = create_operation(
+                    conn,
+                    operation_type=SELECTION_OPERATION_TYPE,
+                    target={"kind": SELECTION_TARGET_KIND,
+                            "uri": SELECTION_TARGET_URI},
+                    requested_by="scope-config-operator",
+                    idempotency_key=key,
+                    ops_config={},
+                    selection_request=request,
+                    selection_document=validate_and_build_config_v2(
+                        self._raw_doc()),
+                )
+                conn.commit()
+            except BaseException:
+                conn.rollback()
+                raise
+        return result["operation"]["id"]
+
+    def _follow_entry(self, repository: str, application: str) -> dict:
+        return {"repository": repository, "tags": [], "digests": [],
+                "application": application, "followRepositoryTags": True}
+
+    def _run(self, operation_id: str) -> None:
+        worker = Worker(self._config(self._raw_doc()))
+        self.assertEqual(worker.run_once(operation_id=operation_id), 0)
+
+    def _scope_rows(self) -> list[dict]:
+        with open_connection(self.db_path) as conn:
+            return [dict(r) for r in conn.execute(
+                "SELECT repository_uri, application, adapter_id "
+                "FROM scope_repositories ORDER BY repository_uri")]
+
+    def test_ce_group_no_prefix_auth_explicit_uris_only(self):
+        for repo in ("team/app", "team/web"):
+            body = _manifest_body(repo)
+            digest = self.registry.put_manifest(repo, body, MEDIA_MANIFEST)
+            self.registry.put_tag(repo, "latest", body, MEDIA_MANIFEST)
+            self.assertIsNotNone(digest)
+        op_id = self._enqueue(
+            [self._follow_entry("team/app", APPLICATION),
+             self._follow_entry("team/web", APPLICATION)],
+            key="group-no-prefix")
+        self._run(op_id)
+        rows = self._scope_rows()
+        self.assertEqual(
+            [row["repository_uri"] for row in rows],
+            [scope_repository_uri(self.registry.origin, "team/app"),
+             scope_repository_uri(self.registry.origin, "team/web")])
+        self.assertTrue(all(row["application"] == APPLICATION
+                            for row in rows))
+        # A same-prefix repository that was not an explicit target never
+        # authorizes: the group/prefix is not an identity.
+        with open_connection(self.db_path) as conn:
+            self.assertFalse(repository_is_in_scope(
+                conn, scope_repository_uri(self.registry.origin,
+                                           "team/new")))
+        # The prefix itself was never written as a scope row either.
+        self.assertFalse(any(
+            row["repository_uri"].endswith("/team") for row in rows))
+
+    def test_ce_partial_honest_no_absent_no_baseline(self):
+        body = _manifest_body("partial-honest")
+        digest = self.registry.put_manifest(REPOSITORY, body, MEDIA_MANIFEST)
+        # A dangling advertised tag makes the post-import Tier 0 observation
+        # partial; the explicit digest import itself succeeds.
+        self.registry.advertise_tag(
+            REPOSITORY, "dangling", f"sha256:{'f' * 64}")
+        op_id = self._enqueue(
+            [{"repository": REPOSITORY, "tags": [], "digests": [digest],
+              "application": APPLICATION}],
+            key="partial-honest")
+        self._run(op_id)
+        canonical = scope_repository_uri(self.registry.origin, REPOSITORY)
+        with open_connection(self.db_path) as conn:
+            observations = conn.execute(
+                "SELECT completeness, baseline_advancing, detail_code "
+                "FROM repository_observations WHERE repository_uri = ?",
+                (canonical,)).fetchall()
+            self.assertTrue(observations)
+            self.assertTrue(all(
+                row["baseline_advancing"] == 0 for row in observations))
+            self.assertTrue(all(
+                row["detail_code"] != "authoritative_absent"
+                for row in observations))
+            self.assertIsNone(latest_baseline(conn, canonical))
+        self.assertIsNotNone(digest)
 
 
 if __name__ == "__main__":

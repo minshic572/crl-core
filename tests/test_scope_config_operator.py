@@ -20,6 +20,7 @@ import tempfile
 import threading
 import time
 import unittest
+import unittest.mock
 import urllib.parse
 from http.server import BaseHTTPRequestHandler, HTTPServer, ThreadingHTTPServer
 
@@ -54,9 +55,14 @@ from crl.scope_config_operator import (
     SELF_CHECK_FAILED_CODE,
     OperatorHandler,
     RepositoryCandidate,
+    _read_scope_paths,
+    _scope_paths_for_origin,
     build_runtime,
     main as scope_operator_main,
 )
+from crl.scope_repositories import scope_repository_uri
+from crl.shared import stable_id
+from crl.worker import Worker, _V2WorkerConfig
 
 
 def _base_doc(*, targets=(), harbor_origin="http://127.0.0.1:5199",
@@ -84,7 +90,7 @@ def _base_doc(*, targets=(), harbor_origin="http://127.0.0.1:5199",
              "registry_origin": harbor_origin, "allow_http": True,
              "registry_credential": {"type": "none"}, "token_realms": []},
         ],
-        "applications": [{"slug": "shop"}],
+        "applications": [{"slug": "shop"}, {"slug": "default"}],
         "targets": list(targets),
         "verification_policies": [],
     }
@@ -620,15 +626,18 @@ class OriginCsrfGateTests(OperatorHttpCase):
 
     def test_unknown_adapter_and_application_rejected(self):
         status, _h, body = self._post(
-            "/select", [("adapter_id", "oci.ghost"),
-                        ("application", "shop")])
+            "/select", [("adapter_id", "oci.ghost")])
         self.assertEqual(status, 400)
         self.assertRefused(status, body, OPERATOR_UNKNOWN_ADAPTER)
+        # An undeclared group application is refused before any session change.
+        self._choose()
+        self._post("/select", [("single", "team/app")])
+        before = self._digest()
         status, _h, body = self._post(
-            "/select", [("adapter_id", "harbor.obs"),
-                        ("application", "ghost")])
+            "/select", [("group", "team"), ("application", "ghost")])
         self.assertEqual(status, 400)
-        self.assertIn(b"operator_unknown_application", body)
+        self.assertRefused(status, body, "operator_unknown_application")
+        self.assertEqual(self._digest(), before)
 
 
 class BodyBoundTests(OperatorHttpCase):
@@ -990,6 +999,397 @@ class SelectionSyncEnqueueTests(OperatorHttpCase):
         self.assertIn(b"No sync Operation", body)
 
 
+class ScopeGroupedSelectionCounterexampleTests(OperatorHttpCase):
+    """v0.1 scope-grouped-selection named counterexamples on the /scope台面.
+
+    CE-APP-DEFAULT, CE-BATCH-LIMIT, CE-GROUP-NO-PREFIX-AUTH (enqueue shape),
+    CE-REQTHREAD-NOWRITE and CE-SECRET-EXITS.  No provider traffic: candidates
+    are seeded through the existing manual-import path.
+    """
+
+    def _seed(self, repos, adapter="oci.shop"):
+        self._choose(adapter=adapter)
+        for repo in repos:
+            status, _h, _b = self._post("/select", [("single", repo)])
+            self.assertEqual(status, 303, repo)
+
+    def _operations(self):
+        conn = connect(os.path.join(self._data_dir, "crl.db"))
+        try:
+            return [dict(r) for r in conn.execute(
+                "SELECT id, request_json, status FROM operations "
+                "ORDER BY created_at, id")]
+        finally:
+            conn.close()
+
+    def _counts(self, tables):
+        conn = connect(os.path.join(self._data_dir, "crl.db"))
+        try:
+            return {
+                table: conn.execute(
+                    f"SELECT COUNT(*) AS n FROM {table}").fetchone()["n"]
+                for table in tables
+            }
+        finally:
+            conn.close()
+
+    def _confirm(self):
+        version = self.runtime.session.version
+        return self._post(
+            "/confirm", [("version", str(version)), ("confirm_ack", "on")])
+
+    def test_ce_app_default_blank_means_default_and_unknown_rejected(self):
+        self._seed(["team/app"])
+        status, _h, _b = self._post(
+            "/select", [("group", "team"), ("application", "")])
+        self.assertEqual(status, 303)
+        status, _h, _b = self._confirm()
+        self.assertEqual(status, 303)
+        request = json.loads(self._operations()[0]["request_json"])["request"]
+        self.assertEqual(
+            [t["application"] for t in request["targets"]], ["default"])
+        # An undeclared slug is refused before any Operation with zero writes.
+        ops_before = len(self._operations())
+        self._choose(adapter="oci.shop")
+        self._seed(["team/other"])
+        before = self._digest()
+        status, _h, body = self._post(
+            "/select", [("group", "team"), ("application", "ghost")])
+        self.assertEqual(status, 400)
+        self.assertRefused(status, body, "operator_unknown_application")
+        self.assertEqual(self._digest(), before)
+        self.assertEqual(len(self._operations()), ops_before)
+
+    def test_ce_group_no_prefix_auth_expands_to_explicit_uris(self):
+        self._seed(["team/app", "team/web"])
+        status, _h, _b = self._post(
+            "/select", [("group", "team"), ("application", "shop"),
+                        ("select_group", "1")])
+        self.assertEqual(status, 303)
+        self.assertEqual(len(self.runtime.session.candidates), 2)
+        status, _h, _b = self._confirm()
+        self.assertEqual(status, 303)
+        request = json.loads(self._operations()[0]["request_json"])["request"]
+        repositories = sorted(t["repository"] for t in request["targets"])
+        self.assertEqual(repositories, ["team/app", "team/web"])
+        # Never a prefix/group selector: every target is a full explicit path.
+        self.assertTrue(all(t["followRepositoryTags"]
+                            for t in request["targets"]))
+
+    def test_ce_batch_limit_splits_into_explicit_batches(self):
+        repos = [f"team/repo{i:03d}" for i in range(257)]
+        bulk = "\n".join(repos)
+        self._choose(adapter="oci.shop")
+        status, _h, _b = self._post("/select", [("bulk", bulk)])
+        self.assertEqual(status, 303)
+        self.assertEqual(len(self.runtime.session.candidates), 257)
+        status, _h, _b = self._confirm()
+        self.assertEqual(status, 303)
+        operations = self._operations()
+        self.assertEqual(len(operations), 2)
+        sizes = []
+        for operation in operations:
+            request = json.loads(operation["request_json"])["request"]
+            sizes.append(len(request["targets"]))
+            self.assertLessEqual(len(request["targets"]), 256)
+        self.assertEqual(sorted(sizes), [1, 256])
+        # Zero scope write on the request thread; only the queue was written.
+        self.assertEqual(self._counts(["scope_repositories"])[
+            "scope_repositories"], 0)
+
+    def test_ce_reqthread_nowrite_only_enqueues(self):
+        self._seed(["team/app"])
+        tables = ["operations", "operation_events", "scope_repositories",
+                  "artifacts", "evidence_records"]
+        before = self._counts(tables)
+        self._post("/select", [("group", "team"), ("application", "shop"),
+                               ("select_group", "1")])
+        status, _h, _b = self._confirm()
+        self.assertEqual(status, 303)
+        after = self._counts(tables)
+        self.assertEqual(after["operations"], before["operations"] + 1)
+        self.assertGreaterEqual(
+            after["operation_events"], before["operation_events"])
+        for table in ("scope_repositories", "artifacts", "evidence_records"):
+            self.assertEqual(after[table], before[table], table)
+
+    def test_ce_secret_exits_forbidden_field_and_unknown_slug(self):
+        self._seed(["team/app"])
+        before = self._digest()
+        secret = "s3cr3t-token-value"
+        status, _h, body = self._post(
+            "/select", [("group", "team"), ("token", secret)])
+        self.assertEqual(status, 400)
+        self.assertRefused(status, body, OPERATOR_FORBIDDEN_FIELD)
+        self.assertNotIn(secret.encode(), body)
+        self.assertEqual(self._digest(), before)
+        status, _h, body = self._post(
+            "/select", [("group", "team"), ("application", secret)])
+        self.assertEqual(status, 400)
+        self.assertNotIn(secret.encode(), body)
+
+
+class ScopeProjectionCounterexampleTests(OperatorHttpCase):
+    """B1 regression: the real migrated scope projection feeds the counts.
+
+    A real migrated SQLite database with authoritative ``scope_repositories``
+    rows (one observed, one not observed) must produce non-empty included
+    counts and show both rows; the projection never uses a synthetic probe
+    repository.
+    """
+
+    def _insert_scope_rows(self, rows):
+        conn = connect(os.path.join(self._data_dir, "crl.db"))
+        try:
+            conn.execute("PRAGMA foreign_keys = ON")
+            conn.execute(
+                "INSERT INTO operations (id, operation_type, target_kind, "
+                "target_uri, request_json, requested_by, idempotency_key, "
+                "status, created_at, queued_at, updated_at) VALUES "
+                "('op-seed', 'sync-repository-selection', 'ociRepository', "
+                "'selection', '{}', 'test', 'key-op-seed', 'succeeded', "
+                "'2026-01-01T00:00:00+00:00', '2026-01-01T00:00:00+00:00', "
+                "'2026-01-01T00:00:00+00:00')")
+            for uri, app in rows:
+                conn.execute(
+                    "INSERT INTO scope_repositories (repository_uri, "
+                    "adapter_id, application, managed_at, "
+                    "source_operation_id) VALUES (?, 'oci.shop', ?, "
+                    "'2026-01-01T00:00:00+00:00', 'op-seed')", (uri, app))
+            conn.commit()
+        finally:
+            conn.close()
+
+    def test_b1_real_migrated_scope_projection_and_page_counts(self):
+        origin = "http://127.0.0.1:5200"
+        self._insert_scope_rows([
+            (scope_repository_uri(origin, "team/app"), "shop"),
+            (scope_repository_uri(origin, "team/ghost"), "shop"),
+        ])
+        self.assertEqual(
+            _scope_paths_for_origin(self.runtime, origin),
+            {"team/app", "team/ghost"})
+        self._choose(adapter="oci.shop")
+        self._post("/select", [("single", "team/app")])   # observed + included
+        self._post("/select", [("single", "team/new")])   # observed + not
+        status, _h, body = self._get("/candidates")
+        self.assertEqual(status, 200)
+        self.assertIn(b"Prefix: team", body)
+        self.assertIn(b"2 included, 1 not included", body)
+        # The unobserved but authoritative row is shown and re-confirmable.
+        self.assertIn(b"team/ghost", body)
+        self.assertIn(b"already included; re-confirm only", body)
+
+    def test_b1_projection_unavailable_is_fail_closed_and_attributed(self):
+        db_path = os.path.join(self._data_dir, "crl.db")
+        with open(db_path, "wb") as handle:
+            handle.write(b"not a sqlite database")
+        paths, available = _read_scope_paths(
+            self.runtime, "http://127.0.0.1:5200")
+        self.assertFalse(available)
+        self.assertEqual(paths, set())
+        self._choose(adapter="oci.shop")
+        status, _h, body = self._get("/candidates")
+        self.assertEqual(status, 200)
+        self.assertIn(b"authoritative scope projection is unavailable", body)
+        # Writes that depend on the projection refuse closed.
+        self._post("/select", [("single", "team/app")])
+        status, _h, body = self._post(
+            "/select", [("group", "team"), ("application", "shop"),
+                        ("select_group", "1")])
+        self.assertEqual(status, 400)
+        self.assertRefused(status, body, OPERATOR_INPUT_REJECTED)
+
+
+class GroupApplicationPrefillCounterexampleTests(OperatorHttpCase):
+    """B3 regression: the frozen group-name suggestion is a real value."""
+
+    def setUp(self):
+        super().setUp()
+        raw = _base_doc()
+        raw["applications"] = [
+            {"slug": "team"}, {"slug": "shop"}, {"slug": "default"}]
+        self._spawn(raw)
+
+    def _last_targets(self):
+        conn = connect(os.path.join(self._data_dir, "crl.db"))
+        try:
+            row = conn.execute(
+                "SELECT request_json FROM operations "
+                "ORDER BY created_at DESC, id DESC LIMIT 1").fetchone()
+        finally:
+            conn.close()
+        request = json.loads(row["request_json"])["request"]
+        return [(t["repository"], t["application"])
+                for t in request["targets"]]
+
+    def test_b3_group_name_prefilled_and_submitted(self):
+        self._choose(adapter="oci.shop")
+        self._post("/select", [("single", "team/app")])
+        status, _h, body = self._get("/candidates")
+        self.assertEqual(status, 200)
+        # U1: the group-name suggestion is the actual submitted value.
+        self.assertIn(b'name="application" size="32" value="team"', body)
+        self._post("/select", [("group", "team"), ("application", "team"),
+                               ("select_group", "1")])
+        version = self.runtime.session.version
+        self.assertEqual(self._post(
+            "/confirm", [("version", str(version)), ("confirm_ack", "on")])[0],
+            303)
+        self.assertEqual(self._last_targets(), [("team/app", "team")])
+        # An explicit clear re-binds the group to the literal default.
+        self._post("/select", [("group", "team"), ("application", ""),
+                               ("select_group", "1")])
+        version = self.runtime.session.version
+        self.assertEqual(self._post(
+            "/confirm", [("version", str(version)), ("confirm_ack", "on")])[0],
+            303)
+        self.assertEqual(self._last_targets(), [("team/app", "default")])
+
+    def test_b3_first_explicit_clear_persists_blank_and_default(self):
+        self._choose(adapter="oci.shop")
+        self._post("/select", [("single", "team/app")])
+        # No explicit group input yet: the page suggests the group name.
+        status, _h, body = self._get("/candidates")
+        self.assertEqual(status, 200)
+        self.assertIn(b'name="application" size="32" value="team"', body)
+        # First explicit clear from a state with no group key at all.
+        self._post("/select", [("group", "team"), ("application", ""),
+                               ("select_group", "1")])
+        self.assertEqual(
+            self.runtime.session.group_applications.get("team"), "")
+        version = self.runtime.session.version
+        self.assertEqual(self._post(
+            "/confirm", [("version", str(version)), ("confirm_ack", "on")])[0],
+            303)
+        self.assertEqual(self._last_targets(), [("team/app", "default")])
+        # The cleared (blank) value is persisted: the page must not revert to
+        # the group-name suggestion.
+        status, _h, body = self._get("/candidates")
+        self.assertEqual(status, 200)
+        self.assertIn(b'name="application" size="32" value=""', body)
+        # Submitting the page's actual (blank) value still yields default.
+        self._post("/select", [("group", "team"), ("application", ""),
+                               ("select_group", "1")])
+        version = self.runtime.session.version
+        self.assertEqual(self._post(
+            "/confirm", [("version", str(version)), ("confirm_ack", "on")])[0],
+            303)
+        self.assertEqual(self._last_targets(), [("team/app", "default")])
+
+
+class ConsoleWorkerRecorrectionTests(OperatorHttpCase):
+    """CE-APP-RECORRECT end to end through the console and the Worker.
+
+    ``/scope`` selection -> enqueued ``sync-repository-selection`` Operation ->
+    Worker -> exactly one scope row plus derived artifact application; the
+    included row itself is re-selectable on the console (no delete semantics).
+    """
+
+    def setUp(self):
+        from tests.test_selection_sync_worker import (
+            MEDIA_MANIFEST, FakeOciRegistry, _manifest_body)
+        self.registry = FakeOciRegistry()
+        self.addCleanup(self.registry.close)
+        self.registry.put_tag(
+            "acme/app", "latest", _manifest_body("console-rec"),
+            MEDIA_MANIFEST)
+        self._env = unittest.mock.patch.dict(
+            os.environ,
+            {"CRL_REPOSITORY_SELECTION_OPERATIONS_ENABLED": "1"})
+        self._env.start()
+        self.addCleanup(self._env.stop)
+        self._data_dir = None
+        self._spawn(_base_doc(oci_origin=self.registry.origin))
+
+    def _worker_config(self):
+        raw = _base_doc(oci_origin=self.registry.origin)
+        raw["runtime"] = {
+            **dict(raw.get("runtime", {})), "data_dir": self._data_dir}
+        doc = validate_and_build_config_v2(raw)
+        return _V2WorkerConfig(
+            doc, data_dir=self._data_dir, admin_token="t",
+            raw_config_sha256="a" * 64, raw_document=raw)
+
+    def _run_worker(self):
+        operation_id = self.runtime.session.last_operation_id
+        self.assertIsNotNone(operation_id)
+        self.assertEqual(
+            Worker(self._worker_config()).run_once(
+                operation_id=operation_id), 0)
+
+    def _rows(self):
+        conn = connect(os.path.join(self._data_dir, "crl.db"))
+        try:
+            return [dict(r) for r in conn.execute(
+                "SELECT repository_uri, application FROM scope_repositories "
+                "ORDER BY repository_uri")]
+        finally:
+            conn.close()
+
+    def _artifact_application_ids(self, repository_uri):
+        conn = connect(os.path.join(self._data_dir, "crl.db"))
+        try:
+            return {r["application_id"] for r in conn.execute(
+                "SELECT application_id FROM artifacts "
+                "WHERE repository_uri = ?", (repository_uri,))}
+        finally:
+            conn.close()
+
+    def _last_targets(self):
+        conn = connect(os.path.join(self._data_dir, "crl.db"))
+        try:
+            row = conn.execute(
+                "SELECT request_json FROM operations "
+                "ORDER BY created_at DESC, id DESC LIMIT 1").fetchone()
+        finally:
+            conn.close()
+        request = json.loads(row["request_json"])["request"]
+        return [(t["repository"], t["application"])
+                for t in request["targets"]]
+
+    def _confirm(self):
+        version = self.runtime.session.version
+        status, _h, _b = self._post(
+            "/confirm", [("version", str(version)), ("confirm_ack", "on")])
+        self.assertEqual(status, 303)
+
+    def test_ce_app_recorrect_console_through_worker(self):
+        origin = self.registry.origin
+        canonical = scope_repository_uri(origin, "acme/app")
+        self._choose(adapter="oci.shop")
+        self._post("/select", [("single", "acme/app")])
+        self._post("/select", [("group", "acme"), ("application", "shop"),
+                               ("select_group", "1")])
+        self._confirm()
+        self.assertEqual(self._last_targets(), [("acme/app", "shop")])
+        self._run_worker()
+        rows = self._rows()
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["repository_uri"], canonical)
+        self.assertEqual(rows[0]["application"], "shop")
+        self.assertEqual(
+            self._artifact_application_ids(canonical),
+            {stable_id("app", "shop")})
+        # B2: the included row is visibly re-selectable (explicit re-confirm).
+        status, _h, body = self._get("/candidates")
+        self.assertEqual(status, 200)
+        self.assertIn(b'name="repo" value="acme/app"', body)
+        self.assertIn(b"already included; re-confirm only", body)
+        # Re-confirm the SAME URI under a new application, explicit URI only.
+        self._post("/select", [("group", "acme"), ("application", "default"),
+                               ("repo", "acme/app")])
+        self._confirm()
+        self.assertEqual(self._last_targets(), [("acme/app", "default")])
+        self._run_worker()
+        rows = self._rows()
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["application"], "default")
+        self.assertEqual(
+            self._artifact_application_ids(canonical),
+            {stable_id("app", "default")})
+
+
 class StartupGateTests(unittest.TestCase):
     """S0: mounted-constructor fail-closed gates (no server started)."""
 
@@ -1144,7 +1544,7 @@ class HarborInventoryHttpTests(OperatorHttpCase):
         self.assertFalse(next(iter(self.runtime.session.candidates.values())).selected)
         status, _h, body = self._get("/candidates")
         self.assertEqual(status, 200)
-        self.assertIn(b"Project: team", body)
+        self.assertIn(b"Prefix: team", body)
         self.assertIn(b"team/app", body)
         self.assertIn(b"stable", body)
         self.assertNotIn(b"checked", body)
@@ -1500,7 +1900,7 @@ class R1aFirstRunAndInventoryGuardTests(OperatorHttpCase):
     def test_candidates_fragment_guides_update_to_preview(self):
         self._choose()
         _s, _h, body = self._get("/candidates")
-        self.assertIn(b"Update selection", body)
+        self.assertIn(b"Refetch inventory", body)
         self.assertIn(b"href=\"/scope/preview\"", body)
 
     def test_inventory_duplicate_token_performs_zero_extra_walks(self):

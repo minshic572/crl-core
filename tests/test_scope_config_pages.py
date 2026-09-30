@@ -22,9 +22,8 @@ from crl.scope_config_pages import (
     candidates_page,
     confirm_form,
     error_page,
-    inventory_flat_fragment,
-    inventory_groups_fragment,
     inventory_page,
+    inventory_prefix_fragment,
     manual_page,
     page,
     preview_page,
@@ -32,6 +31,22 @@ from crl.scope_config_pages import (
 )
 
 HOSTILE = "<script>alert(1)</script>&\"quoted\""
+
+
+def _node(prefix="team", repos=(), *, depth=1, included=0, not_included=None,
+          application=""):
+    rows = [
+        {"repository": repo, "tags": tuple(tags), "selected": selected,
+         "included": include, "observed": True}
+        for repo, tags, selected, include in repos
+    ]
+    if not_included is None:
+        not_included = sum(1 for r in rows if not r["included"])
+    return {
+        "prefix": prefix, "depth": depth,
+        "included": included, "not_included": not_included,
+        "application": application, "repos": rows,
+    }
 
 
 class HeaderSetTests(unittest.TestCase):
@@ -69,18 +84,18 @@ class EscapingTests(unittest.TestCase):
             _esc("<a href=\"x\">&"), "&lt;a href=&quot;x&quot;&gt;&amp;")
 
     def test_hostile_text_neutralized_everywhere(self):
+        hostile_node = _node(repos=[(HOSTILE, (HOSTILE,), False, False)])
         for html_text in (
             error_page("operator_input_rejected", HOSTILE),
             start_page([("oci.x", "builtin.oci-distribution.v1",
                          "http://127.0.0.1:1")], ["example"],
                        "csrf", notice=HOSTILE),
-            inventory_page("oci.x", "example",
-                           [("proj", [(HOSTILE, (HOSTILE,), False)], HOSTILE)],
-                           "csrf", notice=HOSTILE),
+            inventory_page("oci.x", [hostile_node], "csrf", ["example"],
+                           notice=HOSTILE),
             manual_page("oci.x", "example", "csrf", [HOSTILE]),
             preview_page([HOSTILE], "diff " + HOSTILE),
             preview_page([HOSTILE], "diff " + HOSTILE),
-            candidates_page("oci.x", "example", [HOSTILE]),
+            candidates_page("oci.x", [HOSTILE]),
         ):
             self.assertNotIn("<script>", html_text)
             self.assertIn("&lt;script&gt;", html_text)
@@ -88,12 +103,12 @@ class EscapingTests(unittest.TestCase):
     def test_no_inline_script_style_or_handlers(self):
         bodies = [
             start_page([("a", "b", "c")], ["app"], "csrf"),
-            inventory_page("a", "b", [], "csrf"),
+            inventory_page("a", [], "csrf", []),
             manual_page("a", "b", "csrf", []),
             confirm_form(0, "csrf", 0, "idem"),
             preview_page([], "", confirm_form(0, "csrf", 0, "x")),
             preview_page([], ""),
-            candidates_page(None, None, []),
+            candidates_page(None, []),
         ]
         for html_text in bodies:
             lowered = html_text.lower()
@@ -124,17 +139,41 @@ class FormSemanticsTests(unittest.TestCase):
             [("oci.x", "impl", "http://127.0.0.1:1")], ["example"], "TOKEN")
         self.assertIn("name=\"csrf_token\" value=\"TOKEN\"", html_text)
 
+    def test_start_page_has_no_application_choice(self):
+        html_text = start_page(
+            [("oci.x", "impl", "http://127.0.0.1:1")], ["example"], "TOKEN")
+        self.assertNotIn("name=\"application\"", html_text)
+
     def test_inventory_boxes_default_unchecked(self):
-        from crl.scope_config_pages import inventory_groups_fragment
-        fragment = inventory_groups_fragment(
-            [("proj", [("team/app", ("stable",), False)], None)], "csrf")
+        node = _node(repos=[("team/app", ("stable",), False, False)])
+        fragment = inventory_prefix_fragment([node], "csrf", ["app"])
         self.assertIn("type=\"checkbox\" name=\"repo\"", fragment)
         self.assertNotIn("checked", fragment)
-        html_text = inventory_page(
-            "oci.x", "example",
-            [("proj", [("team/app", ("stable",), False)], None)], "csrf")
+        html_text = inventory_page("oci.x", [node], "csrf", ["app"])
         self.assertIn("type=\"checkbox\" name=\"repo\"", html_text)
         self.assertNotIn("checked", html_text)
+
+    def test_inventory_carries_group_application_input(self):
+        node = _node(repos=[("team/app", ("stable",), False, False)],
+                     application="shop")
+        fragment = inventory_prefix_fragment([node], "csrf", ["app"])
+        self.assertIn("name=\"application\"", fragment)
+        self.assertIn("value=\"shop\"", fragment)
+        self.assertIn("name=\"group\" value=\"team\"", fragment)
+        self.assertIn("Select all not-included under this prefix", fragment)
+
+    def test_inventory_included_rows_are_explicitly_reconfirmable(self):
+        node = _node(
+            repos=[("team/app", ("stable",), False, True)],
+            included=1, not_included=0)
+        fragment = inventory_prefix_fragment([node], "csrf", ["app"])
+        # An included row is visible and re-selectable (re-confirmation of the
+        # exact URI), never a text-only dead end and never a delete control.
+        self.assertIn("type=\"checkbox\" name=\"repo\"", fragment)
+        self.assertIn("value=\"team/app\"", fragment)
+        self.assertIn("already included; re-confirm only", fragment)
+        self.assertNotIn("withdraw\">team/app", fragment)
+        self.assertIn("0 not included", fragment)
 
     def test_confirm_requires_ack_checkbox_and_version(self):
         html_text = confirm_form(2, "csrf", 7, "idem")
@@ -154,7 +193,7 @@ class FormSemanticsTests(unittest.TestCase):
         bodies = [
             confirm_form(1, "csrf", 1, "IDEM"),
             preview_page([], ""),
-            candidates_page("a", "b", []),
+            candidates_page("a", []),
         ]
         for html_text in bodies:
             self.assertNotIn("/scope/resolve", html_text)
@@ -178,14 +217,14 @@ class R1aFirstRunAndGuidanceTests(unittest.TestCase):
         self.assertIn("href=\"/scope/candidates\"", guided)
 
     def test_empty_inventory_page_is_first_run_entry_with_refetch(self):
-        html_text = inventory_page("oci.x", "example", [], "csrf")
+        html_text = inventory_page("oci.x", [], "csrf", ["example"])
         self.assertIn("Refetch inventory", html_text)
         self.assertIn("action=\"/scope/inventory\"", html_text)
         self.assertIn(_esc(LONG_OPERATION_NOTE), html_text)
 
     def test_fragment_carries_long_operation_note_and_preview_guidance(self):
-        fragment = inventory_groups_fragment(
-            [("proj", [("team/app", ("stable",), False)], None)], "csrf")
+        node = _node(repos=[("team/app", ("stable",), False, False)])
+        fragment = inventory_prefix_fragment([node], "csrf", ["app"])
         self.assertIn("Refetch inventory", fragment)
         self.assertIn(_esc(LONG_OPERATION_NOTE), fragment)
         self.assertIn("Update selection", fragment)
@@ -193,37 +232,38 @@ class R1aFirstRunAndGuidanceTests(unittest.TestCase):
         self.assertNotIn("idempotency_token", fragment)
 
     def test_fragment_refetch_carries_idempotency_token_when_given(self):
-        fragment = inventory_groups_fragment([], "csrf",
-                                             idempotency_token="IDEM")
+        fragment = inventory_prefix_fragment(
+            [], "csrf", [], idempotency_token="IDEM")
         self.assertIn(
             "name=\"idempotency_token\" value=\"IDEM\"", fragment)
         self.assertIn("Refetch inventory", fragment)
 
-    def test_flat_fragment_has_no_project_grouping_or_zero_projects(self):
-        fragment = inventory_flat_fragment(
-            [("team/app", ("stable",), False)], "csrf",
-            idempotency_token="IDEM")
-        self.assertIn("Refetch inventory", fragment)
-        self.assertIn("team/app", fragment)
-        self.assertIn("name=\"idempotency_token\" value=\"IDEM\"", fragment)
+    def test_prefix_fragment_has_counts_and_no_project_grouping(self):
+        node = _node(
+            repos=[("team/app", ("stable",), False, False)],
+            not_included=1)
+        fragment = inventory_prefix_fragment([node], "csrf", ["app"])
         self.assertNotIn("Project:", fragment)
-        self.assertNotIn("0 projects", fragment)
-        self.assertIn("flat namespace", fragment)
-        self.assertIn("href=\"/scope/preview\"", fragment)
+        self.assertNotIn("flat namespace", fragment)
+        self.assertIn("Prefix: team", fragment)
+        self.assertIn("0 included, 1 not included", fragment)
+        self.assertIn("team/app", fragment)
 
-    def test_flat_inventory_page_first_run_has_no_harbor_header(self):
-        html_text = inventory_page(
-            "oci.x", "example", [], "csrf", flat=True)
-        self.assertIn("Refetch inventory", html_text)
-        self.assertNotIn("Harbor inventory", html_text)
-        self.assertNotIn("Project:", html_text)
+    def test_root_prefix_label_for_repo_without_slash(self):
+        node = _node(prefix="", depth=0,
+                     repos=[("app", ("stable",), False, False)])
+        fragment = inventory_prefix_fragment([node], "csrf", ["app"])
+        self.assertIn("Prefix: (root)", fragment)
 
     def test_new_copy_has_no_script_style_handlers_or_external_links(self):
+        node = _node(repos=[("team/app", ("stable",), False, False)])
         bodies = [
             start_page([("a", "b", "c")], ["app"], "csrf",
                        show_continue=True),
-            inventory_page("a", "b", [], "csrf", idempotency_token="IDEM"),
-            inventory_groups_fragment([], "csrf", idempotency_token="IDEM"),
+            inventory_page("a", [node], "csrf", ["app"],
+                           idempotency_token="IDEM"),
+            inventory_prefix_fragment([], "csrf", [],
+                                      idempotency_token="IDEM"),
         ]
         for html_text in bodies:
             lowered = html_text.lower()
@@ -248,7 +288,7 @@ class ForwardLinkTests(unittest.TestCase):
     """A-2: candidates -> preview, and preview -> export once confirmed."""
 
     def test_candidates_page_keeps_repository_only_selection(self):
-        html_text = candidates_page("a", "b", ["selected a/team/app"])
+        html_text = candidates_page("a", ["selected a/team/app"])
         self.assertNotIn("/scope/resolve", html_text)
         self.assertNotIn("name=\"tags:", html_text)
 

@@ -229,6 +229,21 @@ class SessionMutationTests(unittest.TestCase):
             ("http://127.0.0.1:5199", "team/app")))
         self.assertEqual(len(self.session.withdrawn_log), 1)
 
+    def test_group_application_distinguishes_absent_from_explicit_blank(self):
+        # An absent key means "no explicit input"; an explicit blank must be
+        # persisted so the page keeps the default choice (R2-B3).
+        self.assertNotIn("team", self.session.group_applications)
+        self.session.set_group_application("team", "")
+        self.assertIn("team", self.session.group_applications)
+        self.assertEqual(self.session.group_applications["team"], "")
+        # Re-submitting the same explicit blank is a no-op (no version churn).
+        version = self.session.version
+        self.session.set_group_application("team", "")
+        self.assertEqual(self.session.version, version)
+        self.session.set_group_application("team", "shop")
+        self.assertEqual(self.session.group_applications["team"], "shop")
+        self.assertGreater(self.session.version, version)
+
 
 if __name__ == "__main__":
     unittest.main()

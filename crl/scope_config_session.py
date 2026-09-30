@@ -189,7 +189,14 @@ class OperatorSession:
         self._created_monotonic = now
         self._last_active_monotonic = now
         self.adapter_id: str | None = None
-        self.application: str | None = None
+        # v0.1 scope-grouped-selection: the session context is the adapter
+        # alone.  Each prefix group carries its own application input
+        # (``group_applications``, default "" -> the literal ``default``) and
+        # every selected row carries its explicit binding
+        # (``row_applications``), so the confirmed request binds each row
+        # explicitly and never a prefix.
+        self.group_applications: dict[str, str] = {}
+        self.row_applications: dict[tuple[str, str], str] = {}
         self.candidates: dict[tuple[str, str], RepositoryCandidate] = {}
         self.tag_options: dict[tuple[str, str], tuple[tuple[str, ...], bool]] = {}
         self.resolution_memory: dict[tuple[str, str, str], str] = {}
@@ -229,7 +236,8 @@ class OperatorSession:
     def clear(self) -> None:
         """Zero every in-memory candidate fact (explicit clear/expiry)."""
         self.adapter_id = None
-        self.application = None
+        self.group_applications = {}
+        self.row_applications = {}
         self.candidates = {}
         self.tag_options = {}
         self.resolution_memory = {}
@@ -258,18 +266,22 @@ class OperatorSession:
         self._last_active_monotonic = self._clock()
 
     def set_context(
-        self, adapter_id: str | None, application: str | None,
+        self, adapter_id: str | None, application: str | None = None,
     ) -> bool:
-        """Set the chosen adapter/application; True when context changed.
+        """Set the chosen adapter; True when the adapter changed.
 
-        A context change clears candidates, options, and resolution memory
-        (a different scope universe), bumping the version.
+        The session context is the adapter alone (v0.1 scope-grouped-selection
+        removed the single application choice).  ``application`` is accepted for
+        call-site compatibility and ignored.  A context change clears
+        candidates, options, group/row application bindings and resolution
+        memory (a different scope universe), bumping the version.
         """
-        if adapter_id == self.adapter_id \
-                and application == self.application:
+        del application
+        if adapter_id == self.adapter_id:
             return False
         self.adapter_id = adapter_id
-        self.application = application
+        self.group_applications = {}
+        self.row_applications = {}
         self.candidates = {}
         self.tag_options = {}
         self.resolution_memory = {}
@@ -314,6 +326,31 @@ class OperatorSession:
         self.inventory_notices = tuple(notices)
         self._mutated()
 
+    def set_group_application(self, group: str, application: str) -> None:
+        """Record one prefix group's application input ('' -> default).
+
+        A key that is absent means "no explicit input yet" (the page suggests
+        the group name); a key that is present records the administrator's
+        explicit value, including an explicit empty string.  The two states
+        must never collapse: a first explicit clear stores ``''`` so the page
+        keeps the blank (default) choice instead of reverting to the
+        suggestion.
+        """
+        if group in self.group_applications \
+                and self.group_applications[group] == application:
+            return
+        self.group_applications[group] = application
+        self._mutated()
+
+    def bind_row_application(
+        self, key: tuple[str, str], application: str,
+    ) -> None:
+        """Bind one explicitly selected row to its group's application slug."""
+        if self.row_applications.get(key) == application:
+            return
+        self.row_applications[key] = application
+        self._mutated()
+
     def remember_resolution(
         self, key: tuple[str, str, str], digest: str,
     ) -> str | None:
@@ -344,6 +381,7 @@ class OperatorSession:
             return False
         del self.candidates[key]
         self.tag_options.pop(key, None)
+        self.row_applications.pop(key, None)
         self.withdrawn_log.append((key, utcnow()))
         self._mutated()
         return True
@@ -381,7 +419,6 @@ class OperatorSession:
         """Complete mutable-state snapshot used by GET zero-mutation proofs."""
         return {
             "adapter_id": self.adapter_id,
-            "application": self.application,
             "candidates": [
                 {
                     "registry_origin": c.registry_origin,
@@ -410,6 +447,9 @@ class OperatorSession:
             "confirmed": self.confirmed,
             "confirmed_version": self.confirmed_version,
             "idempotency_tokens": sorted(self.used_idempotency_tokens),
+            "group_applications": sorted(self.group_applications.items()),
+            "row_applications": sorted(
+                (list(k), v) for k, v in self.row_applications.items()),
             "project_errors": sorted(self.project_errors.items()),
             "option_projects": sorted(self.option_projects.items()),
             "resolve_errors": sorted(self.resolve_errors.items()),

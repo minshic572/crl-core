@@ -44,7 +44,6 @@ from urllib.parse import urlsplit
 
 from .adapters.capabilities import AdapterContractError
 from .adapters.repository_inventory import (
-    OCI_REPOSITORY_INVENTORY_IMPLEMENTATION,
     InventoryBudget,
     implementation_supports_repository_inventory,
 )
@@ -60,16 +59,15 @@ from .scope_config_inventory import (
     WALK_SOFT_BUDGET_SECONDS,
     run_inventory,
 )
-from .shared import utcnow
+from .shared import parse_canonical_oci_repository_uri, utcnow
 from .scope_config_pages import (
     MOUNT_PREFIX,
     SECURITY_HEADERS,
     candidates_page,
     confirm_form,
     error_page,
-    inventory_flat_fragment,
-    inventory_groups_fragment,
     inventory_page,
+    inventory_prefix_fragment,
     manual_page,
     page,
     preview_page,
@@ -82,8 +80,10 @@ from .scope_config_render import (
     RenderInputError,
     OutputLimitError,
     SelfCheckError,
+    directory_prefix,
     make_target_key,
     normalize_repository,
+    prefix_ancestors,
     render_follow_candidate_targets,
     render_full_document,
     resolve_collection_adapter,
@@ -95,7 +95,6 @@ from .scope_config_session import (
     SELECTION_ENTRIES_MAX,
     OperatorSession,
     RepositoryCandidate,
-    merge_candidates,
     new_csrf_token,
     utc_observed_at,
 )
@@ -105,6 +104,7 @@ from .operations.queue import (
     SELECTION_REQUEST_SCHEMA,
     SELECTION_TARGET_KIND,
     SELECTION_TARGET_URI,
+    SELECTION_TARGETS_MAX,
     create_operation,
 )
 
@@ -129,6 +129,10 @@ OUTPUT_LIMIT_EXCEEDED = "output_limit_exceeded"
 OPERATOR_QUEUE_UNAVAILABLE = "operator_queue_unavailable"
 OPERATOR_NO_COLLECT_ADAPTER = "operator_no_collect_adapter"
 OPERATOR_ENQUEUE_FAILED = "operator_enqueue_failed"
+
+# v0.1 scope-grouped-selection: a blank group application input resolves to
+# this literal slug, which MUST be declared in ``applications[]`` (I2).
+SELECTION_DEFAULT_APPLICATION = "default"
 
 # ---------------------------------------------------------------------------
 # Frozen numeric bounds (task numeric_bounds)
@@ -168,6 +172,7 @@ POST_FIELD_SHAPES = {
                    "idempotency_token": "?"},
     "/select": {
         "csrf_token": 1, "adapter_id": "?", "application": "?",
+        "group": "?", "select_group": "?",
         "repo": "*", "withdraw": "?", "single": "?", "bulk": "?",
     },
     "/confirm": {
@@ -745,8 +750,7 @@ class ScopeConsoleMixin:
             self.runtime.applications(),
             session.csrf_token,
             notice=session.last_notice,
-            show_continue=session.adapter_id is not None
-            and session.application is not None,
+            show_continue=session.adapter_id is not None,
         ))
 
     def _collection_adapter_id(self, session: OperatorSession) -> str:
@@ -755,13 +759,18 @@ class ScopeConsoleMixin:
             self.runtime.doc, session.adapter_id or "")
         return resolved if resolved is not None else (session.adapter_id or "")
 
-    def _report_lines(self, session: OperatorSession) -> list[str]:
-        _targets, excluded = render_follow_candidate_targets(
+    def _targets(self, session: OperatorSession):
+        """The current selection's explicit follow targets (row application)."""
+        return render_follow_candidate_targets(
             list(session.candidates.values()),
             adapter_id=self._collection_adapter_id(session),
-            application=session.application or "",
+            application=SELECTION_DEFAULT_APPLICATION,
             taken_keys=set(self.runtime.doc.target_by_key),
+            row_applications=session.row_applications,
         )
+
+    def _report_lines(self, session: OperatorSession) -> list[str]:
+        _targets, excluded = self._targets(session)
         withdrawn = [
             f"withdrawn {origin}/{repo}: removed from selection "
             f"(display only, no delete instruction)"
@@ -793,39 +802,36 @@ class ScopeConsoleMixin:
                 and not session.resolve_errors \
                 and not session.resolution_lines \
                 and not session.inventory_notices:
-            if session.adapter_id is not None \
-                    and session.application is not None:
+            if session.adapter_id is not None:
                 adapter = self.runtime.doc.adapter_by_id.get(
                     session.adapter_id)
                 if adapter is not None and \
                         implementation_supports_repository_inventory(
                             adapter.implementation):
+                    _paths, projection_ok = _read_scope_paths(
+                        self.runtime,
+                        _origin_of_adapter(
+                            self.runtime, session.adapter_id) or "")
                     self._page(200, inventory_page(
-                        session.adapter_id, session.application, [],
-                        session.csrf_token,
+                        session.adapter_id, [], session.csrf_token,
+                        self.runtime.applications(),
                         notice=session.last_notice,
                         idempotency_token=_new_idempotency_token(),
-                        flat=adapter.implementation
-                        == OCI_REPOSITORY_INVENTORY_IMPLEMENTATION,
+                        scope_projection_ok=projection_ok,
                     ))
                     return
-        fragment = _inventory_groups_fragment(
-            session, _new_idempotency_token(),
-            flat=_is_oci_catalog_adapter(self.runtime, session))
+        fragment = "" if session.adapter_id is None \
+            else _inventory_prefix_fragment(
+                self, session, _new_idempotency_token())
         self._page(200, candidates_page(
-            session.adapter_id, session.application,
+            session.adapter_id,
             self._report_lines(session),
             notice=session.last_notice,
             groups_fragment=fragment,
         ))
 
     def _get_preview(self, session: OperatorSession) -> None:
-        targets, _excluded = render_follow_candidate_targets(
-            list(session.candidates.values()),
-            adapter_id=self._collection_adapter_id(session),
-            application=session.application or "",
-            taken_keys=set(self.runtime.doc.target_by_key),
-        )
+        targets, _excluded = self._targets(session)
         old_text = render_full_document(self.runtime.base_raw, [])
         new_text = render_full_document(self.runtime.base_raw, targets)
         fragment = ""
@@ -842,12 +848,7 @@ class ScopeConsoleMixin:
                           and session.confirmed_version == session.version)))
 
     def _get_diff(self, session: OperatorSession) -> None:
-        targets, _excluded = render_follow_candidate_targets(
-            list(session.candidates.values()),
-            adapter_id=self._collection_adapter_id(session),
-            application=session.application or "",
-            taken_keys=set(self.runtime.doc.target_by_key),
-        )
+        targets, _excluded = self._targets(session)
         old_text = render_full_document(self.runtime.base_raw, [])
         new_text = render_full_document(self.runtime.base_raw, targets)
         self._page(200, preview_page(
@@ -860,12 +861,7 @@ class ScopeConsoleMixin:
                 OPERATOR_INPUT_REJECTED,
                 "export requires a confirmed, current selection")
             return
-        targets, _excluded = render_follow_candidate_targets(
-            list(session.candidates.values()),
-            adapter_id=self._collection_adapter_id(session),
-            application=session.application or "",
-            taken_keys=set(self.runtime.doc.target_by_key),
-        )
+        targets, _excluded = self._targets(session)
         try:
             text = self_check(self.runtime.base_raw, targets)
         except OutputLimitError:
@@ -1005,12 +1001,12 @@ class ScopeConsoleMixin:
 
     def _context_or_reject(
         self, session: OperatorSession,
-    ) -> tuple[str, str]:
-        if session.adapter_id is None or session.application is None:
+    ) -> str:
+        if session.adapter_id is None:
             raise OperatorError(
                 OPERATOR_INPUT_REJECTED,
-                "choose an adapter and application first")
-        return session.adapter_id, session.application
+                "choose an adapter first")
+        return session.adapter_id
 
     def _known_adapter(self, adapter_id: str) -> tuple[str, str, str]:
         for row in self.runtime.registry_adapters():
@@ -1029,7 +1025,7 @@ class ScopeConsoleMixin:
     def _post_inventory(
         self, session: OperatorSession, fields: dict[str, list[str]],
     ) -> None:
-        adapter_id, _application = self._context_or_reject(session)
+        adapter_id = self._context_or_reject(session)
         # R1a A-1: claim the idempotency token BEFORE the inventory walk
         # starts.  A queued duplicate under the same token raises
         # _DuplicateSubmission (handled by do_POST as a redirect to the
@@ -1102,25 +1098,27 @@ class ScopeConsoleMixin:
     ) -> None:
         del body, content_type
         one = _single(fields, "adapter_id")
-        app = _single(fields, "application")
-        if one is not None or app is not None:
-            if one is None or app is None:
-                raise OperatorError(
-                    OPERATOR_INPUT_REJECTED,
-                    "adapter and application are required together")
+        if one is not None:
             adapter_id = self._known_adapter(one)[0]
-            application = self._known_application(app)
-            changed = session.set_context(adapter_id, application)
+            changed = session.set_context(adapter_id)
             session.last_notice = (
-                "Adapter and application chosen."
-                if changed else "Context unchanged.")
+                "Adapter chosen." if changed else "Context unchanged.")
             print(  # noqa: T201 - stdout-only sanitized operational log
-                f"operator context adapter={adapter_id} "
-                f"application={application}")
+                f"operator context adapter={adapter_id}")
             self._redirect("/")
             return
-        adapter_id, _application = self._context_or_reject(session)
+        adapter_id = self._context_or_reject(session)
         self._known_adapter(adapter_id)
+        origin = _origin_of_adapter(self.runtime, adapter_id)
+        if origin is None:
+            raise OperatorError(
+                OPERATOR_UNKNOWN_ADAPTER,
+                "adapter is not a declared Registry")
+        group = _single(fields, "group")
+        if group is not None:
+            self._group_select(session, origin, group, fields)
+            self._redirect("/candidates")
+            return
         # Manual single/bulk/file inputs (pure; whole-batch refusal).
         single = _single(fields, "single")
         bulk = _single(fields, "bulk")
@@ -1146,19 +1144,95 @@ class ScopeConsoleMixin:
                 OPERATOR_INPUT_REJECTED,
                 "nothing selected: check a repository, import paths, "
                 "or withdraw one explicitly")
-        origin = _origin_of_adapter(self.runtime, adapter_id)
-        if origin is None:
+        application = SELECTION_DEFAULT_APPLICATION
+        self._known_application(application)
+        added = self._apply_selection(session, origin, application, repos)
+        withdraw = _single(fields, "withdraw")
+        withdrawn = False
+        if withdraw:
+            try:
+                path = normalize_repository(withdraw)
+            except RenderInputError as exc:
+                raise OperatorError(OPERATOR_INPUT_REJECTED, exc.reason)
+            withdrawn = session.withdraw_candidate((origin, path))
+        session.last_notice = (
+            f"Selection updated: {added} added, "
+            f"{'1 withdrawn' if withdrawn else 'none withdrawn'}.")
+        print(  # noqa: T201 - stdout-only sanitized operational log
+            f"operator select adapter={session.adapter_id} "
+            f"repos={len(repos)} added={added} "
+            f"withdrawn={withdrawn}")
+        self._redirect("/candidates")
+
+    def _group_select(
+        self, session: OperatorSession, origin: str, group: str,
+        fields: dict[str, list[str]],
+    ) -> None:
+        """One prefix group submission: application input + explicit rows.
+
+        The prefix is display/selection grouping only: every selected row is
+        recorded and confirmed as an explicit per-repository value.  An empty
+        application input means the literal ``default``; an undeclared slug is
+        refused before any session change (zero writes).
+        """
+        scope_paths, projection_ok = _read_scope_paths(self.runtime, origin)
+        if not projection_ok:
             raise OperatorError(
-                OPERATOR_UNKNOWN_ADAPTER,
-                "adapter is not a declared Registry")
+                OPERATOR_INPUT_REJECTED,
+                "authoritative scope projection is unavailable; "
+                "selection refused closed")
+        if group not in _known_prefixes(session, scope_paths):
+            raise OperatorError(
+                OPERATOR_INPUT_REJECTED,
+                "repository prefix group is not a known row")
+        raw = (_single(fields, "application") or "").strip()
+        application = raw or SELECTION_DEFAULT_APPLICATION
+        self._known_application(application)
+        session.set_group_application(group, raw)
+        if "select_group" in fields:
+            repos = sorted(_group_not_included(session, scope_paths, group))
+        else:
+            repos = list(fields.get("repo", []))
+            for repo in repos:
+                try:
+                    path = normalize_repository(repo)
+                except RenderInputError as exc:
+                    raise OperatorError(
+                        OPERATOR_INPUT_REJECTED, exc.reason)
+                if not _path_under_prefix(group, path):
+                    raise OperatorError(
+                        OPERATOR_INPUT_REJECTED,
+                        "repository is not under the submitted prefix group")
+        added = self._apply_selection(
+            session, origin, application, repos,
+            included_paths=scope_paths)
+        session.last_notice = (
+            f"Group {group or '(root)'}: application "
+            f"{application}, {added} added.")
+        print(  # noqa: T201 - stdout-only sanitized operational log
+            f"operator group-select adapter={session.adapter_id} "
+            f"group={group} application={application} added={added}")
+
+    def _apply_selection(
+        self, session: OperatorSession, origin: str, application: str,
+        repos: list[str], *, included_paths: set[str] | None = None,
+    ) -> int:
+        """Mark *repos* selected and bind each to an explicit application.
+
+        When *included_paths* is given, canonical URIs already in the
+        authoritative scope are accepted as an explicit re-confirmation of that
+        exact URI under a (possibly new) application — never a deletion and
+        never a prefix expansion.
+        """
         known_keys = set(session.candidates) | set(session.tag_options)
+        if included_paths is not None:
+            known_keys |= {(origin, path) for path in included_paths}
         added = 0
         for repo in repos:
             try:
                 path = normalize_repository(repo)
             except RenderInputError as exc:
-                raise OperatorError(
-                    OPERATOR_INPUT_REJECTED, exc.reason)
+                raise OperatorError(OPERATOR_INPUT_REJECTED, exc.reason)
             if (origin, path) not in known_keys:
                 raise OperatorError(
                     OPERATOR_INPUT_REJECTED,
@@ -1193,22 +1267,8 @@ class ScopeConsoleMixin:
                         resolved_at=candidate.resolved_at,
                     )
                     session._mutated()
-        withdraw = _single(fields, "withdraw")
-        withdrawn = False
-        if withdraw:
-            try:
-                path = normalize_repository(withdraw)
-            except RenderInputError as exc:
-                raise OperatorError(OPERATOR_INPUT_REJECTED, exc.reason)
-            withdrawn = session.withdraw_candidate((origin, path))
-        session.last_notice = (
-            f"Selection updated: {added} added, "
-            f"{'1 withdrawn' if withdrawn else 'none withdrawn'}.")
-        print(  # noqa: T201 - stdout-only sanitized operational log
-            f"operator select adapter={session.adapter_id} "
-            f"repos={len(repos)} added={added} "
-            f"withdrawn={withdrawn}")
-        self._redirect("/candidates")
+            session.bind_row_application((origin, path), application)
+        return added
 
     def _import_manual(
         self, session: OperatorSession,
@@ -1316,19 +1376,19 @@ class ScopeConsoleMixin:
             raise OperatorError(
                 OPERATOR_INPUT_REJECTED,
                 "confirmation requires the ack checkbox")
-        targets, excluded = render_follow_candidate_targets(
-            list(session.candidates.values()),
-            adapter_id=self._collection_adapter_id(session),
-            application=session.application or "",
-            taken_keys=set(self.runtime.doc.target_by_key),
-        )
+        targets, excluded = self._targets(session)
         if not targets:
             raise OperatorError(
                 OPERATOR_INPUT_REJECTED,
                 "nothing to confirm: "
                 + ("; ".join(excluded[:3]) if excluded
                    else "no repositories selected"))
-        # v0.1 Slice 1: enqueue one sync-repository-selection Operation.  The
+        # I2/CE-APP-DEFAULT defence in depth: every row's application is an
+        # explicitly declared slug (blank group input already resolved to the
+        # literal ``default``); an undeclared slug is refused with zero writes.
+        for target in targets:
+            self._known_application(target.get("application") or "")
+        # v0.1 Slice 1: enqueue sync-repository-selection Operations.  The
         # request thread only writes the queue (operations/operation_events);
         # it never runs discovery, opens the registry or writes a business
         # table.  The Worker consumes the same crl.db.
@@ -1340,35 +1400,32 @@ class ScopeConsoleMixin:
                 "no evidence-collection adapter is configured for this "
                 "registry")
         token = _single(fields, "idempotency_token") or ""
-        operation_id = self._enqueue_selection_operation(
-            session, targets, collect_adapter, token)
+        # U3 (frozen): a selection over the 256-per-write bound is split into
+        # explicit, independent batches — never truncated and never a partial
+        # single write.  The whole batch set is enqueued in ONE transaction so
+        # an enqueue failure rolls back every batch (no partial range write).
+        batches = [
+            targets[start:start + SELECTION_TARGETS_MAX]
+            for start in range(0, len(targets), SELECTION_TARGETS_MAX)
+        ]
+        operation_ids = self._enqueue_selection_operations(
+            targets, collect_adapter, token)
         session.confirm()
-        session.last_operation_id = operation_id
+        session.last_operation_id = operation_ids[0]
         session.last_notice = (
-            f"Enqueued sync Operation {operation_id} for "
-            f"{len(targets)} repositories; the Worker will execute it.")
+            f"Enqueued {len(operation_ids)} sync Operation(s) for "
+            f"{len(targets)} repositories in {len(batches)} batch(es); "
+            f"the Worker will execute them.")
         print(  # noqa: T201 - stdout-only sanitized operational log
             f"operator confirm adapter={session.adapter_id} "
-            f"targets={len(targets)} version={session.version} "
-            f"operation={operation_id}")
+            f"targets={len(targets)} batches={len(batches)} "
+            f"version={session.version} operation={operation_ids[0]}")
         self._redirect("/status")
 
-    def _enqueue_selection_operation(
-        self,
-        session: OperatorSession,
-        targets: list[dict[str, Any]],
-        collect_adapter: str,
-        token: str,
-    ) -> str:
-        """Create one idempotent sync-repository-selection follow Operation.
-
-        The request is built ONLY from the server-resolved collect adapter and
-        the rendered selection (repository/application, followed for all of its
-        current tags); no origin, URL, header or credential field is ever
-        accepted.  The idempotency key derives from the submitted token plus the
-        selection content hash, so a repeat submission yields exactly one
-        Operation.
-        """
+    @staticmethod
+    def _selection_request(
+        collect_adapter: str, targets: list[dict[str, Any]],
+    ) -> dict[str, Any]:
         selection_targets: list[dict[str, Any]] = []
         for target in targets:
             locator = target.get("locator") or {}
@@ -1383,37 +1440,69 @@ class ScopeConsoleMixin:
                 "application": target.get("application"),
                 "followRepositoryTags": True,
             })
-        selection_request = {
+        return {
             "schema": SELECTION_REQUEST_SCHEMA,
             "adapterId": collect_adapter,
             "targets": selection_targets,
         }
-        content_hash = hashlib.sha256(
-            json.dumps(selection_request, sort_keys=True).encode("utf-8")
-        ).hexdigest()
-        idempotency_key = hashlib.sha256(
-            f"8081-selection|{token}|{content_hash}".encode("utf-8")
-        ).hexdigest()
+
+    def _enqueue_selection_operations(
+        self,
+        targets: list[dict[str, Any]],
+        collect_adapter: str,
+        token: str,
+    ) -> list[str]:
+        """Create the idempotent sync-repository-selection follow Operations.
+
+        The request is built ONLY from the server-resolved collect adapter and
+        the rendered selection (repository/application, followed for all of its
+        current tags); no origin, URL, header or credential field is ever
+        accepted.  A selection over the 256-target bound is split into explicit
+        batches, each an independent Operation whose idempotency key derives
+        from the submitted token, the batch index and the batch content hash.
+        The batch set commits atomically: any failure rolls every batch back.
+        """
+        batches = [
+            targets[start:start + SELECTION_TARGETS_MAX]
+            for start in range(0, len(targets), SELECTION_TARGETS_MAX)
+        ]
         db_path = os.path.join(self.runtime.data_dir, "crl.db")
         if not os.path.exists(db_path):
             raise OperatorError(
                 OPERATOR_QUEUE_UNAVAILABLE,
                 "the shared operation queue database does not exist")
+        operation_ids: list[str] = []
         try:
             with open_connection(db_path) as conn:
                 conn.execute("BEGIN IMMEDIATE")
                 try:
-                    result = create_operation(
-                        conn,
-                        operation_type=SELECTION_OPERATION_TYPE,
-                        target={"kind": SELECTION_TARGET_KIND,
-                                "uri": SELECTION_TARGET_URI},
-                        requested_by="scope-config-operator",
-                        idempotency_key=idempotency_key,
-                        ops_config={},
-                        selection_request=selection_request,
-                        selection_document=self.runtime.doc,
-                    )
+                    for index, batch in enumerate(batches, start=1):
+                        selection_request = self._selection_request(
+                            collect_adapter, batch)
+                        content_hash = hashlib.sha256(
+                            json.dumps(selection_request, sort_keys=True)
+                            .encode("utf-8")).hexdigest()
+                        idempotency_key = hashlib.sha256(
+                            f"8081-selection|{token}|{index}|"
+                            f"{content_hash}".encode("utf-8")).hexdigest()
+                        result = create_operation(
+                            conn,
+                            operation_type=SELECTION_OPERATION_TYPE,
+                            target={"kind": SELECTION_TARGET_KIND,
+                                    "uri": SELECTION_TARGET_URI},
+                            requested_by="scope-config-operator",
+                            idempotency_key=idempotency_key,
+                            ops_config={},
+                            selection_request=selection_request,
+                            selection_document=self.runtime.doc,
+                        )
+                        operation = result.get("operation") or {}
+                        operation_id = operation.get("id")
+                        if not isinstance(operation_id, str) or not operation_id:
+                            raise OperatorError(
+                                OPERATOR_ENQUEUE_FAILED,
+                                "the sync Operation could not be enqueued")
+                        operation_ids.append(operation_id)
                     conn.commit()
                 except BaseException:
                     conn.rollback()
@@ -1431,13 +1520,7 @@ class ScopeConsoleMixin:
             raise OperatorError(
                 OPERATOR_ENQUEUE_FAILED,
                 "the sync Operation could not be enqueued")
-        operation = result.get("operation") or {}
-        operation_id = operation.get("id")
-        if not isinstance(operation_id, str) or not operation_id:
-            raise OperatorError(
-                OPERATOR_ENQUEUE_FAILED,
-                "the sync Operation could not be enqueued")
-        return operation_id
+        return operation_ids
 
     def _post_clear(self, session: OperatorSession) -> None:
         session.clear()
@@ -1494,66 +1577,186 @@ class _DuplicateSubmission(Exception):
     """Internal: resubmitted idempotency token → render current state."""
 
 
-def _inventory_groups_fragment(
+def _inventory_prefix_fragment(
+    handler: ScopeConsoleMixin,
     session: OperatorSession,
     idempotency_token: str | None = None,
-    *,
-    flat: bool = False,
 ) -> str:
-    """Build the inventory fragment from session display state.
+    """Build the prefix-folded inventory fragment from session display state.
 
-    Generic OCI sessions render a flat namespace (no ``Project:`` grouping,
-    no per-project inline errors); Harbor sessions keep their grouped view.
+    Counts and folding are display only: the tree is derived from the session's
+    observed rows (candidates/options) unioned with the authoritative
+    ``scope_repositories`` rows for this registry, read read-only.  A row's
+    ``included`` flag is exactly "its canonical Repository URI is in
+    scope_repositories"; the fold never authorizes.
     """
-    if flat:
-        rows: list[tuple[str, tuple[str, ...], bool]] = []
-        for (origin, repo) in sorted(
-                set(session.tag_options) | set(session.candidates)):
-            _ = origin
-            tags, _complete = session.tag_options.get(
-                (origin, repo), ((), True))
-            candidate = session.candidates.get((origin, repo))
-            selected = bool(candidate and candidate.selected)
-            rows.append((repo, tags, selected))
-        return inventory_flat_fragment(
-            rows, session.csrf_token, idempotency_token=idempotency_token)
-    if not session.tag_options and not session.project_errors:
-        return ""
-    by_project: dict[str, list[tuple[str, tuple[str, ...], bool]]] = {}
-    for (origin, repo) in sorted(
-            set(session.tag_options) | set(session.candidates)):
-        project = session.option_projects.get((origin, repo), "")
-        if not project:
-            candidate = session.candidates.get((origin, repo))
-            if candidate is not None:
-                for name, value in candidate.display:
-                    if name == "project":
-                        project = value
-                        break
-        if not project:
-            project = "manual input"
-        tags, _complete = session.tag_options.get(
-            (origin, repo), ((), True))
-        selected = bool(
-            session.candidates.get((origin, repo), None)
-            and session.candidates[(origin, repo)].selected)
-        by_project.setdefault(project, []).append((repo, tags, selected))
-    groups = [
-        (project, rows, session.project_errors.get(project))
-        for project, rows in sorted(by_project.items())
-    ]
-    return inventory_groups_fragment(groups, session.csrf_token,
-                                     idempotency_token=idempotency_token)
+    nodes, projection_ok = _prefix_tree_nodes(handler.runtime, session)
+    return inventory_prefix_fragment(
+        nodes, session.csrf_token, handler.runtime.applications(),
+        idempotency_token=idempotency_token,
+        scope_projection_ok=projection_ok)
 
 
-def _is_oci_catalog_adapter(
+def _prefix_tree_nodes(
     runtime: OperatorRuntime, session: OperatorSession,
-) -> bool:
-    if session.adapter_id is None:
-        return False
-    adapter = runtime.doc.adapter_by_id.get(session.adapter_id)
-    return adapter is not None and (
-        adapter.implementation == OCI_REPOSITORY_INVENTORY_IMPLEMENTATION)
+) -> tuple[list[dict], bool]:
+    origin = _origin_of_adapter(runtime, session.adapter_id or "") or ""
+    scope_paths, projection_ok = _read_scope_paths(runtime, origin)
+    observed: dict[str, tuple[tuple[str, ...], bool]] = {}
+    for (row_origin, repo) in sorted(
+            set(session.tag_options) | set(session.candidates)):
+        if row_origin != origin:
+            continue
+        tags, _complete = session.tag_options.get(
+            (row_origin, repo), ((), True))
+        candidate = session.candidates.get((row_origin, repo))
+        observed[repo] = (tags, bool(candidate and candidate.selected))
+    nodes: dict[str, dict] = {}
+
+    def _node(prefix: str) -> dict:
+        entry = nodes.get(prefix)
+        if entry is None:
+            entry = {
+                "prefix": prefix,
+                "depth": 0 if not prefix else prefix.count("/") + 1,
+                "application": (
+                    session.group_applications[prefix]
+                    if prefix in session.group_applications
+                    else _suggested_group_application(prefix)
+                ),
+                "repos": [],
+            }
+            nodes[prefix] = entry
+        return entry
+
+    for repo in sorted(set(observed) | set(scope_paths)):
+        prefix = directory_prefix(repo)
+        for ancestor in prefix_ancestors(prefix):
+            _node(ancestor)
+        tags, selected = observed.get(repo, ((), False))
+        _node(prefix)["repos"].append({
+            "repository": repo,
+            "tags": tags,
+            "selected": selected,
+            "included": repo in scope_paths,
+            "observed": repo in observed,
+        })
+    _node("")
+    all_repos = [
+        repo for entry in nodes.values() for repo in entry["repos"]
+    ]
+    for prefix, entry in nodes.items():
+        entry["included"] = sum(
+            1 for repo in all_repos
+            if repo["included"] and _path_under_prefix(
+                prefix, repo["repository"]))
+        entry["not_included"] = sum(
+            1 for repo in all_repos
+            if repo["observed"] and not repo["included"]
+            and _path_under_prefix(prefix, repo["repository"]))
+    return [nodes[prefix] for prefix in sorted(nodes)], projection_ok
+
+
+def _canonical_registry_authority(origin: str) -> str | None:
+    """Canonical ``host[:port]`` authority of a registry origin (or None).
+
+    Mirrors ``parse_canonical_oci_repository_uri``'s reconstruction so an
+    ``oci://`` row authority can be compared exactly.  No synthetic repository
+    is ever constructed.
+    """
+    if not isinstance(origin, str) or not origin:
+        return None
+    parsed = urlsplit(origin)
+    hostname = parsed.hostname or ""
+    if not hostname:
+        return None
+    authority = hostname
+    if ":" in hostname:
+        authority = f"[{hostname}]"
+    if parsed.port is not None:
+        authority = f"{authority}:{parsed.port}"
+    return authority
+
+
+def _read_scope_paths(
+    runtime: OperatorRuntime, origin: str,
+) -> tuple[set[str], bool]:
+    """Read-only canonical scope paths for one origin.
+
+    Returns ``(paths, available)``.  ``available`` is False when the authority
+    cannot be derived or the authoritative read fails — callers must fail
+    closed on writes and state the degradation on read-only pages.  Rows are
+    parsed one at a time with the strict canonical parser and matched on the
+    exact authority; no invalid or synthetic probe repository is used.
+    """
+    authority = _canonical_registry_authority(origin)
+    if authority is None:
+        return set(), False
+    db_path = os.path.join(runtime.data_dir, "crl.db")
+    if not os.path.exists(db_path):
+        return set(), True
+    try:
+        with open_connection(db_path) as conn:
+            conn.execute("PRAGMA query_only = ON")
+            rows = conn.execute(
+                "SELECT repository_uri FROM scope_repositories").fetchall()
+    except Exception:
+        return set(), False
+    paths: set[str] = set()
+    for row in rows:
+        try:
+            canonical = parse_canonical_oci_repository_uri(
+                row["repository_uri"])
+        except (ValueError, TypeError):
+            continue
+        rest = canonical[len("oci://"):]
+        row_authority, slash, path = rest.partition("/")
+        if slash and path and row_authority == authority:
+            paths.add(path)
+    return paths, True
+
+
+def _scope_paths_for_origin(runtime: OperatorRuntime, origin: str) -> set[str]:
+    """Fail-closed subset view of :func:`_read_scope_paths` (read-only)."""
+    paths, _available = _read_scope_paths(runtime, origin)
+    return paths
+
+
+def _path_under_prefix(prefix: str, path: str) -> bool:
+    return not prefix or path == prefix or path.startswith(prefix + "/")
+
+
+def _suggested_group_application(prefix: str) -> str:
+    """The frozen U1 suggestion: the group name (last segment), else default."""
+    return prefix.rsplit("/", 1)[-1] if prefix else "default"
+
+
+def _known_prefixes(
+    session: OperatorSession, scope_paths: set[str],
+) -> set[str]:
+    """Prefix groups that may be submitted: observed rows plus scope rows."""
+    prefixes: set[str] = set()
+    for repo in _observed_repositories(session):
+        prefixes.update(prefix_ancestors(directory_prefix(repo)))
+    for repo in scope_paths:
+        prefixes.update(prefix_ancestors(directory_prefix(repo)))
+    return prefixes
+
+
+def _observed_repositories(session: OperatorSession) -> set[str]:
+    return {
+        repo for (_origin, repo) in
+        (set(session.tag_options) | set(session.candidates))
+    }
+
+
+def _group_not_included(
+    session: OperatorSession, scope_paths: set[str], group: str,
+) -> set[str]:
+    return {
+        repo for repo in _observed_repositories(session)
+        if _path_under_prefix(group, repo) and repo not in scope_paths
+    }
 
 
 def _single(fields: dict[str, list[str]], name: str) -> str | None:
