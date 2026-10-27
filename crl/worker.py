@@ -20,6 +20,7 @@ The Worker:
 
 from __future__ import annotations
 
+import fcntl
 import hashlib
 import json
 import os
@@ -467,30 +468,37 @@ def _encode_selection_event_details(
 # ---------------------------------------------------------------------------
 
 def _acquire_file_lock(lock_path: str) -> int | None:
-    """Try to acquire an exclusive file lock. Returns fd on success, None on failure."""
+    """Try to take an exclusive POSIX lock. Returns the fd, or None if held.
+
+    The lock file persists across runs; ownership is the kernel's flock on the
+    open file description, so a killed process releases it automatically and
+    a stale file never blocks a new Worker (no unlink-based release, which
+    would race a replacement inode).
+    """
     try:
-        fd = os.open(lock_path, os.O_CREAT | os.O_WRONLY | os.O_EXCL, 0o644)
-        return fd
-    except FileExistsError:
+        fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o644)
+    except OSError:
+        return None
+    try:
+        os.fchmod(fd, 0o644)
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
         try:
-            # Try to detect stale lock (should not happen if properly released).
-            fd = os.open(lock_path, os.O_RDONLY)
             os.close(fd)
         except OSError:
             pass
         return None
-    except OSError:
-        return None
+    return fd
 
 
 def _release_file_lock(lock_path: str, fd: int) -> None:
-    """Release the file lock and remove the lock file."""
+    """Release the POSIX lock. The lock file is intentionally never unlinked."""
     try:
-        os.close(fd)
+        fcntl.flock(fd, fcntl.LOCK_UN)
     except OSError:
         pass
     try:
-        os.unlink(lock_path)
+        os.close(fd)
     except OSError:
         pass
 
