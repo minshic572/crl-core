@@ -11,6 +11,7 @@ from __future__ import annotations
 import os
 import sys
 import unittest
+from html.parser import HTMLParser
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
@@ -176,7 +177,7 @@ class FormSemanticsTests(unittest.TestCase):
         # exact URI), never a text-only dead end and never a delete control.
         self.assertIn("type=\"checkbox\" name=\"repo\"", fragment)
         self.assertIn("value=\"team/app\"", fragment)
-        self.assertIn("already included; re-confirm only", fragment)
+        self.assertIn("[included] team/app", fragment)
         self.assertNotIn("withdraw\">team/app", fragment)
         self.assertIn("0 not included", fragment)
 
@@ -250,7 +251,7 @@ class R1aFirstRunAndGuidanceTests(unittest.TestCase):
         fragment = inventory_prefix_fragment([node], "csrf", ["app"])
         self.assertNotIn("Project:", fragment)
         self.assertNotIn("flat namespace", fragment)
-        self.assertIn("Prefix: team", fragment)
+        self.assertIn("<summary>team ", fragment)
         self.assertIn("0 included, 1 not included", fragment)
         self.assertIn("team/app", fragment)
 
@@ -258,7 +259,7 @@ class R1aFirstRunAndGuidanceTests(unittest.TestCase):
         node = _node(prefix="", depth=0,
                      repos=[("app", ("stable",), False, False)])
         fragment = inventory_prefix_fragment([node], "csrf", ["app"])
-        self.assertIn("Prefix: (root)", fragment)
+        self.assertIn("<summary>(root) ", fragment)
 
     def test_new_copy_has_no_script_style_handlers_or_external_links(self):
         node = _node(repos=[("team/app", ("stable",), False, False)])
@@ -389,6 +390,147 @@ class Batch1PageTests(unittest.TestCase):
         self.assertNotIn("style=", html_text)
         self.assertNotIn("onclick=", html_text)
         self.assertNotIn("onload=", html_text)
+
+
+class _TreeParser(HTMLParser):
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self.details: list[dict] = []
+        self.forms: list[dict] = []
+        self.controls: list[dict] = []
+        self.nested_forms = 0
+        self._details_stack: list[dict] = []
+        self._form_depth = 0
+        self._in_summary = False
+
+    def handle_starttag(self, tag, attrs):
+        attrs = dict(attrs)
+        if tag == "details":
+            record = {
+                "open": "open" in attrs,
+                "depth": len(self._details_stack),
+                "summary": "",
+            }
+            self.details.append(record)
+            self._details_stack.append(record)
+        elif tag == "summary":
+            self._in_summary = True
+        elif tag == "form":
+            if self._form_depth:
+                self.nested_forms += 1
+            self._form_depth += 1
+            self.forms.append({
+                "id": attrs.get("id"),
+                "action": attrs.get("action"),
+                "inputs": [],
+            })
+        elif tag in ("input", "button"):
+            if self._form_depth:
+                self.forms[-1]["inputs"].append(attrs.get("name"))
+            if attrs.get("name") in (
+                    "application", "display_name", "repo", "select_group"):
+                self.controls.append({"tag": tag, **attrs})
+
+    def handle_endtag(self, tag):
+        if tag == "summary":
+            self._in_summary = False
+        elif tag == "details":
+            self._details_stack.pop()
+        elif tag == "form":
+            self._form_depth -= 1
+
+    def handle_data(self, data):
+        if self._in_summary and self._details_stack:
+            self._details_stack[-1]["summary"] += data
+
+
+def _tree_nodes() -> list[dict]:
+    def node(prefix, depth, included, not_included, repos):
+        return {
+            "prefix": prefix, "depth": depth,
+            "included": included, "not_included": not_included,
+            "application": "", "display_name": "", "placeholder": "default",
+            "repos": [
+                {"repository": repo, "tags": ("stable",),
+                 "selected": selected, "included": is_included}
+                for repo, selected, is_included in repos
+            ],
+        }
+
+    return [
+        node("", 0, 1, 2, [
+            ("team/app", False, True),
+        ]),
+        node("cyber-resilience", 1, 1, 1, []),
+        node("cyber-resilience/cilium", 2, 0, 1, [
+            ("cyber-resilience/cilium/app", True, False),
+        ]),
+        node("cyber-resilience/cilium/app", 3, 0, 0, []),
+    ]
+
+
+class Batch2TreeTests(unittest.TestCase):
+    def setUp(self):
+        self.fragment = inventory_prefix_fragment(
+            _tree_nodes(), "csrf", ["default"],
+            idempotency_token="IDEM")
+        self.parser = _TreeParser()
+        self.parser.feed(self.fragment)
+
+    def test_tree_levels_root_open_others_closed(self):
+        self.assertEqual(
+            [item["depth"] for item in self.parser.details], [0, 1, 2, 3])
+        self.assertTrue(self.parser.details[0]["open"])
+        for item in self.parser.details[1:]:
+            self.assertFalse(item["open"])
+        summaries = [item["summary"] for item in self.parser.details]
+        self.assertTrue(summaries[0].startswith("(root)"))
+        self.assertIn("cyber-resilience (1 included, 1 not included)",
+                      summaries)
+        self.assertIn(
+            "cyber-resilience/cilium (0 included, 1 not included)",
+            summaries)
+
+    def test_no_nested_forms_and_group_form_association(self):
+        self.assertEqual(self.parser.nested_forms, 0)
+        form_ids = {form["id"] for form in self.parser.forms if form["id"]}
+        self.assertEqual(form_ids, {"g-0", "g-1", "g-2", "g-3"})
+        for form in self.parser.forms:
+            if not form["id"]:
+                continue
+            self.assertEqual(form["action"], "/scope/select")
+            self.assertTrue(set(form["inputs"]) <= {
+                "csrf_token", "idempotency_token", "group"})
+        self.assertEqual(len(self.parser.controls), 14)
+        for control in self.parser.controls:
+            self.assertIn(control.get("form"), form_ids)
+
+    def test_included_marker_and_no_delete_control(self):
+        self.assertIn("[included] team/app", self.fragment)
+        self.assertIn("cyber-resilience/cilium/app", self.fragment)
+        self.assertNotIn('name="delete"', self.fragment)
+        self.assertNotIn('value="delete"', self.fragment)
+
+    def test_collapsed_checkbox_is_associated_and_not_disabled(self):
+        parser = _TreeParser()
+        parser.feed(self.fragment)
+        repo_controls = [
+            item for item in parser.controls if item.get("name") == "repo"]
+        self.assertEqual(len(repo_controls), 2)
+        for control in repo_controls:
+            self.assertIn("form", control)
+            self.assertNotIn("disabled", control)
+            self.assertIsNone(control.get("disabled"))
+        self.assertIn('value="cyber-resilience/cilium/app" checked',
+                      self.fragment)
+
+    def test_no_script_style_csp_surface(self):
+        lowered = self.fragment.lower()
+        self.assertNotIn("<script", lowered)
+        self.assertNotIn("<style", lowered)
+        self.assertNotIn("style=", lowered)
+        self.assertNotIn("onclick=", lowered)
+        self.assertNotIn("onload=", lowered)
 
 
 if __name__ == "__main__":

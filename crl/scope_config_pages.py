@@ -219,6 +219,35 @@ def _continue_link(summary: dict | None) -> str:
         "Continue to preview</a></p>\n")
 
 
+def _tree_layout(nodes: list[dict]) -> tuple[dict[str, dict], dict[str, list[str]], list[str]]:
+    """Build parent/child maps and a deterministic pre-order from flat nodes."""
+    by_prefix = {node["prefix"]: node for node in nodes}
+    children: dict[str, list[str]] = {prefix: [] for prefix in by_prefix}
+    roots: list[str] = []
+    for prefix in by_prefix:
+        if not prefix:
+            roots.append(prefix)
+            continue
+        parent = prefix.rsplit("/", 1)[0] if "/" in prefix else ""
+        if parent in by_prefix:
+            children[parent].append(prefix)
+        else:
+            roots.append(prefix)
+    for prefix in children:
+        children[prefix].sort()
+    roots.sort()
+    ordered: list[str] = []
+
+    def walk(prefix: str) -> None:
+        ordered.append(prefix)
+        for child in children.get(prefix, ()):
+            walk(child)
+
+    for root in roots:
+        walk(root)
+    return by_prefix, children, ordered
+
+
 def inventory_prefix_fragment(
     nodes: list[dict],
     csrf_token: str,
@@ -234,14 +263,83 @@ def inventory_prefix_fragment(
     ``prefix``/``depth``, subtree ``included``/``not_included`` counts, the
     group ``application`` input value and the node's direct ``repos`` rows.
     Grouping and folding are display only — every selection is an explicit
-    per-repository value and no prefix ever authorizes.  Each node renders its
-    own form so the group application input and the checked rows bind
-    unambiguously; repository boxes default unchecked.  Already-included rows
-    stay visible and re-selectable: an explicit re-confirmation of that exact
-    URI under a (possibly new) application, never a removal.
+    per-repository value and no prefix ever authorizes.  Nested native
+    ``<details>`` elements render the hierarchy; each group's form lives
+    outside the tree and controls associate with it through ``form="g-N"``.
+    Already-included rows stay visible and re-selectable: an explicit
+    re-confirmation of that exact URI under a (possibly new) application,
+    never a removal.
     """
     idem = _hidden_idempotency(idempotency_token) \
         if idempotency_token else ""
+    by_prefix, children, ordered = _tree_layout(nodes)
+    form_ids = {prefix: f"g-{index}"
+                for index, prefix in enumerate(ordered)}
+    group_forms: list[str] = []
+    for prefix in ordered:
+        group_forms.append(
+            f"<form id=\"{form_ids[prefix]}\" method=\"post\" "
+            f"action=\"{MOUNT_PREFIX}/select\">\n"
+            f"{_hidden_csrf(csrf_token)}"
+            f"{idem}"
+            f"<input type=\"hidden\" name=\"group\" "
+            f"value=\"{_esc(prefix)}\">\n"
+            "</form>\n")
+
+    def render(prefix: str, *, is_open: bool = False) -> str:
+        node = by_prefix[prefix]
+        form_id = form_ids[prefix]
+        label = prefix if prefix else "(root)"
+        suggested = node.get("placeholder") or "default"
+        body = [
+            f"<p><label>Application for this group "
+            f"(blank = default; a key is neither identity nor "
+            f"authorization)<br>\n"
+            f"<input type=\"text\" name=\"application\" size=\"32\" "
+            f"form=\"{form_id}\" "
+            f"value=\"{_esc(node['application'])}\" "
+            f"placeholder=\"{_esc(suggested)}\" "
+            f"list=\"scope-applications\"></label></p>\n",
+            f"<p><label>Optional nickname for this group "
+            f"(display only; may repeat; not identity; not "
+            f"authorization)<br>\n"
+            f"<input type=\"text\" name=\"display_name\" size=\"32\" "
+            f"form=\"{form_id}\" "
+            f"value=\"{_esc(node.get('display_name', ''))}\"></label></p>\n",
+        ]
+        for repo in node["repos"]:
+            repository = repo["repository"]
+            checked = " checked" if repo["selected"] else ""
+            label_text = (
+                f"[included] {repository}" if repo["included"]
+                else repository)
+            tag_text = ", ".join(repo["tags"][:20])
+            if len(repo["tags"]) > 20:
+                tag_text += f", … ({len(repo['tags'])} total)"
+            body.append(
+                f"<p><label><input type=\"checkbox\" name=\"repo\" "
+                f"form=\"{form_id}\" "
+                f"value=\"{_esc(repository)}\"{checked}> "
+                f"{_esc(label_text)}</label><br>\n"
+                f"<span>Tags: {_esc(tag_text)}</span></p>\n")
+        body.append(
+            f"<p><button type=\"submit\" form=\"{form_id}\" "
+            f"name=\"select_group\" value=\"1\">"
+            f"Select all not-included under this prefix "
+            f"({node['not_included']})</button> "
+            f"<button type=\"submit\" form=\"{form_id}\">"
+            f"Apply checked rows in this group</button></p>\n")
+        open_attr = " open" if is_open else ""
+        child_html = "".join(
+            render(child) for child in children.get(prefix, ()))
+        return (
+            f"<details{open_attr}>\n"
+            f"<summary>{_esc(label)} "
+            f"({node['included']} included, "
+            f"{node['not_included']} not included)</summary>\n"
+            f"{''.join(body)}{child_html}"
+            "</details>\n")
+
     degradation = "" if scope_projection_ok else (
         "<p>The authoritative scope projection is unavailable; the included "
         "counts below are fail-closed and may be incomplete. Selection that "
@@ -259,54 +357,17 @@ def inventory_prefix_fragment(
         f"Refetch inventory</button></p>\n"
         f"</form>\n",
         _application_datalist(applications),
+        "".join(group_forms),
     ]
-    for node in nodes:
-        prefix = node["prefix"]
-        depth = node["depth"]
-        label = prefix if prefix else "(root)"
-        suggested = node.get("placeholder") or "default"
-        indent = "&nbsp;" * (depth * 2)
-        parts.append(
-            f"<h3>{indent}Prefix: {_esc(label)} "
-            f"({node['included']} included, "
-            f"{node['not_included']} not included)</h3>\n")
-        parts.append(
-            f"<form method=\"post\" action=\"{MOUNT_PREFIX}/select\">\n"
-            f"{_hidden_csrf(csrf_token)}"
-            f"<input type=\"hidden\" name=\"group\" "
-            f"value=\"{_esc(prefix)}\">\n"
-            f"<p><label>Application for this group "
-            f"(blank = default; a key is neither identity nor "
-            f"authorization)<br>\n"
-            f"<input type=\"text\" name=\"application\" size=\"32\" "
-            f"value=\"{_esc(node['application'])}\" "
-            f"placeholder=\"{_esc(suggested)}\" "
-            f"list=\"scope-applications\"></label></p>\n"
-            f"<p><label>Optional nickname for this group "
-            f"(display only; may repeat; not identity; not "
-            f"authorization)<br>\n"
-            f"<input type=\"text\" name=\"display_name\" size=\"32\" "
-            f"value=\"{_esc(node.get('display_name', ''))}\"></label></p>\n")
-        for repo in node["repos"]:
-            repository = repo["repository"]
-            checked = " checked" if repo["selected"] else ""
-            marker = " (already included; re-confirm only)" \
-                if repo["included"] else ""
-            tag_text = ", ".join(repo["tags"][:20])
-            if len(repo["tags"]) > 20:
-                tag_text += f", … ({len(repo['tags'])} total)"
-            parts.append(
-                f"<p><label><input type=\"checkbox\" name=\"repo\" "
-                f"value=\"{_esc(repository)}\"{checked}> "
-                f"{_esc(repository)}{_esc(marker)}</label><br>\n"
-                f"<span>Tags: {_esc(tag_text)}</span></p>\n")
-        parts.append(
-            f"<p><button type=\"submit\" name=\"select_group\" value=\"1\">"
-            f"Select all not-included under this prefix "
-            f"({node['not_included']})</button> "
-            f"<button type=\"submit\">Apply checked rows in this group"
-            f"</button></p>\n"
-            "</form>\n")
+    roots = [
+        prefix for prefix in by_prefix
+        if not prefix or (
+            prefix.rsplit("/", 1)[0] if "/" in prefix else "")
+        not in by_prefix
+    ]
+    parts.extend(
+        render(prefix, is_open=(index == 0))
+        for index, prefix in enumerate(sorted(roots)))
     parts.append(
         f"<form method=\"post\" action=\"{MOUNT_PREFIX}/select\">\n"
         f"{_hidden_csrf(csrf_token)}"

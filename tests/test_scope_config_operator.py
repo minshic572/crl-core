@@ -1205,11 +1205,11 @@ class ScopeProjectionCounterexampleTests(OperatorHttpCase):
         self._post("/select", [("single", "team/new")])   # observed + not
         status, _h, body = self._get("/candidates")
         self.assertEqual(status, 200)
-        self.assertIn(b"Prefix: team", body)
+        self.assertIn(b"<summary>team ", body)
         self.assertIn(b"2 included, 1 not included", body)
         # The unobserved but authoritative row is shown and re-confirmable.
         self.assertIn(b"team/ghost", body)
-        self.assertIn(b"already included; re-confirm only", body)
+        self.assertIn(b"[included] team/ghost", body)
 
     def test_ce_ui_stats_and_preview(self):
         origin = "http://127.0.0.1:5200"
@@ -1309,8 +1309,9 @@ class GroupApplicationPrefillCounterexampleTests(OperatorHttpCase):
         status, _h, body = self._get("/candidates")
         self.assertEqual(status, 200)
         # U1: the group-name suggestion is the actual submitted value.
-        self.assertIn(
-            f'name="application" size="32" value="{TEAM_OCI}"'.encode(), body)
+        self.assertIn(f'value="{TEAM_OCI}"'.encode(), body)
+        self.assertIn(b'name="application"', body)
+        self.assertIn(b'form="g-1"', body)
         self._post("/select", [("group", "team"),
                                ("application", TEAM_OCI),
                                ("select_group", "1")])
@@ -1334,8 +1335,9 @@ class GroupApplicationPrefillCounterexampleTests(OperatorHttpCase):
         # No explicit group input yet: the page suggests the group name.
         status, _h, body = self._get("/candidates")
         self.assertEqual(status, 200)
-        self.assertIn(
-            f'name="application" size="32" value="{TEAM_OCI}"'.encode(), body)
+        self.assertIn(f'value="{TEAM_OCI}"'.encode(), body)
+        self.assertIn(b'name="application"', body)
+        self.assertIn(b'form="g-1"', body)
         # First explicit clear from a state with no group key at all.
         self._post("/select", [("group", "team"), ("application", ""),
                                ("select_group", "1")])
@@ -1350,7 +1352,8 @@ class GroupApplicationPrefillCounterexampleTests(OperatorHttpCase):
         # the group-name suggestion.
         status, _h, body = self._get("/candidates")
         self.assertEqual(status, 200)
-        self.assertIn(b'name="application" size="32" value=""', body)
+        self.assertIn(b'name="application" size="32" form="g-1" value=""',
+                      body)
         # Submitting the page's actual (blank) value still yields default.
         self._post("/select", [("group", "team"), ("application", ""),
                                ("select_group", "1")])
@@ -1459,8 +1462,9 @@ class ConsoleWorkerRecorrectionTests(OperatorHttpCase):
         # B2: the included row is visibly re-selectable (explicit re-confirm).
         status, _h, body = self._get("/candidates")
         self.assertEqual(status, 200)
-        self.assertIn(b'name="repo" value="acme/app"', body)
-        self.assertIn(b"already included; re-confirm only", body)
+        self.assertIn(b'name="repo"', body)
+        self.assertIn(b'value="acme/app"', body)
+        self.assertIn(b"[included] acme/app", body)
         # Re-confirm the SAME URI under a new application, explicit URI only.
         self._post("/select", [("group", "acme"), ("application", "default"),
                                ("repo", "acme/app")])
@@ -1629,7 +1633,7 @@ class HarborInventoryHttpTests(OperatorHttpCase):
         self.assertFalse(next(iter(self.runtime.session.candidates.values())).selected)
         status, _h, body = self._get("/candidates")
         self.assertEqual(status, 200)
-        self.assertIn(b"Prefix: team", body)
+        self.assertIn(b"<summary>team ", body)
         self.assertIn(b"team/app", body)
         self.assertIn(b"stable", body)
         self.assertNotIn(
