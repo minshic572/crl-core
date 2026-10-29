@@ -30,7 +30,13 @@ import sqlite3
 from typing import Any, Iterable
 
 from .database import open_connection
-from .shared import parse_canonical_oci_repository_uri
+from .application_identity import (
+    ApplicationIdentityError,
+    derived_display_name,
+    normalize_application_key,
+    normalize_display_name,
+)
+from .shared import parse_canonical_oci_repository_uri, stable_id
 
 # ---------------------------------------------------------------------------
 # Projection schemas (read-only API shapes)
@@ -47,7 +53,6 @@ MAX_MANAGED_PER_WRITE = 256
 ERR_SCOPE_PERSISTENCE_FAILED = "scope_persistence_failed"
 
 _ADAPTER_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$")
-_APPLICATION_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 
 
 class ScopePersistenceError(Exception):
@@ -65,9 +70,10 @@ def _require_adapter_id(value: Any) -> str:
 
 
 def _require_application(value: Any) -> str:
-    if not isinstance(value, str) or not _APPLICATION_RE.match(value):
-        raise ScopePersistenceError("invalid_scope_application")
-    return value
+    try:
+        return normalize_application_key(value)
+    except ApplicationIdentityError:
+        raise ScopePersistenceError("invalid_scope_application") from None
 
 
 def scope_repository_uri(registry_origin: str, repository: str) -> str:
@@ -78,16 +84,11 @@ def scope_repository_uri(registry_origin: str, repository: str) -> str:
     the shared canonical OCI Repository URI parser, so a malformed origin or
     path fails closed instead of producing a look-alike identity.
     """
-    from urllib.parse import urlsplit
+    from .application_identity import canonical_registry_authority
 
-    if not isinstance(registry_origin, str) or not registry_origin:
+    authority = canonical_registry_authority(registry_origin)
+    if authority is None:
         raise ScopePersistenceError("invalid_scope_registry_origin")
-    parsed = urlsplit(registry_origin)
-    authority = parsed.hostname or ""
-    if ":" in authority:
-        authority = f"[{authority}]"
-    if parsed.port is not None:
-        authority += f":{parsed.port}"
     try:
         return parse_canonical_oci_repository_uri(
             f"oci://{authority}/{repository}")
@@ -99,15 +100,22 @@ def record_managed_repositories(
     conn: sqlite3.Connection,
     *,
     adapter_id: str,
-    entries: Iterable[tuple[str, str]],
+    entries: Iterable[tuple[str, str] | tuple[str, str, str | None]],
     source_operation_id: str,
     managed_at: str,
+    configured_display_names: dict[str, str] | None = None,
 ) -> int:
     """Idempotently persist the explicitly included repositories.
 
-    *entries* is a sequence of ``(repository_uri, application)`` pairs with
-    canonical ``oci://`` URIs.  The unique key ``repository_uri`` makes a
-    repeated inclusion an update, never a duplicate row.
+    *entries* is a sequence of ``(repository_uri, application)`` or
+    ``(repository_uri, application, nickname)`` tuples with canonical
+    ``oci://`` URIs.  The unique key ``repository_uri`` makes a repeated
+    inclusion an update, never a duplicate row.
+
+    Missing ``applications`` rows are created in the SAME transaction with
+    ``id = stable_id('app', slug)``.  The display-name precedence is configured
+    explicit value > request nickname > the key's last path component, and an
+    existing row is never updated (``ON CONFLICT(slug) DO NOTHING``).
 
     This function executes only parameterised ``INSERT ... ON CONFLICT``
     statements on the caller's connection and NEVER commits or rolls back: the
@@ -127,18 +135,55 @@ def record_managed_repositories(
         raise ScopePersistenceError("invalid_scope_managed_at")
 
     normalized: dict[str, str] = {}
-    for pair in entries:
-        if not isinstance(pair, (tuple, list)) or len(pair) != 2:
+    nicknames: dict[str, str] = {}
+    for entry in entries:
+        if not isinstance(entry, (tuple, list)) or len(entry) not in (2, 3):
             raise ScopePersistenceError("invalid_scope_entry")
-        repository_uri, application = pair
+        repository_uri, application = entry[0], entry[1]
+        nickname_raw = entry[2] if len(entry) == 3 else None
         try:
             canonical = parse_canonical_oci_repository_uri(repository_uri)
         except ValueError:
             raise ScopePersistenceError("invalid_scope_repository_uri") from None
         normalized[canonical] = _require_application(application)
+        try:
+            nickname = normalize_display_name(nickname_raw)
+        except ApplicationIdentityError:
+            raise ScopePersistenceError(
+                "invalid_scope_application_display_name") from None
+        if nickname is not None:
+            previous = nicknames.get(normalized[canonical])
+            if previous is not None and previous != nickname:
+                raise ScopePersistenceError(
+                    "conflicting_scope_application_display_name")
+            nicknames[normalized[canonical]] = nickname
 
     if len(normalized) > MAX_MANAGED_PER_WRITE:
         raise ScopePersistenceError("scope_entry_limit_exceeded")
+
+    configured: dict[str, str] = {}
+    for slug, display_name in (configured_display_names or {}).items():
+        try:
+            key = normalize_application_key(slug)
+            name = normalize_display_name(display_name)
+        except ApplicationIdentityError:
+            raise ScopePersistenceError(
+                "invalid_scope_configured_display_name") from None
+        if name is not None:
+            configured[key] = name
+
+    for application in sorted(set(normalized.values())):
+        display_name = (
+            configured.get(application)
+            or nicknames.get(application)
+            or derived_display_name(application)
+        )
+        conn.execute(
+            "INSERT INTO applications (id, slug, display_name, created_at) "
+            "VALUES (?, ?, ?, ?) ON CONFLICT(slug) DO NOTHING",
+            (stable_id("app", application), application, display_name,
+             managed_at),
+        )
 
     for repository_uri in sorted(normalized):
         conn.execute(

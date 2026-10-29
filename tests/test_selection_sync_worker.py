@@ -58,7 +58,7 @@ MEDIA_MANIFEST = "application/vnd.oci.image.manifest.v1+json"
 MEDIA_INDEX = "application/vnd.oci.image.index.v1+json"
 REPOSITORY = "acme/app"
 MISSING_REPOSITORY = "acme/missing"
-APPLICATION = "example"
+APPLICATION = "example.com/example"
 
 
 def _sha256_hex(data: bytes) -> str:
@@ -818,7 +818,7 @@ class FollowRequestAndImportTests(unittest.TestCase):
                 "registry_credential": {"type": "none"},
                 "token_realms": [],
             }],
-            "applications": [{"slug": APPLICATION}, {"slug": "other"}],
+            "applications": [{"slug": APPLICATION}, {"slug": "example.com/other"}],
             "targets": [],
             "verification_policies": [],
         }
@@ -1087,7 +1087,7 @@ class FollowRequestAndImportTests(unittest.TestCase):
             "targets": [
                 self._follow_entry(),
                 {"repository": REPOSITORY, "tags": [], "digests": [],
-                 "application": "other", "followRepositoryTags": True},
+                 "application": "example.com/other", "followRepositoryTags": True},
             ],
         }
         with self.assertRaises(ValueError):
@@ -1110,7 +1110,7 @@ class FollowRequestAndImportTests(unittest.TestCase):
             "targets": [
                 self._follow_entry(),
                 {"repository": REPOSITORY, "tags": [], "digests": [],
-                 "application": "other", "followRepositoryTags": True},
+                 "application": "example.com/other", "followRepositoryTags": True},
             ],
         }
         self._insert_operation("op-dup-uri", request, "dup-uri-key")

@@ -85,21 +85,21 @@ def _host_harbor_shaped_config() -> dict:
                 },
             },
         ],
-        "applications": [{"slug": "example", "display_name": "Example"}],
+        "applications": [{"slug": "harbor.crl:5080/example", "display_name": "Example"}],
         "targets": [
             {
                 "key": "github:app", "kind": "source_repository",
-                "application": "example", "adapter": "github.default",
+                "application": "harbor.crl:5080/example", "adapter": "github.default",
                 "locator": {"owner": "octocat", "repository": "Hello-World"},
             },
             {
                 "key": "gitea:app", "kind": "source_repository",
-                "application": "example", "adapter": "gitea.default",
+                "application": "harbor.crl:5080/example", "adapter": "gitea.default",
                 "locator": {"owner": "admin", "repository": "target-v3-cicd"},
             },
             {
                 "key": "harbor:app", "kind": "oci_repository",
-                "application": "example", "adapter": "harbor.registry",
+                "application": "harbor.crl:5080/example", "adapter": "harbor.registry",
                 "locator": {
                     "repository": "example/app", "tags": ["stable"],
                     "digests": [], "include_index_children": False,

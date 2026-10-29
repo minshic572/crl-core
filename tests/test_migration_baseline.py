@@ -26,7 +26,9 @@ class BaselineMigrationTests(unittest.TestCase):
         conn = _memory_conn()
         try:
             applied = database.migrate(conn)
-            self.assertEqual(applied, ["001_crl_core_baseline"])
+            self.assertEqual(
+                applied,
+                ["001_crl_core_baseline", "002_application_identity"])
             tables = {
                 row["name"]
                 for row in conn.execute(
@@ -88,7 +90,7 @@ class BaselineMigrationTests(unittest.TestCase):
             database.migrate(conn)
             conn.execute(
                 "INSERT INTO schema_migrations (version, name, checksum, "
-                "applied_at) VALUES (2, '002_slice2_projection_integrity', "
+                "applied_at) VALUES (999, '002_slice2_projection_integrity', "
                 "'x', '2026-01-01T00:00:00+00:00')"
             )
             conn.commit()

@@ -374,17 +374,19 @@ def _sanitize_selection_error_code(value: Any) -> str | None:
 
 def _newly_included_scope_entries(
     conn: Any,
-    managed_entries: list[tuple[str, str]],
+    managed_entries: list[tuple[str, str] | tuple[str, str, str | None]],
 ) -> list[tuple[str, str]]:
     """Return the canonical (repository_uri, application) entries not in scope.
 
+    Entries may carry an optional nickname as the third element; it does not
+    participate in the pre-INSERT difference or the Tier 0 trigger set.
     Runs on the terminal transaction's own connection BEFORE the scope rows
     are inserted, so it observes exactly the pre-Operation authoritative state.
     *managed_entries* is already deduplicated by canonical Repository URI, so
     the trigger set contains each newly included Repository exactly once even
     if a duplicate URI were ever delivered (defense in depth, B2/I6).
     """
-    canonical_uris = [uri for uri, _application in managed_entries]
+    canonical_uris = [entry[0] for entry in managed_entries]
     if not canonical_uris:
         return []
     placeholders = ",".join("?" for _ in canonical_uris)
@@ -396,7 +398,8 @@ def _newly_included_scope_entries(
     existing = {row["repository_uri"] for row in rows}
     result: list[tuple[str, str]] = []
     seen: set[str] = set()
-    for uri, application in managed_entries:
+    for entry in managed_entries:
+        uri, application = entry[0], entry[1]
         if uri in existing or uri in seen:
             continue
         seen.add(uri)
@@ -1322,15 +1325,24 @@ class Worker:
                         # both keyed by the canonical Repository URI (first
                         # occurrence wins), so a duplicate URI confirms exactly
                         # once and the application result is deterministic.
-                        managed_entries: list[tuple[str, str]] = []
+                        managed_entries: list[
+                            tuple[str, str] | tuple[str, str, str | None]
+                        ] = []
                         seen_uris: set[str] = set()
-                        for repository, application in raw_entries:
+                        for entry in raw_entries:
+                            if not isinstance(entry, (list, tuple)) \
+                                    or len(entry) not in (2, 3):
+                                raise ScopePersistenceError(
+                                    "invalid_scope_entry")
+                            repository, application = entry[0], entry[1]
+                            nickname = entry[2] if len(entry) == 3 else None
                             canonical = scope_repository_uri(
                                 registry_origin, repository)
                             if canonical in seen_uris:
                                 continue
                             seen_uris.add(canonical)
-                            managed_entries.append((canonical, application))
+                            managed_entries.append(
+                                (canonical, application, nickname))
                         # Tier 0 discriminator (B2/I6): BEFORE the INSERT,
                         # read which of these canonical Repository URIs are
                         # already managed on this same connection.  Only the
@@ -1345,6 +1357,8 @@ class Worker:
                             entries=managed_entries,
                             source_operation_id=claimed["id"],
                             managed_at=utcnow(),
+                            configured_display_names=(
+                                self._configured_application_display_names()),
                         )
                     except ScopePersistenceError as exc:
                         newly_included_entries = []
@@ -1700,6 +1714,27 @@ class Worker:
             locator["follow_repository_tags"] = True
         return locator
 
+    def _configured_application_display_names(self) -> dict[str, str]:
+        """Explicit ``applications[].display_name`` values from raw config.
+
+        Only an explicitly declared human-readable value participates in the
+        Worker's display-name precedence; an omitted value falls through to the
+        request nickname and then the key's last path component.
+        """
+        raw = getattr(self._config, "raw_document", None)
+        if not isinstance(raw, dict):
+            return {}
+        names: dict[str, str] = {}
+        for entry in raw.get("applications", []):
+            if not isinstance(entry, dict):
+                continue
+            slug = entry.get("slug")
+            display_name = entry.get("display_name")
+            if isinstance(slug, str) and "display_name" in entry \
+                    and isinstance(display_name, str):
+                names[slug] = display_name
+        return names
+
     def _handle_sync_repository_selection(
         self, claimed: dict[str, Any],
     ) -> dict[str, Any]:
@@ -1923,7 +1958,11 @@ class Worker:
         # succeeded_with_warnings path); the request thread never touches
         # scope_repositories and a failed Operation writes nothing.
         scope_entries = [
-            (entry["repository"], entry["application"])
+            (
+                entry["repository"],
+                entry["application"],
+                entry.get("displayName"),
+            )
             for entry in request["targets"]
         ]
         return {

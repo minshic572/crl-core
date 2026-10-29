@@ -48,7 +48,7 @@ _URI = "oci://registry.example.com/team/app"
 _URI_OTHER = "oci://registry.example.com/team/missing"
 _DIGEST_HEX = "a" * 64
 _DIGEST = "sha256:" + _DIGEST_HEX
-_APP = "app"
+_APP = "example.com/app"
 _ADMIN_TOKEN = "s3cr3t-admin-token-value"
 
 # Env selectors whose ambient values could make a test flaky; every test clears

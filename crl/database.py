@@ -120,6 +120,8 @@ def _migrations() -> list[tuple[int, str, str]]:
     return [
         (1, "001_crl_core_baseline",
          _read_migration("001_crl_core_baseline.sql")),
+        (2, "002_application_identity",
+         _read_migration("002_application_identity.sql")),
     ]
 
 

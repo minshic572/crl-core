@@ -406,10 +406,6 @@ def _import_source_tx(
     ).fetchone()
     if existing_app:
         app_id = existing_app["id"]
-        conn.execute(
-            "UPDATE applications SET display_name = ? WHERE slug = ?",
-            (source.application.display_name, source.application.slug),
-        )
     else:
         app_id = stable_id("app", source.application.slug)
         conn.execute(
@@ -924,10 +920,6 @@ def _import_registry_tx(
     ).fetchone()
     if existing_app:
         app_id = existing_app["id"]
-        conn.execute(
-            "UPDATE applications SET display_name = ? WHERE slug = ?",
-            (batch.application.display_name, batch.application.slug),
-        )
     else:
         app_id = stable_id("app", batch.application.slug)
         conn.execute(

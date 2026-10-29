@@ -25,13 +25,13 @@
     }
   ],
   "applications": [
-    {"slug": "example", "display_name": "Tier 2 Completion Example"}
+    {"slug": "127.0.0.1:5000/example", "display_name": "Tier 2 Completion Example"}
   ],
   "targets": [
     {
       "key": "oci:app",
       "kind": "oci_repository",
-      "application": "example",
+      "application": "127.0.0.1:5000/example",
       "adapter": "oci.default",
       "locator": {
         "repository": "example/synthetic",

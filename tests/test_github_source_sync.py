@@ -69,12 +69,12 @@ def _base_config() -> dict:
                 },
             },
         ],
-        "applications": [{"slug": "example", "display_name": "Example"}],
+        "applications": [{"slug": "example.com/example", "display_name": "Example"}],
         "targets": [
             {
                 "key": "github:app",
                 "kind": "source_repository",
-                "application": "example",
+                "application": "example.com/example",
                 "adapter": "github.default",
                 "locator": {"owner": _OWNER, "repository": _REPO},
             },

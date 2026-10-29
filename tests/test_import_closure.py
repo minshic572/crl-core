@@ -153,7 +153,7 @@ def reconcile_adapter_declaration(
             f"not be in the production closure: {limited_in_closure}")
 
 _B = frozenset("""
-crl.api crl.artifact_evidence_batch_coordinator
+crl.api crl.application_identity crl.artifact_evidence_batch_coordinator
 crl.artifact_evidence_batch_planner crl.artifact_runtime crl.config
 crl.config_facade crl.config_v2 crl.configured_oci_targets crl.database
 crl.evidence_discovery

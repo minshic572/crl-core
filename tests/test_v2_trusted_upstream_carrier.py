@@ -64,7 +64,7 @@ from crl.upstream_config import (
 )
 from crl.worker import Worker, _V2WorkerConfig
 
-_APP = "app"
+_APP = "example.com/app"
 _ADAPTER_ID = "oci.default"
 _UPSTREAM_ID = "upstream-v1"
 _ADMIN_TOKEN = "admin-token-value"

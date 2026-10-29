@@ -209,7 +209,7 @@ class ConfiguredTargetSourceTests(unittest.TestCase):
     def _facts(self):
         return GenericOciTargetFacts(
             target_key="generic-1",
-            application="app",
+            application="127.0.0.1:5199/app",
             adapter_id="oci-1",
             implementation="builtin.oci-distribution.v1",
             registry_origin="http://registry.example.com",

@@ -37,7 +37,7 @@ Semantics frozen by the approved design:
   (:mod:`crl.adapters.v2_capability_matrix`); no duplicate advertisement set
   exists here or in any v2 factory.  Only ``builtin.oci-distribution.v1``
   declares (and may call) ``evidence_source_collect``.
-- Targets reference existing adapters and the same Application; the only
+- Targets reference existing adapters and a valid Application key; the only
   legal discovery binding is exactly one artifact-routed
   ``builtin.oci-distribution.v1`` evidence source owned by the same adapter
   as its OCI target.  Targeted, multi-source or unsupported evidence sources
@@ -78,6 +78,11 @@ from .adapters.v2_capability_matrix import (
     v2_declares_capability,
     v2_implementations,
 )
+from .application_identity import (
+    ApplicationIdentityError,
+    normalize_application_key,
+    normalize_display_name,
+)
 from .upstream_config import (
     TRUSTED_UPSTREAM_KNOWN_KEYS_V2,
     validate_trusted_upstreams,
@@ -101,8 +106,6 @@ _MAX_TAGS_PER_TARGET = 64
 _MAX_TOKEN_REALMS_PER_ADAPTER = 4
 _MAX_LOCATOR_SEGMENTS = 8
 _MAX_ENV_SELECTORS_TOTAL = 256
-_MAX_SLUG_LENGTH = 64
-_MAX_DISPLAY_NAME_LENGTH = 128
 _MAX_OWNER_LENGTH = 64
 _MAX_REPOSITORY_LENGTH = 128
 _MAX_TAG_LENGTH = 64
@@ -933,13 +936,18 @@ def _parse_application(raw: Any) -> ApplicationV2:
     if not isinstance(raw, dict):
         raise ConfigV2Error("config_v2.applications entry must be an object")
     _validate_no_unknown_keys(raw, ("slug", "display_name"), "applications[]")
-    slug = _require_identifier(raw.get("slug"), "applications[].slug")
-    if len(slug) > _MAX_SLUG_LENGTH:
-        raise ConfigV2Error("config_v2.applications[].slug exceeds maximum length")
-    display_name = _require_str(
-        raw.get("display_name", slug), "applications[].display_name",
-        max_length=_MAX_DISPLAY_NAME_LENGTH,
-    )
+    try:
+        slug = normalize_application_key(raw.get("slug"))
+    except ApplicationIdentityError as exc:
+        raise ConfigV2Error(
+            f"config_v2.applications[].slug {exc.code}") from None
+    try:
+        explicit_display_name = normalize_display_name(
+            raw.get("display_name"))
+    except ApplicationIdentityError as exc:
+        raise ConfigV2Error(
+            f"config_v2.applications[].display_name {exc.code}") from None
+    display_name = explicit_display_name or slug
     return ApplicationV2(slug=slug, display_name=display_name)
 
 
@@ -1067,11 +1075,11 @@ def _parse_target(raw: Any, *, applications: frozenset[str]) -> TargetV2:
     kind = _require_str(raw.get("kind"), "targets[].kind", max_length=64)
     if kind not in ("source_repository", "oci_repository"):
         raise ConfigV2Error("config_v2.targets[].kind is invalid")
-    application = _require_identifier(raw.get("application"), "targets[].application")
-    if application not in applications:
+    try:
+        application = normalize_application_key(raw.get("application"))
+    except ApplicationIdentityError as exc:
         raise ConfigV2Error(
-            "config_v2.targets[].application must reference an existing application"
-        )
+            f"config_v2.targets[].application {exc.code}") from None
     adapter = _require_identifier(raw.get("adapter"), "targets[].adapter")
 
     locator_kind, locator = _parse_locator(raw.get("locator"), "targets[]")
@@ -1238,10 +1246,6 @@ def _cross_reference(
         if target.adapter not in adapter_ids:
             raise ConfigV2Error(
                 f"config_v2.targets[{target.key}] references an unknown adapter"
-            )
-        if target.application not in app_slugs:
-            raise ConfigV2Error(
-                f"config_v2.targets[{target.key}] references an unknown application"
             )
         adapter = next(a for a in adapters if a.id == target.adapter)
 

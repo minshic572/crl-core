@@ -45,6 +45,7 @@ crl.adapters.github_v2_factory crl.adapters.harbor crl.adapters.oci_distribution
 crl.adapters.oci_factory crl.adapters.oci_realm_contract
 crl.adapters.oci_v2_factory crl.adapters.registry
 crl.adapters.repository_inventory crl.adapters.v2_capability_matrix crl.api
+crl.application_identity
 crl.artifact_evidence_batch_coordinator crl.artifact_evidence_batch_planner
 crl.artifact_runtime crl.collectors crl.collectors.gitea
 crl.collectors.gitea_client crl.collectors.github

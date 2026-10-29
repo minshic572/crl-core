@@ -47,6 +47,14 @@ from .adapters.repository_inventory import (
     InventoryBudget,
     implementation_supports_repository_inventory,
 )
+from .application_identity import (
+    DEFAULT_APPLICATION,
+    ApplicationIdentityError,
+    application_key_for_origin_path,
+    canonical_registry_authority,
+    normalize_application_key,
+    normalize_display_name,
+)
 from .config_v2 import ConfigV2Error, ValidatedConfigDocument
 from .config_v2_assembly import (
     OperatorScopedAuth,
@@ -131,8 +139,10 @@ OPERATOR_NO_COLLECT_ADAPTER = "operator_no_collect_adapter"
 OPERATOR_ENQUEUE_FAILED = "operator_enqueue_failed"
 
 # v0.1 scope-grouped-selection: a blank group application input resolves to
-# this literal slug, which MUST be declared in ``applications[]`` (I2).
-SELECTION_DEFAULT_APPLICATION = "default"
+# the built-in literal ``default`` key (I2/I6).
+SELECTION_DEFAULT_APPLICATION = DEFAULT_APPLICATION
+APPLICATION_KEY_LIST_MAX = 64
+REJECTED_VALUE_MAX = 128
 
 # ---------------------------------------------------------------------------
 # Frozen numeric bounds (task numeric_bounds)
@@ -172,7 +182,7 @@ POST_FIELD_SHAPES = {
                    "idempotency_token": "?"},
     "/select": {
         "csrf_token": 1, "adapter_id": "?", "application": "?",
-        "group": "?", "select_group": "?",
+        "display_name": "?", "group": "?", "select_group": "?",
         "repo": "*", "withdraw": "?", "single": "?", "bulk": "?",
     },
     "/confirm": {
@@ -188,16 +198,101 @@ GET_ROUTES = frozenset({
 POST_ROUTES = frozenset(POST_FIELD_SHAPES)
 
 
+_SECRET_ENV_MARKERS = (
+    "SECRET", "TOKEN", "PASSWORD", "CREDENTIAL", "API_KEY")
+_SHORT_SECRET_LENGTH = 8
+
+
+def _configured_secret_values(runtime: Any = None) -> tuple[str, ...]:
+    """Every non-empty configured secret value, longest first.
+
+    Covers the fixed environment secret selectors and the selectors resolved by
+    the runtime's secret resolver.  Length is never used as a safety filter:
+    even a one-character configured secret participates in hit detection and
+    redaction.  Values never leave this helper except for in-process
+    replacement.
+    """
+    values: set[str] = set()
+    for name, secret in os.environ.items():
+        if secret and any(
+                marker in name.upper() for marker in _SECRET_ENV_MARKERS):
+            values.add(secret)
+    assembly = getattr(runtime, "assembly", None)
+    material = getattr(assembly, "secrets", None)
+    resolver = getattr(runtime, "resolver", None)
+    selectors = getattr(material, "selectors", ()) if material is not None else ()
+    if resolver is not None:
+        for selector in selectors:
+            try:
+                secret = resolver.resolve(selector)
+            except Exception:
+                continue
+            if isinstance(secret, str) and secret:
+                values.add(secret)
+    return tuple(sorted(values, key=len, reverse=True))
+
+
+def _short_secret_present(value: str, runtime: Any = None) -> bool:
+    return any(
+        len(secret) < _SHORT_SECRET_LENGTH and secret in value
+        for secret in _configured_secret_values(runtime))
+
+
+def _contains_configured_secret(value: str, runtime: Any = None) -> bool:
+    return any(
+        secret in value for secret in _configured_secret_values(runtime))
+
+
+def _redact_secret_values(value: str | None, runtime: Any = None) -> str | None:
+    """Redact configured secrets from a FULL, untruncated input.
+
+    Any hit from a short configured secret degrades the whole value to a fixed
+    marker: showing only a fragment around a 1-7 character secret would itself
+    be a disclosure, and per-character replacement would turn the page into
+    noise.  Longer secrets are replaced in full.
+    """
+    if not value:
+        return value
+    if _short_secret_present(value, runtime):
+        return "[redacted]"
+    text = value
+    lowered = text.lower()
+    if not any(ch.isspace() for ch in text) and any(
+            marker in lowered for marker in (
+                "secret", "token", "password", "credential", "api_key",
+                "apikey")):
+        return "[redacted]"
+    for secret in _configured_secret_values(runtime):
+        text = text.replace(secret, "[redacted]")
+    return text
+
+
+def _safe_rejected_value(
+    value: str | None, runtime: Any = None,
+) -> str | None:
+    """Redact the full raw value first, then apply the bounded truncation."""
+    redacted = _redact_secret_values(value, runtime)
+    if redacted is None:
+        return None
+    return redacted[:REJECTED_VALUE_MAX]
+
+
 class OperatorError(Exception):
     """A fail-closed operator refusal (stable code, value-free reason)."""
 
     def __init__(
         self, code: str, reason: str, http_status: int = 400,
+        *, rejected_value: str | None = None,
+        allowed_keys: list[str] | None = None,
+        return_path: str | None = None,
     ) -> None:
         super().__init__(code, reason)
         self.code = code
         self.reason = reason
         self.http_status = http_status
+        self.rejected_value = rejected_value
+        self.allowed_keys = allowed_keys
+        self.return_path = return_path
 
 
 # ---------------------------------------------------------------------------
@@ -450,7 +545,9 @@ class OperatorRuntime:
         return sorted(rows)
 
     def applications(self) -> list[str]:
-        return sorted(app.slug for app in self.doc.applications)
+        return sorted(
+            {app.slug for app in self.doc.applications}
+            | {DEFAULT_APPLICATION})
 
 
 def _host_header(host: str, port: int) -> str:
@@ -618,7 +715,31 @@ class ScopeConsoleMixin:
         self._send(status, html_text.encode("utf-8"))
 
     def _refused(self, code: str, reason: str, status: int = 400) -> None:
-        self._page(status, error_page(code, reason))
+        self._page(
+            status,
+            error_page(
+                code, _redact_secret_values(reason, self.runtime) or reason))
+
+    def _refused_error(self, exc: OperatorError) -> None:
+        allowed = None
+        if exc.allowed_keys:
+            allowed = [
+                _redact_secret_values(key, self.runtime) or key
+                for key in sorted(exc.allowed_keys)[:APPLICATION_KEY_LIST_MAX]
+            ]
+        self._page(
+            exc.http_status,
+            error_page(
+                exc.code,
+                _redact_secret_values(exc.reason, self.runtime) or exc.reason,
+                rejected_value=_redact_secret_values(
+                    exc.rejected_value, self.runtime),
+                allowed_keys=allowed,
+                allowed_total=(len(exc.allowed_keys)
+                               if exc.allowed_keys else None),
+                return_path=exc.return_path,
+            ),
+        )
 
     # -- request entry ------------------------------------------------------
 
@@ -637,7 +758,7 @@ class ScopeConsoleMixin:
         try:
             self._handle_get()
         except OperatorError as exc:
-            self._refused(exc.code, exc.reason, exc.http_status)
+            self._refused_error(exc)
         except (BrokenPipeError, ConnectionResetError):
             pass
         except Exception:
@@ -658,7 +779,7 @@ class ScopeConsoleMixin:
         except _DuplicateSubmission:
             self._redirect("/candidates")
         except OperatorError as exc:
-            self._refused(exc.code, exc.reason, exc.http_status)
+            self._refused_error(exc)
         except (BrokenPipeError, ConnectionResetError):
             pass
         except Exception:
@@ -1015,12 +1136,87 @@ class ScopeConsoleMixin:
         raise OperatorError(
             OPERATOR_UNKNOWN_ADAPTER, "adapter is not a declared Registry")
 
-    def _known_application(self, application: str) -> str:
-        if application not in self.runtime.applications():
+    def _closed_application_keys(
+        self, session: OperatorSession,
+    ) -> set[str]:
+        origin = _origin_of_adapter(
+            self.runtime, session.adapter_id or "") or ""
+        keys = set(self.runtime.applications()) | {DEFAULT_APPLICATION}
+        scope_paths, _available = _read_scope_paths(self.runtime, origin)
+        repositories = {
+            repo for (row_origin, repo) in
+            (set(session.tag_options) | set(session.candidates))
+            if row_origin == origin
+        } | set(scope_paths)
+        for repository in repositories:
+            for ancestor in prefix_ancestors(directory_prefix(repository)):
+                key = application_key_for_origin_path(origin, ancestor)
+                if key is not None:
+                    keys.add(key)
+        return keys
+
+    def _require_closed_application(
+        self, session: OperatorSession, application: str,
+    ) -> str:
+        closed = self._closed_application_keys(session)
+        return_path = (f"{MOUNT_PREFIX}/candidates"
+                       if session.adapter_id else f"{MOUNT_PREFIX}/")
+        if _contains_configured_secret(application, self.runtime):
+            raise OperatorError(
+                OPERATOR_INPUT_REJECTED,
+                "application key is invalid",
+                rejected_value=_safe_rejected_value(
+                    application, self.runtime),
+                allowed_keys=sorted(closed),
+                return_path=return_path,
+            )
+        try:
+            normalize_application_key(application)
+        except ApplicationIdentityError:
             raise OperatorError(
                 OPERATOR_UNKNOWN_APPLICATION,
-                "application is not declared")
+                "application is not in the available set",
+                rejected_value=_safe_rejected_value(
+                    application, self.runtime),
+                allowed_keys=sorted(closed),
+                return_path=return_path,
+            ) from None
+        if application not in closed:
+            raise OperatorError(
+                OPERATOR_UNKNOWN_APPLICATION,
+                "application is not in the available set",
+                rejected_value=_safe_rejected_value(
+                    application, self.runtime),
+                allowed_keys=sorted(closed),
+                return_path=return_path,
+            )
         return application
+
+    def _require_display_name(
+        self, session: OperatorSession, value: str,
+    ) -> str | None:
+        try:
+            display_name = normalize_display_name(value)
+        except ApplicationIdentityError:
+            raise OperatorError(
+                OPERATOR_INPUT_REJECTED,
+                "display name is invalid",
+                rejected_value=_safe_rejected_value(
+                    value, self.runtime),
+                allowed_keys=sorted(self._closed_application_keys(session)),
+                return_path=f"{MOUNT_PREFIX}/candidates",
+            ) from None
+        if display_name is not None \
+                and _contains_configured_secret(display_name, self.runtime):
+            raise OperatorError(
+                OPERATOR_INPUT_REJECTED,
+                "display name is invalid",
+                rejected_value=_safe_rejected_value(
+                    value, self.runtime),
+                allowed_keys=sorted(self._closed_application_keys(session)),
+                return_path=f"{MOUNT_PREFIX}/candidates",
+            )
+        return display_name
 
     def _post_inventory(
         self, session: OperatorSession, fields: dict[str, list[str]],
@@ -1145,7 +1341,7 @@ class ScopeConsoleMixin:
                 "nothing selected: check a repository, import paths, "
                 "or withdraw one explicitly")
         application = SELECTION_DEFAULT_APPLICATION
-        self._known_application(application)
+        self._require_closed_application(session, application)
         added = self._apply_selection(session, origin, application, repos)
         withdraw = _single(fields, "withdraw")
         withdrawn = False
@@ -1172,8 +1368,8 @@ class ScopeConsoleMixin:
 
         The prefix is display/selection grouping only: every selected row is
         recorded and confirmed as an explicit per-repository value.  An empty
-        application input means the literal ``default``; an undeclared slug is
-        refused before any session change (zero writes).
+        application input means the literal ``default``; a value outside the
+        server-computed closed set is refused before any session change.
         """
         scope_paths, projection_ok = _read_scope_paths(self.runtime, origin)
         if not projection_ok:
@@ -1187,8 +1383,11 @@ class ScopeConsoleMixin:
                 "repository prefix group is not a known row")
         raw = (_single(fields, "application") or "").strip()
         application = raw or SELECTION_DEFAULT_APPLICATION
-        self._known_application(application)
+        self._require_closed_application(session, application)
+        raw_display_name = _single(fields, "display_name") or ""
+        display_name = self._require_display_name(session, raw_display_name)
         session.set_group_application(group, raw)
+        session.set_group_display_name(group, display_name or "")
         if "select_group" in fields:
             repos = sorted(_group_not_included(session, scope_paths, group))
         else:
@@ -1205,7 +1404,7 @@ class ScopeConsoleMixin:
                         "repository is not under the submitted prefix group")
         added = self._apply_selection(
             session, origin, application, repos,
-            included_paths=scope_paths)
+            included_paths=scope_paths, display_name=display_name)
         session.last_notice = (
             f"Group {group or '(root)'}: application "
             f"{application}, {added} added.")
@@ -1216,6 +1415,7 @@ class ScopeConsoleMixin:
     def _apply_selection(
         self, session: OperatorSession, origin: str, application: str,
         repos: list[str], *, included_paths: set[str] | None = None,
+        display_name: str | None = None,
     ) -> int:
         """Mark *repos* selected and bind each to an explicit application.
 
@@ -1267,7 +1467,8 @@ class ScopeConsoleMixin:
                         resolved_at=candidate.resolved_at,
                     )
                     session._mutated()
-            session.bind_row_application((origin, path), application)
+            session.bind_row_application(
+                (origin, path), application, display_name)
         return added
 
     def _import_manual(
@@ -1383,11 +1584,13 @@ class ScopeConsoleMixin:
                 "nothing to confirm: "
                 + ("; ".join(excluded[:3]) if excluded
                    else "no repositories selected"))
-        # I2/CE-APP-DEFAULT defence in depth: every row's application is an
-        # explicitly declared slug (blank group input already resolved to the
-        # literal ``default``); an undeclared slug is refused with zero writes.
+        # I2/CE-APP-DEFAULT defence in depth: every row's application is in
+        # the server-computed closed set (blank group input already resolved to
+        # the literal ``default``); an out-of-set key is refused with zero
+        # writes.
         for target in targets:
-            self._known_application(target.get("application") or "")
+            self._require_closed_application(
+                session, target.get("application") or "")
         # v0.1 Slice 1: enqueue sync-repository-selection Operations.  The
         # request thread only writes the queue (operations/operation_events);
         # it never runs discovery, opens the registry or writes a business
@@ -1409,7 +1612,7 @@ class ScopeConsoleMixin:
             for start in range(0, len(targets), SELECTION_TARGETS_MAX)
         ]
         operation_ids = self._enqueue_selection_operations(
-            targets, collect_adapter, token)
+            session, targets, collect_adapter, token)
         session.confirm()
         session.last_operation_id = operation_ids[0]
         session.last_notice = (
@@ -1422,10 +1625,12 @@ class ScopeConsoleMixin:
             f"version={session.version} operation={operation_ids[0]}")
         self._redirect("/status")
 
-    @staticmethod
     def _selection_request(
+        self, session: OperatorSession,
         collect_adapter: str, targets: list[dict[str, Any]],
     ) -> dict[str, Any]:
+        origin = _origin_of_adapter(
+            self.runtime, session.adapter_id or "") or ""
         selection_targets: list[dict[str, Any]] = []
         for target in targets:
             locator = target.get("locator") or {}
@@ -1433,13 +1638,18 @@ class ScopeConsoleMixin:
                 raise OperatorError(
                     OPERATOR_INPUT_REJECTED,
                     "selection target is not a follow-repository target")
-            selection_targets.append({
+            entry = {
                 "repository": locator.get("repository"),
                 "tags": [],
                 "digests": [],
                 "application": target.get("application"),
                 "followRepositoryTags": True,
-            })
+            }
+            nickname = session.row_display_names.get(
+                (origin, locator.get("repository") or ""))
+            if nickname:
+                entry["displayName"] = nickname
+            selection_targets.append(entry)
         return {
             "schema": SELECTION_REQUEST_SCHEMA,
             "adapterId": collect_adapter,
@@ -1448,6 +1658,7 @@ class ScopeConsoleMixin:
 
     def _enqueue_selection_operations(
         self,
+        session: OperatorSession,
         targets: list[dict[str, Any]],
         collect_adapter: str,
         token: str,
@@ -1478,7 +1689,7 @@ class ScopeConsoleMixin:
                 try:
                     for index, batch in enumerate(batches, start=1):
                         selection_request = self._selection_request(
-                            collect_adapter, batch)
+                            session, collect_adapter, batch)
                         content_hash = hashlib.sha256(
                             json.dumps(selection_request, sort_keys=True)
                             .encode("utf-8")).hexdigest()
@@ -1592,7 +1803,8 @@ def _inventory_prefix_fragment(
     """
     nodes, projection_ok = _prefix_tree_nodes(handler.runtime, session)
     return inventory_prefix_fragment(
-        nodes, session.csrf_token, handler.runtime.applications(),
+        nodes, session.csrf_token,
+        sorted(handler._closed_application_keys(session)),
         idempotency_token=idempotency_token,
         scope_projection_ok=projection_ok)
 
@@ -1622,7 +1834,12 @@ def _prefix_tree_nodes(
                 "application": (
                     session.group_applications[prefix]
                     if prefix in session.group_applications
-                    else _suggested_group_application(prefix)
+                    else (application_key_for_origin_path(origin, prefix) or "")
+                ),
+                "display_name": session.group_display_names.get(prefix, ""),
+                "placeholder": (
+                    application_key_for_origin_path(origin, prefix)
+                    or "default"
                 ),
                 "repos": [],
             }
@@ -1660,22 +1877,10 @@ def _prefix_tree_nodes(
 def _canonical_registry_authority(origin: str) -> str | None:
     """Canonical ``host[:port]`` authority of a registry origin (or None).
 
-    Mirrors ``parse_canonical_oci_repository_uri``'s reconstruction so an
-    ``oci://`` row authority can be compared exactly.  No synthetic repository
-    is ever constructed.
+    Delegates to the shared exact-origin canonicalisation used by the
+    application-key validator; no second authority grammar lives here.
     """
-    if not isinstance(origin, str) or not origin:
-        return None
-    parsed = urlsplit(origin)
-    hostname = parsed.hostname or ""
-    if not hostname:
-        return None
-    authority = hostname
-    if ":" in hostname:
-        authority = f"[{hostname}]"
-    if parsed.port is not None:
-        authority = f"{authority}:{parsed.port}"
-    return authority
+    return canonical_registry_authority(origin)
 
 
 def _read_scope_paths(
@@ -1724,11 +1929,6 @@ def _scope_paths_for_origin(runtime: OperatorRuntime, origin: str) -> set[str]:
 
 def _path_under_prefix(prefix: str, path: str) -> bool:
     return not prefix or path == prefix or path.startswith(prefix + "/")
-
-
-def _suggested_group_application(prefix: str) -> str:
-    """The frozen U1 suggestion: the group name (last segment), else default."""
-    return prefix.rsplit("/", 1)[-1] if prefix else "default"
 
 
 def _known_prefixes(

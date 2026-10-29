@@ -514,7 +514,12 @@ class SmallCandidateTests(unittest.TestCase):
     def test_application_ref_valid(self):
         app = ApplicationRef(slug="app-one", display_name="App One")
         self.assertEqual(app.slug, "app-one")
-        for bad_slug in ("", "app/one", "app\\one", "x" * 200):
+        o2 = ApplicationRef(
+            slug="harbor.crl:5080/team/app", display_name="O2")
+        self.assertEqual(o2.slug, "harbor.crl:5080/team/app")
+        for bad_slug in (
+                "", "app\\one", "harbor.crl:5080/team/../app",
+                "[:::]:5080/a", "x" * 600):
             with self.assertRaises(AdapterContractError):
                 ApplicationRef(slug=bad_slug, display_name="App")
 

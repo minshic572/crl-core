@@ -665,11 +665,20 @@ class ApplicationRef:
     display_name: str
 
     def __post_init__(self) -> None:
-        _require_str(self.slug, "ApplicationRef.slug", max_length=128)
-        if "/" in self.slug or "\\" in self.slug:
-            raise AdapterContractError(
-                "ApplicationRef.slug must not contain path separators"
-            )
+        from ..application_identity import (
+            ApplicationIdentityError,
+            is_legacy_application_key,
+            normalize_application_key,
+        )
+
+        _require_str(self.slug, "ApplicationRef.slug", max_length=512)
+        try:
+            normalize_application_key(self.slug)
+        except ApplicationIdentityError:
+            if not is_legacy_application_key(self.slug):
+                raise AdapterContractError(
+                    "ApplicationRef.slug is not a valid application key"
+                ) from None
         _require_str(
             self.display_name, "ApplicationRef.display_name", max_length=256,
         )

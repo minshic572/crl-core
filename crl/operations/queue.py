@@ -29,6 +29,11 @@ from ..shared import (
     utcnow,
     validate_upstream_repository_path,
 )
+from ..application_identity import (
+    ApplicationIdentityError,
+    normalize_application_key,
+    normalize_display_name,
+)
 from ..validation import (
     validate_sha256_digest,
     validate_sha256_digest_hex,
@@ -87,7 +92,6 @@ SELECTION_TAGS_PER_TARGET_MAX = 200
 SELECTION_DIGESTS_PER_TARGET_MAX = 64
 SELECTION_REPOSITORY_MAX_LEN = 512
 SELECTION_ADAPTER_ID_MAX_LEN = 128
-SELECTION_APPLICATION_MAX_LEN = 128
 SELECTION_REQUEST_MAX_BYTES = 262144
 
 # Stable Repository ID: ``hr-<64 hex>`` (Phase G1).
@@ -396,11 +400,18 @@ def _normalize_selection_tag(tag: Any) -> str:
 
 
 def _normalize_selection_application(application: Any) -> str:
-    if not isinstance(application, str) \
-            or not _SELECTION_TAG_RE.match(application) \
-            or len(application) > SELECTION_APPLICATION_MAX_LEN:
-        raise ValueError(f"{ERR_INVALID_TARGET}: application is invalid")
-    return application
+    try:
+        return normalize_application_key(application)
+    except ApplicationIdentityError:
+        raise ValueError(f"{ERR_INVALID_TARGET}: application is invalid") from None
+
+
+def _normalize_selection_display_name(value: Any) -> str | None:
+    try:
+        return normalize_display_name(value)
+    except ApplicationIdentityError:
+        raise ValueError(
+            f"{ERR_INVALID_TARGET}: displayName is invalid") from None
 
 
 def _normalize_selection_adapter_id(adapter_id: Any) -> str:
@@ -453,12 +464,13 @@ def _pure_normalize_selection_request(request: Any) -> dict[str, Any]:
     # the normalized repository path is the canonical Repository URI identity
     # within a request; a duplicate is a fail-closed 400 with zero writes.
     seen_repositories: set[str] = set()
+    application_display_names: dict[str, str] = {}
     for entry in raw_targets:
         if not isinstance(entry, dict):
             raise ValueError(f"{ERR_INVALID_TARGET}: target must be an object")
         for key in entry:
             if key not in ("repository", "tags", "digests", "application",
-                           "followRepositoryTags"):
+                           "followRepositoryTags", "displayName"):
                 raise ValueError(
                     f"{ERR_INVALID_TARGET}: unknown target field '{key}'")
         repository = _normalize_selection_repository(entry.get("repository"))
@@ -499,12 +511,23 @@ def _pure_normalize_selection_request(request: Any) -> dict[str, Any]:
         seen_repositories.add(repository)
         application = _normalize_selection_application(
             entry.get("application"))
+        display_name = _normalize_selection_display_name(
+            entry.get("displayName"))
+        if display_name is not None:
+            previous = application_display_names.get(application)
+            if previous is not None and previous != display_name:
+                raise ValueError(
+                    f"{ERR_INVALID_TARGET}: one application carries "
+                    f"conflicting display names")
+            application_display_names[application] = display_name
         canonical_entry: dict[str, Any] = {
             "repository": repository,
             "tags": list(tags),
             "digests": list(digests),
             "application": application,
         }
+        if display_name is not None:
+            canonical_entry["displayName"] = display_name
         if follow_raw:
             canonical_entry["followRepositoryTags"] = True
         canonical_targets.append(canonical_entry)

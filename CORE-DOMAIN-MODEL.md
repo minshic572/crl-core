@@ -14,6 +14,8 @@ Harbor/Gitea 私有 ID、Tag、页面链接和扫描摘要只是来源数据或�
 ### Application
 
 人类可读的逻辑软件系统，用于组织 Repository 和 Artifact。Application 不是信任主键。
+其 v2 稳定 key 为规范 registry authority + `/` + repository path 前缀（或保留 key
+`default`）；key 与昵称都只是分组标签，不参与授权、Artifact 身份或信任判断。
 
 ### SourceRepository
 

@@ -37,7 +37,7 @@ from tests.test_selection_sync_worker import FakeOciRegistry, _manifest_body
 
 REPOSITORY = "acme/app"
 REPOSITORY_SECOND = "acme/second"
-APPLICATION = "example"
+APPLICATION = "example.com/example"
 _ADAPTER = "oci.default"
 _SEED_OPERATION = "op-periodic-seed"
 _SEED_AT = "2026-01-01T00:00:00+00:00"

@@ -134,9 +134,14 @@ class GenericOciTargetFacts:
         if not isinstance(self.target_key, str) or not self.target_key \
                 or len(self.target_key) > 256:
             raise AdapterContractError("target_key must be a bounded string")
-        if not isinstance(self.application, str) or not self.application \
-                or len(self.application) > 128:
-            raise AdapterContractError("application must be a bounded slug")
+        if not isinstance(self.application, str) or not self.application:
+            raise AdapterContractError("application must be a non-empty key")
+        try:
+            from .application_identity import normalize_application_key
+            normalize_application_key(self.application)
+        except Exception:
+            raise AdapterContractError(
+                "application must be a valid application key") from None
         if not isinstance(self.adapter_id, str) or not self.adapter_id:
             raise AdapterContractError("adapter_id must be a non-empty string")
         if self.implementation != OCI_DISTRIBUTION_IMPLEMENTATION:

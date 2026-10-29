@@ -69,6 +69,20 @@ HTTP 仅允许字面 loopback（`127.0.0.1` / `::1`），固定服务 path 前�
 示例：`config.v2.developer-alpha.example.json` 给出 `operations` 的**关闭态**，
 `config.v2.operations.example.json` 给出**开启态**（工具/端点/verifier）。
 
+#### `applications`（application 身份与昵称）
+
+application 是分组标签，不是信任主键或授权条件；授权仍只由 `scope_repositories` 的精确
+Repository URI 决定。v2 的稳定 key 为 `default` 或
+`<规范 registry authority>/<repository path 前缀>`（合法 IPv6 authority 使用方括号，例如
+`[2001:db8::1]:5080/a`），最长 512 字符；authority 委托现有 canonical OCI/origin 规范化，
+不另写 IPv4/IPv6/DNS 词法。
+
+`applications[]` 只是预声明种子：配置声明、`default` 与当前 `/scope` 节点路径组成选择台
+闭集；确认成功后由 Worker 在范围纳入的同一事务内按需创建 `applications` 行，id 由 slug 稳定
+派生。昵称使用 `display_name`，仅在首次创建时生效，优先级为配置显式值 > 本次昵称 > key
+末段；昵称不唯一、不参与身份或授权，重复导入/确认不覆盖既有昵称。`default` 始终可用，
+根节点固定为 `default`。
+
 #### `operations.trusted_upstreams`（verify-upstream）
 
 可信上游声明固定在 `operations` 块内，默认全关；条目只有六个原始字段：

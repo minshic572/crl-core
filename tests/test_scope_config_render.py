@@ -63,7 +63,7 @@ def _base_raw():
             "registry_credential": {"type": "none"},
             "token_realms": [],
         }],
-        "applications": [{"slug": "shop"}],
+        "applications": [{"slug": "127.0.0.1:5199/shop"}],
         "targets": [],
         "verification_policies": [],
     }
@@ -117,7 +117,7 @@ class RenderShapeTests(unittest.TestCase):
     def test_target_field_order_and_defaults(self):
         candidate = _candidate(selected_tags=("stable",))
         targets, excluded, collisions = render_candidate_targets(
-            [candidate], adapter_id="oci.shop", application="shop",
+            [candidate], adapter_id="oci.shop", application="127.0.0.1:5199/shop",
             taken_keys=set())
         self.assertEqual(excluded, [])
         self.assertEqual(collisions, [])
@@ -141,7 +141,7 @@ class RenderShapeTests(unittest.TestCase):
         first = _candidate("zeta/app", selected_tags=("a",))
         second = _candidate("alpha/app", selected_tags=("a",))
         targets, _, _ = render_candidate_targets(
-            [first, second], adapter_id="oci.shop", application="shop",
+            [first, second], adapter_id="oci.shop", application="127.0.0.1:5199/shop",
             taken_keys=set())
         self.assertEqual(
             [t["key"] for t in targets], ["oci:alpha--app", "oci:zeta--app"])
@@ -149,7 +149,7 @@ class RenderShapeTests(unittest.TestCase):
     def test_empty_selection_renders_nothing(self):
         candidate = _candidate()
         targets, excluded, _ = render_candidate_targets(
-            [candidate], adapter_id="oci.shop", application="shop",
+            [candidate], adapter_id="oci.shop", application="127.0.0.1:5199/shop",
             taken_keys=set())
         self.assertEqual(targets, [])
         self.assertEqual(len(excluded), 1)
@@ -159,7 +159,7 @@ class RenderShapeTests(unittest.TestCase):
         candidate = _candidate(
             selected_tags=tuple(f"t{i:02d}" for i in range(65)))
         targets, excluded, _ = render_candidate_targets(
-            [candidate], adapter_id="oci.shop", application="shop",
+            [candidate], adapter_id="oci.shop", application="127.0.0.1:5199/shop",
             taken_keys=set())
         self.assertEqual(targets, [])
         self.assertIn("64", excluded[0])
@@ -170,7 +170,7 @@ class DeterministicRenderingTests(unittest.TestCase):
     def test_render_is_byte_stable_with_trailing_newline(self):
         candidate = _candidate(selected_tags=("stable",))
         targets, _, _ = render_candidate_targets(
-            [candidate], adapter_id="oci.shop", application="shop",
+            [candidate], adapter_id="oci.shop", application="127.0.0.1:5199/shop",
             taken_keys=set())
         first = render_full_document(_base_raw(), targets)
         second = render_full_document(_base_raw(), targets)
@@ -188,7 +188,7 @@ class SelfCheckTests(unittest.TestCase):
             selected_tags=("stable",),
             selected_digests=("sha256:" + "b" * 64,))
         targets, _, _ = render_candidate_targets(
-            [candidate], adapter_id="oci.shop", application="shop",
+            [candidate], adapter_id="oci.shop", application="127.0.0.1:5199/shop",
             taken_keys=set())
         text = self_check(_base_raw(), targets)
         self.assertIn("oci:team--app", text)
@@ -196,7 +196,7 @@ class SelfCheckTests(unittest.TestCase):
     def test_self_check_rejects_unknown_adapter(self):
         bad = [{
             "key": "oci:team--app", "kind": "oci_repository",
-            "application": "shop", "adapter": "oci.ghost",
+            "application": "127.0.0.1:5199/shop", "adapter": "oci.ghost",
             "locator": {"repository": "team/app", "tags": ["stable"],
                         "digests": [], "include_index_children": False,
                         "max_index_children": 16},
@@ -209,7 +209,7 @@ class SelfCheckTests(unittest.TestCase):
     def test_self_check_rejects_bad_digest(self):
         bad = [{
             "key": "oci:team--app", "kind": "oci_repository",
-            "application": "shop", "adapter": "oci.shop",
+            "application": "127.0.0.1:5199/shop", "adapter": "oci.shop",
             "locator": {"repository": "team/app", "tags": [],
                         "digests": ["sha256:SHORT"],
                         "include_index_children": False,
@@ -311,7 +311,7 @@ class FollowTargetGeneratorTests(unittest.TestCase):
     def test_follow_target_shape(self):
         candidate = _candidate(repository="team/app")
         targets, excluded = render_follow_candidate_targets(
-            [candidate], adapter_id="oci.shop", application="shop",
+            [candidate], adapter_id="oci.shop", application="127.0.0.1:5199/shop",
             taken_keys=set())
         self.assertEqual(excluded, [])
         self.assertEqual(len(targets), 1)
@@ -322,7 +322,7 @@ class FollowTargetGeneratorTests(unittest.TestCase):
              "evidence_sources", "verification_bindings"])
         self.assertEqual(target["key"], "oci:team--app")
         self.assertEqual(target["kind"], "oci_repository")
-        self.assertEqual(target["application"], "shop")
+        self.assertEqual(target["application"], "127.0.0.1:5199/shop")
         self.assertEqual(target["adapter"], "oci.shop")
         locator = target["locator"]
         self.assertEqual(
@@ -357,10 +357,10 @@ class FollowTargetGeneratorTests(unittest.TestCase):
         first = _candidate("zeta/app")
         second = _candidate("alpha/app")
         targets1, _ = render_follow_candidate_targets(
-            [first, second], adapter_id="oci.shop", application="shop",
+            [first, second], adapter_id="oci.shop", application="127.0.0.1:5199/shop",
             taken_keys=set())
         targets2, _ = render_follow_candidate_targets(
-            [second, first], adapter_id="oci.shop", application="shop",
+            [second, first], adapter_id="oci.shop", application="127.0.0.1:5199/shop",
             taken_keys=set())
         self.assertEqual(targets1, targets2)
         self.assertEqual(
@@ -370,7 +370,7 @@ class FollowTargetGeneratorTests(unittest.TestCase):
     def test_unselected_candidate_excluded_not_emitted(self):
         candidate = _candidate("team/app", selected=False)
         targets, excluded = render_follow_candidate_targets(
-            [candidate], adapter_id="oci.shop", application="shop",
+            [candidate], adapter_id="oci.shop", application="127.0.0.1:5199/shop",
             taken_keys=set())
         self.assertEqual(targets, [])
         self.assertEqual(len(excluded), 1)
@@ -379,7 +379,7 @@ class FollowTargetGeneratorTests(unittest.TestCase):
     def test_invalid_repository_excluded_never_emitted(self):
         candidate = _candidate("Team/App")
         targets, excluded = render_follow_candidate_targets(
-            [candidate], adapter_id="oci.shop", application="shop",
+            [candidate], adapter_id="oci.shop", application="127.0.0.1:5199/shop",
             taken_keys=set())
         self.assertEqual(targets, [])
         self.assertEqual(len(excluded), 1)
@@ -387,7 +387,7 @@ class FollowTargetGeneratorTests(unittest.TestCase):
     def test_follow_target_passes_validator_self_check(self):
         candidate = _candidate("team/app")
         targets, _ = render_follow_candidate_targets(
-            [candidate], adapter_id="oci.shop", application="shop",
+            [candidate], adapter_id="oci.shop", application="127.0.0.1:5199/shop",
             taken_keys=set())
         text = self_check(_base_raw(), targets)
         parsed = json.loads(text)
@@ -402,7 +402,7 @@ class FollowTargetGeneratorTests(unittest.TestCase):
         # candidate is still excluded (no manufacture of a follow target).
         candidate = _candidate("team/app")
         targets, excluded, _ = render_candidate_targets(
-            [candidate], adapter_id="oci.shop", application="shop",
+            [candidate], adapter_id="oci.shop", application="127.0.0.1:5199/shop",
             taken_keys=set())
         self.assertEqual(targets, [])
         self.assertIn("no selectors", excluded[0])
@@ -450,7 +450,7 @@ class CollectionAdapterBindingTests(unittest.TestCase):
         collection = resolve_collection_adapter(doc, "harbor.inventory")
         candidate = _candidate(selected_tags=("stable",))
         targets, excluded, _collisions = render_candidate_targets(
-            [candidate], adapter_id=collection, application="shop",
+            [candidate], adapter_id=collection, application="127.0.0.1:5199/shop",
             taken_keys=set())
         self.assertEqual(excluded, [])
         self.assertEqual(targets[0]["adapter"], "harbor.registry")

@@ -71,16 +71,48 @@ def page(title: str, body: str) -> str:
     )
 
 
-def error_page(code: str, reason: str, *, status_note: str = "") -> str:
-    """Fail-closed error page: stable code plus a value-free reason."""
+def error_page(
+    code: str,
+    reason: str,
+    *,
+    status_note: str = "",
+    rejected_value: str | None = None,
+    allowed_keys: list[str] | None = None,
+    allowed_total: int | None = None,
+    return_path: str | None = None,
+) -> str:
+    """Fail-closed error page: stable code, optional bounded context."""
     extra = f"<p>Status: {_esc(status_note)}</p>\n" if status_note else ""
+    rejected = ""
+    if rejected_value is not None:
+        bounded = "".join(
+            "?" if ord(ch) < 0x20 or ord(ch) == 0x7F else ch
+            for ch in rejected_value[:128])
+        suffix = "…" if len(rejected_value) > 128 else ""
+        rejected = (
+            f"<p>Rejected value: <code>{_esc(bounded)}{suffix}</code></p>\n")
+    allowed = ""
+    if allowed_keys:
+        total = allowed_total if allowed_total is not None else len(allowed_keys)
+        items = "".join(
+            f"<li><code>{_esc(key)}</code></li>\n" for key in allowed_keys)
+        truncated = ""
+        if total > len(allowed_keys):
+            truncated = (
+                f"<p>{_esc(total - len(allowed_keys))} more key(s) not shown."
+                f"</p>\n")
+        allowed = (
+            "<h3>Available application keys</h3>\n"
+            f"<ul>\n{items}</ul>\n{truncated}")
+    back = return_path or f"{MOUNT_PREFIX}/"
+    back_label = "Back to selection" if return_path else "Back to start"
     return page(
         "Scope configuration operator",
         f"<h2>Request refused</h2>\n"
         f"<p>Error code: <code>{_esc(code)}</code></p>\n"
         f"<p>Reason: {_esc(reason)}</p>\n"
-        f"{extra}"
-        f"<p><a href=\"{MOUNT_PREFIX}/\">Back to start</a></p>\n",
+        f"{rejected}{allowed}{extra}"
+        f"<p><a href=\"{_esc(back)}\">{_esc(back_label)}</a></p>\n",
     )
 
 
@@ -189,7 +221,7 @@ def inventory_prefix_fragment(
         prefix = node["prefix"]
         depth = node["depth"]
         label = prefix if prefix else "(root)"
-        suggested = prefix.rsplit("/", 1)[-1] if prefix else "default"
+        suggested = node.get("placeholder") or "default"
         indent = "&nbsp;" * (depth * 2)
         parts.append(
             f"<h3>{indent}Prefix: {_esc(label)} "
@@ -204,7 +236,10 @@ def inventory_prefix_fragment(
             f"<input type=\"text\" name=\"application\" size=\"32\" "
             f"value=\"{_esc(node['application'])}\" "
             f"placeholder=\"{_esc(suggested)}\" "
-            f"list=\"scope-applications\"></label></p>\n")
+            f"list=\"scope-applications\"></label></p>\n"
+            f"<p><label>Optional nickname for this group<br>\n"
+            f"<input type=\"text\" name=\"display_name\" size=\"32\" "
+            f"value=\"{_esc(node.get('display_name', ''))}\"></label></p>\n")
         for repo in node["repos"]:
             repository = repo["repository"]
             checked = " checked" if repo["selected"] else ""

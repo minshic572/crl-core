@@ -35,13 +35,13 @@
     }
   ],
   "applications": [
-    {"slug": "example", "display_name": "Developer Alpha Example"}
+    {"slug": "zot:5000/example", "display_name": "Developer Alpha Example"}
   ],
   "targets": [
     {
       "key": "github:source",
       "kind": "source_repository",
-      "application": "example",
+      "application": "zot:5000/example",
       "adapter": "github.default",
       "locator": {
         "owner": "octocat",
@@ -51,7 +51,7 @@
     {
       "key": "oci:app",
       "kind": "oci_repository",
-      "application": "example",
+      "application": "zot:5000/example",
       "adapter": "oci.default",
       "locator": {
         "repository": "alpha/synthetic",

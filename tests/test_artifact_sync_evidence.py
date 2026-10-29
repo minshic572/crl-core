@@ -40,7 +40,7 @@ from crl.database import connect, migrate, open_connection
 from crl.scope_repositories import scope_repository_uri
 
 ADAPTER = "oci.default"
-APPLICATION = "example"
+APPLICATION = "example.com/example"
 ORIGIN = "http://127.0.0.1:5999"
 REPOSITORY = "team/app"
 OTHER_REPOSITORY = "team/other"

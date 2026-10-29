@@ -196,7 +196,9 @@ class OperatorSession:
         # (``row_applications``), so the confirmed request binds each row
         # explicitly and never a prefix.
         self.group_applications: dict[str, str] = {}
+        self.group_display_names: dict[str, str] = {}
         self.row_applications: dict[tuple[str, str], str] = {}
+        self.row_display_names: dict[tuple[str, str], str] = {}
         self.candidates: dict[tuple[str, str], RepositoryCandidate] = {}
         self.tag_options: dict[tuple[str, str], tuple[tuple[str, ...], bool]] = {}
         self.resolution_memory: dict[tuple[str, str, str], str] = {}
@@ -237,7 +239,9 @@ class OperatorSession:
         """Zero every in-memory candidate fact (explicit clear/expiry)."""
         self.adapter_id = None
         self.group_applications = {}
+        self.group_display_names = {}
         self.row_applications = {}
+        self.row_display_names = {}
         self.candidates = {}
         self.tag_options = {}
         self.resolution_memory = {}
@@ -281,7 +285,9 @@ class OperatorSession:
             return False
         self.adapter_id = adapter_id
         self.group_applications = {}
+        self.group_display_names = {}
         self.row_applications = {}
+        self.row_display_names = {}
         self.candidates = {}
         self.tag_options = {}
         self.resolution_memory = {}
@@ -329,9 +335,9 @@ class OperatorSession:
     def set_group_application(self, group: str, application: str) -> None:
         """Record one prefix group's application input ('' -> default).
 
-        A key that is absent means "no explicit input yet" (the page suggests
-        the group name); a key that is present records the administrator's
-        explicit value, including an explicit empty string.  The two states
+        A key that is absent means "no explicit input yet" (the page pre-fills
+        the node's canonical O2 key); a key that is present records the
+        administrator's explicit value, including an explicit empty string.  The two states
         must never collapse: a first explicit clear stores ``''`` so the page
         keeps the blank (default) choice instead of reverting to the
         suggestion.
@@ -342,13 +348,29 @@ class OperatorSession:
         self.group_applications[group] = application
         self._mutated()
 
+    def set_group_display_name(self, group: str, display_name: str) -> None:
+        """Record one prefix group's optional nickname ('' -> not provided)."""
+        if group in self.group_display_names \
+                and self.group_display_names[group] == display_name:
+            return
+        self.group_display_names[group] = display_name
+        self._mutated()
+
     def bind_row_application(
         self, key: tuple[str, str], application: str,
+        display_name: str | None = None,
     ) -> None:
         """Bind one explicitly selected row to its group's application slug."""
-        if self.row_applications.get(key) == application:
+        current_name = self.row_display_names.get(key, "")
+        incoming_name = display_name or ""
+        if self.row_applications.get(key) == application \
+                and current_name == incoming_name:
             return
         self.row_applications[key] = application
+        if incoming_name:
+            self.row_display_names[key] = incoming_name
+        else:
+            self.row_display_names.pop(key, None)
         self._mutated()
 
     def remember_resolution(
@@ -382,6 +404,7 @@ class OperatorSession:
         del self.candidates[key]
         self.tag_options.pop(key, None)
         self.row_applications.pop(key, None)
+        self.row_display_names.pop(key, None)
         self.withdrawn_log.append((key, utcnow()))
         self._mutated()
         return True
@@ -448,8 +471,11 @@ class OperatorSession:
             "confirmed_version": self.confirmed_version,
             "idempotency_tokens": sorted(self.used_idempotency_tokens),
             "group_applications": sorted(self.group_applications.items()),
+            "group_display_names": sorted(self.group_display_names.items()),
             "row_applications": sorted(
                 (list(k), v) for k, v in self.row_applications.items()),
+            "row_display_names": sorted(
+                (list(k), v) for k, v in self.row_display_names.items()),
             "project_errors": sorted(self.project_errors.items()),
             "option_projects": sorted(self.option_projects.items()),
             "resolve_errors": sorted(self.resolve_errors.items()),
