@@ -371,6 +371,50 @@ def unified_diff(old_text: str, new_text: str) -> str:
     return "".join(lines)
 
 
+def selection_summary(
+    *,
+    origin: str,
+    scope_paths: set[str],
+    candidates: list[RepositoryCandidate],
+    targets: list[dict[str, Any]],
+    excluded_lines: list[str],
+) -> dict[str, Any]:
+    """Display-only classification counts for the selection summary (UI-N4).
+
+    Never feeds target generation, enqueue or persistence.  ``already_managed``
+    counts managed rows not being re-confirmed; ``observed_not_selected``
+    counts observed rows that are neither managed nor selected.
+    """
+    target_paths = {
+        (target.get("locator") or {}).get("repository", "")
+        for target in targets
+    }
+    observed = {
+        candidate.repository for candidate in candidates
+        if candidate.registry_origin == origin
+    }
+    unselected_observed = {
+        candidate.repository for candidate in candidates
+        if candidate.registry_origin == origin
+        and not candidate.selected
+    }
+    already_managed = len(set(scope_paths) - target_paths)
+    observed_not_selected = len(
+        unselected_observed - set(scope_paths) - target_paths)
+    error_lines = [
+        line for line in excluded_lines
+        if not (line.startswith("excluded ") and line.endswith("not selected"))
+    ]
+    return {
+        "targets": len(targets),
+        "already_managed": already_managed,
+        "observed_not_selected": observed_not_selected,
+        "errors": len(error_lines),
+        "error_lines": error_lines,
+        "observed": len(observed),
+    }
+
+
 def selection_report(
     *,
     selected: list[RepositoryCandidate],

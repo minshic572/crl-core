@@ -28,6 +28,7 @@ from crl.scope_config_pages import (
     page,
     preview_page,
     start_page,
+    status_page,
 )
 
 HOSTILE = "<script>alert(1)</script>&\"quoted\""
@@ -148,10 +149,14 @@ class FormSemanticsTests(unittest.TestCase):
         node = _node(repos=[("team/app", ("stable",), False, False)])
         fragment = inventory_prefix_fragment([node], "csrf", ["app"])
         self.assertIn("type=\"checkbox\" name=\"repo\"", fragment)
-        self.assertNotIn("checked", fragment)
+        self.assertNotIn(
+            "type=\"checkbox\" name=\"repo\" value=\"team/app\" checked",
+            fragment)
         html_text = inventory_page("oci.x", [node], "csrf", ["app"])
         self.assertIn("type=\"checkbox\" name=\"repo\"", html_text)
-        self.assertNotIn("checked", html_text)
+        self.assertNotIn(
+            "type=\"checkbox\" name=\"repo\" value=\"team/app\" checked",
+            html_text)
 
     def test_inventory_carries_group_application_input(self):
         node = _node(repos=[("team/app", ("stable",), False, False)],
@@ -227,8 +232,8 @@ class R1aFirstRunAndGuidanceTests(unittest.TestCase):
         fragment = inventory_prefix_fragment([node], "csrf", ["app"])
         self.assertIn("Refetch inventory", fragment)
         self.assertIn(_esc(LONG_OPERATION_NOTE), fragment)
-        self.assertIn("Update selection", fragment)
-        self.assertIn("href=\"/scope/preview\"", fragment)
+        self.assertIn("Apply checked rows in this group", fragment)
+        self.assertNotIn("Update selection", fragment)
         self.assertNotIn("idempotency_token", fragment)
 
     def test_fragment_refetch_carries_idempotency_token_when_given(self):
@@ -297,6 +302,93 @@ class ForwardLinkTests(unittest.TestCase):
         ready = preview_page([], "", export_ready=True)
         self.assertIn("Download export", ready)
         self.assertIn("href=\"/scope/export\"", ready)
+
+
+class Batch1PageTests(unittest.TestCase):
+    """Batch 1 (N1/N3/N4/N5) page structure and copy."""
+
+    def test_navigation_on_all_pages(self):
+        bodies = [
+            page("T", "body"),
+            start_page([("a", "impl", "http://127.0.0.1:1")], [], "csrf"),
+            candidates_page(None, []),
+            preview_page([], ""),
+            status_page(None),
+            error_page("operator_input_rejected", "bad"),
+        ]
+        for html_text in bodies:
+            self.assertIn("<a href=\"/\">Dashboard</a>", html_text)
+            self.assertIn("<a href=\"/scope\">Scope home</a>", html_text)
+
+    def test_start_page_current_adapter_and_two_stage_copy(self):
+        html_text = start_page(
+            [("harbor.registry", "builtin.harbor.v1", "http://h"),
+             ("oci.registry", "builtin.oci-distribution.v1", "http://o")],
+            [], "csrf", show_continue=True,
+            current_adapter="harbor.registry")
+        self.assertIn("Current adapter: <strong>harbor.registry</strong>",
+                      html_text)
+        self.assertIn("value=\"harbor.registry\" selected", html_text)
+        self.assertNotIn("value=\"oci.registry\" selected", html_text)
+        self.assertIn("</select></label> <button type=\"submit\">Choose",
+                      html_text)
+        self.assertLess(html_text.index("</form>"),
+                        html_text.index("Continue to candidates"))
+        self.assertIn("Confirm enqueues the inclusion Operation", html_text)
+        self.assertIn("Worker then writes scope", html_text)
+        self.assertIn("Changing this list does not take effect until you "
+                      "press Choose.", html_text)
+
+    def test_summary_and_continue_links(self):
+        summary = {
+            "targets": 6, "already_managed": 30,
+            "observed_not_selected": 2, "errors": 1,
+            "error_lines": ["key_collisions: oci:team--app"],
+        }
+        html_text = inventory_page(
+            "oci.x", [], "csrf", [], summary=summary)
+        self.assertIn("Will be included/re-confirmed: 6", html_text)
+        self.assertIn("Already managed, unchanged: 30", html_text)
+        self.assertIn("Observed, not selected: 2", html_text)
+        self.assertIn("Errors/collisions: 1", html_text)
+        self.assertIn("key_collisions: oci:team--app", html_text)
+        self.assertEqual(html_text.count("Continue to preview"), 2)
+        empty = inventory_page(
+            "oci.x", [], "csrf", [],
+            summary={"targets": 0, "already_managed": 30,
+                     "observed_not_selected": 2, "errors": 0})
+        self.assertNotIn("Continue to preview", empty)
+
+    def test_preview_and_confirm_structure(self):
+        summary = {"targets": 300, "already_managed": 0,
+                   "observed_not_selected": 0, "errors": 0}
+        fragment = confirm_form(
+            300, "csrf", 3, "idem", batches=2)
+        html_text = preview_page(
+            [], "diff", fragment, summary=summary, diff_link_only=True)
+        self.assertIn("3. Review selection", html_text)
+        self.assertIn("4. Confirm selection", html_text)
+        self.assertIn("Back to selection", html_text)
+        self.assertIn("View generated configuration diff", html_text)
+        self.assertIn("href=\"/scope/diff\"", html_text)
+        self.assertNotIn("<pre>", html_text)
+        self.assertIn("name=\"confirm_ack\" value=\"on\" required",
+                      html_text)
+        self.assertIn("confirm enqueuing the inclusion Operation",
+                      html_text)
+        self.assertIn("Clear pending selection (does not remove managed "
+                      "scope)", html_text)
+        self.assertIn("This will enqueue 2 Operations", html_text)
+
+    def test_no_script_style_or_inline_handlers(self):
+        html_text = start_page(
+            [("a", "impl", "http://127.0.0.1:1")], [], "csrf",
+            current_adapter="a")
+        self.assertNotIn("<script", html_text)
+        self.assertNotIn("<style", html_text)
+        self.assertNotIn("style=", html_text)
+        self.assertNotIn("onclick=", html_text)
+        self.assertNotIn("onload=", html_text)
 
 
 if __name__ == "__main__":

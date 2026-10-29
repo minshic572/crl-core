@@ -466,6 +466,21 @@ class RouteMethodSurfaceTests(OperatorHttpCase):
         self.assertSecurityHeaders(headers)
         self.assertIn(b"harbor.obs", body)
         self.assertIn(b"oci.shop", body)
+        self.assertIn(b"<a href=\"/\">Dashboard</a>", body)
+        self.assertIn(b"<a href=\"/scope\">Scope home</a>", body)
+
+    def test_ce_ui_adapter_current_follows_choose(self):
+        _s, _h, before = self._get("/")
+        self.assertIn(b"Current adapter: <strong>(none)</strong>", before)
+        self.assertNotIn(b"Continue to candidates", before)
+        self._choose(adapter="harbor.obs")
+        _s, _h, after = self._get("/")
+        self.assertIn(
+            b"Current adapter: <strong>harbor.obs</strong>", after)
+        self.assertIn(
+            b'<option value="harbor.obs" selected>', after)
+        self.assertNotIn(b'<option value="oci.shop" selected>', after)
+        self.assertIn(b"Continue to candidates", after)
 
     def test_get_on_action_routes_is_405_without_state_change(self):
         for path in ("/inventory", "/select", "/confirm", "/clear"):
@@ -1101,6 +1116,18 @@ class ScopeGroupedSelectionCounterexampleTests(OperatorHttpCase):
         self.assertEqual(self._counts(["scope_repositories"])[
             "scope_repositories"], 0)
 
+    def test_ce_ui_batch_note_before_confirm(self):
+        repos = [f"team/repo{i:03d}" for i in range(257)]
+        self._choose(adapter="oci.shop")
+        self.assertEqual(self._post("/select", [
+            ("bulk", "\n".join(repos))])[0], 303)
+        status, _h, body = self._get("/preview")
+        self.assertEqual(status, 200)
+        self.assertIn(b"This will enqueue 2 Operations", body)
+        self.assertIn(b"batches of up to 256", body)
+        self.assertIn(b"View generated configuration diff", body)
+        self.assertNotIn(b"<pre>", body)
+
     def test_ce_reqthread_nowrite_only_enqueues(self):
         self._seed(["team/app"])
         tables = ["operations", "operation_events", "scope_repositories",
@@ -1183,6 +1210,55 @@ class ScopeProjectionCounterexampleTests(OperatorHttpCase):
         # The unobserved but authoritative row is shown and re-confirmable.
         self.assertIn(b"team/ghost", body)
         self.assertIn(b"already included; re-confirm only", body)
+
+    def test_ce_ui_stats_and_preview(self):
+        origin = "http://127.0.0.1:5200"
+        managed = [
+            (scope_repository_uri(origin, f"team/managed{i:02d}"), "shop")
+            for i in range(30)
+        ]
+        self._insert_scope_rows(managed)
+        self._choose(adapter="oci.shop")
+        for index in range(6):
+            self.runtime.session.upsert_candidate(RepositoryCandidate(
+                registry_origin=origin,
+                repository=f"team/observed{index}",
+                source="manual-single",
+                observed_at="2026-01-01T00:00:00+00:00",
+                completeness="partial",
+            ))
+        status, _headers, body = self._get("/candidates")
+        self.assertEqual(status, 200)
+        self.assertIn(b"Will be included/re-confirmed: 0", body)
+        self.assertIn(b"Already managed, unchanged: 30", body)
+        self.assertIn(b"Observed, not selected: 6", body)
+        self.assertIn(b"Errors/collisions: 0", body)
+        self.assertNotIn(b"excluded team/observed0: not selected", body)
+        self.assertNotIn(b"href=\"/scope/preview\"", body)
+        selected = [
+            ("group", "team"), ("application", SHOP),
+            *[("repo", f"team/observed{index}") for index in range(6)],
+        ]
+        self.assertEqual(self._post("/select", selected)[0], 303)
+        status, _headers, body = self._get("/candidates")
+        self.assertEqual(status, 200)
+        self.assertIn(b"Will be included/re-confirmed: 6", body)
+        self.assertIn(b"Already managed, unchanged: 30", body)
+        self.assertIn(b"Observed, not selected: 0", body)
+        self.assertEqual(body.count(b"href=\"/scope/preview\""), 2)
+        status, _headers, preview = self._get("/preview")
+        self.assertEqual(status, 200)
+        self.assertIn(b"3. Review selection", preview)
+        self.assertIn(b"4. Confirm selection", preview)
+        self.assertIn(b"Back to selection", preview)
+        self.assertIn(b"View generated configuration diff", preview)
+        self.assertIn(b"href=\"/scope/diff\"", preview)
+        self.assertNotIn(b"excluded team/observed0: not selected", preview)
+        self.assertNotIn(b"<pre>", preview)
+        status, _headers, diff = self._get("/diff")
+        self.assertEqual(status, 200)
+        self.assertIn(b"Generated configuration diff", diff)
+        self.assertIn(b"<pre>", diff)
 
     def test_b1_projection_unavailable_is_fail_closed_and_attributed(self):
         db_path = os.path.join(self._data_dir, "crl.db")
@@ -1556,7 +1632,8 @@ class HarborInventoryHttpTests(OperatorHttpCase):
         self.assertIn(b"Prefix: team", body)
         self.assertIn(b"team/app", body)
         self.assertIn(b"stable", body)
-        self.assertNotIn(b"checked", body)
+        self.assertNotIn(
+            b'type="checkbox" name="repo" value="team/app" checked', body)
         status, _h, _b = self._post("/select", [("repo", "team/app")])
         self.assertEqual(status, 303)
 
@@ -1602,7 +1679,9 @@ class HarborInventoryHttpTests(OperatorHttpCase):
         self.assertEqual(candidate.completeness, "authoritative")
         status, _headers, body = self._get("/preview")
         self.assertEqual(status, 200)
-        self.assertIn(b"source=harbor-inventory+manual-single", body)
+        self.assertIn(b"Will be included/re-confirmed: 1", body)
+        self.assertIn(b"View generated configuration diff", body)
+        self.assertNotIn(b"source=harbor-inventory+manual-single", body)
 
     def test_harbor_partial_lineage_survives_preview_and_report(self):
         self._choose()
@@ -1615,9 +1694,10 @@ class HarborInventoryHttpTests(OperatorHttpCase):
         self.assertEqual(candidate.error, "inventory_partial")
         status, _headers, body = self._get("/preview")
         self.assertEqual(status, 200)
-        self.assertIn(b"source=harbor-inventory", body)
-        self.assertIn(b"completeness=partial", body)
+        self.assertIn(b"Observed, not selected: 1", body)
         self.assertIn(b"inventory_partial", body)
+        self.assertNotIn(b"source=harbor-inventory", body)
+        self.assertNotIn(b"completeness=partial", body)
 
     def test_inventory_empty_selection_confirms_nothing(self):
         # S0 empty-selection vector on the Harbor path: enumerated but
@@ -1741,8 +1821,9 @@ class OciManualFlowHttpTests(OperatorHttpCase):
         self.assertNotIn(b"inventory authoritative", body)
         status, _headers, preview = self._get("/preview")
         self.assertEqual(status, 200)
-        self.assertIn(b"source=oci-catalog", preview)
-        self.assertIn(b"completeness=partial", preview)
+        self.assertIn(b"Observed, not selected: 2", preview)
+        self.assertNotIn(b"source=oci-catalog", preview)
+        self.assertNotIn(b"completeness=partial", preview)
 
     def test_oci_catalog_unavailable_is_partial_not_authoritative(self):
         self.oci_registry.catalog_status = 404
@@ -1823,7 +1904,7 @@ class OciManualFlowHttpTests(OperatorHttpCase):
         status, _h, body = self._get("/candidates")
         self.assertEqual(status, 200)
         self.assertIn(b"withdrawn", body)
-        self.assertIn(b"no delete instruction", body)
+        self.assertIn(b"does not remove managed scope", body)
         self.assertEqual(self.runtime.session.candidates, {})
 
     def test_auto_manual_equivalence_golden(self):
@@ -1910,7 +1991,11 @@ class R1aFirstRunAndInventoryGuardTests(OperatorHttpCase):
         self._choose()
         _s, _h, body = self._get("/candidates")
         self.assertIn(b"Refetch inventory", body)
-        self.assertIn(b"href=\"/scope/preview\"", body)
+        self.assertNotIn(b"href=\"/scope/preview\"", body)
+        self._post("/select", [("single", "team/app")])
+        self._post("/select", [("repo", "team/app")])
+        _s, _h, body = self._get("/candidates")
+        self.assertEqual(body.count(b"href=\"/scope/preview\""), 2)
 
     def test_inventory_duplicate_token_performs_zero_extra_walks(self):
         self._choose()

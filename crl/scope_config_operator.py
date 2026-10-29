@@ -96,6 +96,7 @@ from .scope_config_render import (
     render_full_document,
     resolve_collection_adapter,
     selection_report,
+    selection_summary,
     self_check,
     unified_diff,
 )
@@ -872,6 +873,7 @@ class ScopeConsoleMixin:
             session.csrf_token,
             notice=session.last_notice,
             show_continue=session.adapter_id is not None,
+            current_adapter=session.adapter_id,
         ))
 
     def _collection_adapter_id(self, session: OperatorSession) -> str:
@@ -904,6 +906,19 @@ class ScopeConsoleMixin:
             collision_lines=[],
             redrift_lines=[],
             resolved_at=None,
+        )
+
+    def _selection_summary(self, session: OperatorSession) -> dict[str, Any]:
+        targets, excluded = self._targets(session)
+        origin = _origin_of_adapter(
+            self.runtime, session.adapter_id or "") or ""
+        scope_paths, _available = _read_scope_paths(self.runtime, origin)
+        return selection_summary(
+            origin=origin,
+            scope_paths=scope_paths,
+            candidates=list(session.candidates.values()),
+            targets=targets,
+            excluded_lines=excluded,
         )
 
     def _get_candidates(self, session: OperatorSession) -> None:
@@ -939,6 +954,7 @@ class ScopeConsoleMixin:
                         notice=session.last_notice,
                         idempotency_token=_new_idempotency_token(),
                         scope_projection_ok=projection_ok,
+                        summary=self._selection_summary(session),
                     ))
                     return
         fragment = "" if session.adapter_id is None \
@@ -949,6 +965,7 @@ class ScopeConsoleMixin:
             self._report_lines(session),
             notice=session.last_notice,
             groups_fragment=fragment,
+            summary=self._selection_summary(session),
         ))
 
     def _get_preview(self, session: OperatorSession) -> None:
@@ -957,23 +974,30 @@ class ScopeConsoleMixin:
         new_text = render_full_document(self.runtime.base_raw, targets)
         fragment = ""
         if targets:
+            batches = (len(targets) + SELECTION_TARGETS_MAX - 1) \
+                // SELECTION_TARGETS_MAX
             fragment = confirm_form(
                 len(targets), session.csrf_token,
                 session.version, _new_idempotency_token(),
+                batches=batches,
             )
         self._page(200, preview_page(
             self._report_lines(session),
             unified_diff(old_text, new_text),
             fragment, notice=session.last_notice,
             export_ready=(session.confirmed
-                          and session.confirmed_version == session.version)))
+                          and session.confirmed_version == session.version),
+            summary=self._selection_summary(session),
+            diff_link_only=True,
+        ))
 
     def _get_diff(self, session: OperatorSession) -> None:
         targets, _excluded = self._targets(session)
         old_text = render_full_document(self.runtime.base_raw, [])
         new_text = render_full_document(self.runtime.base_raw, targets)
         self._page(200, preview_page(
-            self._report_lines(session), unified_diff(old_text, new_text)))
+            self._report_lines(session), unified_diff(old_text, new_text),
+            summary=self._selection_summary(session)))
 
     def _get_export(self, session: OperatorSession) -> None:
         if not session.confirmed \
@@ -1806,7 +1830,8 @@ def _inventory_prefix_fragment(
         nodes, session.csrf_token,
         sorted(handler._closed_application_keys(session)),
         idempotency_token=idempotency_token,
-        scope_projection_ok=projection_ok)
+        scope_projection_ok=projection_ok,
+        summary=handler._selection_summary(session))
 
 
 def _prefix_tree_nodes(

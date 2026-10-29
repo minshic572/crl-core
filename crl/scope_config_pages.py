@@ -65,6 +65,8 @@ def page(title: str, body: str) -> str:
         "<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n"
         f"<title>{_esc(title)}</title>\n"
         "</head>\n<body>\n"
+        "<nav><a href=\"/\">Dashboard</a> · "
+        f"<a href=\"{MOUNT_PREFIX}\">Scope home</a></nav>\n"
         f"<h1>{_esc(title)}</h1>\n"
         f"{body}\n"
         "</body>\n</html>\n"
@@ -137,39 +139,48 @@ def start_page(
     notice: str | None = None,
     *,
     show_continue: bool = False,
+    current_adapter: str | None = None,
 ) -> str:
     """Adapter choice (GET /): no network, no mutation.
 
-    v0.1 scope-grouped-selection: the first step chooses the adapter only; the
-    application is a per-group input on the candidates page.  ``applications``
-    is retained for call-site compatibility and is not rendered here.
+    The current adapter comes only from server-side session state; changing
+    the select does not take effect until the Choose button is submitted.
     """
     del applications
     note = f"<p>{_esc(notice)}</p>\n" if notice else ""
+    current = (
+        f"<p>Current adapter: <strong>{_esc(current_adapter)}</strong></p>\n"
+        if current_adapter else
+        "<p>Current adapter: <strong>(none)</strong></p>\n"
+    )
     forward = (
-        f"<p><a href=\"{MOUNT_PREFIX}/candidates\">Continue to candidates</a>"
-        f"</p>\n"
+        f"<p><a href=\"{MOUNT_PREFIX}/candidates\">"
+        "Continue to candidates</a></p>\n"
         if show_continue else ""
     )
     options = "\n".join(
-        f"<option value=\"{_esc(adapter_id)}\">"
+        f"<option value=\"{_esc(adapter_id)}\""
+        f"{' selected' if adapter_id == current_adapter else ''}>"
         f"{_esc(adapter_id)} ({_esc(implementation)}; {_esc(origin)})"
         f"</option>"
         for adapter_id, implementation, origin in adapters
     )
     return page(
         "Scope configuration operator",
-        f"<p>Explicit-scope configuration assistant. This tool only builds "
-        f"candidate configuration fragments in memory; nothing is written "
-        f"anywhere until an administrator downloads and reviews the output."
-        f"</p>\n{note}{forward}"
+        f"<p>Selection and preview happen only in the server-side session. "
+        f"Confirm enqueues the inclusion Operation; the Worker then writes "
+        f"scope, creates the application and imports artifacts. Export is "
+        f"only an optional copy.</p>\n{note}{current}"
         f"<h2>1. Choose adapter</h2>\n"
         f"<form method=\"post\" action=\"{MOUNT_PREFIX}/select\">\n"
         f"{_hidden_csrf(csrf_token)}"
-        f"<p><label>Registry adapter<br>\n"
-        f"<select name=\"adapter_id\">\n{options}\n</select></label></p>\n"
-        f"<p><button type=\"submit\">Choose</button></p>\n"
-        f"</form>\n",
+        f"<p><label>Registry adapter "
+        f"<select name=\"adapter_id\">\n{options}\n</select></label> "
+        f"<button type=\"submit\">Choose</button></p>\n"
+        f"<p>Changing this list does not take effect until you press "
+        f"Choose.</p>\n"
+        f"</form>\n"
+        f"{forward}",
     )
 
 
@@ -179,6 +190,35 @@ def _application_datalist(applications: list[str]) -> str:
     return f"<datalist id=\"scope-applications\">\n{options}\n</datalist>\n"
 
 
+def _summary_fragment(summary: dict | None) -> str:
+    if not summary:
+        return ""
+    errors = summary.get("error_lines") or []
+    details = ""
+    if summary.get("errors", 0) > 0 and errors:
+        lines = "".join(f"<li>{_esc(line)}</li>\n" for line in errors)
+        details = f"<h4>Error/collision details</h4>\n<ul>\n{lines}</ul>\n"
+    return (
+        "<h3>Selection summary</h3>\n<ul>\n"
+        f"<li>Will be included/re-confirmed: "
+        f"{_esc(summary.get('targets', 0))}</li>\n"
+        f"<li>Already managed, unchanged: "
+        f"{_esc(summary.get('already_managed', 0))}</li>\n"
+        f"<li>Observed, not selected: "
+        f"{_esc(summary.get('observed_not_selected', 0))}</li>\n"
+        f"<li>Errors/collisions: {_esc(summary.get('errors', 0))}</li>\n"
+        "</ul>\n"
+        f"{details}")
+
+
+def _continue_link(summary: dict | None) -> str:
+    if not summary or summary.get("targets", 0) <= 0:
+        return ""
+    return (
+        f"<p><a href=\"{MOUNT_PREFIX}/preview\">"
+        "Continue to preview</a></p>\n")
+
+
 def inventory_prefix_fragment(
     nodes: list[dict],
     csrf_token: str,
@@ -186,13 +226,14 @@ def inventory_prefix_fragment(
     *,
     idempotency_token: str | None = None,
     scope_projection_ok: bool = True,
+    summary: dict | None = None,
 ) -> str:
     """Prefix-folded inventory fragment with per-group application inputs.
 
     *nodes* is the display-only path-prefix tree: each node carries its
     ``prefix``/``depth``, subtree ``included``/``not_included`` counts, the
     group ``application`` input value and the node's direct ``repos`` rows.
-    Counts and folding are display only — every selection is an explicit
+    Grouping and folding are display only — every selection is an explicit
     per-repository value and no prefix ever authorizes.  Each node renders its
     own form so the group application input and the checked rows bind
     unambiguously; repository boxes default unchecked.  Already-included rows
@@ -206,7 +247,9 @@ def inventory_prefix_fragment(
         "counts below are fail-closed and may be incomplete. Selection that "
         "depends on them is refused.</p>\n")
     parts = [
-        "<h2>2. Repositories by path prefix (display only)</h2>\n",
+        "<h2>2. Repositories by path prefix</h2>\n",
+        "<p>Grouping is display-only; selection is per repository.</p>\n",
+        _continue_link(summary),
         degradation,
         f"<p>{_esc(LONG_OPERATION_NOTE)}</p>\n",
         f"<form method=\"post\" action=\"{MOUNT_PREFIX}/inventory\">\n"
@@ -232,12 +275,16 @@ def inventory_prefix_fragment(
             f"{_hidden_csrf(csrf_token)}"
             f"<input type=\"hidden\" name=\"group\" "
             f"value=\"{_esc(prefix)}\">\n"
-            f"<p><label>Application for this group (blank = default)<br>\n"
+            f"<p><label>Application for this group "
+            f"(blank = default; a key is neither identity nor "
+            f"authorization)<br>\n"
             f"<input type=\"text\" name=\"application\" size=\"32\" "
             f"value=\"{_esc(node['application'])}\" "
             f"placeholder=\"{_esc(suggested)}\" "
             f"list=\"scope-applications\"></label></p>\n"
-            f"<p><label>Optional nickname for this group<br>\n"
+            f"<p><label>Optional nickname for this group "
+            f"(display only; may repeat; not identity; not "
+            f"authorization)<br>\n"
             f"<input type=\"text\" name=\"display_name\" size=\"32\" "
             f"value=\"{_esc(node.get('display_name', ''))}\"></label></p>\n")
         for repo in node["repos"]:
@@ -257,18 +304,17 @@ def inventory_prefix_fragment(
             f"<p><button type=\"submit\" name=\"select_group\" value=\"1\">"
             f"Select all not-included under this prefix "
             f"({node['not_included']})</button> "
-            f"<button type=\"submit\">Update selection</button></p>\n"
+            f"<button type=\"submit\">Apply checked rows in this group"
+            f"</button></p>\n"
             "</form>\n")
     parts.append(
         f"<form method=\"post\" action=\"{MOUNT_PREFIX}/select\">\n"
         f"{_hidden_csrf(csrf_token)}"
-        "<p><label>Withdraw a repository from the selection<br>\n"
+        "<p><label>Withdraw a repository from the pending selection "
+        "(does not remove managed scope)<br>\n"
         "<input type=\"text\" name=\"withdraw\" size=\"48\"></label></p>\n"
         "<p><button type=\"submit\">Withdraw</button></p>\n"
-        "</form>\n"
-        f"<p>After updating, continue to "
-        f"<a href=\"{MOUNT_PREFIX}/preview\">preview</a> "
-        "to review the candidate diff.</p>\n")
+        "</form>\n")
     return "".join(parts)
 
 
@@ -281,6 +327,7 @@ def inventory_page(
     *,
     idempotency_token: str | None = None,
     scope_projection_ok: bool = True,
+    summary: dict | None = None,
 ) -> str:
     """Inventory entry page with unchecked boxes and prefix folding.
 
@@ -295,7 +342,9 @@ def inventory_page(
         context + note + inventory_prefix_fragment(
             nodes, csrf_token, applications,
             idempotency_token=idempotency_token,
-            scope_projection_ok=scope_projection_ok))
+            scope_projection_ok=scope_projection_ok,
+            summary=summary)
+        + _summary_fragment(summary) + _continue_link(summary))
 
 
 def manual_page(
@@ -338,39 +387,70 @@ def confirm_form(
     csrf_token: str,
     version: int,
     idempotency_token: str,
+    *,
+    batches: int | None = None,
 ) -> str:
     """Confirmation gate fragment (embedded in the preview page).
 
     v0.1 scope-discovery-sync: confirmation is repository-level (each selected
     repository is followed for all of its CURRENT tags), so only the repository
-    count is shown — tags/digests are no longer a selection input.
+    count is shown — tags/digests are no longer a selection input.  ``required``
+    is browser UX only; the server-side ack check remains authoritative.
     """
+    batch_note = ""
+    if batches is not None and batches > 1:
+        batch_note = (
+            f"<p>This will enqueue {_esc(batches)} Operations "
+            f"(batches of up to 256).</p>\n")
     return (
         f"<h2>4. Confirm selection</h2>\n"
         f"<p>{repos} repositories selected (all current tags of each).</p>\n"
+        f"{batch_note}"
         f"<form method=\"post\" action=\"{MOUNT_PREFIX}/confirm\">\n"
         f"{_hidden_csrf(csrf_token)}"
         f"{_hidden_idempotency(idempotency_token)}"
         f"<input type=\"hidden\" name=\"version\" value=\"{version}\">\n"
         f"<p><label><input type=\"checkbox\" name=\"confirm_ack\" "
-        f"value=\"on\"> I have reviewed the selection above and confirm "
-        f"it as a download-only candidate.</label></p>\n"
+        f"value=\"on\" required> I have reviewed the selection and confirm "
+        f"enqueuing the inclusion Operation.</label></p>\n"
         f"<p><button type=\"submit\">Confirm</button></p>\n"
         f"</form>\n"
         f"<form method=\"post\" action=\"{MOUNT_PREFIX}/clear\">\n"
         f"{_hidden_csrf(csrf_token)}"
-        f"<p><button type=\"submit\">Clear session</button></p>\n"
+        f"<p><button type=\"submit\">Clear pending selection "
+        f"(does not remove managed scope)</button></p>\n"
         f"</form>\n"
     )
 
 
 def preview_page(
-    report_lines: list[str], diff_text: str, confirm_fragment: str = "",
-    notice: str | None = None, export_ready: bool = False,
+    report_lines: list[str],
+    diff_text: str,
+    confirm_fragment: str = "",
+    notice: str | None = None,
+    export_ready: bool = False,
+    *,
+    summary: dict | None = None,
+    diff_link_only: bool = False,
 ) -> str:
-    """Read-only preview: selection report, deterministic diff, confirm gate."""
+    """Read-only preview: summary, diff link/contents and confirm gate."""
     note = f"<p>{_esc(notice)}</p>\n" if notice else ""
-    report = "".join(f"<li>{_esc(line)}</li>\n" for line in report_lines)
+    if summary is not None:
+        report = _summary_fragment(summary)
+    else:
+        report = "<ul>\n" + "".join(
+            f"<li>{_esc(line)}</li>\n" for line in report_lines) + "</ul>\n"
+    if diff_link_only:
+        diff = (
+            f"<h2>Generated configuration diff</h2>\n"
+            f"<p><a href=\"{MOUNT_PREFIX}/diff\">"
+            "View generated configuration diff</a></p>\n"
+            "<p>This is a configuration target preview, not written "
+            "scope.</p>\n")
+    else:
+        diff = (
+            f"<h2>Generated configuration diff (context: 3 lines)</h2>\n"
+            f"<pre>{_esc(diff_text) if diff_text else '(no changes)'}</pre>\n")
     download = (
         f"<p>Next: <a href=\"{MOUNT_PREFIX}/export\">Download export</a></p>\n"
         if export_ready else ""
@@ -378,10 +458,11 @@ def preview_page(
     return page(
         "Scope configuration operator",
         f"{note}"
-        f"<h2>Selection report</h2>\n<ul>\n{report}</ul>\n"
-        f"<h2>Candidate diff (context: 3 lines)</h2>\n"
-        f"<pre>{_esc(diff_text) if diff_text else '(no changes)'}</pre>\n"
-        f"{confirm_fragment}{download}",
+        f"<h2>3. Review selection</h2>\n"
+        f"{report}"
+        f"<p><a href=\"{MOUNT_PREFIX}/candidates\">"
+        "Back to selection</a></p>\n"
+        f"{diff}{confirm_fragment}{download}",
     )
 
 
@@ -390,15 +471,24 @@ def candidates_page(
     report_lines: list[str],
     notice: str | None = None,
     groups_fragment: str = "",
+    *,
+    summary: dict | None = None,
 ) -> str:
     """Read-only rendering of the current in-memory selection state."""
     note = f"<p>{_esc(notice)}</p>\n" if notice else ""
     context = f"<p>Adapter: {_esc(adapter_id or '(none)')}</p>\n"
-    report = "".join(f"<li>{_esc(line)}</li>\n" for line in report_lines)
+    if summary is not None:
+        report = _summary_fragment(summary)
+    else:
+        report = (
+            "<ul>\n" + "".join(
+                f"<li>{_esc(line)}</li>\n" for line in report_lines)
+            + "</ul>\n")
     return page(
         "Scope configuration operator",
         f"{context}{note}{groups_fragment}"
-        f"<h2>Current candidates</h2>\n<ul>\n{report}</ul>\n"
+        f"<h2>Current candidates</h2>\n{report}"
+        f"{_continue_link(summary)}"
         f"<p><a href=\"{MOUNT_PREFIX}/\">Back to start</a></p>\n",
     )
 
