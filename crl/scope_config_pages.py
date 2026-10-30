@@ -132,6 +132,24 @@ def _hidden_idempotency(token: str) -> str:
     )
 
 
+def _start_new_form(csrf_token: str) -> str:
+    return (
+        f"<form method=\"post\" action=\"{MOUNT_PREFIX}/clear\">\n"
+        f"{_hidden_csrf(csrf_token)}"
+        "<p><button type=\"submit\">Start new selection</button></p>\n"
+        "</form>\n"
+    )
+
+
+def _confirmed_fragment(csrf_token: str) -> str:
+    return (
+        "<p><strong>Selection confirmed and enqueued.</strong></p>\n"
+        f"<p><a href=\"{MOUNT_PREFIX}/status\">View status</a> · "
+        f"<a href=\"{MOUNT_PREFIX}/export\">Download export</a></p>\n"
+        f"{_start_new_form(csrf_token)}"
+    )
+
+
 def start_page(
     adapters: list[tuple[str, str, str]],
     applications: list[str],
@@ -140,6 +158,7 @@ def start_page(
     *,
     show_continue: bool = False,
     current_adapter: str | None = None,
+    confirmed: bool = False,
 ) -> str:
     """Adapter choice (GET /): no network, no mutation.
 
@@ -147,12 +166,13 @@ def start_page(
     the select does not take effect until the Choose button is submitted.
     """
     del applications
-    note = f"<p>{_esc(notice)}</p>\n" if notice else ""
+    note = f"<p>{_esc(notice)}</p>\n" if notice and not confirmed else ""
     current = (
         f"<p>Current adapter: <strong>{_esc(current_adapter)}</strong></p>\n"
         if current_adapter else
         "<p>Current adapter: <strong>(none)</strong></p>\n"
     )
+    confirmed_html = _confirmed_fragment(csrf_token) if confirmed else ""
     forward = (
         f"<p><a href=\"{MOUNT_PREFIX}/candidates\">"
         "Continue to candidates</a></p>\n"
@@ -170,7 +190,7 @@ def start_page(
         f"<p>Selection and preview happen only in the server-side session. "
         f"Confirm enqueues the inclusion Operation; the Worker then writes "
         f"scope, creates the application and imports artifacts. Export is "
-        f"only an optional copy.</p>\n{note}{current}"
+        f"only an optional copy.</p>\n{note}{current}{confirmed_html}"
         f"<h2>1. Choose adapter</h2>\n"
         f"<form method=\"post\" action=\"{MOUNT_PREFIX}/select\">\n"
         f"{_hidden_csrf(csrf_token)}"
@@ -180,7 +200,8 @@ def start_page(
         f"<p>Changing this list does not take effect until you press "
         f"Choose.</p>\n"
         f"</form>\n"
-        f"{forward}",
+        f"{forward}"
+        f"{_start_new_form(csrf_token) if not confirmed else ''}",
     )
 
 
@@ -563,9 +584,11 @@ def candidates_page(
     groups_fragment: str = "",
     *,
     summary: dict | None = None,
+    csrf_token: str | None = None,
+    confirmed: bool = False,
 ) -> str:
     """Read-only rendering of the current in-memory selection state."""
-    note = f"<p>{_esc(notice)}</p>\n" if notice else ""
+    note = f"<p>{_esc(notice)}</p>\n" if notice and not confirmed else ""
     context = f"<p>Adapter: {_esc(adapter_id or '(none)')}</p>\n"
     if summary is not None:
         report = _summary_fragment(summary)
@@ -574,16 +597,23 @@ def candidates_page(
             "<ul>\n" + "".join(
                 f"<li>{_esc(line)}</li>\n" for line in report_lines)
             + "</ul>\n")
+    confirmed_html = _confirmed_fragment(csrf_token) \
+        if confirmed and csrf_token else ""
+    start_new = _start_new_form(csrf_token) \
+        if csrf_token and not confirmed else ""
     return page(
         "Scope configuration operator",
-        f"{context}{note}{groups_fragment}"
+        f"{context}{note}{confirmed_html}{groups_fragment}"
         f"<h2>Current candidates</h2>\n{report}"
-        f"{_continue_link(summary)}"
+        f"{_continue_link(summary)}{start_new}"
         f"<p><a href=\"{MOUNT_PREFIX}/\">Back to start</a></p>\n",
     )
 
 
-def status_page(detail: dict | None, notice: str | None = None) -> str:
+def status_page(
+    detail: dict | None, notice: str | None = None,
+    *, csrf_token: str | None = None,
+) -> str:
     """Read-only Operation status view (v0.1 Slice 1 §6).
 
     *detail* is the bounded, server-side projection of the enqueued
@@ -592,13 +622,15 @@ def status_page(detail: dict | None, notice: str | None = None) -> str:
     this session.  Every field is escaped; no external text is rendered raw.
     """
     note = f"<p>{_esc(notice)}</p>\n" if notice else ""
+    start_new = _start_new_form(csrf_token) if csrf_token else ""
     if not detail:
         return page(
             "Scope configuration operator",
             f"{note}<h2>Sync operation</h2>\n"
             f"<p>No sync Operation was enqueued in this session.</p>\n"
             f"<p><a href=\"{MOUNT_PREFIX}/preview\">Back to preview</a> · "
-            f"<a href=\"{MOUNT_PREFIX}/\">Back to start</a></p>\n",
+            f"<a href=\"{MOUNT_PREFIX}/\">Back to start</a></p>\n"
+            f"{start_new}",
         )
     events = detail.get("events", [])
     rows = "".join(
@@ -622,5 +654,6 @@ def status_page(detail: dict | None, notice: str | None = None) -> str:
         f"<h3>Recent events</h3>\n<ul>\n{rows}</ul>\n"
         f"<p><a href=\"{MOUNT_PREFIX}/status\">Refresh</a> · "
         f"<a href=\"{MOUNT_PREFIX}/preview\">Back to preview</a> · "
-        f"<a href=\"{MOUNT_PREFIX}/\">Back to start</a></p>\n",
+        f"<a href=\"{MOUNT_PREFIX}/\">Back to start</a></p>\n"
+        f"{start_new}",
     )

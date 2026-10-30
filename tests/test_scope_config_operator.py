@@ -1488,6 +1488,72 @@ class ScopeProjectionCounterexampleTests(OperatorHttpCase):
         self.assertIn(b"Generated configuration diff", diff)
         self.assertIn(b"<pre>", diff)
 
+    def test_ce_ui_selected_excludes_included_rows(self):
+        origin = "http://127.0.0.1:5200"
+        managed = scope_repository_uri(origin, "team/managed")
+        self._insert_scope_rows([(managed, "shop")])
+        self._choose(adapter="oci.shop")
+        self._post("/select", [("single", "team/managed")])
+        self._post("/select", [("single", "team/pending")])
+        status, _h, body = self._get("/candidates")
+        self.assertEqual(status, 200)
+        self.assertIn(b"1 included, 1 not included, 1 selected", body)
+        # Included rows are excluded from selected; the unmanaged pending row
+        # can still be deselected.
+        self.assertEqual(self._post("/select", [
+            ("group", "team"), ("application", SHOP)])[0], 303)
+        status, _h, body = self._get("/candidates")
+        self.assertEqual(status, 200)
+        self.assertIn(b"1 included, 1 not included, 0 selected", body)
+
+    def test_ce_ui_confirmed_state_status_export_and_start_new(self):
+        self._choose(adapter="oci.shop")
+        self._post("/select", [("single", "team/app")])
+        self._post("/select", [
+            ("group", "team"), ("application", SHOP), ("select_group", "1")])
+        version = self.runtime.session.version
+        status, _h, _b = self._post(
+            "/confirm", [("version", str(version)),
+                         ("confirm_ack", "on")])
+        self.assertEqual(status, 303)
+        for path in ("/", "/candidates"):
+            status, _h, body = self._get(path)
+            self.assertEqual(status, 200, path)
+            self.assertIn(b"Selection confirmed and enqueued", body)
+            self.assertNotIn(b"Enqueued 1 sync Operation", body)
+            self.assertIn(b"View status", body)
+            self.assertIn(b"Download export", body)
+            self.assertIn(b"Start new selection", body)
+        status, _h, status_body = self._get("/status")
+        self.assertEqual(status, 200)
+        self.assertIn(b"Sync operation", status_body)
+        self.assertIn(b"Start new selection", status_body)
+        status, _h, _export = self._get("/export")
+        self.assertEqual(status, 200)
+        conn = connect(os.path.join(self._data_dir, "crl.db"))
+        try:
+            before = conn.execute(
+                "SELECT COUNT(*) AS n FROM scope_repositories"
+            ).fetchone()["n"]
+        finally:
+            conn.close()
+        self.assertEqual(self._post("/clear", [])[0], 303)
+        self.assertIsNone(self.runtime.session.adapter_id)
+        self.assertEqual(self.runtime.session.candidates, {})
+        self.assertIsNone(self.runtime.session.last_notice)
+        self.assertFalse(self.runtime.session.confirmed)
+        status, _h, body = self._get("/")
+        self.assertEqual(status, 200)
+        self.assertNotIn(b"Selection confirmed and enqueued", body)
+        conn = connect(os.path.join(self._data_dir, "crl.db"))
+        try:
+            after = conn.execute(
+                "SELECT COUNT(*) AS n FROM scope_repositories"
+            ).fetchone()["n"]
+        finally:
+            conn.close()
+        self.assertEqual(after, before)
+
     def test_b1_projection_unavailable_is_fail_closed_and_attributed(self):
         db_path = os.path.join(self._data_dir, "crl.db")
         with open(db_path, "wb") as handle:

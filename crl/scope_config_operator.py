@@ -867,13 +867,16 @@ class ScopeConsoleMixin:
             self._get_status(session)
 
     def _get_start(self, session: OperatorSession) -> None:
+        confirmed = (session.confirmed
+                     and session.confirmed_version == session.version)
         self._page(200, start_page(
             self.runtime.registry_adapters(),
             self.runtime.applications(),
             session.csrf_token,
-            notice=session.last_notice,
+            notice=None if confirmed else session.last_notice,
             show_continue=session.adapter_id is not None,
             current_adapter=session.adapter_id,
+            confirmed=confirmed,
         ))
 
     def _collection_adapter_id(self, session: OperatorSession) -> str:
@@ -963,9 +966,14 @@ class ScopeConsoleMixin:
         self._page(200, candidates_page(
             session.adapter_id,
             self._report_lines(session),
-            notice=session.last_notice,
+            notice=None if (session.confirmed
+                            and session.confirmed_version == session.version)
+            else session.last_notice,
             groups_fragment=fragment,
             summary=self._selection_summary(session),
+            csrf_token=session.csrf_token,
+            confirmed=(session.confirmed
+                       and session.confirmed_version == session.version),
         ))
 
     def _get_preview(self, session: OperatorSession) -> None:
@@ -1025,7 +1033,11 @@ class ScopeConsoleMixin:
         """Render the last enqueued sync Operation (read-only, zero network)."""
         detail = _project_selection_operation(
             self.runtime.data_dir, session.last_operation_id)
-        self._page(200, status_page(detail, notice=session.last_notice))
+        confirmed = (session.confirmed
+                     and session.confirmed_version == session.version)
+        self._page(200, status_page(
+            detail, notice=None if confirmed else session.last_notice,
+            csrf_token=session.csrf_token))
 
     # -- POST (mutations; Host/Origin/CSRF gates) ---------------------------------
 
@@ -1936,7 +1948,7 @@ def _prefix_tree_nodes(
             and _path_under_prefix(prefix, repo["repository"]))
         entry["selected"] = sum(
             1 for repo in all_repos
-            if repo["selected"]
+            if repo["selected"] and not repo["included"]
             and _path_under_prefix(prefix, repo["repository"]))
     return [nodes[prefix] for prefix in sorted(nodes)], projection_ok
 

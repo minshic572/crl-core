@@ -417,6 +417,30 @@ class Batch1PageTests(unittest.TestCase):
         self.assertNotIn("<style", html_text)
         self.assertNotIn("style=", html_text)
 
+    def test_confirmed_state_and_start_new_entry(self):
+        start = start_page(
+            [("a", "impl", "http://127.0.0.1:1")], [], "csrf",
+            notice="Enqueued 1 sync Operation(s)", show_continue=True,
+            current_adapter="a", confirmed=True)
+        self.assertIn("Selection confirmed and enqueued", start)
+        self.assertNotIn("Enqueued 1 sync Operation(s)", start)
+        self.assertIn("View status", start)
+        self.assertIn("Download export", start)
+        self.assertIn("Start new selection", start)
+        self.assertIn('action="/scope/clear"', start)
+        candidates = candidates_page(
+            "a", [], notice="Enqueued 1 sync Operation(s)",
+            csrf_token="csrf", confirmed=True)
+        self.assertIn("Selection confirmed and enqueued", candidates)
+        self.assertNotIn("Enqueued 1 sync Operation(s)", candidates)
+        self.assertIn("Start new selection", candidates)
+        status = status_page(None, csrf_token="csrf")
+        self.assertIn("Start new selection", status)
+        for html_text in (start, candidates, status):
+            self.assertNotIn("<script", html_text)
+            self.assertNotIn("<style", html_text)
+            self.assertNotIn("style=", html_text)
+
     def test_no_script_style_or_inline_handlers(self):
         html_text = start_page(
             [("a", "impl", "http://127.0.0.1:1")], [], "csrf",
