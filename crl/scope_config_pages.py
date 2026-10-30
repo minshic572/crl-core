@@ -189,8 +189,9 @@ def start_page(
         "Scope configuration operator",
         f"<p>Selection and preview happen only in the server-side session. "
         f"Confirm enqueues the inclusion Operation; the Worker then writes "
-        f"scope, creates the application and imports artifacts. Export is "
-        f"only an optional copy.</p>\n{note}{current}{confirmed_html}"
+        f"scope with application default, creating or reusing that "
+        f"application as needed, and imports artifacts. Export is only an "
+        f"optional copy.</p>\n{note}{current}{confirmed_html}"
         f"<h2>1. Choose adapter</h2>\n"
         f"<form method=\"post\" action=\"{MOUNT_PREFIX}/select\">\n"
         f"{_hidden_csrf(csrf_token)}"
@@ -203,12 +204,6 @@ def start_page(
         f"{forward}"
         f"{_start_new_form(csrf_token) if not confirmed else ''}",
     )
-
-
-def _application_datalist(applications: list[str]) -> str:
-    options = "\n".join(
-        f"<option value=\"{_esc(slug)}\"></option>" for slug in applications)
-    return f"<datalist id=\"scope-applications\">\n{options}\n</datalist>\n"
 
 
 def _summary_fragment(summary: dict | None) -> str:
@@ -278,12 +273,11 @@ def inventory_prefix_fragment(
     scope_projection_ok: bool = True,
     summary: dict | None = None,
 ) -> str:
-    """Prefix-folded inventory fragment with per-group application inputs.
+    """Prefix-folded inventory fragment with per-group repository rows.
 
     *nodes* is the display-only path-prefix tree: each node carries its
-    ``prefix``/``depth``, subtree ``included``/``not_included`` counts, the
-    group ``application`` input value and the node's direct ``repos`` rows.
-    Grouping and folding are display only — every selection is an explicit
+    ``prefix``/``depth``, subtree counts and direct ``repos`` rows.
+    Grouping and folding are display only; every selection is an explicit
     per-repository value and no prefix ever authorizes.  Nested native
     ``<details>`` elements render the hierarchy; each group's form lives
     outside the tree and controls associate with it through ``form="g-N"``.
@@ -292,6 +286,7 @@ def inventory_prefix_fragment(
     """
     idem = _hidden_idempotency(idempotency_token) \
         if idempotency_token else ""
+    del applications
     by_prefix, children, ordered = _tree_layout(nodes)
     form_ids = {prefix: f"g-{index}"
                 for index, prefix in enumerate(ordered)}
@@ -309,24 +304,7 @@ def inventory_prefix_fragment(
         node = by_prefix[prefix]
         form_id = form_ids[prefix]
         label = prefix if prefix else "(root)"
-        suggested = node.get("placeholder") or "default"
-        body = [
-            f"<p><label>Application for newly included rows in this group "
-            f"(blank = default; included rows keep their original "
-            f"application; a key is neither identity nor "
-            f"authorization)<br>\n"
-            f"<input type=\"text\" name=\"application\" size=\"32\" "
-            f"form=\"{form_id}\" "
-            f"value=\"{_esc(node['application'])}\" "
-            f"placeholder=\"{_esc(suggested)}\" "
-            f"list=\"scope-applications\"></label></p>\n",
-            f"<p><label>Optional nickname for newly included rows in this "
-            f"group (display only; may repeat; not identity; not "
-            f"authorization)<br>\n"
-            f"<input type=\"text\" name=\"display_name\" size=\"32\" "
-            f"form=\"{form_id}\" "
-            f"value=\"{_esc(node.get('display_name', ''))}\"></label></p>\n",
-        ]
+        body: list[str] = []
         for repo in node["repos"]:
             repository = repo["repository"]
             tag_text = ", ".join(repo["tags"][:20])
@@ -379,7 +357,6 @@ def inventory_prefix_fragment(
         f"<p><button type=\"submit\" name=\"refetch\" value=\"1\">"
         f"Refetch inventory</button></p>\n"
         f"</form>\n",
-        _application_datalist(applications),
         "".join(group_forms),
     ]
     roots = [
@@ -431,12 +408,12 @@ def manual_page(
     notice: str | None = None,
 ) -> str:
     """Generic-OCI manual import: single, bulk, and file inputs."""
+    del application
     note = f"<p>{_esc(notice)}</p>\n" if notice else ""
     report = "".join(f"<li>{_esc(line)}</li>\n" for line in report_lines)
     return page(
         "Scope configuration operator",
-        f"<p>Adapter: {_esc(adapter_id)}; "
-        f"application: {_esc(application)}</p>\n{note}"
+        f"<p>Adapter: {_esc(adapter_id)}</p>\n{note}"
         f"<h2>2. Manual repository input (no catalog probing)</h2>\n"
         f"<form method=\"post\" action=\"{MOUNT_PREFIX}/select\">\n"
         f"{_hidden_csrf(csrf_token)}"
@@ -461,21 +438,14 @@ def manual_page(
 def _target_list_fragment(targets: list[dict] | None) -> str:
     if targets is None:
         return ""
-    grouped: dict[str, list[str]] = {}
+    repositories: list[str] = []
     for target in targets:
-        application = str(target.get("application", ""))
         locator = target.get("locator") or {}
-        repository = str(locator.get("repository", ""))
-        grouped.setdefault(application, []).append(repository)
-    rows: list[str] = []
-    for application in sorted(grouped):
-        rows.append(f"<h3>Application: <code>{_esc(application)}</code></h3>\n<ul>\n")
-        for repository in sorted(grouped[application]):
-            rows.append(
-                f"<li>application <code>{_esc(application)}</code> · "
-                f"repository <code>{_esc(repository)}</code></li>\n")
-        rows.append("</ul>\n")
-    return "".join(rows)
+        repositories.append(str(locator.get("repository", "")))
+    rows = "".join(
+        f"<li><code>{_esc(repository)}</code></li>\n"
+        for repository in sorted(repositories))
+    return f"<ul>\n{rows}</ul>\n"
 
 
 def confirm_form(

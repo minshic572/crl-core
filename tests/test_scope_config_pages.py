@@ -159,12 +159,13 @@ class FormSemanticsTests(unittest.TestCase):
             "type=\"checkbox\" name=\"repo\" value=\"team/app\" checked",
             html_text)
 
-    def test_inventory_carries_group_application_input(self):
-        node = _node(repos=[("team/app", ("stable",), False, False)],
-                     application="shop")
+    def test_inventory_has_no_application_or_nickname_input(self):
+        node = _node(repos=[("team/app", ("stable",), False, False)])
         fragment = inventory_prefix_fragment([node], "csrf", ["app"])
-        self.assertIn("name=\"application\"", fragment)
-        self.assertIn("value=\"shop\"", fragment)
+        self.assertNotIn('name="application"', fragment)
+        self.assertNotIn('name="display_name"', fragment)
+        self.assertNotIn("<datalist", fragment)
+        self.assertNotIn("scope-applications", fragment)
         self.assertIn("name=\"group\" value=\"team\"", fragment)
         self.assertIn("Select all not-included under this prefix", fragment)
 
@@ -384,9 +385,12 @@ class Batch1PageTests(unittest.TestCase):
         self.assertNotIn("Already managed, unchanged", html_text)
         self.assertIn("<details open><summary>3 repositories</summary>",
                       html_text)
-        self.assertEqual(html_text.count("repository <code>"), 3)
-        self.assertIn("application <code>app-a</code>", html_text)
-        self.assertIn("repository <code>team/a</code>", html_text)
+        self.assertEqual(html_text.count("repository <code>"), 0)
+        self.assertEqual(html_text.count("<li><code>team/"), 3)
+        self.assertIn("<code>team/a</code>", html_text)
+        self.assertNotIn("name=\"application\"", html_text)
+        self.assertNotIn("name=\"display_name\"", html_text)
+        self.assertNotIn("<datalist", html_text)
         self.assertIn("key_collisions: oci:team--a", html_text)
         self.assertIn("Back to selection", html_text)
         self.assertIn("View generated configuration diff", html_text)
@@ -487,8 +491,7 @@ class _TreeParser(HTMLParser):
         elif tag in ("input", "button"):
             if self._form_depth:
                 self.forms[-1]["inputs"].append(attrs.get("name"))
-            if attrs.get("name") in (
-                    "application", "display_name", "repo", "select_group"):
+            if attrs.get("name") in ("repo", "select_group"):
                 self.controls.append({"tag": tag, **attrs})
 
     def handle_endtag(self, tag):
@@ -509,7 +512,6 @@ def _tree_nodes() -> list[dict]:
         return {
             "prefix": prefix, "depth": depth,
             "included": included, "not_included": not_included,
-            "application": "", "display_name": "", "placeholder": "default",
             "repos": [
                 {"repository": repo, "tags": ("stable",),
                  "selected": selected, "included": is_included}
@@ -563,7 +565,7 @@ class Batch2TreeTests(unittest.TestCase):
                 continue
             self.assertEqual(form["action"], "/scope/select")
             self.assertEqual(sorted(form["inputs"]), ["csrf_token", "group"])
-        self.assertEqual(len(self.parser.controls), 13)
+        self.assertEqual(len(self.parser.controls), 5)
         for control in self.parser.controls:
             self.assertIn(control.get("form"), form_ids)
 

@@ -23,12 +23,12 @@ from crl.operations.queue import normalize_selection_request
 from crl.scope_config_operator import (
     OperatorError,
     ScopeConsoleMixin,
-    _prefix_tree_nodes,
     _redact_secret_values,
 )
 from crl.scope_config_pages import error_page
-from crl.scope_config_session import OperatorSession, RepositoryCandidate
+from crl.scope_config_session import OperatorSession
 from crl.scope_repositories import (
+    ScopePersistenceError,
     record_managed_repositories,
     repository_is_in_scope,
     scope_repository_uri,
@@ -261,43 +261,6 @@ class ApplicationIdentityTests(unittest.TestCase):
         finally:
             conn.close()
 
-    def test_ce_app_closed_set(self):
-        from crl.application_identity import DEFAULT_APPLICATION
-        from crl.scope_config_operator import OperatorRuntime
-        doc = validate_and_build_config_v2(_raw_doc(applications=[
-            {"slug": APP_A}]))
-        session = OperatorSession(csrf_token="c" * 64)
-        session.adapter_id = "harbor.obs"
-        runtime = OperatorRuntime(
-            doc=doc, base_raw=_raw_doc(applications=[{"slug": APP_A}]),
-            assembly=None, resolver=None, listen_host="127.0.0.1",
-            port=8080, session=session, data_dir=self.data_dir)
-        session.upsert_candidate(RepositoryCandidate(
-            registry_origin=HARBOR_ORIGIN, repository="acme/app",
-            source="manual-single", observed_at="t",
-            completeness="partial"))
-        handler = _ClosedSetHandler(runtime)
-        closed = handler._closed_application_keys(session)
-        node_key = "127.0.0.1:5199/acme"
-        self.assertIn(DEFAULT_APPLICATION, closed)
-        self.assertIn(APP_A, closed)
-        self.assertIn(node_key, closed)
-        self.assertEqual(
-            handler._require_closed_application(session, node_key), node_key)
-        with self.assertRaises(OperatorError) as raised:
-            handler._require_closed_application(session, "evil")
-        self.assertEqual(raised.exception.code, "operator_unknown_application")
-        self.assertEqual(raised.exception.rejected_value, "evil")
-        self.assertIn(APP_A, raised.exception.allowed_keys)
-        conn = database.connect(self.db_path)
-        try:
-            self.assertEqual(_applications(conn), {})
-            self.assertEqual(conn.execute(
-                "SELECT COUNT(*) AS n FROM scope_repositories"
-            ).fetchone()["n"], 0)
-        finally:
-            conn.close()
-
     def test_ce_app_default_builtin(self):
         doc = validate_and_build_config_v2(_raw_doc(applications=[]))
         self.assertEqual(
@@ -320,51 +283,6 @@ class ApplicationIdentityTests(unittest.TestCase):
             self.assertEqual(apps["default"]["display_name"], "default")
         finally:
             conn.close()
-
-    def test_ce_app_prefill_valid(self):
-        from crl.scope_config_operator import OperatorRuntime
-        doc = validate_and_build_config_v2(_raw_doc(adapters=[{
-            "id": "oci.ipv6",
-            "implementation": "builtin.oci-distribution.v1",
-            "registry_origin": IPV6_ORIGIN,
-            "allow_http": False,
-            "registry_credential": {"type": "none"},
-            "token_realms": [],
-        }], applications=[]))
-        session = OperatorSession(csrf_token="c" * 64)
-        session.adapter_id = "oci.ipv6"
-        runtime = OperatorRuntime(
-            doc=doc, base_raw=_raw_doc(adapters=[{
-                "id": "oci.ipv6",
-                "implementation": "builtin.oci-distribution.v1",
-                "registry_origin": IPV6_ORIGIN,
-                "allow_http": False,
-                "registry_credential": {"type": "none"},
-                "token_realms": [],
-            }], applications=[]),
-            assembly=None, resolver=None, listen_host="127.0.0.1",
-            port=8080, session=session, data_dir=self.data_dir)
-        session.upsert_candidate(RepositoryCandidate(
-            registry_origin=IPV6_ORIGIN, repository="a/cilium/app",
-            source="manual-single", observed_at="t",
-            completeness="partial"))
-        nodes, ok = _prefix_tree_nodes(runtime, session)
-        self.assertTrue(ok)
-        by_prefix = {node["prefix"]: node for node in nodes}
-        self.assertEqual(by_prefix[""]["application"], "")
-        self.assertEqual(by_prefix["a/cilium"]["application"], IPV6_APP)
-        self.assertEqual(normalize_application_key(IPV6_APP), IPV6_APP)
-
-        long_session = OperatorSession(csrf_token="d" * 64)
-        long_session.adapter_id = "oci.ipv6"
-        long_session.upsert_candidate(RepositoryCandidate(
-            registry_origin=IPV6_ORIGIN,
-            repository="a/" + "x" * 600 + "/child",
-            source="manual-single", observed_at="t",
-            completeness="partial"))
-        nodes, _ok = _prefix_tree_nodes(runtime, long_session)
-        by_prefix = {node["prefix"]: node for node in nodes}
-        self.assertEqual(by_prefix["a/" + "x" * 600]["application"], "")
 
     def test_ce_app_error_actionable(self):
         html_text = error_page(
@@ -544,15 +462,21 @@ class ApplicationIdentityTests(unittest.TestCase):
             conn.close()
 
     def test_ce_app_code_rejects_nul_zero_write(self):
-        session = OperatorSession(csrf_token="n" * 64)
-        handler = _CapturingHandler(SimpleNamespace(
-            applications=lambda: ["default"],
-            registry_adapters=lambda: [],
-            data_dir=self.data_dir,
-            assembly=None,
-            resolver=None,
-        ))
-        before = {}
+        for value in (
+            "\x00" + "a" * 10,
+            "h/" + "\x00" + "a",
+            "h/a" + "\x00",
+        ):
+            with self.subTest(application=value):
+                with self.assertRaises(ValueError):
+                    normalize_application_key(value)
+        with self.assertRaises(ValueError):
+            normalize_display_name("nick" + "\x00" + "name")
+        self.assertEqual(
+            normalize_application_key("h/" + "a" * 510),
+            "h/" + "a" * 510)
+        with self.assertRaises(ValueError):
+            normalize_application_key("h/" + "a" * 511)
         conn = database.connect(self.db_path)
         try:
             before = {
@@ -562,22 +486,20 @@ class ApplicationIdentityTests(unittest.TestCase):
             }
         finally:
             conn.close()
-        for value in (
-            "\x00" + "a" * 10,
-            "h/" + "\x00" + "a",
-            "h/a" + "\x00",
-        ):
-            with self.subTest(application=value):
-                with self.assertRaises(OperatorError):
-                    handler._require_closed_application(session, value)
-        with self.assertRaises(OperatorError):
-            handler._require_display_name(
-                session, "nick" + "\x00" + "name")
-        self.assertEqual(
-            normalize_application_key("h/" + "a" * 510),
-            "h/" + "a" * 510)
-        with self.assertRaises(ValueError):
-            normalize_application_key("h/" + "a" * 511)
+        conn = database.connect(self.db_path)
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            _seed_operation(conn, "op-nul")
+            with self.assertRaises(ScopePersistenceError):
+                record_managed_repositories(
+                    conn, adapter_id="harbor.obs",
+                    entries=[(scope_repository_uri(
+                        HARBOR_ORIGIN, "a/app"), "h/a\x00b")],
+                    source_operation_id="op-nul",
+                    managed_at="2026-01-01T00:00:00+00:00")
+            conn.rollback()
+        finally:
+            conn.close()
         conn = database.connect(self.db_path)
         try:
             after = {
@@ -675,18 +597,20 @@ class ApplicationIdentityTests(unittest.TestCase):
 
 
 class SecretBoundaryRedactionTests(unittest.TestCase):
-    """AI-R1-F1: redact the FULL rejection context before truncating."""
+    """Redaction operates on the full rejection context before truncation."""
 
     def setUp(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.data_dir = tmp.name
         self.secret = "S3cret-" + "q" * 13
         self.runtime = SimpleNamespace(
             applications=lambda: ["default"],
             registry_adapters=lambda: [],
-            data_dir=os.path.join(tempfile.gettempdir(), "crl-no-db"),
+            data_dir=self.data_dir,
             assembly=None,
             resolver=None,
         )
-        self.session = OperatorSession(csrf_token="s" * 64)
         self.handler = _CapturingHandler(self.runtime)
         self.env = unittest.mock.patch.dict(
             os.environ, {"CRL_AUDIT_PASSWORD": self.secret})
@@ -694,15 +618,15 @@ class SecretBoundaryRedactionTests(unittest.TestCase):
         self.addCleanup(self.env.stop)
 
     def _reject(self, value: str) -> tuple[int, str]:
-        with self.assertRaises(OperatorError) as raised:
-            self.handler._require_closed_application(self.session, value)
-        self.handler._refused_error(raised.exception)
-        status, html_text = self.handler.pages[-1]
-        return status, html_text
+        error = OperatorError(
+            "operator_input_rejected", "invalid input",
+            rejected_value=value, allowed_keys=["default"],
+            return_path="/scope/")
+        self.handler._refused_error(error)
+        return self.handler.pages[-1]
 
     def _assert_actionable_without_secret(
         self, html_text: str, secret_prefix: str = "",
-        return_href: str = "/scope/",
     ) -> None:
         self.assertFalse(self.secret in html_text, "full secret present")
         if secret_prefix:
@@ -710,7 +634,7 @@ class SecretBoundaryRedactionTests(unittest.TestCase):
                 secret_prefix in html_text,
                 "recognizable secret prefix present")
         self.assertIn("default", html_text)
-        self.assertIn(f'href="{return_href}"', html_text)
+        self.assertIn('href="/scope/"', html_text)
 
     def test_secret_before_boundary(self):
         status, html_text = self._reject(self.secret + "/tail")
@@ -731,17 +655,7 @@ class SecretBoundaryRedactionTests(unittest.TestCase):
         self.assertEqual(status, 400)
         self._assert_actionable_without_secret(html_text)
 
-    def test_nickname_secret_crossing_boundary(self):
-        value = "n" * 118 + self.secret
-        with self.assertRaises(OperatorError) as raised:
-            self.handler._require_display_name(self.session, value)
-        self.handler._refused_error(raised.exception)
-        status, html_text = self.handler.pages[-1]
-        self.assertEqual(status, 400)
-        self._assert_actionable_without_secret(
-            html_text, self.secret[:8], return_href="/scope/candidates")
-
-    def test_overlong_application_secret(self):
+    def test_overlong_value_secret(self):
         value = "h/" + "a" * 500 + self.secret
         status, html_text = self._reject(value)
         self.assertEqual(status, 400)
@@ -761,9 +675,11 @@ class SecretBoundaryRedactionTests(unittest.TestCase):
         )
         handler = _CapturingHandler(runtime)
         value = "h/" + "a" * 118 + resolver_secret
-        with self.assertRaises(OperatorError) as raised:
-            handler._require_closed_application(self.session, value)
-        handler._refused_error(raised.exception)
+        error = OperatorError(
+            "operator_input_rejected", "invalid input",
+            rejected_value=value, allowed_keys=["default"],
+            return_path="/scope/")
+        handler._refused_error(error)
         status, html_text = handler.pages[-1]
         self.assertEqual(status, 400)
         self.assertFalse(
@@ -773,20 +689,6 @@ class SecretBoundaryRedactionTests(unittest.TestCase):
             "recognizable resolver secret prefix present")
         self.assertIn("default", html_text)
         self.assertIn('href="/scope/"', html_text)
-
-    def test_refused_error_redacts_full_context_before_page(self):
-        error = OperatorError(
-            "operator_input_rejected",
-            "application key is invalid",
-            rejected_value="h/" + "a" * 118 + self.secret,
-            allowed_keys=["default"],
-            return_path="/scope/",
-        )
-        self.handler._refused_error(error)
-        status, html_text = self.handler.pages[-1]
-        self.assertEqual(status, 400)
-        self._assert_actionable_without_secret(
-            html_text, self.secret[:8])
 
 
 class _CapturingHandler(ScopeConsoleMixin):
@@ -826,30 +728,29 @@ class ShortSecretRedactionTests(unittest.TestCase):
             resolver=resolver,
         )
 
-    def _render_key_rejection(self, secret: str, runtime) -> str:
+    def _render_value_rejection(self, value: str, runtime) -> str:
         handler = _CapturingHandler(runtime)
-        with self.assertRaises(OperatorError) as raised:
-            handler._require_closed_application(
-                self.session, "h/" + secret)
-        handler._refused_error(raised.exception)
+        error = OperatorError(
+            "operator_input_rejected", "invalid input",
+            rejected_value=value, allowed_keys=["default"],
+            return_path="/scope/")
+        handler._refused_error(error)
         return handler.pages[-1][1]
+
+    def _render_key_rejection(self, secret: str, runtime) -> str:
+        return self._render_value_rejection("h/" + secret, runtime)
 
     def _render_nickname_rejection(self, secret: str, runtime) -> str:
-        handler = _CapturingHandler(runtime)
-        with self.assertRaises(OperatorError) as raised:
-            handler._require_display_name(
-                self.session, secret + "\x01")
-        handler._refused_error(raised.exception)
-        return handler.pages[-1][1]
+        return self._render_value_rejection(secret + "\x01", runtime)
 
-    def test_short_env_secret_key_and_nickname(self):
+    def test_short_env_secret_value(self):
         secret = "Q7mZ2pK"
         with unittest.mock.patch.dict(
                 os.environ, {"CRL_XR_PASSWORD": secret}, clear=True):
             runtime = self._runtime()
             key_html = self._render_key_rejection(secret, runtime)
-            nickname_html = self._render_nickname_rejection(secret, runtime)
-        for html_text in (key_html, nickname_html):
+            value_html = self._render_nickname_rejection(secret, runtime)
+        for html_text in (key_html, value_html):
             self.assertFalse(
                 secret in html_text, "short env secret present")
             self.assertFalse(
@@ -857,13 +758,13 @@ class ShortSecretRedactionTests(unittest.TestCase):
             self.assertIn("default", html_text)
             self.assertIn('href="/scope/', html_text)
 
-    def test_short_resolver_secret_key_and_nickname(self):
+    def test_short_resolver_secret_value(self):
         secret = "R4tV8nB"
         runtime = self._runtime(resolver_secret=secret)
         with unittest.mock.patch.dict(os.environ, {}, clear=True):
             key_html = self._render_key_rejection(secret, runtime)
-            nickname_html = self._render_nickname_rejection(secret, runtime)
-        for html_text in (key_html, nickname_html):
+            value_html = self._render_nickname_rejection(secret, runtime)
+        for html_text in (key_html, value_html):
             self.assertFalse(
                 secret in html_text, "short resolver secret present")
             self.assertFalse(
@@ -878,40 +779,10 @@ class ShortSecretRedactionTests(unittest.TestCase):
                 os.environ, {"CRL_XR_PASSWORD": secret}, clear=True):
             runtime = self._runtime()
             key_html = self._render_key_rejection(secret, runtime)
-            nickname_html = self._render_nickname_rejection(secret, runtime)
-        for html_text in (key_html, nickname_html):
+            value_html = self._render_nickname_rejection(secret, runtime)
+        for html_text in (key_html, value_html):
             self.assertFalse(secret in html_text, "control secret present")
             self.assertIn("default", html_text)
-
-    def test_short_secret_nickname_rejected_with_zero_writes(self):
-        secret = "Z2kP9vA"
-        runtime = self._runtime(resolver_secret=secret)
-        handler = _CapturingHandler(runtime)
-        before = self.session.snapshot()
-        with unittest.mock.patch.dict(os.environ, {}, clear=True):
-            with self.assertRaises(OperatorError):
-                handler._require_display_name(self.session, secret)
-        after = self.session.snapshot()
-        self.assertEqual(after, before)
-        self.assertFalse(secret in json.dumps(after, default=str))
-        conn = database.connect(self.db_path)
-        try:
-            counts = {
-                table: conn.execute(
-                    f"SELECT COUNT(*) AS n FROM {table}").fetchone()["n"]
-                for table in (
-                    "applications", "scope_repositories", "operations")
-            }
-        finally:
-            conn.close()
-        self.assertEqual(
-            counts,
-            {"applications": 0, "scope_repositories": 0, "operations": 0})
-
-
-class _ClosedSetHandler(ScopeConsoleMixin):
-    def __init__(self, runtime) -> None:
-        self.runtime = runtime
 
 
 class RequestThreadNoWriteIntegrationTests(unittest.TestCase):
@@ -981,7 +852,6 @@ class RequestThreadNoWriteIntegrationTests(unittest.TestCase):
         self.assertEqual(status, 303)
         status, _body = self._post("/select", [
             ("group", "acme"),
-            ("application", "127.0.0.1:5199/acme"),
             ("select_group", "1"),
         ])
         self.assertEqual(status, 303)

@@ -172,32 +172,39 @@ def record_managed_repositories(
         if name is not None:
             configured[key] = name
 
-    for application in sorted(set(normalized.values())):
-        display_name = (
-            configured.get(application)
-            or nicknames.get(application)
-            or derived_display_name(application)
-        )
-        conn.execute(
-            "INSERT INTO applications (id, slug, display_name, created_at) "
-            "VALUES (?, ?, ?, ?) ON CONFLICT(slug) DO NOTHING",
-            (stable_id("app", application), application, display_name,
-             managed_at),
-        )
+    conn.execute("SAVEPOINT crl_scope_write")
+    try:
+        for application in sorted(set(normalized.values())):
+            display_name = (
+                configured.get(application)
+                or nicknames.get(application)
+                or derived_display_name(application)
+            )
+            conn.execute(
+                "INSERT INTO applications (id, slug, display_name, created_at) "
+                "VALUES (?, ?, ?, ?) ON CONFLICT(slug) DO NOTHING",
+                (stable_id("app", application), application, display_name,
+                 managed_at),
+            )
 
-    for repository_uri in sorted(normalized):
-        conn.execute(
-            "INSERT INTO scope_repositories ("
-            "repository_uri, adapter_id, application, managed_at, "
-            "source_operation_id) VALUES (?, ?, ?, ?, ?) "
-            "ON CONFLICT(repository_uri) DO UPDATE SET "
-            "adapter_id = excluded.adapter_id, "
-            "application = excluded.application, "
-            "managed_at = excluded.managed_at, "
-            "source_operation_id = excluded.source_operation_id",
-            (repository_uri, adapter, normalized[repository_uri],
-             managed_at, source_operation_id),
-        )
+        for repository_uri in sorted(normalized):
+            conn.execute(
+                "INSERT INTO scope_repositories ("
+                "repository_uri, adapter_id, application, managed_at, "
+                "source_operation_id) VALUES (?, ?, ?, ?, ?) "
+                "ON CONFLICT(repository_uri) DO UPDATE SET "
+                "adapter_id = excluded.adapter_id, "
+                "application = excluded.application, "
+                "managed_at = excluded.managed_at, "
+                "source_operation_id = excluded.source_operation_id",
+                (repository_uri, adapter, normalized[repository_uri],
+                 managed_at, source_operation_id),
+            )
+    except Exception:
+        conn.execute("ROLLBACK TO crl_scope_write")
+        conn.execute("RELEASE crl_scope_write")
+        raise ScopePersistenceError(ERR_SCOPE_PERSISTENCE_FAILED) from None
+    conn.execute("RELEASE crl_scope_write")
     return len(normalized)
 
 

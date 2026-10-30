@@ -81,10 +81,11 @@ CRL 是一个多源软件供应链安全证据管理平台。它围绕不可变�
 
 - 管理员显式选择精确 Repository 并创建 Operation；Worker 在成功事务中写入范围权威；
   HTTP 请求线程不得直接改范围。
-- application 是分组标签，不是授权条件。application 可来自配置预声明、`default` 或选择台
-  当前节点路径（闭集）；确认成功后由 Worker 在同一成功事务内按需创建并写入 scope 行。
-  key 的 authority 使用规范 registry authority（合法 IPv6 可用方括号），昵称仅为展示信息，
-  重复导入不覆盖既有昵称。
+- application 是分组标签，不是授权条件。scope 纳入的 target 与
+  `scope_repositories.application` 固定为 `default`，选择台不提供 application/昵称输入、
+  不做闭集；`default` 由既有 Worker 在同一成功事务内按需创建或复用，不创建其他 application。
+  其他 application 的分配归未来 Application/Repository 模块或非 scope 服务端路径；昵称
+  仅为展示信息，重复导入不覆盖既有昵称。
 - 选择台是 8090 Web 平面的 `/scope` 模块（由 `python -m crl.api` 提供），与只读 API 共用
   单一监听；独立 8081 监听外壳已退役。选择台的只读 Provider inventory/resolve 是请求线程
   内具名有界例外，确认仍只入队 Operation。

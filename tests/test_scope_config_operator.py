@@ -394,9 +394,9 @@ class OperatorHttpCase(unittest.TestCase):
     def _digest(self):
         return self.runtime.session.digest()
 
-    def _choose(self, adapter="harbor.obs", application="shop"):
+    def _choose(self, adapter="harbor.obs"):
         status, _headers, _body = self._post(
-            "/select", [("adapter_id", adapter), ("application", application)])
+            "/select", [("adapter_id", adapter)])
         self.assertIn(status, (303,))
 
     def test_get_routes_are_complete_state_read_only(self):
@@ -577,8 +577,7 @@ class OriginCsrfGateTests(OperatorHttpCase):
     def test_post_without_origin_rejected_without_state_change(self):
         before = self._digest()
         status, _h, body = self._post(
-            "/select", [("adapter_id", "harbor.obs"),
-                        ("application", SHOP)], origin=False)
+            "/select", [("adapter_id", "harbor.obs")], origin=False)
         self.assertEqual(status, 403)
         self.assertRefused(status, body, OPERATOR_ORIGIN_REJECTED)
         self.assertEqual(self._digest(), before)
@@ -626,8 +625,7 @@ class OriginCsrfGateTests(OperatorHttpCase):
         before = self._digest()
         status, _h, body = self._post(
             "/select", [("csrf_token", "0" * 64),
-                        ("adapter_id", "harbor.obs"),
-                        ("application", SHOP)])
+                        ("adapter_id", "harbor.obs")])
         self.assertEqual(status, 403)
         self.assertRefused(status, body, OPERATOR_CSRF_REJECTED)
         self.assertEqual(self._digest(), before)
@@ -635,8 +633,7 @@ class OriginCsrfGateTests(OperatorHttpCase):
     def test_forbidden_infrastructure_field_rejected(self):
         before = self._digest()
         status, _h, body = self._post(
-            "/select", [("adapter_id", "harbor.obs"),
-                        ("application", SHOP), ("origin", "http://x")])
+            "/select", [("adapter_id", "harbor.obs"), ("origin", "http://x")])
         self.assertEqual(status, 400)
         self.assertRefused(status, body, OPERATOR_FORBIDDEN_FIELD)
         self.assertEqual(self._digest(), before)
@@ -644,26 +641,16 @@ class OriginCsrfGateTests(OperatorHttpCase):
     def test_unknown_field_rejected(self):
         before = self._digest()
         status, _h, body = self._post(
-            "/select", [("adapter_id", "harbor.obs"),
-                        ("application", SHOP), ("admin", "1")])
+            "/select", [("adapter_id", "harbor.obs"), ("admin", "1")])
         self.assertEqual(status, 400)
         self.assertRefused(status, body, OPERATOR_INPUT_REJECTED)
         self.assertEqual(self._digest(), before)
 
-    def test_unknown_adapter_and_application_rejected(self):
+    def test_unknown_adapter_rejected(self):
         status, _h, body = self._post(
             "/select", [("adapter_id", "oci.ghost")])
         self.assertEqual(status, 400)
         self.assertRefused(status, body, OPERATOR_UNKNOWN_ADAPTER)
-        # An undeclared group application is refused before any session change.
-        self._choose()
-        self._post("/select", [("single", "team/app")])
-        before = self._digest()
-        status, _h, body = self._post(
-            "/select", [("group", "team"), ("application", "ghost")])
-        self.assertEqual(status, 400)
-        self.assertRefused(status, body, "operator_unknown_application")
-        self.assertEqual(self._digest(), before)
 
 
 class BodyBoundTests(OperatorHttpCase):
@@ -712,6 +699,66 @@ class BodyBoundTests(OperatorHttpCase):
         self.assertEqual(status, 400)
         self.assertRefused(status, payload, OPERATOR_INPUT_REJECTED)
         self.assertEqual(self._digest(), before)
+
+    def _side_effect_counts(self) -> dict:
+        conn = connect(os.path.join(self._data_dir, "crl.db"))
+        try:
+            return {
+                table: conn.execute(
+                    f"SELECT COUNT(*) AS n FROM {table}").fetchone()["n"]
+                for table in ("operations", "applications",
+                              "scope_repositories")
+            }
+        finally:
+            conn.close()
+
+    def test_application_and_display_name_fields_rejected_both_encodings(self):
+        self._choose()
+        for field in ("application", "display_name"):
+            with self.subTest(encoding="urlencoded", field=field):
+                before = self._digest()
+                before_counts = self._side_effect_counts()
+                status, _h, body = self._post(
+                    "/select",
+                    [("adapter_id", "oci.ghost"), (field, "forbidden")])
+                self.assertEqual(status, 400)
+                self.assertRefused(status, body, OPERATOR_INPUT_REJECTED)
+                self.assertNotIn(b"operator_unknown_adapter", body)
+                self.assertEqual(self._digest(), before)
+                self.assertEqual(self._side_effect_counts(), before_counts)
+            with self.subTest(encoding="multipart", field=field):
+                before = self._digest()
+                before_counts = self._side_effect_counts()
+                parts = [
+                    ("csrf_token", None,
+                     self.runtime.session.csrf_token.encode(), []),
+                    ("adapter_id", None, b"oci.ghost", []),
+                    (field, None, b"forbidden", []),
+                ]
+                body, content_type = self._multipart(parts)
+                status, _h, payload = self._post_multipart(
+                    body, content_type)
+                self.assertEqual(status, 400)
+                self.assertRefused(status, payload,
+                                   OPERATOR_INPUT_REJECTED)
+                self.assertNotIn(b"operator_unknown_adapter", payload)
+                self.assertEqual(self._digest(), before)
+                self.assertEqual(self._side_effect_counts(), before_counts)
+
+    def test_field_rejection_precedes_idempotency_consumption(self):
+        self._choose()
+        token = "field-reject-token"
+        for field in ("application", "display_name"):
+            with self.subTest(field=field):
+                before = self._digest()
+                status, _h, body = self._post(
+                    "/inventory",
+                    [("idempotency_token", token), (field, "forbidden")])
+                self.assertEqual(status, 400)
+                self.assertRefused(status, body, OPERATOR_INPUT_REJECTED)
+                self.assertEqual(self._digest(), before)
+                self.assertNotIn(
+                    token, self.runtime.session.used_idempotency_tokens)
 
     def test_multipart_over_four_fields_rejected(self):
         body, content_type = self._multipart(
@@ -1064,33 +1111,26 @@ class ScopeGroupedSelectionCounterexampleTests(OperatorHttpCase):
         return self._post(
             "/confirm", [("version", str(version)), ("confirm_ack", "on")])
 
-    def test_ce_app_default_blank_means_default_and_unknown_rejected(self):
-        self._seed(["team/app"])
-        status, _h, _b = self._post(
-            "/select", [("group", "team"), ("application", ""),
-                        ("select_group", "1")])
-        self.assertEqual(status, 303)
+    def test_ce_scope_default_application(self):
+        self._seed(["team/app", "other/web"])
+        for group in ("team", "other"):
+            status, _h, _b = self._post(
+                "/select", [("group", group), ("select_group", "1")])
+            self.assertEqual(status, 303)
         status, _h, _b = self._confirm()
         self.assertEqual(status, 303)
         request = json.loads(self._operations()[0]["request_json"])["request"]
         self.assertEqual(
-            [t["application"] for t in request["targets"]], ["default"])
-        # An undeclared slug is refused before any Operation with zero writes.
-        ops_before = len(self._operations())
-        self._choose(adapter="oci.shop")
-        self._seed(["team/other"])
-        before = self._digest()
-        status, _h, body = self._post(
-            "/select", [("group", "team"), ("application", "ghost")])
-        self.assertEqual(status, 400)
-        self.assertRefused(status, body, "operator_unknown_application")
-        self.assertEqual(self._digest(), before)
-        self.assertEqual(len(self._operations()), ops_before)
+            [t["application"] for t in request["targets"]],
+            ["default", "default"])
+        self.assertEqual(
+            sorted(t["repository"] for t in request["targets"]),
+            ["other/web", "team/app"])
 
     def test_ce_group_no_prefix_auth_expands_to_explicit_uris(self):
         self._seed(["team/app", "team/web"])
         status, _h, _b = self._post(
-            "/select", [("group", "team"), ("application", SHOP),
+            "/select", [("group", "team"),
                         ("select_group", "1")])
         self.assertEqual(status, 303)
         self.assertEqual(len(self.runtime.session.candidates), 2)
@@ -1099,6 +1139,8 @@ class ScopeGroupedSelectionCounterexampleTests(OperatorHttpCase):
         request = json.loads(self._operations()[0]["request_json"])["request"]
         repositories = sorted(t["repository"] for t in request["targets"])
         self.assertEqual(repositories, ["team/app", "team/web"])
+        self.assertEqual(
+            {t["application"] for t in request["targets"]}, {"default"})
         # Never a prefix/group selector: every target is a full explicit path.
         self.assertTrue(all(t["followRepositoryTags"]
                             for t in request["targets"]))
@@ -1141,7 +1183,7 @@ class ScopeGroupedSelectionCounterexampleTests(OperatorHttpCase):
         tables = ["operations", "operation_events", "scope_repositories",
                   "artifacts", "evidence_records"]
         before = self._counts(tables)
-        self._post("/select", [("group", "team"), ("application", SHOP),
+        self._post("/select", [("group", "team"),
                                ("select_group", "1")])
         status, _h, _b = self._confirm()
         self.assertEqual(status, 303)
@@ -1152,7 +1194,7 @@ class ScopeGroupedSelectionCounterexampleTests(OperatorHttpCase):
         for table in ("scope_repositories", "artifacts", "evidence_records"):
             self.assertEqual(after[table], before[table], table)
 
-    def test_ce_secret_exits_forbidden_field_and_unknown_slug(self):
+    def test_ce_secret_exits_forbidden_field(self):
         self._seed(["team/app"])
         before = self._digest()
         secret = "s3cr3t-token-value"
@@ -1162,10 +1204,6 @@ class ScopeGroupedSelectionCounterexampleTests(OperatorHttpCase):
         self.assertRefused(status, body, OPERATOR_FORBIDDEN_FIELD)
         self.assertNotIn(secret.encode(), body)
         self.assertEqual(self._digest(), before)
-        status, _h, body = self._post(
-            "/select", [("group", "team"), ("application", secret)])
-        self.assertEqual(status, 400)
-        self.assertNotIn(secret.encode(), body)
 
     def _origin(self) -> str:
         return next(row[2] for row in self.runtime.registry_adapters()
@@ -1224,30 +1262,29 @@ class ScopeGroupedSelectionCounterexampleTests(OperatorHttpCase):
         status, _h, body = self._get("/candidates")
         self.assertEqual(status, 200)
         _form_id, _text, fields = self._rendered_group_form(body, "team")
-        status, _h, body = self._post(
-            "/select", fields + [("idempotency_token", "forbidden")])
-        self.assertEqual(status, 400)
-        self.assertIn(b"unexpected form field", body)
+        for forbidden in ("application", "display_name",
+                          "idempotency_token"):
+            with self.subTest(field=forbidden):
+                status, _h, body = self._post(
+                    "/select", fields + [(forbidden, "forbidden")])
+                self.assertEqual(status, 400)
+                self.assertIn(b"unexpected form field", body)
 
     def test_ce_uncheck_remove(self):
         self._seed(["team/app", "team/web"])
         self.assertEqual(self._post("/select", [
-            ("group", "team"), ("application", SHOP),
+            ("group", "team"),
             ("select_group", "1")])[0], 303)
         origin = self._origin()
         self.assertTrue(all(
             candidate.selected
             for candidate in self.runtime.session.candidates.values()))
         status, _h, _b = self._post("/select", [
-            ("group", "team"), ("application", SHOP), ("repo", "team/app")])
+            ("group", "team"), ("repo", "team/app")])
         self.assertEqual(status, 303)
         candidates = self.runtime.session.candidates
         self.assertTrue(candidates[(origin, "team/app")].selected)
         self.assertFalse(candidates[(origin, "team/web")].selected)
-        self.assertNotIn(
-            (origin, "team/web"), self.runtime.session.row_applications)
-        self.assertNotIn(
-            (origin, "team/web"), self.runtime.session.row_display_names)
         status, _h, _b = self._confirm()
         self.assertEqual(status, 303)
         request = json.loads(self._operations()[0]["request_json"])["request"]
@@ -1258,17 +1295,15 @@ class ScopeGroupedSelectionCounterexampleTests(OperatorHttpCase):
     def test_ce_uncheck_all(self):
         self._seed(["team/app", "team/web"])
         self.assertEqual(self._post("/select", [
-            ("group", "team"), ("application", SHOP),
+            ("group", "team"),
             ("select_group", "1")])[0], 303)
         origin = self._origin()
         status, _h, body = self._post("/select", [
-            ("group", "team"), ("application", SHOP)])
+            ("group", "team")])
         self.assertEqual(status, 303)
         for path in ("team/app", "team/web"):
             self.assertFalse(
                 self.runtime.session.candidates[(origin, path)].selected)
-            self.assertNotIn(
-                (origin, path), self.runtime.session.row_applications)
         status, _h, body = self._get("/preview")
         self.assertEqual(status, 200)
         self.assertIn(b"3. Review and confirm", body)
@@ -1289,41 +1324,32 @@ class ScopeGroupedSelectionCounterexampleTests(OperatorHttpCase):
             "team/parent", "team/parent/child", "team/sibling"])
         origin = self._origin()
         self.assertEqual(self._post("/select", [
-            ("group", "team"), ("application", SHOP),
+            ("group", "team"),
             ("select_group", "1")])[0], 303)
         self.assertEqual(self._post("/select", [
-            ("group", "team/parent"), ("application", SHOP),
+            ("group", "team/parent"),
             ("select_group", "1")])[0], 303)
         status, _h, _b = self._post("/select", [
-            ("group", "team/parent"), ("application", SHOP)])
+            ("group", "team/parent")])
         self.assertEqual(status, 303)
         candidates = self.runtime.session.candidates
         self.assertTrue(candidates[(origin, "team/parent")].selected)
         self.assertTrue(candidates[(origin, "team/sibling")].selected)
         self.assertFalse(
             candidates[(origin, "team/parent/child")].selected)
-        self.assertNotIn(
-            (origin, "team/parent/child"),
-            self.runtime.session.row_applications)
 
     def test_ce_select_group_parent_and_child(self):
         self._seed(["team/direct", "team/child/nested"])
         origin = self._origin()
-        self._post("/select", [("group", "team"), ("application", SHOP)])
+        self._post("/select", [("group", "team")])
         self._post("/select", [
-            ("group", "team/child"), ("application", SHOP)])
+            ("group", "team/child")])
         self.assertEqual(self._post("/select", [
-            ("group", "team"), ("application", SHOP),
+            ("group", "team"),
             ("select_group", "1")])[0], 303)
         candidates = self.runtime.session.candidates
         self.assertTrue(candidates[(origin, "team/direct")].selected)
         self.assertTrue(candidates[(origin, "team/child/nested")].selected)
-        self.assertEqual(
-            self.runtime.session.row_applications[(origin, "team/direct")],
-            SHOP)
-        self.assertEqual(
-            self.runtime.session.row_applications[
-                (origin, "team/child/nested")], SHOP)
         status, _h, body = self._get("/candidates")
         self.assertEqual(status, 200)
         self.assertIn(b"2 selected", body)
@@ -1332,9 +1358,9 @@ class ScopeGroupedSelectionCounterexampleTests(OperatorHttpCase):
         self._seed(["team/child/nested"])
         origin = self._origin()
         self._post("/select", [
-            ("group", "team/child"), ("application", SHOP)])
+            ("group", "team/child")])
         self.assertEqual(self._post("/select", [
-            ("group", "team"), ("application", SHOP),
+            ("group", "team"),
             ("select_group", "1")])[0], 303)
         self.assertTrue(
             self.runtime.session.candidates[
@@ -1343,9 +1369,9 @@ class ScopeGroupedSelectionCounterexampleTests(OperatorHttpCase):
     def test_ce_select_group_sibling_isolation(self):
         self._seed(["team/a/app", "team/b/app"])
         origin = self._origin()
-        self._post("/select", [("group", "team/b"), ("application", SHOP)])
+        self._post("/select", [("group", "team/b")])
         self.assertEqual(self._post("/select", [
-            ("group", "team/a"), ("application", SHOP),
+            ("group", "team/a"),
             ("select_group", "1")])[0], 303)
         candidates = self.runtime.session.candidates
         self.assertTrue(candidates[(origin, "team/a/app")].selected)
@@ -1356,13 +1382,13 @@ class ScopeGroupedSelectionCounterexampleTests(OperatorHttpCase):
             "team/direct1", "team/direct2", "team/child/nested"])
         origin = self._origin()
         self.assertEqual(self._post("/select", [
-            ("group", "team"), ("application", SHOP),
+            ("group", "team"),
             ("select_group", "1")])[0], 303)
         self.assertTrue(all(
             candidate.selected
             for candidate in self.runtime.session.candidates.values()))
         status, _h, _b = self._post("/select", [
-            ("group", "team"), ("application", SHOP),
+            ("group", "team"),
             ("repo", "team/direct1")])
         self.assertEqual(status, 303)
         candidates = self.runtime.session.candidates
@@ -1370,11 +1396,6 @@ class ScopeGroupedSelectionCounterexampleTests(OperatorHttpCase):
         self.assertFalse(candidates[(origin, "team/direct2")].selected)
         self.assertTrue(
             candidates[(origin, "team/child/nested")].selected)
-        self.assertNotIn(
-            (origin, "team/direct2"), self.runtime.session.row_applications)
-        self.assertIn(
-            (origin, "team/child/nested"),
-            self.runtime.session.row_applications)
         status, _h, body = self._get("/candidates")
         self.assertEqual(status, 200)
         self.assertIn(b"2 selected", body)
@@ -1456,7 +1477,7 @@ class ScopeProjectionCounterexampleTests(OperatorHttpCase):
         self.assertNotIn(b"excluded team/observed0: not selected", body)
         self.assertNotIn(b"href=\"/scope/preview\"", body)
         selected = [
-            ("group", "team"), ("application", SHOP),
+            ("group", "team"),
             *[("repo", f"team/observed{index}") for index in range(6)],
         ]
         self.assertEqual(self._post("/select", selected)[0], 303)
@@ -1473,9 +1494,8 @@ class ScopeProjectionCounterexampleTests(OperatorHttpCase):
         self.assertNotIn(b"4. Confirm selection", preview)
         self.assertIn(b"<details open><summary>6 repositories</summary>",
                       preview)
-        self.assertEqual(preview.count(b"repository <code>"), 6)
-        self.assertIn(b"application <code>127.0.0.1:5199/shop</code>",
-                      preview)
+        self.assertEqual(preview.count(b"<li><code>"), 6)
+        self.assertNotIn(b"application <code>", preview)
         self.assertNotIn(b"Already managed, unchanged", preview)
         self.assertNotIn(b"Observed, not selected", preview)
         self.assertIn(b"Back to selection", preview)
@@ -1501,7 +1521,7 @@ class ScopeProjectionCounterexampleTests(OperatorHttpCase):
         # Included rows are excluded from selected; the unmanaged pending row
         # can still be deselected.
         self.assertEqual(self._post("/select", [
-            ("group", "team"), ("application", SHOP)])[0], 303)
+            ("group", "team")])[0], 303)
         status, _h, body = self._get("/candidates")
         self.assertEqual(status, 200)
         self.assertIn(b"1 included, 1 not included, 0 selected", body)
@@ -1510,7 +1530,7 @@ class ScopeProjectionCounterexampleTests(OperatorHttpCase):
         self._choose(adapter="oci.shop")
         self._post("/select", [("single", "team/app")])
         self._post("/select", [
-            ("group", "team"), ("application", SHOP), ("select_group", "1")])
+            ("group", "team"), ("select_group", "1")])
         version = self.runtime.session.version
         status, _h, _b = self._post(
             "/confirm", [("version", str(version)),
@@ -1569,93 +1589,10 @@ class ScopeProjectionCounterexampleTests(OperatorHttpCase):
         # Writes that depend on the projection refuse closed.
         self._post("/select", [("single", "team/app")])
         status, _h, body = self._post(
-            "/select", [("group", "team"), ("application", SHOP),
+            "/select", [("group", "team"),
                         ("select_group", "1")])
         self.assertEqual(status, 400)
         self.assertRefused(status, body, OPERATOR_INPUT_REJECTED)
-
-
-class GroupApplicationPrefillCounterexampleTests(OperatorHttpCase):
-    """B3 regression: the frozen group-name suggestion is a real value."""
-
-    def setUp(self):
-        super().setUp()
-        raw = _base_doc()
-        raw["applications"] = [
-            {"slug": TEAM_OCI}, {"slug": SHOP}, {"slug": "default"}]
-        self._spawn(raw)
-
-    def _last_targets(self):
-        conn = connect(os.path.join(self._data_dir, "crl.db"))
-        try:
-            row = conn.execute(
-                "SELECT request_json FROM operations "
-                "ORDER BY created_at DESC, id DESC LIMIT 1").fetchone()
-        finally:
-            conn.close()
-        request = json.loads(row["request_json"])["request"]
-        return [(t["repository"], t["application"])
-                for t in request["targets"]]
-
-    def test_b3_group_name_prefilled_and_submitted(self):
-        self._choose(adapter="oci.shop")
-        self._post("/select", [("single", "team/app")])
-        status, _h, body = self._get("/candidates")
-        self.assertEqual(status, 200)
-        # U1: the group-name suggestion is the actual submitted value.
-        self.assertIn(f'value="{TEAM_OCI}"'.encode(), body)
-        self.assertIn(b'name="application"', body)
-        self.assertIn(b'form="g-1"', body)
-        self._post("/select", [("group", "team"),
-                               ("application", TEAM_OCI),
-                               ("select_group", "1")])
-        version = self.runtime.session.version
-        self.assertEqual(self._post(
-            "/confirm", [("version", str(version)), ("confirm_ack", "on")])[0],
-            303)
-        self.assertEqual(self._last_targets(), [("team/app", TEAM_OCI)])
-        # An explicit clear re-binds the group to the literal default.
-        self._post("/select", [("group", "team"), ("application", ""),
-                               ("select_group", "1")])
-        version = self.runtime.session.version
-        self.assertEqual(self._post(
-            "/confirm", [("version", str(version)), ("confirm_ack", "on")])[0],
-            303)
-        self.assertEqual(self._last_targets(), [("team/app", "default")])
-
-    def test_b3_first_explicit_clear_persists_blank_and_default(self):
-        self._choose(adapter="oci.shop")
-        self._post("/select", [("single", "team/app")])
-        # No explicit group input yet: the page suggests the group name.
-        status, _h, body = self._get("/candidates")
-        self.assertEqual(status, 200)
-        self.assertIn(f'value="{TEAM_OCI}"'.encode(), body)
-        self.assertIn(b'name="application"', body)
-        self.assertIn(b'form="g-1"', body)
-        # First explicit clear from a state with no group key at all.
-        self._post("/select", [("group", "team"), ("application", ""),
-                               ("select_group", "1")])
-        self.assertEqual(
-            self.runtime.session.group_applications.get("team"), "")
-        version = self.runtime.session.version
-        self.assertEqual(self._post(
-            "/confirm", [("version", str(version)), ("confirm_ack", "on")])[0],
-            303)
-        self.assertEqual(self._last_targets(), [("team/app", "default")])
-        # The cleared (blank) value is persisted: the page must not revert to
-        # the group-name suggestion.
-        status, _h, body = self._get("/candidates")
-        self.assertEqual(status, 200)
-        self.assertIn(b'name="application" size="32" form="g-1" value=""',
-                      body)
-        # Submitting the page's actual (blank) value still yields default.
-        self._post("/select", [("group", "team"), ("application", ""),
-                               ("select_group", "1")])
-        version = self.runtime.session.version
-        self.assertEqual(self._post(
-            "/confirm", [("version", str(version)), ("confirm_ack", "on")])[0],
-            303)
-        self.assertEqual(self._last_targets(), [("team/app", "default")])
 
 
 class ConsoleWorkerRecorrectionTests(OperatorHttpCase):
@@ -1734,25 +1671,59 @@ class ConsoleWorkerRecorrectionTests(OperatorHttpCase):
             "/confirm", [("version", str(version)), ("confirm_ack", "on")])
         self.assertEqual(status, 303)
 
+    def _enqueue_acme_inclusion(self) -> str:
+        self._choose(adapter="oci.shop")
+        self._post("/select", [("single", "acme/app")])
+        self._post("/select", [("group", "acme"),
+                               ("select_group", "1")])
+        self._confirm()
+        operation_id = self.runtime.session.last_operation_id
+        self.assertIsNotNone(operation_id)
+        return operation_id
+
+    def _inject_scope_write_failure(self) -> None:
+        conn = connect(os.path.join(self._data_dir, "crl.db"))
+        try:
+            conn.execute(
+                "CREATE TRIGGER fail_scope_insert BEFORE INSERT ON "
+                "scope_repositories BEGIN SELECT RAISE(ABORT, 'injected'); END")
+            conn.commit()
+        finally:
+            conn.close()
+
+    def _run_failing_worker(self, operation_id: str) -> None:
+        with unittest.mock.patch(
+                "crl.legacy_022_single_source."
+                "run_generic_oci_single_source_discovery",
+                return_value={"status": "succeeded"}):
+            self.assertEqual(
+                Worker(self._worker_config()).run_once(
+                    operation_id=operation_id), 1)
+
     def test_ce_server_resubmit_existing_uri(self):
         origin = self.registry.origin
-        node_key = f"{origin.split('://', 1)[1]}/acme"
         canonical = scope_repository_uri(origin, "acme/app")
         self._choose(adapter="oci.shop")
         self._post("/select", [("single", "acme/app")])
         self._post("/select", [("group", "acme"),
-                               ("application", node_key),
                                ("select_group", "1")])
         self._confirm()
-        self.assertEqual(self._last_targets(), [("acme/app", node_key)])
+        self.assertEqual(self._last_targets(), [("acme/app", "default")])
         self._run_worker()
         rows = self._rows()
         self.assertEqual(len(rows), 1)
         self.assertEqual(rows[0]["repository_uri"], canonical)
-        self.assertEqual(rows[0]["application"], node_key)
+        self.assertEqual(rows[0]["application"], "default")
         self.assertEqual(
             self._artifact_application_ids(canonical),
-            {stable_id("app", node_key)})
+            {stable_id("app", "default")})
+        conn = connect(os.path.join(self._data_dir, "crl.db"))
+        try:
+            apps = {row["slug"]: row["id"] for row in conn.execute(
+                "SELECT slug, id FROM applications")}
+        finally:
+            conn.close()
+        self.assertEqual(apps, {"default": stable_id("app", "default")})
         # The included row is read-only on the console: [included], no checkbox.
         status, _h, body = self._get("/candidates")
         self.assertEqual(status, 200)
@@ -1767,7 +1738,7 @@ class ConsoleWorkerRecorrectionTests(OperatorHttpCase):
             "adapterId": "oci.shop",
             "targets": [{
                 "repository": "acme/app", "tags": [], "digests": [],
-                "application": "default", "followRepositoryTags": True,
+                "application": SHOP, "followRepositoryTags": True,
             }],
         }
         conn = connect(os.path.join(self._data_dir, "crl.db"))
@@ -1794,10 +1765,88 @@ class ConsoleWorkerRecorrectionTests(OperatorHttpCase):
         self._run_worker(created["operation"]["id"])
         rows = self._rows()
         self.assertEqual(len(rows), 1)
-        self.assertEqual(rows[0]["application"], "default")
+        self.assertEqual(rows[0]["application"], SHOP)
         self.assertEqual(
             self._artifact_application_ids(canonical),
-            {stable_id("app", "default")})
+            {stable_id("app", SHOP)})
+        conn = connect(os.path.join(self._data_dir, "crl.db"))
+        try:
+            apps_after = {row["slug"]: row["id"] for row in conn.execute(
+                "SELECT slug, id FROM applications")}
+        finally:
+            conn.close()
+        self.assertEqual(apps_after["default"], stable_id("app", "default"))
+        self.assertEqual(set(apps_after), {"default", SHOP})
+
+    def test_ce_scope_no_o2_create_atomic_failure(self):
+        operation_id = self._enqueue_acme_inclusion()
+        self._inject_scope_write_failure()
+        self._run_failing_worker(operation_id)
+        conn = connect(os.path.join(self._data_dir, "crl.db"))
+        try:
+            self.assertEqual(conn.execute(
+                "SELECT COUNT(*) AS n FROM applications").fetchone()["n"], 0)
+            self.assertEqual(conn.execute(
+                "SELECT COUNT(*) AS n FROM scope_repositories"
+            ).fetchone()["n"], 0)
+            self.assertEqual(conn.execute(
+                "SELECT COUNT(*) AS n FROM artifacts").fetchone()["n"], 0)
+            status = conn.execute(
+                "SELECT status, error_code FROM operations WHERE id = ?",
+                (operation_id,)).fetchone()
+            self.assertEqual(status["status"], "failed")
+            self.assertEqual(status["error_code"], "scope_persistence_failed")
+        finally:
+            conn.close()
+
+    def test_ce_scope_no_o2_create_preserves_existing_applications(self):
+        seeded_at = "2026-01-01T00:00:00+00:00"
+        default_id = stable_id("app", "default")
+        other_id = stable_id("app", SHOP)
+        conn = connect(os.path.join(self._data_dir, "crl.db"))
+        try:
+            conn.executemany(
+                "INSERT INTO applications (id, slug, display_name, created_at) "
+                "VALUES (?, ?, ?, ?)",
+                [(default_id, "default", "Seeded default", seeded_at),
+                 (other_id, SHOP, "Seeded other", seeded_at)])
+            conn.commit()
+        finally:
+            conn.close()
+        operation_id = self._enqueue_acme_inclusion()
+        self._inject_scope_write_failure()
+        self._run_failing_worker(operation_id)
+        conn = connect(os.path.join(self._data_dir, "crl.db"))
+        try:
+            applications = [dict(row) for row in conn.execute(
+                "SELECT id, slug, display_name, created_at FROM applications "
+                "ORDER BY slug")]
+            self.assertEqual(applications, [
+                {
+                    "id": other_id,
+                    "slug": SHOP,
+                    "display_name": "Seeded other",
+                    "created_at": seeded_at,
+                },
+                {
+                    "id": default_id,
+                    "slug": "default",
+                    "display_name": "Seeded default",
+                    "created_at": seeded_at,
+                },
+            ])
+            self.assertEqual(conn.execute(
+                "SELECT COUNT(*) AS n FROM scope_repositories"
+            ).fetchone()["n"], 0)
+            self.assertEqual(conn.execute(
+                "SELECT COUNT(*) AS n FROM artifacts").fetchone()["n"], 0)
+            status = conn.execute(
+                "SELECT status, error_code FROM operations WHERE id = ?",
+                (operation_id,)).fetchone()
+            self.assertEqual(status["status"], "failed")
+            self.assertEqual(status["error_code"], "scope_persistence_failed")
+        finally:
+            conn.close()
 
 
 class StartupGateTests(unittest.TestCase):
@@ -2006,8 +2055,8 @@ class HarborInventoryHttpTests(OperatorHttpCase):
         self.assertEqual(status, 200)
         self.assertIn(b"<details open><summary>1 repositories</summary>",
                       body)
-        self.assertIn(b"repository <code>team/app</code>", body)
-        self.assertIn(b"application <code>default</code>", body)
+        self.assertIn(b"<li><code>team/app</code></li>", body)
+        self.assertNotIn(b"application <code>", body)
         self.assertIn(b"View generated configuration diff", body)
         self.assertNotIn(b"source=harbor-inventory+manual-single", body)
 
@@ -2813,7 +2862,7 @@ class ScopeOriginZeroSideEffectTests(_MountedScopeHarness):
         # Wrong Origin -> refused before body/CSRF, zero Operation.
         status, _h, body = self._req(
             "POST", "/scope/select",
-            body=f"csrf_token={csrf}&adapter_id=harbor.obs&application=shop"
+            body=f"csrf_token={csrf}&adapter_id=harbor.obs"
                  .encode(),
             headers={**self._host_headers(), "Origin": "http://evil",
                      "Content-Type": urlencoded})
@@ -2829,7 +2878,7 @@ class ScopeOriginZeroSideEffectTests(_MountedScopeHarness):
         self.assertIn(status, (400, 403))
         status, _h, body = self._req(
             "POST", "/scope/select",
-            body=b"csrf_token=wrong&adapter_id=harbor.obs&application=shop",
+            body=b"csrf_token=wrong&adapter_id=harbor.obs",
             headers={**self._host_headers(), "Origin": self.origin,
                      "Content-Type": urlencoded})
         self.assertEqual(status, 403)
@@ -2837,7 +2886,7 @@ class ScopeOriginZeroSideEffectTests(_MountedScopeHarness):
         # Wrong Host -> refused.
         status, _h, body = self._req(
             "POST", "/scope/select",
-            body=f"csrf_token={csrf}&adapter_id=harbor.obs&application=shop"
+            body=f"csrf_token={csrf}&adapter_id=harbor.obs"
                  .encode(),
             headers={"Host": "example.com", "Origin": self.origin,
                      "Content-Type": urlencoded})
@@ -2846,7 +2895,7 @@ class ScopeOriginZeroSideEffectTests(_MountedScopeHarness):
         # Gates open: the same mutation succeeds.
         status, headers, _b = self._req(
             "POST", "/scope/select",
-            body=f"csrf_token={csrf}&adapter_id=harbor.obs&application=shop"
+            body=f"csrf_token={csrf}&adapter_id=harbor.obs"
                  .encode(),
             headers={**self._host_headers(), "Origin": self.origin,
                      "Content-Type": urlencoded})
@@ -2868,7 +2917,7 @@ class ScopeWriteThreadTests(_MountedScopeHarness):
 
         self.assertEqual(post(
             "/scope/select",
-            f"csrf_token={csrf}&adapter_id=harbor.obs&application=shop")[0], 303)
+            f"csrf_token={csrf}&adapter_id=harbor.obs")[0], 303)
         self.assertEqual(post(
             "/scope/select", f"csrf_token={csrf}&single=team/app")[0], 303)
         ops_before, scope_before = self._row_counts()

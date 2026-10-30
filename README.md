@@ -77,11 +77,12 @@ Repository URI 决定。v2 的稳定 key 为 `default` 或
 `[2001:db8::1]:5080/a`），最长 512 字符；authority 委托现有 canonical OCI/origin 规范化，
 不另写 IPv4/IPv6/DNS 词法。
 
-`applications[]` 只是预声明种子：配置声明、`default` 与当前 `/scope` 节点路径组成选择台
-闭集；确认成功后由 Worker 在范围纳入的同一事务内按需创建 `applications` 行，id 由 slug 稳定
-派生。昵称使用 `display_name`，仅在首次创建时生效，优先级为配置显式值 > 本次昵称 > key
-末段；昵称不唯一、不参与身份或授权，重复导入/确认不覆盖既有昵称。`default` 始终可用，
-根节点固定为 `default`。
+`applications[]` 只是预声明种子，不属于 scope 纳入输入：`/scope` 选择台不提供
+application/昵称输入、不做闭集，scope 纳入的 target 与 `scope_repositories.application`
+固定为 `default`；该行由既有 Worker 在范围纳入成功的同一事务内按需创建或复用（id 由 slug
+稳定派生，既有 `display_name` 不覆盖）。昵称 `display_name` 仍用于非 scope 路径（导入/API），
+仅在首次创建时生效，不唯一、不参与身份或授权，重复导入不覆盖既有昵称。根节点固定为
+`default`。
 
 #### `operations.trusted_upstreams`（verify-upstream）
 
