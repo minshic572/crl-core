@@ -1412,29 +1412,68 @@ class ScopeConsoleMixin:
         display_name = self._require_display_name(session, raw_display_name)
         session.set_group_application(group, raw)
         session.set_group_display_name(group, display_name or "")
+        direct_paths = _group_direct_not_included(
+            session, origin, scope_paths, group)
         if "select_group" in fields:
-            repos = sorted(_group_not_included(session, scope_paths, group))
+            checked = _group_subtree_not_included(
+                session, origin, scope_paths, group)
         else:
-            repos = list(fields.get("repo", []))
-            for repo in repos:
+            checked = set()
+            for repo in fields.get("repo", []):
                 try:
                     path = normalize_repository(repo)
                 except RenderInputError as exc:
                     raise OperatorError(
                         OPERATOR_INPUT_REJECTED, exc.reason)
-                if not _path_under_prefix(group, path):
+                if directory_prefix(path) != group:
                     raise OperatorError(
                         OPERATOR_INPUT_REJECTED,
-                        "repository is not under the submitted prefix group")
+                        "repository is not a direct row of the submitted "
+                        "prefix group")
+                if path not in direct_paths:
+                    raise OperatorError(
+                        OPERATOR_INPUT_REJECTED,
+                        "only non-included direct rows of this group can be "
+                        "selected")
+                checked.add(path)
+        cleared = 0
+        bindings_cleared = False
+        for path in sorted(direct_paths - checked):
+            key = (origin, path)
+            candidate = session.candidates.get(key)
+            if candidate is not None and candidate.selected:
+                session.candidates[key] = RepositoryCandidate(
+                    registry_origin=candidate.registry_origin,
+                    repository=candidate.repository,
+                    source=candidate.source,
+                    observed_at=candidate.observed_at,
+                    completeness=candidate.completeness,
+                    display=candidate.display,
+                    error=candidate.error,
+                    selected_tags=candidate.selected_tags,
+                    selected_digests=candidate.selected_digests,
+                    selected=False,
+                    resolved_at=candidate.resolved_at,
+                )
+                session._mutated()
+                cleared += 1
+            if key in session.row_applications \
+                    or key in session.row_display_names:
+                session.row_applications.pop(key, None)
+                session.row_display_names.pop(key, None)
+                bindings_cleared = True
+        if bindings_cleared:
+            session._mutated()
         added = self._apply_selection(
-            session, origin, application, repos,
-            included_paths=scope_paths, display_name=display_name)
+            session, origin, application, sorted(checked),
+            display_name=display_name)
         session.last_notice = (
             f"Group {group or '(root)'}: application "
-            f"{application}, {added} added.")
+            f"{application}, {added} selected, {cleared} cleared.")
         print(  # noqa: T201 - stdout-only sanitized operational log
             f"operator group-select adapter={session.adapter_id} "
-            f"group={group} application={application} added={added}")
+            f"group={group} application={application} selected={len(checked)} "
+            f"added={added} cleared={cleared}")
 
     def _apply_selection(
         self, session: OperatorSession, origin: str, application: str,
@@ -1975,12 +2014,27 @@ def _observed_repositories(session: OperatorSession) -> set[str]:
     }
 
 
-def _group_not_included(
-    session: OperatorSession, scope_paths: set[str], group: str,
+def _group_subtree_not_included(
+    session: OperatorSession, origin: str, scope_paths: set[str], group: str,
 ) -> set[str]:
     return {
-        repo for repo in _observed_repositories(session)
-        if _path_under_prefix(group, repo) and repo not in scope_paths
+        repo for (row_origin, repo) in
+        (set(session.tag_options) | set(session.candidates))
+        if row_origin == origin
+        and _path_under_prefix(group, repo)
+        and repo not in scope_paths
+    }
+
+
+def _group_direct_not_included(
+    session: OperatorSession, origin: str, scope_paths: set[str], group: str,
+) -> set[str]:
+    return {
+        repo for (row_origin, repo) in
+        (set(session.tag_options) | set(session.candidates))
+        if row_origin == origin
+        and directory_prefix(repo) == group
+        and repo not in scope_paths
     }
 
 

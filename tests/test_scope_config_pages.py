@@ -168,17 +168,17 @@ class FormSemanticsTests(unittest.TestCase):
         self.assertIn("name=\"group\" value=\"team\"", fragment)
         self.assertIn("Select all not-included under this prefix", fragment)
 
-    def test_inventory_included_rows_are_explicitly_reconfirmable(self):
+    def test_inventory_included_rows_are_read_only(self):
         node = _node(
             repos=[("team/app", ("stable",), False, True)],
             included=1, not_included=0)
         fragment = inventory_prefix_fragment([node], "csrf", ["app"])
-        # An included row is visible and re-selectable (re-confirmation of the
-        # exact URI), never a text-only dead end and never a delete control.
-        self.assertIn("type=\"checkbox\" name=\"repo\"", fragment)
-        self.assertIn("value=\"team/app\"", fragment)
+        # Included rows are read-only text: no checkbox, no Re-confirm, no
+        # delete control.
+        self.assertNotIn('name="repo"', fragment)
+        self.assertNotIn('name="withdraw"', fragment)
+        self.assertNotIn("Re-confirm", fragment)
         self.assertIn("[included] team/app", fragment)
-        self.assertNotIn("withdraw\">team/app", fragment)
         self.assertIn("0 not included", fragment)
 
     def test_confirm_requires_ack_checkbox_and_version(self):
@@ -490,6 +490,9 @@ class Batch2TreeTests(unittest.TestCase):
         self.assertIn(
             "cyber-resilience/cilium (0 included, 1 not included)",
             summaries)
+        # Select-all count is the subtree count, not the direct-row count.
+        self.assertIn("Select all not-included under this prefix (2)",
+                      self.fragment)
 
     def test_no_nested_forms_and_group_form_association(self):
         self.assertEqual(self.parser.nested_forms, 0)
@@ -501,7 +504,7 @@ class Batch2TreeTests(unittest.TestCase):
             self.assertEqual(form["action"], "/scope/select")
             self.assertTrue(set(form["inputs"]) <= {
                 "csrf_token", "idempotency_token", "group"})
-        self.assertEqual(len(self.parser.controls), 14)
+        self.assertEqual(len(self.parser.controls), 13)
         for control in self.parser.controls:
             self.assertIn(control.get("form"), form_ids)
 
@@ -516,7 +519,7 @@ class Batch2TreeTests(unittest.TestCase):
         parser.feed(self.fragment)
         repo_controls = [
             item for item in parser.controls if item.get("name") == "repo"]
-        self.assertEqual(len(repo_controls), 2)
+        self.assertEqual(len(repo_controls), 1)
         for control in repo_controls:
             self.assertIn("form", control)
             self.assertNotIn("disabled", control)

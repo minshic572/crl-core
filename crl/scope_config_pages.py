@@ -266,9 +266,8 @@ def inventory_prefix_fragment(
     per-repository value and no prefix ever authorizes.  Nested native
     ``<details>`` elements render the hierarchy; each group's form lives
     outside the tree and controls associate with it through ``form="g-N"``.
-    Already-included rows stay visible and re-selectable: an explicit
-    re-confirmation of that exact URI under a (possibly new) application,
-    never a removal.
+    Already-included rows are read-only text (``[included] <repo>``); only
+    non-included rows carry checkboxes and can be selected/deselected.
     """
     idem = _hidden_idempotency(idempotency_token) \
         if idempotency_token else ""
@@ -292,16 +291,17 @@ def inventory_prefix_fragment(
         label = prefix if prefix else "(root)"
         suggested = node.get("placeholder") or "default"
         body = [
-            f"<p><label>Application for this group "
-            f"(blank = default; a key is neither identity nor "
+            f"<p><label>Application for newly included rows in this group "
+            f"(blank = default; included rows keep their original "
+            f"application; a key is neither identity nor "
             f"authorization)<br>\n"
             f"<input type=\"text\" name=\"application\" size=\"32\" "
             f"form=\"{form_id}\" "
             f"value=\"{_esc(node['application'])}\" "
             f"placeholder=\"{_esc(suggested)}\" "
             f"list=\"scope-applications\"></label></p>\n",
-            f"<p><label>Optional nickname for this group "
-            f"(display only; may repeat; not identity; not "
+            f"<p><label>Optional nickname for newly included rows in this "
+            f"group (display only; may repeat; not identity; not "
             f"authorization)<br>\n"
             f"<input type=\"text\" name=\"display_name\" size=\"32\" "
             f"form=\"{form_id}\" "
@@ -309,18 +309,20 @@ def inventory_prefix_fragment(
         ]
         for repo in node["repos"]:
             repository = repo["repository"]
-            checked = " checked" if repo["selected"] else ""
-            label_text = (
-                f"[included] {repository}" if repo["included"]
-                else repository)
             tag_text = ", ".join(repo["tags"][:20])
             if len(repo["tags"]) > 20:
                 tag_text += f", … ({len(repo['tags'])} total)"
+            if repo["included"]:
+                body.append(
+                    f"<p><span>[included] {_esc(repository)}</span><br>\n"
+                    f"<span>Tags: {_esc(tag_text)}</span></p>\n")
+                continue
+            checked = " checked" if repo["selected"] else ""
             body.append(
                 f"<p><label><input type=\"checkbox\" name=\"repo\" "
                 f"form=\"{form_id}\" "
                 f"value=\"{_esc(repository)}\"{checked}> "
-                f"{_esc(label_text)}</label><br>\n"
+                f"{_esc(repository)}</label><br>\n"
                 f"<span>Tags: {_esc(tag_text)}</span></p>\n")
         body.append(
             f"<p><button type=\"submit\" form=\"{form_id}\" "
@@ -368,14 +370,6 @@ def inventory_prefix_fragment(
     parts.extend(
         render(prefix, is_open=(index == 0))
         for index, prefix in enumerate(sorted(roots)))
-    parts.append(
-        f"<form method=\"post\" action=\"{MOUNT_PREFIX}/select\">\n"
-        f"{_hidden_csrf(csrf_token)}"
-        "<p><label>Withdraw a repository from the pending selection "
-        "(does not remove managed scope)<br>\n"
-        "<input type=\"text\" name=\"withdraw\" size=\"48\"></label></p>\n"
-        "<p><button type=\"submit\">Withdraw</button></p>\n"
-        "</form>\n")
     return "".join(parts)
 
 

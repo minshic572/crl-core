@@ -61,6 +61,13 @@ from crl.scope_config_operator import (
     main as scope_operator_main,
 )
 from crl.scope_repositories import scope_repository_uri
+from crl.operations.queue import (
+    SELECTION_OPERATION_TYPE,
+    SELECTION_REQUEST_SCHEMA,
+    SELECTION_TARGET_KIND,
+    SELECTION_TARGET_URI,
+    create_operation,
+)
 from crl.shared import stable_id
 from crl.worker import Worker, _V2WorkerConfig
 
@@ -1060,7 +1067,8 @@ class ScopeGroupedSelectionCounterexampleTests(OperatorHttpCase):
     def test_ce_app_default_blank_means_default_and_unknown_rejected(self):
         self._seed(["team/app"])
         status, _h, _b = self._post(
-            "/select", [("group", "team"), ("application", "")])
+            "/select", [("group", "team"), ("application", ""),
+                        ("select_group", "1")])
         self.assertEqual(status, 303)
         status, _h, _b = self._confirm()
         self.assertEqual(status, 303)
@@ -1159,6 +1167,144 @@ class ScopeGroupedSelectionCounterexampleTests(OperatorHttpCase):
         self.assertEqual(status, 400)
         self.assertNotIn(secret.encode(), body)
 
+    def _origin(self) -> str:
+        return next(row[2] for row in self.runtime.registry_adapters()
+                    if row[0] == "oci.shop")
+
+    def test_ce_uncheck_remove(self):
+        self._seed(["team/app", "team/web"])
+        self.assertEqual(self._post("/select", [
+            ("group", "team"), ("application", SHOP),
+            ("select_group", "1")])[0], 303)
+        origin = self._origin()
+        self.assertTrue(all(
+            candidate.selected
+            for candidate in self.runtime.session.candidates.values()))
+        status, _h, _b = self._post("/select", [
+            ("group", "team"), ("application", SHOP), ("repo", "team/app")])
+        self.assertEqual(status, 303)
+        candidates = self.runtime.session.candidates
+        self.assertTrue(candidates[(origin, "team/app")].selected)
+        self.assertFalse(candidates[(origin, "team/web")].selected)
+        self.assertNotIn(
+            (origin, "team/web"), self.runtime.session.row_applications)
+        self.assertNotIn(
+            (origin, "team/web"), self.runtime.session.row_display_names)
+        status, _h, _b = self._confirm()
+        self.assertEqual(status, 303)
+        request = json.loads(self._operations()[0]["request_json"])["request"]
+        self.assertEqual(
+            [target["repository"] for target in request["targets"]],
+            ["team/app"])
+
+    def test_ce_uncheck_all(self):
+        self._seed(["team/app", "team/web"])
+        self.assertEqual(self._post("/select", [
+            ("group", "team"), ("application", SHOP),
+            ("select_group", "1")])[0], 303)
+        origin = self._origin()
+        status, _h, body = self._post("/select", [
+            ("group", "team"), ("application", SHOP)])
+        self.assertEqual(status, 303)
+        for path in ("team/app", "team/web"):
+            self.assertFalse(
+                self.runtime.session.candidates[(origin, path)].selected)
+            self.assertNotIn(
+                (origin, path), self.runtime.session.row_applications)
+        status, _h, body = self._get("/preview")
+        self.assertEqual(status, 200)
+        self.assertIn(b"Will be included/re-confirmed: 0", body)
+        self.assertNotIn(b"Continue to preview", body)
+
+    def test_ce_uncheck_scope_direct_rows_only(self):
+        self._seed([
+            "team/parent", "team/parent/child", "team/sibling"])
+        origin = self._origin()
+        self.assertEqual(self._post("/select", [
+            ("group", "team"), ("application", SHOP),
+            ("select_group", "1")])[0], 303)
+        self.assertEqual(self._post("/select", [
+            ("group", "team/parent"), ("application", SHOP),
+            ("select_group", "1")])[0], 303)
+        status, _h, _b = self._post("/select", [
+            ("group", "team/parent"), ("application", SHOP)])
+        self.assertEqual(status, 303)
+        candidates = self.runtime.session.candidates
+        self.assertTrue(candidates[(origin, "team/parent")].selected)
+        self.assertTrue(candidates[(origin, "team/sibling")].selected)
+        self.assertFalse(
+            candidates[(origin, "team/parent/child")].selected)
+        self.assertNotIn(
+            (origin, "team/parent/child"),
+            self.runtime.session.row_applications)
+
+    def test_ce_select_group_parent_and_child(self):
+        self._seed(["team/direct", "team/child/nested"])
+        origin = self._origin()
+        self._post("/select", [("group", "team"), ("application", SHOP)])
+        self._post("/select", [
+            ("group", "team/child"), ("application", SHOP)])
+        self.assertEqual(self._post("/select", [
+            ("group", "team"), ("application", SHOP),
+            ("select_group", "1")])[0], 303)
+        candidates = self.runtime.session.candidates
+        self.assertTrue(candidates[(origin, "team/direct")].selected)
+        self.assertTrue(candidates[(origin, "team/child/nested")].selected)
+        self.assertEqual(
+            self.runtime.session.row_applications[(origin, "team/direct")],
+            SHOP)
+        self.assertEqual(
+            self.runtime.session.row_applications[
+                (origin, "team/child/nested")], SHOP)
+
+    def test_ce_select_group_child_only_parent(self):
+        self._seed(["team/child/nested"])
+        origin = self._origin()
+        self._post("/select", [
+            ("group", "team/child"), ("application", SHOP)])
+        self.assertEqual(self._post("/select", [
+            ("group", "team"), ("application", SHOP),
+            ("select_group", "1")])[0], 303)
+        self.assertTrue(
+            self.runtime.session.candidates[
+                (origin, "team/child/nested")].selected)
+
+    def test_ce_select_group_sibling_isolation(self):
+        self._seed(["team/a/app", "team/b/app"])
+        origin = self._origin()
+        self._post("/select", [("group", "team/b"), ("application", SHOP)])
+        self.assertEqual(self._post("/select", [
+            ("group", "team/a"), ("application", SHOP),
+            ("select_group", "1")])[0], 303)
+        candidates = self.runtime.session.candidates
+        self.assertTrue(candidates[(origin, "team/a/app")].selected)
+        self.assertFalse(candidates[(origin, "team/b/app")].selected)
+
+    def test_ce_select_all_then_apply_cancels_only_direct_row(self):
+        self._seed([
+            "team/direct1", "team/direct2", "team/child/nested"])
+        origin = self._origin()
+        self.assertEqual(self._post("/select", [
+            ("group", "team"), ("application", SHOP),
+            ("select_group", "1")])[0], 303)
+        self.assertTrue(all(
+            candidate.selected
+            for candidate in self.runtime.session.candidates.values()))
+        status, _h, _b = self._post("/select", [
+            ("group", "team"), ("application", SHOP),
+            ("repo", "team/direct1")])
+        self.assertEqual(status, 303)
+        candidates = self.runtime.session.candidates
+        self.assertTrue(candidates[(origin, "team/direct1")].selected)
+        self.assertFalse(candidates[(origin, "team/direct2")].selected)
+        self.assertTrue(
+            candidates[(origin, "team/child/nested")].selected)
+        self.assertNotIn(
+            (origin, "team/direct2"), self.runtime.session.row_applications)
+        self.assertIn(
+            (origin, "team/child/nested"),
+            self.runtime.session.row_applications)
+
 
 class ScopeProjectionCounterexampleTests(OperatorHttpCase):
     """B1 regression: the real migrated scope projection feeds the counts.
@@ -1207,7 +1353,7 @@ class ScopeProjectionCounterexampleTests(OperatorHttpCase):
         self.assertEqual(status, 200)
         self.assertIn(b"<summary>team ", body)
         self.assertIn(b"2 included, 1 not included", body)
-        # The unobserved but authoritative row is shown and re-confirmable.
+        # The unobserved but authoritative row is shown read-only.
         self.assertIn(b"team/ghost", body)
         self.assertIn(b"[included] team/ghost", body)
 
@@ -1368,8 +1514,8 @@ class ConsoleWorkerRecorrectionTests(OperatorHttpCase):
     """CE-APP-RECORRECT end to end through the console and the Worker.
 
     ``/scope`` selection -> enqueued ``sync-repository-selection`` Operation ->
-    Worker -> exactly one scope row plus derived artifact application; the
-    included row itself is re-selectable on the console (no delete semantics).
+    Worker -> exactly one scope row plus derived artifact application; console
+    included rows are read-only while server re-submission remains supported.
     """
 
     def setUp(self):
@@ -1397,8 +1543,8 @@ class ConsoleWorkerRecorrectionTests(OperatorHttpCase):
             doc, data_dir=self._data_dir, admin_token="t",
             raw_config_sha256="a" * 64, raw_document=raw)
 
-    def _run_worker(self):
-        operation_id = self.runtime.session.last_operation_id
+    def _run_worker(self, operation_id=None):
+        operation_id = operation_id or self.runtime.session.last_operation_id
         self.assertIsNotNone(operation_id)
         self.assertEqual(
             Worker(self._worker_config()).run_once(
@@ -1440,7 +1586,7 @@ class ConsoleWorkerRecorrectionTests(OperatorHttpCase):
             "/confirm", [("version", str(version)), ("confirm_ack", "on")])
         self.assertEqual(status, 303)
 
-    def test_ce_app_recorrect_console_through_worker(self):
+    def test_ce_server_resubmit_existing_uri(self):
         origin = self.registry.origin
         node_key = f"{origin.split('://', 1)[1]}/acme"
         canonical = scope_repository_uri(origin, "acme/app")
@@ -1459,18 +1605,45 @@ class ConsoleWorkerRecorrectionTests(OperatorHttpCase):
         self.assertEqual(
             self._artifact_application_ids(canonical),
             {stable_id("app", node_key)})
-        # B2: the included row is visibly re-selectable (explicit re-confirm).
+        # The included row is read-only on the console: [included], no checkbox.
         status, _h, body = self._get("/candidates")
         self.assertEqual(status, 200)
-        self.assertIn(b'name="repo"', body)
-        self.assertIn(b'value="acme/app"', body)
         self.assertIn(b"[included] acme/app", body)
-        # Re-confirm the SAME URI under a new application, explicit URI only.
-        self._post("/select", [("group", "acme"), ("application", "default"),
-                               ("repo", "acme/app")])
-        self._confirm()
-        self.assertEqual(self._last_targets(), [("acme/app", "default")])
-        self._run_worker()
+        self.assertNotIn(b'name="repo"', body)
+        self.assertNotIn(b"Re-confirm", body)
+        # Server capability unchanged: re-submit the already-managed URI
+        # through the Operation queue; the Worker re-syncs evidence and
+        # applies the operation's application value.
+        request = {
+            "schema": SELECTION_REQUEST_SCHEMA,
+            "adapterId": "oci.shop",
+            "targets": [{
+                "repository": "acme/app", "tags": [], "digests": [],
+                "application": "default", "followRepositoryTags": True,
+            }],
+        }
+        conn = connect(os.path.join(self._data_dir, "crl.db"))
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                created = create_operation(
+                    conn,
+                    operation_type=SELECTION_OPERATION_TYPE,
+                    target={"kind": SELECTION_TARGET_KIND,
+                            "uri": SELECTION_TARGET_URI},
+                    requested_by="test-server-resubmit",
+                    idempotency_key="server-resubmit-existing",
+                    ops_config={},
+                    selection_request=request,
+                    selection_document=self.runtime.doc,
+                )
+                conn.commit()
+            except BaseException:
+                conn.rollback()
+                raise
+        finally:
+            conn.close()
+        self._run_worker(created["operation"]["id"])
         rows = self._rows()
         self.assertEqual(len(rows), 1)
         self.assertEqual(rows[0]["application"], "default")
@@ -1904,11 +2077,15 @@ class OciManualFlowHttpTests(OperatorHttpCase):
 
     def test_withdrawn_candidate_display_only(self):
         self._post("/select", [("single", "team/app")])
+        status, _h, body = self._get("/candidates")
+        self.assertNotIn(b"Withdraw", body)
+        self.assertNotIn(b'name="withdraw"', body)
+        # Server-side handler is retained and still accepts the POST.
         self._post("/select", [("withdraw", "team/app")])
         status, _h, body = self._get("/candidates")
         self.assertEqual(status, 200)
         self.assertIn(b"withdrawn", body)
-        self.assertIn(b"does not remove managed scope", body)
+        self.assertNotIn(b'name="withdraw"', body)
         self.assertEqual(self.runtime.session.candidates, {})
 
     def test_auto_manual_equivalence_golden(self):
