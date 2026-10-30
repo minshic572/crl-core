@@ -280,7 +280,6 @@ def inventory_prefix_fragment(
             f"<form id=\"{form_ids[prefix]}\" method=\"post\" "
             f"action=\"{MOUNT_PREFIX}/select\">\n"
             f"{_hidden_csrf(csrf_token)}"
-            f"{idem}"
             f"<input type=\"hidden\" name=\"group\" "
             f"value=\"{_esc(prefix)}\">\n"
             "</form>\n")

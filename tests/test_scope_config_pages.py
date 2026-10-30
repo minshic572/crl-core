@@ -502,8 +502,7 @@ class Batch2TreeTests(unittest.TestCase):
             if not form["id"]:
                 continue
             self.assertEqual(form["action"], "/scope/select")
-            self.assertTrue(set(form["inputs"]) <= {
-                "csrf_token", "idempotency_token", "group"})
+            self.assertEqual(sorted(form["inputs"]), ["csrf_token", "group"])
         self.assertEqual(len(self.parser.controls), 13)
         for control in self.parser.controls:
             self.assertIn(control.get("form"), form_ids)
@@ -526,6 +525,21 @@ class Batch2TreeTests(unittest.TestCase):
             self.assertIsNone(control.get("disabled"))
         self.assertIn('value="cyber-resilience/cilium/app" checked',
                       self.fragment)
+
+    def test_group_form_has_no_idempotency_but_other_forms_do(self):
+        node = _node(repos=[("team/app", ("stable",), False, False)])
+        fragment = inventory_prefix_fragment(
+            [node], "csrf", ["app"], idempotency_token="IDEM")
+        parser = _TreeParser()
+        parser.feed(fragment)
+        group_forms = [form for form in parser.forms if form["id"]]
+        self.assertEqual(len(group_forms), 1)
+        self.assertEqual(
+            sorted(group_forms[0]["inputs"]), ["csrf_token", "group"])
+        self.assertNotIn("idempotency_token", group_forms[0]["inputs"])
+        self.assertIn('name="idempotency_token"', fragment)
+        confirm = confirm_form(1, "csrf", 1, "IDEM")
+        self.assertIn('name="idempotency_token"', confirm)
 
     def test_no_script_style_csp_surface(self):
         lowered = self.fragment.lower()

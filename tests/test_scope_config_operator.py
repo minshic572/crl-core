@@ -1171,6 +1171,64 @@ class ScopeGroupedSelectionCounterexampleTests(OperatorHttpCase):
         return next(row[2] for row in self.runtime.registry_adapters()
                     if row[0] == "oci.shop")
 
+    def _rendered_group_form(
+        self, body: bytes, group: str,
+    ) -> tuple[str, str, list[tuple[str, str]]]:
+        text = body.decode("utf-8")
+        for match in re.finditer(
+                r'<form id="(g-\d+)"[^>]*>(.*?)</form>', text, re.S):
+            form_id, inner = match.groups()
+            if f'name="group" value="{group}"' in inner:
+                fields = re.findall(
+                    r'<input type="hidden" name="([^"]+)" value="([^"]*)"',
+                    inner)
+                return form_id, text, fields
+        self.fail(f"rendered group form not found: {group}")
+
+    def test_ce_form_real_submit_apply(self):
+        self._seed(["team/app", "team/web"])
+        status, _h, body = self._get("/candidates")
+        self.assertEqual(status, 200)
+        form_id, text, fields = self._rendered_group_form(body, "team")
+        self.assertNotIn("idempotency_token", [name for name, _v in fields])
+        self.assertIn(
+            f'<input type="checkbox" name="repo" form="{form_id}" '
+            f'value="team/app" checked>', text)
+        origin = self._origin()
+        status, _h, _b = self._post(
+            "/select", fields + [("repo", "team/app")])
+        self.assertEqual(status, 303)
+        self.assertTrue(
+            self.runtime.session.candidates[(origin, "team/app")].selected)
+        self.assertFalse(
+            self.runtime.session.candidates[(origin, "team/web")].selected)
+
+    def test_ce_form_select_all_subtree(self):
+        self._seed(["team/direct", "team/child/nested"])
+        status, _h, body = self._get("/candidates")
+        self.assertEqual(status, 200)
+        _form_id, _text, fields = self._rendered_group_form(body, "team")
+        self.assertNotIn("idempotency_token", [name for name, _v in fields])
+        status, _h, _b = self._post(
+            "/select", fields + [("select_group", "1")])
+        self.assertEqual(status, 303)
+        origin = self._origin()
+        self.assertTrue(
+            self.runtime.session.candidates[(origin, "team/direct")].selected)
+        self.assertTrue(
+            self.runtime.session.candidates[
+                (origin, "team/child/nested")].selected)
+
+    def test_ce_form_fieldset_not_widened(self):
+        self._seed(["team/app"])
+        status, _h, body = self._get("/candidates")
+        self.assertEqual(status, 200)
+        _form_id, _text, fields = self._rendered_group_form(body, "team")
+        status, _h, body = self._post(
+            "/select", fields + [("idempotency_token", "forbidden")])
+        self.assertEqual(status, 400)
+        self.assertIn(b"unexpected form field", body)
+
     def test_ce_uncheck_remove(self):
         self._seed(["team/app", "team/web"])
         self.assertEqual(self._post("/select", [
