@@ -972,22 +972,22 @@ class ScopeConsoleMixin:
         targets, _excluded = self._targets(session)
         old_text = render_full_document(self.runtime.base_raw, [])
         new_text = render_full_document(self.runtime.base_raw, targets)
-        fragment = ""
-        if targets:
-            batches = (len(targets) + SELECTION_TARGETS_MAX - 1) \
-                // SELECTION_TARGETS_MAX
-            fragment = confirm_form(
-                len(targets), session.csrf_token,
-                session.version, _new_idempotency_token(),
-                batches=batches,
-            )
+        batches = (len(targets) + SELECTION_TARGETS_MAX - 1) \
+            // SELECTION_TARGETS_MAX
+        summary = self._selection_summary(session)
+        fragment = confirm_form(
+            len(targets), session.csrf_token,
+            session.version, _new_idempotency_token(),
+            batches=batches,
+            targets=targets,
+            error_lines=summary["error_lines"],
+        )
         self._page(200, preview_page(
-            self._report_lines(session),
+            [],
             unified_diff(old_text, new_text),
             fragment, notice=session.last_notice,
             export_ready=(session.confirmed
                           and session.confirmed_version == session.version),
-            summary=self._selection_summary(session),
             diff_link_only=True,
         ))
 
@@ -996,8 +996,7 @@ class ScopeConsoleMixin:
         old_text = render_full_document(self.runtime.base_raw, [])
         new_text = render_full_document(self.runtime.base_raw, targets)
         self._page(200, preview_page(
-            self._report_lines(session), unified_diff(old_text, new_text),
-            summary=self._selection_summary(session)))
+            [], unified_diff(old_text, new_text)))
 
     def _get_export(self, session: OperatorSession) -> None:
         if not session.confirmed \
@@ -1934,6 +1933,10 @@ def _prefix_tree_nodes(
         entry["not_included"] = sum(
             1 for repo in all_repos
             if repo["observed"] and not repo["included"]
+            and _path_under_prefix(prefix, repo["repository"]))
+        entry["selected"] = sum(
+            1 for repo in all_repos
+            if repo["selected"]
             and _path_under_prefix(prefix, repo["repository"]))
     return [nodes[prefix] for prefix in sorted(nodes)], projection_ok
 

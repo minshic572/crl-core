@@ -337,7 +337,8 @@ def inventory_prefix_fragment(
             f"<details{open_attr}>\n"
             f"<summary>{_esc(label)} "
             f"({node['included']} included, "
-            f"{node['not_included']} not included)</summary>\n"
+            f"{node['not_included']} not included, "
+            f"{node.get('selected', 0)} selected)</summary>\n"
             f"{''.join(body)}{child_html}"
             "</details>\n")
 
@@ -436,6 +437,26 @@ def manual_page(
     )
 
 
+def _target_list_fragment(targets: list[dict] | None) -> str:
+    if targets is None:
+        return ""
+    grouped: dict[str, list[str]] = {}
+    for target in targets:
+        application = str(target.get("application", ""))
+        locator = target.get("locator") or {}
+        repository = str(locator.get("repository", ""))
+        grouped.setdefault(application, []).append(repository)
+    rows: list[str] = []
+    for application in sorted(grouped):
+        rows.append(f"<h3>Application: <code>{_esc(application)}</code></h3>\n<ul>\n")
+        for repository in sorted(grouped[application]):
+            rows.append(
+                f"<li>application <code>{_esc(application)}</code> · "
+                f"repository <code>{_esc(repository)}</code></li>\n")
+        rows.append("</ul>\n")
+    return "".join(rows)
+
+
 def confirm_form(
     repos: int,
     csrf_token: str,
@@ -443,37 +464,56 @@ def confirm_form(
     idempotency_token: str,
     *,
     batches: int | None = None,
+    targets: list[dict] | None = None,
+    error_lines: list[str] | None = None,
 ) -> str:
-    """Confirmation gate fragment (embedded in the preview page).
+    """Merged 3. Review and confirm section.
 
-    v0.1 scope-discovery-sync: confirmation is repository-level (each selected
-    repository is followed for all of its CURRENT tags), so only the repository
-    count is shown — tags/digests are no longer a selection input.  ``required``
-    is browser UX only; the server-side ack check remains authoritative.
+    The exact repository list is built from the same server-derived targets
+    that are enqueued.  ``required`` is browser UX only; the server-side ack
+    check remains authoritative.
     """
+    target_count = len(targets) if targets is not None else repos
     batch_note = ""
     if batches is not None and batches > 1:
         batch_note = (
             f"<p>This will enqueue {_esc(batches)} Operations "
             f"(batches of up to 256).</p>\n")
+    error_note = ""
+    if error_lines:
+        items = "".join(f"<li>{_esc(line)}</li>\n" for line in error_lines)
+        error_note = f"<h3>Errors</h3>\n<ul>\n{items}</ul>\n"
+    if target_count == 0:
+        list_body = "<p>No repositories selected</p>\n"
+        actions = (
+            f"<p><a href=\"{MOUNT_PREFIX}/candidates\">"
+            "Back to selection</a></p>\n")
+    else:
+        list_body = _target_list_fragment(targets)
+        actions = (
+            f"<form method=\"post\" action=\"{MOUNT_PREFIX}/confirm\">\n"
+            f"{_hidden_csrf(csrf_token)}"
+            f"{_hidden_idempotency(idempotency_token)}"
+            f"<input type=\"hidden\" name=\"version\" value=\"{version}\">\n"
+            f"<p><label><input type=\"checkbox\" name=\"confirm_ack\" "
+            f"value=\"on\" required> I have reviewed the selection and confirm "
+            f"enqueuing the inclusion Operation.</label></p>\n"
+            f"<p><button type=\"submit\">Confirm</button></p>\n"
+            f"</form>\n"
+            f"<form method=\"post\" action=\"{MOUNT_PREFIX}/clear\">\n"
+            f"{_hidden_csrf(csrf_token)}"
+            f"<p><button type=\"submit\">Clear pending selection "
+            f"(does not remove managed scope)</button></p>\n"
+            f"</form>\n"
+            f"<p><a href=\"{MOUNT_PREFIX}/candidates\">"
+            "Back to selection</a></p>\n")
     return (
-        f"<h2>4. Confirm selection</h2>\n"
-        f"<p>{repos} repositories selected (all current tags of each).</p>\n"
-        f"{batch_note}"
-        f"<form method=\"post\" action=\"{MOUNT_PREFIX}/confirm\">\n"
-        f"{_hidden_csrf(csrf_token)}"
-        f"{_hidden_idempotency(idempotency_token)}"
-        f"<input type=\"hidden\" name=\"version\" value=\"{version}\">\n"
-        f"<p><label><input type=\"checkbox\" name=\"confirm_ack\" "
-        f"value=\"on\" required> I have reviewed the selection and confirm "
-        f"enqueuing the inclusion Operation.</label></p>\n"
-        f"<p><button type=\"submit\">Confirm</button></p>\n"
-        f"</form>\n"
-        f"<form method=\"post\" action=\"{MOUNT_PREFIX}/clear\">\n"
-        f"{_hidden_csrf(csrf_token)}"
-        f"<p><button type=\"submit\">Clear pending selection "
-        f"(does not remove managed scope)</button></p>\n"
-        f"</form>\n"
+        f"<h2>3. Review and confirm</h2>\n"
+        f"<details open><summary>{_esc(target_count)} repositories"
+        "</summary>\n"
+        f"{list_body}"
+        "</details>\n"
+        f"{error_note}{batch_note}{actions}"
     )
 
 
@@ -487,13 +527,14 @@ def preview_page(
     summary: dict | None = None,
     diff_link_only: bool = False,
 ) -> str:
-    """Read-only preview: summary, diff link/contents and confirm gate."""
+    """Read-only preview/diff page.
+
+    When *confirm_fragment* is present it already contains the merged
+    ``3. Review and confirm`` section; this wrapper adds the notice, diff
+    link/content and optional export link without repeating the target list.
+    """
+    del report_lines, summary
     note = f"<p>{_esc(notice)}</p>\n" if notice else ""
-    if summary is not None:
-        report = _summary_fragment(summary)
-    else:
-        report = "<ul>\n" + "".join(
-            f"<li>{_esc(line)}</li>\n" for line in report_lines) + "</ul>\n"
     if diff_link_only:
         diff = (
             f"<h2>Generated configuration diff</h2>\n"
@@ -511,12 +552,7 @@ def preview_page(
     )
     return page(
         "Scope configuration operator",
-        f"{note}"
-        f"<h2>3. Review selection</h2>\n"
-        f"{report}"
-        f"<p><a href=\"{MOUNT_PREFIX}/candidates\">"
-        "Back to selection</a></p>\n"
-        f"{diff}{confirm_fragment}{download}",
+        f"{note}{confirm_fragment}{diff}{download}",
     )
 
 

@@ -1271,8 +1271,18 @@ class ScopeGroupedSelectionCounterexampleTests(OperatorHttpCase):
                 (origin, path), self.runtime.session.row_applications)
         status, _h, body = self._get("/preview")
         self.assertEqual(status, 200)
-        self.assertIn(b"Will be included/re-confirmed: 0", body)
+        self.assertIn(b"3. Review and confirm", body)
+        self.assertIn(b"<details open><summary>0 repositories</summary>",
+                      body)
+        self.assertIn(b"No repositories selected", body)
+        self.assertIn(b"Back to selection", body)
+        self.assertNotIn(b"name=\"confirm_ack\"", body)
+        self.assertNotIn(b">Confirm<", body)
+        self.assertNotIn(b"Will be included/re-confirmed", body)
+        self.assertNotIn(b"Already managed, unchanged", body)
         self.assertNotIn(b"Continue to preview", body)
+        status, _h, body = self._get("/candidates")
+        self.assertIn(b"0 selected", body)
 
     def test_ce_uncheck_scope_direct_rows_only(self):
         self._seed([
@@ -1314,6 +1324,9 @@ class ScopeGroupedSelectionCounterexampleTests(OperatorHttpCase):
         self.assertEqual(
             self.runtime.session.row_applications[
                 (origin, "team/child/nested")], SHOP)
+        status, _h, body = self._get("/candidates")
+        self.assertEqual(status, 200)
+        self.assertIn(b"2 selected", body)
 
     def test_ce_select_group_child_only_parent(self):
         self._seed(["team/child/nested"])
@@ -1362,6 +1375,9 @@ class ScopeGroupedSelectionCounterexampleTests(OperatorHttpCase):
         self.assertIn(
             (origin, "team/child/nested"),
             self.runtime.session.row_applications)
+        status, _h, body = self._get("/candidates")
+        self.assertEqual(status, 200)
+        self.assertIn(b"2 selected", body)
 
 
 class ScopeProjectionCounterexampleTests(OperatorHttpCase):
@@ -1449,11 +1465,19 @@ class ScopeProjectionCounterexampleTests(OperatorHttpCase):
         self.assertIn(b"Will be included/re-confirmed: 6", body)
         self.assertIn(b"Already managed, unchanged: 30", body)
         self.assertIn(b"Observed, not selected: 0", body)
+        self.assertIn(b"6 selected", body)
         self.assertEqual(body.count(b"href=\"/scope/preview\""), 2)
         status, _headers, preview = self._get("/preview")
         self.assertEqual(status, 200)
-        self.assertIn(b"3. Review selection", preview)
-        self.assertIn(b"4. Confirm selection", preview)
+        self.assertIn(b"3. Review and confirm", preview)
+        self.assertNotIn(b"4. Confirm selection", preview)
+        self.assertIn(b"<details open><summary>6 repositories</summary>",
+                      preview)
+        self.assertEqual(preview.count(b"repository <code>"), 6)
+        self.assertIn(b"application <code>127.0.0.1:5199/shop</code>",
+                      preview)
+        self.assertNotIn(b"Already managed, unchanged", preview)
+        self.assertNotIn(b"Observed, not selected", preview)
         self.assertIn(b"Back to selection", preview)
         self.assertIn(b"View generated configuration diff", preview)
         self.assertIn(b"href=\"/scope/diff\"", preview)
@@ -1914,7 +1938,10 @@ class HarborInventoryHttpTests(OperatorHttpCase):
         self.assertEqual(candidate.completeness, "authoritative")
         status, _headers, body = self._get("/preview")
         self.assertEqual(status, 200)
-        self.assertIn(b"Will be included/re-confirmed: 1", body)
+        self.assertIn(b"<details open><summary>1 repositories</summary>",
+                      body)
+        self.assertIn(b"repository <code>team/app</code>", body)
+        self.assertIn(b"application <code>default</code>", body)
         self.assertIn(b"View generated configuration diff", body)
         self.assertNotIn(b"source=harbor-inventory+manual-single", body)
 
@@ -1929,7 +1956,13 @@ class HarborInventoryHttpTests(OperatorHttpCase):
         self.assertEqual(candidate.error, "inventory_partial")
         status, _headers, body = self._get("/preview")
         self.assertEqual(status, 200)
-        self.assertIn(b"Observed, not selected: 1", body)
+        self.assertIn(b"3. Review and confirm", body)
+        self.assertIn(b"<details open><summary>0 repositories</summary>",
+                      body)
+        self.assertIn(b"No repositories selected", body)
+        self.assertIn(b"Back to selection", body)
+        self.assertNotIn(b"name=\"confirm_ack\"", body)
+        self.assertNotIn(b"Observed, not selected", body)
         self.assertIn(b"inventory_partial", body)
         self.assertNotIn(b"source=harbor-inventory", body)
         self.assertNotIn(b"completeness=partial", body)
@@ -2056,7 +2089,13 @@ class OciManualFlowHttpTests(OperatorHttpCase):
         self.assertNotIn(b"inventory authoritative", body)
         status, _headers, preview = self._get("/preview")
         self.assertEqual(status, 200)
-        self.assertIn(b"Observed, not selected: 2", preview)
+        self.assertIn(b"3. Review and confirm", preview)
+        self.assertIn(b"<details open><summary>0 repositories</summary>",
+                      preview)
+        self.assertIn(b"No repositories selected", preview)
+        self.assertIn(b"Back to selection", preview)
+        self.assertNotIn(b"name=\"confirm_ack\"", preview)
+        self.assertNotIn(b"Observed, not selected", preview)
         self.assertNotIn(b"source=oci-catalog", preview)
         self.assertNotIn(b"completeness=partial", preview)
 

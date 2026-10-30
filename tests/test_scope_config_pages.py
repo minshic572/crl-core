@@ -183,7 +183,9 @@ class FormSemanticsTests(unittest.TestCase):
 
     def test_confirm_requires_ack_checkbox_and_version(self):
         html_text = confirm_form(2, "csrf", 7, "idem")
-        self.assertIn("2 repositories selected", html_text)
+        self.assertIn("3. Review and confirm", html_text)
+        self.assertIn("2 repositories", html_text)
+        self.assertNotIn("4. Confirm selection", html_text)
         self.assertIn("name=\"confirm_ack\"", html_text)
         self.assertIn("name=\"version\" value=\"7\"", html_text)
         self.assertNotIn("name=\"tags:", html_text)
@@ -363,12 +365,29 @@ class Batch1PageTests(unittest.TestCase):
     def test_preview_and_confirm_structure(self):
         summary = {"targets": 300, "already_managed": 0,
                    "observed_not_selected": 0, "errors": 0}
+        targets = [
+            {"application": "app-a",
+             "locator": {"repository": "team/a"}},
+            {"application": "app-a",
+             "locator": {"repository": "team/b"}},
+            {"application": "default",
+             "locator": {"repository": "team/c"}},
+        ]
         fragment = confirm_form(
-            300, "csrf", 3, "idem", batches=2)
+            3, "csrf", 3, "idem", batches=2, targets=targets,
+            error_lines=["key_collisions: oci:team--a"])
         html_text = preview_page(
             [], "diff", fragment, summary=summary, diff_link_only=True)
-        self.assertIn("3. Review selection", html_text)
-        self.assertIn("4. Confirm selection", html_text)
+        self.assertIn("3. Review and confirm", html_text)
+        self.assertNotIn("4. Confirm selection", html_text)
+        self.assertNotIn("Selection report", html_text)
+        self.assertNotIn("Already managed, unchanged", html_text)
+        self.assertIn("<details open><summary>3 repositories</summary>",
+                      html_text)
+        self.assertEqual(html_text.count("repository <code>"), 3)
+        self.assertIn("application <code>app-a</code>", html_text)
+        self.assertIn("repository <code>team/a</code>", html_text)
+        self.assertIn("key_collisions: oci:team--a", html_text)
         self.assertIn("Back to selection", html_text)
         self.assertIn("View generated configuration diff", html_text)
         self.assertIn("href=\"/scope/diff\"", html_text)
@@ -380,6 +399,23 @@ class Batch1PageTests(unittest.TestCase):
         self.assertIn("Clear pending selection (does not remove managed "
                       "scope)", html_text)
         self.assertIn("This will enqueue 2 Operations", html_text)
+
+    def test_zero_target_preview_is_actionable_without_confirm(self):
+        fragment = confirm_form(0, "csrf", 4, "idem")
+        html_text = preview_page(
+            [], "diff", fragment, diff_link_only=True)
+        self.assertIn("3. Review and confirm", html_text)
+        self.assertIn("<details open><summary>0 repositories</summary>",
+                      html_text)
+        self.assertIn("No repositories selected", html_text)
+        self.assertIn("Back to selection", html_text)
+        self.assertNotIn("name=\"confirm_ack\"", html_text)
+        self.assertNotIn("<button type=\"submit\">Confirm</button>",
+                         html_text)
+        self.assertNotIn("Clear pending selection", html_text)
+        self.assertNotIn("<script", html_text)
+        self.assertNotIn("<style", html_text)
+        self.assertNotIn("style=", html_text)
 
     def test_no_script_style_or_inline_handlers(self):
         html_text = start_page(
@@ -485,11 +521,11 @@ class Batch2TreeTests(unittest.TestCase):
             self.assertFalse(item["open"])
         summaries = [item["summary"] for item in self.parser.details]
         self.assertTrue(summaries[0].startswith("(root)"))
-        self.assertIn("cyber-resilience (1 included, 1 not included)",
-                      summaries)
+        self.assertIn("cyber-resilience (1 included, 1 not included, "
+                      "0 selected)", summaries)
         self.assertIn(
-            "cyber-resilience/cilium (0 included, 1 not included)",
-            summaries)
+            "cyber-resilience/cilium (0 included, 1 not included, "
+            "0 selected)", summaries)
         # Select-all count is the subtree count, not the direct-row count.
         self.assertIn("Select all not-included under this prefix (2)",
                       self.fragment)
