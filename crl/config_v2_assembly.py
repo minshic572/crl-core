@@ -208,6 +208,28 @@ def _registry_authority(registry_origin: str) -> str:
     return authority
 
 
+def require_target_applications(conn: Any, doc: Any) -> None:
+    """Fail closed when a target names an application not present at runtime.
+
+    Configuration never creates application rows.  ``default`` is the system
+    identity and is always acceptable; every other target application must
+    already exist.  Raises :class:`ConfigV2Error` with a stable, non-secret
+    message instead of implicitly creating an application.
+    """
+    from .application_identity import DEFAULT_APPLICATION
+
+    for target in doc.targets:
+        application = target.application
+        if application == DEFAULT_APPLICATION:
+            continue
+        row = conn.execute(
+            "SELECT 1 FROM applications WHERE slug = ?", (application,),
+        ).fetchone()
+        if row is None:
+            raise ConfigV2Error(
+                "config_v2.targets[].application is not managed")
+
+
 def build_v2_target(adapter: AdapterV2, target: TargetV2) -> BoundTarget:
     """Build the immutable BoundTarget for one v2 target."""
     if target.kind == "source_repository":

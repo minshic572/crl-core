@@ -61,6 +61,7 @@ from .artifact_evidence_batch_planner import (
     RC_OPERATION_ALREADY_ACTIVE,
     RC_OPERATION_TYPE_DISABLED,
     RC_REGISTRY_PRESENCE_UNKNOWN,
+    RC_REPOSITORY_INACTIVE,
     RC_SCAN_PLATFORM_AMBIGUOUS,
     RC_SIGNING_DISABLED,
     RC_TOOL_OPERATIONS_DISABLED,
@@ -996,6 +997,7 @@ def _map_create_error(message: str) -> str:
         "invalid_artifact_projection": "invalid_artifact_projection",
         "managed_project_application_conflict":
             "managed_project_application_conflict",
+        RC_REPOSITORY_INACTIVE: RC_REPOSITORY_INACTIVE,
         "operation_type_disabled": "operation_type_disabled",
         "tool_operations_disabled": "tool_operations_disabled",
         "signing_disabled": "signing_disabled",
@@ -1927,7 +1929,10 @@ def _create_step_child(
         return True
     except Exception as exc:
         code = _map_create_error(str(exc))
-        _mark_step_blocked(db_path, item_id, sequence, operation_type, code)
+        if code == RC_REPOSITORY_INACTIVE:
+            _block_item_and_steps(db_path, item_id, code)
+        else:
+            _mark_step_blocked(db_path, item_id, sequence, operation_type, code)
         return False
 
 

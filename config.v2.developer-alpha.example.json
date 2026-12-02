@@ -34,14 +34,11 @@
       "token_realms": []
     }
   ],
-  "applications": [
-    {"slug": "zot:5000/example", "display_name": "Developer Alpha Example"}
-  ],
   "targets": [
     {
       "key": "github:source",
       "kind": "source_repository",
-      "application": "zot:5000/example",
+      "application": "default",
       "adapter": "github.default",
       "locator": {
         "owner": "octocat",
@@ -51,7 +48,7 @@
     {
       "key": "oci:app",
       "kind": "oci_repository",
-      "application": "zot:5000/example",
+      "application": "default",
       "adapter": "oci.default",
       "locator": {
         "repository": "alpha/synthetic",

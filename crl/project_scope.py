@@ -83,7 +83,8 @@ def scope_row_for_repository(
         return None
     return conn.execute(
         "SELECT repository_uri, adapter_id, application, managed_at, "
-        "source_operation_id FROM scope_repositories WHERE repository_uri = ?",
+        "source_operation_id, status FROM scope_repositories "
+        "WHERE repository_uri = ?",
         (canonical,),
     ).fetchone()
 

@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import sqlite3
 import unittest
+import unittest.mock
 
 from crl import database
 from crl.database import MigrationError
@@ -28,7 +29,9 @@ class BaselineMigrationTests(unittest.TestCase):
             applied = database.migrate(conn)
             self.assertEqual(
                 applied,
-                ["001_crl_core_baseline", "002_application_identity"])
+                ["001_crl_core_baseline", "002_application_identity",
+                 "003_scope_repository_status",
+                 "004_operations_management"])
             tables = {
                 row["name"]
                 for row in conn.execute(
@@ -129,6 +132,132 @@ class BaselineMigrationTests(unittest.TestCase):
             ):
                 self.assertNotIn(forbidden, sql)
             self.assertIn("sync-repository-selection", sql)
+        finally:
+            conn.close()
+
+    def test_003_failure_rolls_back_to_002(self) -> None:
+        conn = _memory_conn()
+        real = database._read_migration
+
+        def fake(name: str) -> str:
+            if name.startswith("003"):
+                return "ALTER TABLE no_such_table ADD COLUMN x TEXT;"
+            return real(name)
+
+        try:
+            with unittest.mock.patch.object(
+                    database, "_read_migration", side_effect=fake):
+                with self.assertRaises(Exception):
+                    database.migrate(conn)
+            self.assertEqual(
+                [row["name"] for row in conn.execute(
+                    "SELECT name FROM schema_migrations ORDER BY version")],
+                ["001_crl_core_baseline", "002_application_identity"])
+            columns = {
+                row["name"] for row in conn.execute(
+                    "PRAGMA table_info(scope_repositories)")}
+            self.assertNotIn("status", columns)
+        finally:
+            conn.close()
+
+    def test_004_failure_rolls_back_to_003_without_half_rebuild(self) -> None:
+        conn = _memory_conn()
+        real_migrations = database._migrations
+        try:
+            with unittest.mock.patch.object(
+                    database, "_migrations",
+                    side_effect=lambda: real_migrations()[:3]):
+                database.migrate(conn)
+            conn.execute(
+                "INSERT INTO operations (id, operation_type, target_kind, "
+                "target_uri, request_json, requested_by, idempotency_key, "
+                "status, created_at, queued_at, updated_at) VALUES "
+                "('op-keep', 'verify-artifact', 'ociArtifact', 'oci://h/r', "
+                "'{}', 'test', 'key-keep', 'succeeded', "
+                "'2026-01-01T00:00:00+00:00', "
+                "'2026-01-01T00:00:00+00:00', "
+                "'2026-01-01T00:00:00+00:00')")
+            conn.execute(
+                "INSERT INTO scope_repositories (repository_uri, adapter_id, "
+                "application, managed_at, source_operation_id) VALUES "
+                "('oci://h/r', 'a', 'default', "
+                "'2026-01-01T00:00:00+00:00', 'op-keep')")
+            conn.commit()
+            before_indexes = {
+                row["name"] for row in conn.execute(
+                    "PRAGMA index_list(operations)")}
+            real = database._read_migration
+
+            def fake(name: str) -> str:
+                if name.startswith("004"):
+                    return "CREATE TABLE operations_004 ("
+                return real(name)
+
+            with unittest.mock.patch.object(
+                    database, "_read_migration", side_effect=fake):
+                with self.assertRaises(Exception):
+                    database.migrate(conn)
+            self.assertEqual(
+                [row["name"] for row in conn.execute(
+                    "SELECT name FROM schema_migrations ORDER BY version")],
+                ["001_crl_core_baseline", "002_application_identity",
+                 "003_scope_repository_status"])
+            self.assertEqual(conn.execute(
+                "SELECT id FROM operations").fetchone()["id"], "op-keep")
+            self.assertEqual(before_indexes, {
+                row["name"] for row in conn.execute(
+                    "PRAGMA index_list(operations)")})
+            self.assertIn("status", {
+                row["name"] for row in conn.execute(
+                    "PRAGMA table_info(scope_repositories)")})
+            self.assertEqual(conn.execute(
+                "PRAGMA foreign_key_check").fetchall(), [])
+        finally:
+            conn.close()
+
+    def test_004_accepts_management_vocabulary_and_preserves_rows(self) -> None:
+        conn = _memory_conn()
+        try:
+            database.migrate(conn)
+            conn.execute(
+                "INSERT INTO operations (id, operation_type, target_kind, "
+                "target_uri, request_json, requested_by, idempotency_key, "
+                "status, created_at, queued_at, updated_at) VALUES "
+                "('op-old', 'verify-artifact', 'ociArtifact', 'oci://h/r', "
+                "'{}', 'test', 'key-old', 'succeeded', "
+                "'2026-01-01T00:00:00+00:00', "
+                "'2026-01-01T00:00:00+00:00', "
+                "'2026-01-01T00:00:00+00:00')")
+            for op_type in (
+                    "create-application", "delete-application",
+                    "assign-repository-application", "set-repository-status"):
+                conn.execute(
+                    "INSERT INTO operations (id, operation_type, target_kind, "
+                    "target_uri, request_json, requested_by, idempotency_key, "
+                    "status, created_at, queued_at, updated_at) VALUES "
+                    "(?, ?, 'application', 'app', '{}', 'test', ?, 'queued', "
+                    "'2026-01-01T00:00:00+00:00', "
+                    "'2026-01-01T00:00:00+00:00', "
+                    "'2026-01-01T00:00:00+00:00')",
+                    (f"op-{op_type}", op_type, f"key-{op_type}"))
+            conn.execute(
+                "INSERT INTO scope_repositories (repository_uri, adapter_id, "
+                "application, managed_at, source_operation_id) VALUES "
+                "('oci://h/r', 'a', 'default', "
+                "'2026-01-01T00:00:00+00:00', 'op-old')")
+            conn.commit()
+            self.assertEqual(conn.execute(
+                "SELECT COUNT(*) AS n FROM operations").fetchone()["n"], 5)
+            self.assertEqual(conn.execute(
+                "SELECT COUNT(*) AS n FROM scope_repositories").fetchone()[
+                    "n"], 1)
+            sql = conn.execute(
+                "SELECT sql FROM sqlite_master WHERE name = 'operations'"
+            ).fetchone()["sql"]
+            self.assertIn("'assign-repository-application'", sql)
+            self.assertIn("'application'", sql)
+            self.assertEqual(conn.execute(
+                "PRAGMA foreign_key_check").fetchall(), [])
         finally:
             conn.close()
 

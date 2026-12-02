@@ -122,6 +122,10 @@ def _migrations() -> list[tuple[int, str, str]]:
          _read_migration("001_crl_core_baseline.sql")),
         (2, "002_application_identity",
          _read_migration("002_application_identity.sql")),
+        (3, "003_scope_repository_status",
+         _read_migration("003_scope_repository_status.sql")),
+        (4, "004_operations_management",
+         _read_migration("004_operations_management.sql")),
     ]
 
 

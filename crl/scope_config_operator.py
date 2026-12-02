@@ -105,6 +105,7 @@ from .scope_config_session import (
 )
 from .database import open_connection
 from .operations.queue import (
+    ERR_REPOSITORY_INACTIVE,
     SELECTION_OPERATION_TYPE,
     SELECTION_REQUEST_SCHEMA,
     SELECTION_TARGET_KIND,
@@ -112,6 +113,7 @@ from .operations.queue import (
     SELECTION_TARGETS_MAX,
     create_operation,
 )
+from .scope_repositories import ScopePersistenceError, scope_repository_uri
 
 # ---------------------------------------------------------------------------
 # Frozen error codes (task error_codes.mapping; provider text never bubbles)
@@ -1577,6 +1579,54 @@ class ScopeConsoleMixin:
             "targets": selection_targets,
         }
 
+    def _reject_inactive_selection_targets(
+        self,
+        conn: Any,
+        collect_adapter: str,
+        targets: list[dict[str, Any]],
+    ) -> None:
+        """Refuse the whole batch when any target is an inactive repository.
+
+        Runs on the caller's queue connection inside the same
+        ``BEGIN IMMEDIATE`` transaction that creates the Operations, so the
+        status read cannot race a concurrent status change between check and
+        enqueue.  A repository without a ``scope_repositories`` row is a new
+        inclusion and stays allowed.
+        """
+        adapter = self.runtime.doc.adapter_by_id.get(collect_adapter)
+        origin = getattr(adapter, "registry_origin", None)
+        if not origin:
+            raise OperatorError(
+                OPERATOR_NO_COLLECT_ADAPTER,
+                "no evidence-collection adapter is configured for this "
+                "registry")
+        uris: set[str] = set()
+        for target in targets:
+            locator = target.get("locator") or {}
+            repository = locator.get("repository")
+            if not isinstance(repository, str) or not repository:
+                raise OperatorError(
+                    OPERATOR_INPUT_REJECTED,
+                    "selection target is not a follow-repository target")
+            try:
+                uris.add(scope_repository_uri(origin, repository))
+            except ScopePersistenceError:
+                raise OperatorError(
+                    OPERATOR_INPUT_REJECTED,
+                    "selection target repository is not canonical") from None
+        if not uris:
+            return
+        placeholders = ",".join("?" for _ in uris)
+        row = conn.execute(
+            "SELECT 1 FROM scope_repositories WHERE status = 'inactive' "
+            f"AND repository_uri IN ({placeholders}) LIMIT 1",
+            tuple(sorted(uris)),
+        ).fetchone()
+        if row is not None:
+            raise OperatorError(
+                ERR_REPOSITORY_INACTIVE,
+                "the repository is inactive", 409)
+
     def _enqueue_selection_operations(
         self,
         session: OperatorSession,
@@ -1609,6 +1659,8 @@ class ScopeConsoleMixin:
             with open_connection(db_path) as conn:
                 conn.execute("BEGIN IMMEDIATE")
                 try:
+                    self._reject_inactive_selection_targets(
+                        conn, collect_adapter, targets)
                     for index, batch in enumerate(batches, start=1):
                         selection_request = self._selection_request(
                             session, collect_adapter, batch)
@@ -1646,6 +1698,14 @@ class ScopeConsoleMixin:
                 "the shared operation queue database is unavailable")
         except OperatorError:
             raise
+        except ValueError as exc:
+            if str(exc).startswith(ERR_REPOSITORY_INACTIVE):
+                raise OperatorError(
+                    ERR_REPOSITORY_INACTIVE,
+                    "the repository is inactive", 409) from None
+            raise OperatorError(
+                OPERATOR_ENQUEUE_FAILED,
+                "the sync Operation could not be enqueued")
         except Exception:
             # ValueError (invalid/conflicting request) and any sqlite error are
             # reported as a value-free failure; provider/DB internals never

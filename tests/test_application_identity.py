@@ -138,7 +138,8 @@ class ApplicationIdentityTests(unittest.TestCase):
     def test_ce_app_o2_distinct(self):
         doc = validate_and_build_config_v2(_raw_doc(applications=[
             {"slug": APP_A}, {"slug": APP_B}]))
-        self.assertEqual([a.slug for a in doc.applications], [APP_A, APP_B])
+        self.assertEqual(
+            doc.config_warnings, ("applications_deprecated_ignored",))
         self._record([
             (scope_repository_uri(HARBOR_ORIGIN, "a/cilium"), APP_A),
             (scope_repository_uri(HARBOR_ORIGIN, "b/cilium"), APP_B),
@@ -324,10 +325,16 @@ class ApplicationIdentityTests(unittest.TestCase):
             before = dict(conn.execute(
                 "SELECT * FROM scope_repositories").fetchone())
             applied = database.migrate(conn)
-            self.assertEqual(applied, ["002_application_identity"])
+            self.assertEqual(applied, [
+                "002_application_identity", "003_scope_repository_status",
+                "004_operations_management"])
             after = dict(conn.execute(
-                "SELECT * FROM scope_repositories").fetchone())
+                "SELECT repository_uri, adapter_id, application, managed_at, "
+                "source_operation_id FROM scope_repositories").fetchone())
             self.assertEqual(after, before)
+            self.assertEqual(conn.execute(
+                "SELECT status FROM scope_repositories").fetchone()["status"],
+                "active")
             indexes = {row["name"] for row in conn.execute(
                 "PRAGMA index_list(scope_repositories)")}
             self.assertIn("idx_scope_repositories_adapter", indexes)
@@ -393,9 +400,6 @@ class ApplicationIdentityTests(unittest.TestCase):
         too_long = "harbor.crl:5080/" + "a" * 600
         with self.assertRaises(ValueError):
             normalize_application_key(too_long)
-        with self.assertRaises(ConfigV2Error):
-            validate_and_build_config_v2(_raw_doc(applications=[
-                {"slug": too_long}]))
         request = {
             "schema": "crl-repository-selection-sync-v1",
             "adapterId": "oci.registry",
@@ -515,7 +519,7 @@ class ApplicationIdentityTests(unittest.TestCase):
         self.assertEqual(
             application_key_for_origin_path(IPV6_ORIGIN, "a/cilium"),
             IPV6_APP)
-        doc = validate_and_build_config_v2(_raw_doc(
+        validate_and_build_config_v2(_raw_doc(
             applications=[{"slug": IPV6_APP}],
             adapters=[{
                 "id": "oci.ipv6",
@@ -525,7 +529,6 @@ class ApplicationIdentityTests(unittest.TestCase):
                 "registry_credential": {"type": "none"},
                 "token_realms": [],
             }]))
-        self.assertEqual(doc.applications[0].slug, IPV6_APP)
         uri = scope_repository_uri(IPV6_ORIGIN, "a/cilium")
         self._record([(uri, IPV6_APP)], op_id="op-ipv6")
         conn = database.connect(self.db_path)

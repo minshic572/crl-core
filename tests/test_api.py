@@ -4,14 +4,18 @@ Tests for the HTTP API — health, summary, static UI, error handling, security.
 
 import http.client
 import ast
+import contextlib
+import io
 import json
 import os
+import socket
 import sqlite3
 import sys
 import tempfile
 import threading
 import time
 import unittest
+import unittest.mock
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
@@ -531,6 +535,150 @@ class AdminTokenRouteSetTests(unittest.TestCase):
                 self.assertEqual(
                     parsed["error"]["code"], "admin_token_invalid", path)
         self.assertEqual(self._write_counts(), before)
+
+
+def _free_loopback_port() -> int:
+    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    try:
+        sock.bind(("127.0.0.1", 0))
+        return sock.getsockname()[1]
+    finally:
+        sock.close()
+
+
+class V2MainStartupTests(unittest.TestCase):
+    """CE-V2-START: ``_main_v2`` must create the single 8090 listener.
+
+    The real ``create_server`` factory is used on an ephemeral loopback port;
+    a thin wrapper answers ``/api/v1/healthz`` and ``/scope`` once, shuts the
+    listener down, then raises ``KeyboardInterrupt`` so ``_main_v2`` returns.
+    No persistent component is started.
+    """
+
+    def _raw_doc(self, data_dir: str, port: int, operations) -> dict:
+        doc = {
+            "config_version": 2,
+            "runtime": {
+                "data_dir": data_dir, "listen_host": "127.0.0.1",
+                "listen_port": port,
+            },
+            "limits": {
+                "request_timeout_seconds": 5, "max_response_bytes": 1 << 20,
+                "max_pages": 4, "page_size": 10, "max_attempts": 2,
+            },
+            "adapters": [],
+            "applications": [],
+            "targets": [],
+            "verification_policies": [],
+        }
+        if operations is not None:
+            doc["operations"] = operations
+        return doc
+
+    def _run_once(self, operations) -> dict:
+        from crl.api import _main_v2
+        from crl.config_v2 import validate_and_build_config_v2
+
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        data_dir = tmp.name
+        port = _free_loopback_port()
+        raw = self._raw_doc(data_dir, port, operations)
+        doc = validate_and_build_config_v2(raw)
+        observed: dict = {}
+
+        import crl.api as api_module
+        real_create_server = api_module.create_server
+
+        class HealthCheckingServer:
+            def __init__(self, real, scope_runtime):
+                self.real = real
+                self.scope_runtime = scope_runtime
+
+            @staticmethod
+            def _get(path: str, host_header: str | None = None):
+                conn = http.client.HTTPConnection("127.0.0.1", port, timeout=2)
+                headers = {"Host": host_header} if host_header else {}
+                conn.request("GET", path, headers=headers)
+                response = conn.getresponse()
+                body = response.read()
+                conn.close()
+                return response.status, body
+
+            def serve_forever(self):
+                thread = threading.Thread(
+                    target=self.real.serve_forever, daemon=True)
+                thread.start()
+                try:
+                    deadline = time.monotonic() + 5
+                    while True:
+                        try:
+                            status, body = self._get("/api/v1/healthz")
+                            if status == 200:
+                                observed["health"] = json.loads(body)
+                                break
+                        except OSError:
+                            pass
+                        if time.monotonic() >= deadline:
+                            raise AssertionError("healthz was not reachable")
+                        time.sleep(0.02)
+                    observed["scopeStatus"], _ = self._get(
+                        "/scope", host_header=f"127.0.0.1:{port}")
+                finally:
+                    self.real.shutdown()
+                raise KeyboardInterrupt
+
+            def server_close(self):
+                observed["closed"] = True
+                self.real.server_close()
+
+        def fake_create_server(config, db_path, scope_runtime=None):
+            observed["factoryCalls"] = observed.get("factoryCalls", 0) + 1
+            observed["scopeRuntime"] = scope_runtime
+            observed["dbPath"] = db_path
+            real = real_create_server(
+                config, db_path, scope_runtime=scope_runtime)
+            return HealthCheckingServer(real, scope_runtime)
+
+        env = {
+            key: value for key, value in os.environ.items()
+            if key not in (
+                "CRL_BIND_HOST", "CRL_BIND_PORT", "CRL_DATA_DIR",
+                "CRL_ADMIN_TOKEN",
+            )
+        }
+        env["CRL_BIND_HOST"] = "127.0.0.1"
+        env["CRL_BIND_PORT"] = str(port)
+        sink = io.StringIO()
+        with unittest.mock.patch.dict(os.environ, env, clear=True), \
+                unittest.mock.patch.object(
+                    api_module, "create_server", side_effect=fake_create_server), \
+                contextlib.redirect_stdout(sink), \
+                contextlib.redirect_stderr(sink):
+            _main_v2(doc, raw)
+        observed["dbPathActual"] = os.path.join(data_dir, "crl.db")
+        return observed
+
+    def test_v2_main_calls_create_server_healthz_and_scope(self):
+        for operations in (None, {}):
+            with self.subTest(operations=operations):
+                observed = self._run_once(operations)
+                self.assertEqual(observed["factoryCalls"], 1)
+                self.assertIsNotNone(observed["scopeRuntime"])
+                self.assertEqual(observed["dbPath"], observed["dbPathActual"])
+                self.assertEqual(observed["health"]["status"], "ok")
+                self.assertEqual(observed["scopeStatus"], 200)
+                self.assertTrue(observed["closed"])
+                conn = sqlite3.connect(observed["dbPath"])
+                try:
+                    names = {
+                        row[0] for row in conn.execute(
+                            "SELECT name FROM schema_migrations")
+                    }
+                finally:
+                    conn.close()
+                self.assertIn("003_scope_repository_status", names)
+                self.assertIn("004_operations_management", names)
 
 
 if __name__ == "__main__":

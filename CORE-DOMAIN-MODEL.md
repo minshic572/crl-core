@@ -14,8 +14,11 @@ Harbor/Gitea 私有 ID、Tag、页面链接和扫描摘要只是来源数据或�
 ### Application
 
 人类可读的逻辑软件系统，用于组织 Repository 和 Artifact。Application 不是信任主键。
-其 v2 稳定 key 为规范 registry authority + `/` + repository path 前缀（或保留 key
-`default`）；key 与昵称都只是分组标签，不参与授权、Artifact 身份或信任判断。
+新 Application 的稳定 key 是简单逻辑名（`[A-Za-z0-9][A-Za-z0-9._-]*`，1–128 字符，按字面
+唯一、不可改名、无昵称）；`default` 是系统保留项，不可创建/删除/改名。旧 O2 形态 key
+（`authority/path`）作为 legacy 保留，可读、可分配、可删除但不能新建。key 只是分组标签，
+不参与授权、Artifact 身份或信任判断。删除非 default Application 会把 scope、Artifact、
+Evidence 与源码仓引用迁移到 `default`；配置 `applications[]` 不再种入。
 
 ### SourceRepository
 
@@ -28,7 +31,9 @@ SourceRepository 出现在显式管理范围内只表示 CRL 获准对其 Subjec
 OCI 侧 Repository 级授权对象，与 `SourceRepository`（源码位置）分离定义，不得复用其名。
 稳定身份为规范 registry origin + 规范 repository path（大小写敏感精确）。它出现在管理范围
 只表示 CRL 获准持续观察该 Repository 的 tags 并解析 digest，不是信任结论。Tag 只是其下的
-动态别名，不是授权键。
+动态别名，不是授权键。Scope 行另有生命周期状态 `active`/`inactive`：`inactive` 不移除
+scope 成员资格，只跳过 Tier 0 并拒绝新的 Tier 1/2；已运行 Operation 跑完，可重新激活，
+既有 artifacts/evidence 读可见性不变。
 
 ### RepositoryExistence
 

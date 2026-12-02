@@ -20,6 +20,7 @@ import os
 import re
 import secrets
 import sqlite3
+from collections.abc import Mapping
 from typing import Any
 
 from ..shared import (
@@ -31,8 +32,15 @@ from ..shared import (
 )
 from ..application_identity import (
     ApplicationIdentityError,
+    is_legacy_application_key,
     normalize_application_key,
+    normalize_application_reference,
     normalize_display_name,
+    normalize_simple_application_slug,
+)
+from ..scope_repositories import (
+    ScopePersistenceError,
+    scope_repository_uri,
 )
 from ..validation import (
     validate_sha256_digest,
@@ -70,11 +78,26 @@ _VALID_OPERATION_TYPES = frozenset({
     # v0.1 Slice 1 — enqueue a user repository selection for the Worker to
     # sync through the existing generic OCI discovery engine.
     "sync-repository-selection",
+    # Application / Repository management (v2 basic management write surface).
+    "create-application", "delete-application",
+    "assign-repository-application", "set-repository-status",
 })
 
 _VALID_TARGET_KINDS = frozenset({
     "ociArtifact", "sourceRevision", "ociRepository", "artifactSelection",
+    "application",
 })
+
+MANAGEMENT_OPERATION_TYPES: frozenset[str] = frozenset({
+    "create-application", "delete-application",
+    "assign-repository-application", "set-repository-status",
+})
+# Source Operations never carry an OCI Repository authorization target.
+SOURCE_OPERATION_TYPES: frozenset[str] = frozenset({
+    "scan-source", "trusted-build",
+})
+APPLICATION_TARGET_KIND = "application"
+REPOSITORY_STATUS_VALUES: frozenset[str] = frozenset({"active", "inactive"})
 
 # v0.1 Slice 1 — repository-selection sync Operation family.
 SELECTION_OPERATION_TYPES: frozenset[str] = frozenset({
@@ -132,6 +155,15 @@ ERR_UPSTREAM_DECLARED_MODE_DISABLED = "upstream_declared_mode_disabled"
 # configured repository (or a path that drifts from it at creation).
 ERR_UPSTREAM_FIXED_REPOSITORY_MISMATCH = "upstream_fixed_repository_mismatch"
 ERR_EVIDENCE_SUBJECT_MISMATCH = "evidence_subject_mismatch"
+# Application / Repository management.
+ERR_INVALID_APPLICATION_SLUG = "invalid_application_slug"
+ERR_APPLICATION_EXISTS = "application_exists"
+ERR_APPLICATION_NOT_FOUND = "application_not_found"
+ERR_APPLICATION_RESERVED = "application_reserved"
+ERR_REPOSITORY_NOT_FOUND = "repository_not_found"
+ERR_INVALID_REPOSITORY_STATUS = "invalid_repository_status"
+ERR_REPOSITORY_INACTIVE = "repository_inactive"
+ERR_OPERATION_IN_PROGRESS = "operation_in_progress"
 
 # Maximum idempotency key length.
 _MAX_IDEMPOTENCY_KEY_LEN = 256
@@ -401,7 +433,7 @@ def _normalize_selection_tag(tag: Any) -> str:
 
 def _normalize_selection_application(application: Any) -> str:
     try:
-        return normalize_application_key(application)
+        return normalize_application_reference(application)
     except ApplicationIdentityError:
         raise ValueError(f"{ERR_INVALID_TARGET}: application is invalid") from None
 
@@ -615,6 +647,514 @@ def _validate_selection_target(
         "target_id": None,
         "request": canonical_request,
     }
+
+
+def is_management_operation_type(operation_type: str) -> bool:
+    return operation_type in MANAGEMENT_OPERATION_TYPES
+
+
+def _is_application_reference(value: Any) -> bool:
+    """True for a simple slug or a legacy O2 (authority/path) key."""
+    if not isinstance(value, str) or not value:
+        return False
+    try:
+        normalize_application_reference(value)
+    except ApplicationIdentityError:
+        return False
+    return True
+
+
+def _application_row(
+    conn: sqlite3.Connection, slug: str,
+) -> sqlite3.Row | None:
+    return conn.execute(
+        "SELECT id, slug, created_at FROM applications WHERE slug = ?",
+        (slug,),
+    ).fetchone()
+
+
+def ensure_default_application(conn: sqlite3.Connection, now: str) -> str:
+    """Idempotently ensure the system ``default`` row exists; return its id."""
+    row = _application_row(conn, "default")
+    if row is not None:
+        return row["id"]
+    default_id = stable_id("app", "default")
+    conn.execute(
+        "INSERT INTO applications (id, slug, display_name, created_at) "
+        "VALUES (?, 'default', 'default', ?) ON CONFLICT(slug) DO NOTHING",
+        (default_id, now),
+    )
+    return default_id
+
+
+def _pending_management(
+    conn: sqlite3.Connection, *, target_kind: str, target_uri: str,
+) -> bool:
+    placeholders = ",".join("?" for _ in MANAGEMENT_OPERATION_TYPES)
+    row = conn.execute(
+        "SELECT 1 FROM operations WHERE status IN ('queued','running') "
+        "AND target_kind = ? AND target_uri = ? "
+        f"AND operation_type IN ({placeholders}) LIMIT 1",
+        (target_kind, target_uri, *sorted(MANAGEMENT_OPERATION_TYPES)),
+    ).fetchone()
+    return row is not None
+
+
+def _pending_delete_application(
+    conn: sqlite3.Connection, slug: str,
+) -> bool:
+    row = conn.execute(
+        "SELECT 1 FROM operations WHERE status IN ('queued','running') "
+        "AND operation_type = 'delete-application' AND target_uri = ? LIMIT 1",
+        (slug,),
+    ).fetchone()
+    return row is not None
+
+
+def _affected_repository_uris(
+    conn: sqlite3.Connection, app_slug: str,
+) -> set[str]:
+    rows = conn.execute(
+        "SELECT repository_uri FROM scope_repositories WHERE application = ? "
+        "UNION SELECT repository_uri FROM artifacts WHERE application_id IN "
+        "(SELECT id FROM applications WHERE slug = ?) "
+        "UNION SELECT canonical_uri FROM repositories WHERE application_id IN "
+        "(SELECT id FROM applications WHERE slug = ?)",
+        (app_slug, app_slug, app_slug),
+    ).fetchall()
+    return {row[0] for row in rows if row[0]}
+
+
+def _non_management_conflict(
+    conn: sqlite3.Connection,
+    *,
+    app_slug: str | None = None,
+    repository_uri: str | None = None,
+) -> bool:
+    """Fail-closed detection of a queued/running non-management Operation.
+
+    A batch parent is treated as affecting every application/repository: its
+    stored child selection cannot be proven disjoint from the requested
+    management write.  Selection Operations are inspected through their
+    request JSON (repository paths and application slug).
+    """
+    uris: set[str] = set()
+    needles: set[str] = set()
+    if repository_uri is not None:
+        uris.add(repository_uri)
+    if app_slug is not None:
+        needles.add(app_slug)
+        uris.update(_affected_repository_uris(conn, app_slug))
+    for uri in uris:
+        needles.add(uri)
+        path = uri.split("://", 1)[-1].partition("/")[2]
+        if path:
+            needles.add(path)
+    placeholders = ",".join("?" for _ in MANAGEMENT_OPERATION_TYPES)
+    rows = conn.execute(
+        "SELECT target_uri, request_json, operation_type FROM operations "
+        "WHERE status IN ('queued','running') "
+        f"AND operation_type NOT IN ({placeholders})",
+        tuple(sorted(MANAGEMENT_OPERATION_TYPES)),
+    ).fetchall()
+    for row in rows:
+        if row["operation_type"] == "complete-artifact-evidence-batch":
+            return True
+        if row["target_uri"] in uris:
+            return True
+        request_json = row["request_json"] or ""
+        if any(needle and needle in request_json for needle in needles):
+            return True
+    return False
+
+
+def _assign_state_matches(
+    conn: sqlite3.Connection, repository_uri: str, application_id: str,
+    application_slug: str,
+) -> bool:
+    scope = conn.execute(
+        "SELECT application FROM scope_repositories WHERE repository_uri = ?",
+        (repository_uri,),
+    ).fetchone()
+    if scope is None or scope["application"] != application_slug:
+        return False
+    bad_artifacts = conn.execute(
+        "SELECT 1 FROM artifacts WHERE repository_uri = ? "
+        "AND (application_id IS NULL OR application_id <> ?) LIMIT 1",
+        (repository_uri, application_id),
+    ).fetchone()
+    if bad_artifacts is not None:
+        return False
+    bad_evidence = conn.execute(
+        "SELECT 1 FROM evidence_records e "
+        "JOIN artifacts a ON a.id = e.artifact_id "
+        "WHERE a.repository_uri = ? "
+        "AND (e.application_id IS NULL OR e.application_id <> ?) LIMIT 1",
+        (repository_uri, application_id),
+    ).fetchone()
+    return bad_evidence is None
+
+
+def _application_slug_for_id(
+    conn: sqlite3.Connection, application_id: str,
+) -> str | None:
+    row = conn.execute(
+        "SELECT slug FROM applications WHERE id = ?", (application_id,),
+    ).fetchone()
+    return None if row is None else row["slug"]
+
+
+def _resolve_management_create(
+    conn: sqlite3.Connection, target: dict[str, Any],
+) -> tuple[dict[str, Any], str]:
+    if set(target) != {"kind", "slug"}:
+        raise ValueError(f"{ERR_INVALID_TARGET}: invalid application target")
+    if target.get("kind") != APPLICATION_TARGET_KIND:
+        raise ValueError(
+            f"{ERR_INVALID_TARGET}: create-application requires "
+            f"target.kind={APPLICATION_TARGET_KIND}")
+    try:
+        slug = normalize_simple_application_slug(target.get("slug"))
+    except ApplicationIdentityError:
+        raise ValueError(
+            f"{ERR_INVALID_APPLICATION_SLUG}: invalid application slug"
+        ) from None
+    if slug.lower() == "default":
+        raise ValueError(
+            f"{ERR_APPLICATION_RESERVED}: the default application is reserved")
+    return {"kind": APPLICATION_TARGET_KIND, "slug": slug}, slug
+
+
+def _resolve_management_delete(
+    target: dict[str, Any],
+) -> tuple[dict[str, Any], str]:
+    if set(target) != {"kind", "slug"}:
+        raise ValueError(f"{ERR_INVALID_TARGET}: invalid application target")
+    if target.get("kind") != APPLICATION_TARGET_KIND:
+        raise ValueError(
+            f"{ERR_INVALID_TARGET}: delete-application requires "
+            f"target.kind={APPLICATION_TARGET_KIND}")
+    slug = target.get("slug")
+    if not _is_application_reference(slug):
+        raise ValueError(
+            f"{ERR_INVALID_APPLICATION_SLUG}: invalid application slug")
+    if slug == "default":
+        raise ValueError(
+            f"{ERR_APPLICATION_RESERVED}: the default application is reserved")
+    return {"kind": APPLICATION_TARGET_KIND, "slug": slug}, slug
+
+
+def _resolve_management_repository(
+    target: dict[str, Any],
+) -> tuple[dict[str, Any], str]:
+    if set(target) != {"kind", "uri"}:
+        raise ValueError(f"{ERR_INVALID_TARGET}: invalid repository target")
+    if target.get("kind") != "ociRepository":
+        raise ValueError(
+            f"{ERR_INVALID_TARGET}: repository operation requires "
+            f"target.kind=ociRepository")
+    from ..shared import parse_canonical_oci_repository_uri
+    try:
+        uri = parse_canonical_oci_repository_uri(target.get("uri", ""))
+    except ValueError as exc:
+        raise ValueError(f"{ERR_INVALID_TARGET}: invalid repository uri: {exc}")
+    return {"kind": "ociRepository", "uri": uri}, uri
+
+
+def _scope_row(
+    conn: sqlite3.Connection, repository_uri: str,
+) -> sqlite3.Row | None:
+    return conn.execute(
+        "SELECT repository_uri, adapter_id, application, managed_at, status "
+        "FROM scope_repositories WHERE repository_uri = ?",
+        (repository_uri,),
+    ).fetchone()
+
+
+def _management_operation_dict(row: Any) -> dict[str, Any]:
+    return {
+        "id": row["id"],
+        "operationType": row["operation_type"],
+        "targetKind": row["target_kind"],
+        "targetUri": row["target_uri"],
+        "targetDigest": row["target_digest"],
+        "status": row["status"],
+        "createdAt": row["created_at"],
+        "updatedAt": row["updated_at"],
+        "links": {"self": f"/api/v1/operations/{row['id']}"},
+    }
+
+
+def create_management_operation(
+    conn: sqlite3.Connection,
+    *,
+    operation_type: str,
+    target: dict[str, Any],
+    requested_by: str,
+    idempotency_key: str,
+    application: str | None = None,
+    status: str | None = None,
+) -> dict[str, Any]:
+    """Create one Application/Repository management Operation atomically.
+
+    The caller owns the surrounding ``BEGIN IMMEDIATE`` transaction.  Replay is
+    resolved before any mutable state validation; mutable state, pending
+    management Operations, delete dependencies and the no-op decision are all
+    re-read inside this same transaction.  Management availability is never
+    derived from the Tier-2 allow-list.
+    """
+    if operation_type not in MANAGEMENT_OPERATION_TYPES:
+        raise ValueError(f"unknown management operation type: {operation_type}")
+    if not isinstance(idempotency_key, str) or not idempotency_key.strip():
+        raise ValueError(
+            f"{ERR_INVALID_IDEMPOTENCY_KEY}: an explicit idempotency key is "
+            f"required")
+    effective_key = _validate_idempotency_key(idempotency_key)
+
+    canonical_target: dict[str, Any]
+    internal: dict[str, Any] = {}
+    if operation_type == "create-application":
+        canonical_target, _slug = _resolve_management_create(conn, target)
+    elif operation_type == "delete-application":
+        canonical_target, _slug = _resolve_management_delete(target)
+    elif operation_type == "assign-repository-application":
+        canonical_target, _uri = _resolve_management_repository(target)
+        if not _is_application_reference(application):
+            raise ValueError(
+                f"{ERR_INVALID_APPLICATION_SLUG}: invalid application slug")
+    elif operation_type == "set-repository-status":
+        canonical_target, _uri = _resolve_management_repository(target)
+        if status not in REPOSITORY_STATUS_VALUES:
+            raise ValueError(
+                f"{ERR_INVALID_REPOSITORY_STATUS}: invalid repository status")
+    else:  # pragma: no cover - closed set above
+        raise ValueError("unknown management operation type")
+
+    existing = conn.execute(
+        "SELECT * FROM operations WHERE idempotency_key = ?",
+        (effective_key,),
+    ).fetchone()
+    if existing is not None:
+        try:
+            stored = json.loads(existing["request_json"])
+        except (json.JSONDecodeError, TypeError):
+            stored = {}
+        if (stored.get("operationType") != operation_type
+                or stored.get("target") != canonical_target
+                or stored.get("application") != application
+                or stored.get("status") != status):
+            raise ValueError(
+                f"{ERR_IDEMPOTENCY_CONFLICT}: different request body for "
+                f"the same idempotency key")
+        return {"operation": _management_operation_dict(existing),
+                "created": False, "noop": False}
+
+    changed = True
+    now = utcnow()
+    if operation_type == "create-application":
+        slug = canonical_target["slug"]
+        if _application_row(conn, slug) is not None:
+            raise ValueError(
+                f"{ERR_APPLICATION_EXISTS}: application already exists")
+    elif operation_type == "delete-application":
+        slug = canonical_target["slug"]
+        row = _application_row(conn, slug)
+        if row is None:
+            raise ValueError(
+                f"{ERR_APPLICATION_NOT_FOUND}: application not found")
+        if _non_management_conflict(conn, app_slug=slug):
+            raise ValueError(
+                f"{ERR_OPERATION_IN_PROGRESS}: a non-management operation "
+                f"affects this application")
+        internal["applicationCreatedAt"] = row["created_at"]
+    elif operation_type == "assign-repository-application":
+        uri = canonical_target["uri"]
+        scope = _scope_row(conn, uri)
+        if scope is None:
+            raise ValueError(
+                f"{ERR_REPOSITORY_NOT_FOUND}: repository not in scope")
+        app_row = _application_row(conn, application)
+        if app_row is None and application != "default":
+            raise ValueError(
+                f"{ERR_APPLICATION_NOT_FOUND}: application not found")
+        if _non_management_conflict(conn, repository_uri=uri):
+            raise ValueError(
+                f"{ERR_OPERATION_IN_PROGRESS}: a non-management operation "
+                f"affects this repository")
+        if app_row is not None:
+            internal["applicationCreatedAt"] = app_row["created_at"]
+        if not _pending_management(
+                conn, target_kind="ociRepository", target_uri=uri) \
+                and not _pending_delete_application(conn, application):
+            app_id = (app_row["id"] if app_row is not None
+                      else stable_id("app", "default"))
+            if _assign_state_matches(conn, uri, app_id, application):
+                changed = False
+    else:
+        uri = canonical_target["uri"]
+        scope = _scope_row(conn, uri)
+        if scope is None:
+            raise ValueError(
+                f"{ERR_REPOSITORY_NOT_FOUND}: repository not in scope")
+        app_slug = scope["application"]
+        app_row = _application_row(conn, app_slug)
+        if app_row is None and app_slug != "default":
+            raise ValueError(
+                f"{ERR_APPLICATION_NOT_FOUND}: application not found")
+        if app_row is not None:
+            internal["applicationCreatedAt"] = app_row["created_at"]
+        internal["applicationSlug"] = app_slug
+        if not _pending_management(
+                conn, target_kind="ociRepository", target_uri=uri) \
+                and not _pending_delete_application(conn, app_slug) \
+                and scope["status"] == status:
+            changed = False
+
+    if not changed:
+        return {"operation": None, "created": False, "noop": True}
+
+    request_payload: dict[str, Any] = {
+        "operationType": operation_type,
+        "target": canonical_target,
+    }
+    if application is not None:
+        request_payload["application"] = application
+    if status is not None:
+        request_payload["status"] = status
+    request_payload.update(internal)
+    request_json = json.dumps(
+        request_payload, ensure_ascii=False, sort_keys=True)
+    target_kind = (APPLICATION_TARGET_KIND
+                   if canonical_target["kind"] == APPLICATION_TARGET_KIND
+                   else "ociRepository")
+    target_uri = (canonical_target.get("slug")
+                  if target_kind == APPLICATION_TARGET_KIND
+                  else canonical_target["uri"])
+    op_id = stable_id(_OP_PREFIX, f"{effective_key}|{now}")
+    conn.execute(
+        """
+        INSERT INTO operations (
+            id, operation_type, target_kind, target_uri, target_digest,
+            target_id, request_json, requested_by, idempotency_key,
+            status, attempt_count, max_attempts,
+            created_at, queued_at, updated_at
+        ) VALUES (?, ?, ?, ?, NULL, NULL, ?, ?, ?, 'queued', 0, 1, ?, ?, ?)
+        """,
+        (op_id, operation_type, target_kind, target_uri, request_json,
+         requested_by, effective_key, now, now, now),
+    )
+    conn.execute(
+        """
+        INSERT INTO operation_events (
+            operation_id, sequence, event_type, status, message,
+            details_json, created_at
+        ) VALUES (?, 1, 'created', 'queued', 'operation created', '{}', ?)
+        """,
+        (op_id, now),
+    )
+    row = conn.execute(
+        "SELECT * FROM operations WHERE id = ?", (op_id,),
+    ).fetchone()
+    return {"operation": _management_operation_dict(row),
+            "created": True, "noop": False}
+
+
+def _selection_guard_repository_uris(
+    validated: dict[str, Any], selection_document: Any,
+) -> list[str]:
+    """Canonical Repository URIs of one canonical selection request."""
+    request = validated.get("request") or {}
+    adapter_by_id = getattr(selection_document, "adapter_by_id", None)
+    adapter = (adapter_by_id.get(request.get("adapterId"))
+               if isinstance(adapter_by_id, Mapping) else None)
+    origin = getattr(adapter, "registry_origin", None)
+    if not isinstance(origin, str) or not origin:
+        return []
+    uris: list[str] = []
+    for entry in request.get("targets", []):
+        if not isinstance(entry, dict):
+            continue
+        try:
+            uris.append(scope_repository_uri(
+                origin, entry.get("repository")))
+        except (ScopePersistenceError, TypeError):
+            continue
+    return uris
+
+
+def _guard_repository_uris(
+    conn: sqlite3.Connection,
+    operation_type: str,
+    validated: dict[str, Any],
+    selection_document: Any,
+) -> list[str]:
+    """Resolve the canonical Repository URIs a creation must be checked on.
+
+    Management and source Operations are exempt.  OCI Artifact targets resolve
+    through the authoritative ``artifacts.repository_uri`` by ``target_id``;
+    ``ociRepository`` targets use the canonical ``target_uri``; selection
+    requests resolve every repository through the server-fixed adapter origin.
+    An unresolvable target yields no URI (the existing per-entry checks stay
+    authoritative) and is never a false rejection.
+    """
+    if operation_type in MANAGEMENT_OPERATION_TYPES \
+            or operation_type in SOURCE_OPERATION_TYPES:
+        return []
+    if operation_type == SELECTION_OPERATION_TYPE:
+        return _selection_guard_repository_uris(
+            validated, selection_document)
+    target_kind = validated.get("target_kind")
+    if target_kind in ("sourceRevision", APPLICATION_TARGET_KIND):
+        return []
+    uris: list[str] = []
+    target_id = validated.get("target_id")
+    if isinstance(target_id, str) and target_id:
+        row = conn.execute(
+            "SELECT repository_uri FROM artifacts WHERE id = ?",
+            (target_id,),
+        ).fetchone()
+        if row is not None:
+            repository_uri = row["repository_uri"]
+            if isinstance(repository_uri, str) and repository_uri:
+                uris.append(repository_uri)
+    if not uris:
+        target_uri = validated.get("target_uri")
+        if isinstance(target_uri, str) and target_uri.startswith("oci://"):
+            from ..shared import parse_canonical_oci_repository_uri
+            try:
+                uris.append(parse_canonical_oci_repository_uri(target_uri))
+            except ValueError:
+                pass
+    return uris
+
+
+def _reject_inactive_operation_target(
+    conn: sqlite3.Connection,
+    operation_type: str,
+    validated: dict[str, Any],
+    selection_document: Any,
+) -> None:
+    """Shared creation boundary: an inactive repository accepts no new work.
+
+    Runs inside the caller's creation transaction, after target validation and
+    after the idempotency replay return, before any Operation/event INSERT.
+    Management and source Operations are exempt; already queued/running rows
+    are never touched.
+    """
+    uris = _guard_repository_uris(
+        conn, operation_type, validated, selection_document)
+    unique = tuple(sorted(set(uris)))
+    if not unique:
+        return
+    placeholders = ",".join("?" for _ in unique)
+    row = conn.execute(
+        "SELECT 1 FROM scope_repositories WHERE status = 'inactive' "
+        f"AND repository_uri IN ({placeholders}) LIMIT 1",
+        unique,
+    ).fetchone()
+    if row is not None:
+        raise ValueError(
+            f"{ERR_REPOSITORY_INACTIVE}: the repository is inactive")
 
 
 def create_operation(
@@ -943,6 +1483,12 @@ def create_operation(
             gitea_targets,
         )
 
+    # Shared Tier 1/2 creation gate: any resolved canonical Repository URI that
+    # is now inactive rejects this new Operation before INSERT.  Replays of an
+    # existing key returned above are never rolled back.
+    _reject_inactive_operation_target(
+        conn, operation_type, validated, selection_document)
+
     # Phase B/2: verify-upstream requires the configured trusted upstream to
     # explicitly allow the target repository (the optional targets list is a
     # pure range-narrower — empty for user-declared means "any managed
@@ -1081,6 +1627,7 @@ def claim_next(
     lease_seconds: int,
     operation_id: str | None = None,
     family: str = "legacy",
+    claimable_types: frozenset[str] | None = None,
 ) -> dict[str, Any] | None:
     """Atomically claim the earliest queued (or a specific) operation.
 
@@ -1102,27 +1649,69 @@ def claim_next(
     predicate, predicate_params = _family_predicate(family)
     now = utcnow()
     lease_token = secrets.token_hex(32)
+    mgmt_placeholders = ",".join("?" for _ in MANAGEMENT_OPERATION_TYPES)
+    mgmt_params = tuple(sorted(MANAGEMENT_OPERATION_TYPES))
+    type_sql = ""
+    type_params: tuple[str, ...] = ()
+    if claimable_types is not None:
+        closed = tuple(sorted(claimable_types))
+        type_sql = " AND operation_type IN (" + ",".join("?" for _ in closed) + ")"
+        type_params = closed
     # Compute lease expiry in SQL (UTC ISO 8601).
     conn.execute("BEGIN IMMEDIATE")
     try:
+        running_management = conn.execute(
+            "SELECT 1 FROM operations WHERE status = 'running' "
+            f"AND operation_type IN ({mgmt_placeholders}) LIMIT 1",
+            mgmt_params,
+        ).fetchone()
         if operation_id is not None:
             row = conn.execute(
-                f"SELECT id, operation_type FROM operations "
-                f"WHERE id = ? AND status = 'queued' AND {predicate}",
-                (operation_id, *predicate_params),
+                f"SELECT id, operation_type, created_at FROM operations "
+                f"WHERE id = ? AND status = 'queued' AND {predicate}"
+                f"{type_sql}",
+                (operation_id, *predicate_params, *type_params),
             ).fetchone()
             if row is None:
                 conn.rollback()
                 return None
+            if row["operation_type"] in MANAGEMENT_OPERATION_TYPES:
+                if running_management is not None:
+                    conn.rollback()
+                    return None
+                earlier = conn.execute(
+                    "SELECT 1 FROM operations WHERE status = 'queued' "
+                    f"AND operation_type IN ({mgmt_placeholders}) "
+                    "AND (created_at < ? OR (created_at = ? AND id < ?)) "
+                    "LIMIT 1",
+                    (*mgmt_params, row["created_at"], row["created_at"],
+                     row["id"]),
+                ).fetchone()
+                if earlier is not None:
+                    conn.rollback()
+                    return None
             target_id = row["id"]
             target_type = row["operation_type"]
         else:
-            row = conn.execute(
-                f"SELECT id, operation_type FROM operations "
-                f"WHERE status = 'queued' AND {predicate} "
-                f"ORDER BY created_at ASC, id ASC LIMIT 1",
-                predicate_params,
-            ).fetchone()
+            row = None
+            if running_management is None:
+                row = conn.execute(
+                    f"SELECT id, operation_type FROM operations "
+                    f"WHERE status = 'queued' AND {predicate} "
+                    f"AND operation_type IN ({mgmt_placeholders})"
+                    f"{type_sql} "
+                    f"ORDER BY created_at ASC, id ASC LIMIT 1",
+                    (*predicate_params, *mgmt_params, *type_params),
+                ).fetchone()
+            if row is None:
+                row = conn.execute(
+                    f"SELECT id, operation_type FROM operations "
+                    f"WHERE status = 'queued' AND {predicate} "
+                    f"AND operation_type NOT IN ({mgmt_placeholders})"
+                    f"{type_sql} "
+                    f"ORDER BY created_at ASC, id ASC LIMIT 1",
+                    (*predicate_params, *mgmt_params, *type_params),
+                ).fetchone()
             if row is None:
                 conn.rollback()
                 return None

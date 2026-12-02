@@ -73,6 +73,11 @@ from .config_v2 import ConfigV2Error, ValidatedConfigDocument, load_config_auto
 from . import database
 from .database import connect, migrate  # used in main()
 from .models import Summary
+from .application_identity import (
+    DEFAULT_APPLICATION,
+    is_simple_application_slug,
+    is_valid_application_key,
+)
 from .validation import validate_commit_sha
 from .validation import validate_sha256_digest_hex
 from .object_store import ObjectStore
@@ -83,6 +88,7 @@ from .policy_validation import (
     validate_and_normalize_bundle,
 )
 from .shared import utcnow as _utcnow
+from .shared import stable_id as _stable_id
 from .shared import parse_canonical_oci_repository_uri as _parse_oci_uri
 from .scope_config_operator import (
     ReadDeadlineHandlerMixin,
@@ -90,8 +96,13 @@ from .scope_config_operator import (
     SCOPE_REQUEST_READ_DEADLINE_SECONDS,
 )
 from .operations.queue import (
-    create_operation, cancel_operation,
+    create_operation, create_management_operation, cancel_operation,
+    MANAGEMENT_OPERATION_TYPES, REPOSITORY_STATUS_VALUES,
     ERR_ADMIN_TOKEN_INVALID, ERR_ADMIN_TOKEN_REQUIRED,
+    ERR_APPLICATION_EXISTS, ERR_APPLICATION_NOT_FOUND,
+    ERR_APPLICATION_RESERVED, ERR_INVALID_APPLICATION_SLUG,
+    ERR_INVALID_REPOSITORY_STATUS, ERR_OPERATION_IN_PROGRESS,
+    ERR_REPOSITORY_INACTIVE, ERR_REPOSITORY_NOT_FOUND,
     ERR_OPERATIONS_DISABLED, ERR_OPERATION_TYPE_DISABLED,
     ERR_INVALID_IDEMPOTENCY_KEY, ERR_INVALID_TARGET,
     ERR_TARGET_NOT_ALLOWED, ERR_TARGET_NOT_FOUND,
@@ -200,6 +211,7 @@ _ALLOWED_METHODS: dict[str, frozenset[str]] = {
     "/api/v1/healthz": frozenset({"GET", "HEAD"}),
     "/api/v1/summary": frozenset({"GET", "HEAD"}),
     "/api/v1/applications": frozenset({"GET", "HEAD"}),
+    "/api/v1/repositories": frozenset({"GET", "HEAD"}),
     "/api/v1/revisions": frozenset({"GET", "HEAD"}),
     "/api/v1/builds": frozenset({"GET", "HEAD"}),
     "/api/v1/artifacts": frozenset({"GET", "HEAD"}),
@@ -518,6 +530,8 @@ class _Handler(ReadDeadlineHandlerMixin, BaseHTTPRequestHandler):
             self._summary(body)
         elif path == "/api/v1/applications":
             self._applications(body)
+        elif path == "/api/v1/repositories":
+            self._repositories(body)
         elif path == "/api/v1/revisions":
             self._revisions(body)
         elif path == "/api/v1/builds":
@@ -815,12 +829,19 @@ class _Handler(ReadDeadlineHandlerMixin, BaseHTTPRequestHandler):
         try:
             with database.open_connection(self.db_path) as conn:
                 rows = conn.execute(
-                    "SELECT a.id, a.slug, a.display_name, a.created_at, "
+                    "SELECT a.id, a.slug, a.created_at, "
                     "       r.canonical_uri AS repo_uri, r.provider, r.web_url "
                     "FROM applications a "
                     "LEFT JOIN repositories r ON r.application_id = a.id "
                     "ORDER BY a.slug"
                 ).fetchall()
+                scope_counts = {
+                    row["application"]: row["n"]
+                    for row in conn.execute(
+                        "SELECT application, COUNT(*) AS n "
+                        "FROM scope_repositories GROUP BY application"
+                    ).fetchall()
+                }
         except Exception:
             raise _HttpError(503, "database_unavailable",
                              "could not query applications")
@@ -829,11 +850,17 @@ class _Handler(ReadDeadlineHandlerMixin, BaseHTTPRequestHandler):
         for row in rows:
             aid = row["id"]
             if aid not in apps:
+                slug = row["slug"]
                 apps[aid] = {
                     "id": aid,
-                    "slug": row["slug"],
-                    "displayName": row["display_name"],
+                    "slug": slug,
+                    "displayName": slug,
                     "createdAt": row["created_at"],
+                    "system": slug == DEFAULT_APPLICATION,
+                    "legacy": slug != DEFAULT_APPLICATION
+                    and not is_simple_application_slug(slug)
+                    and is_valid_application_key(slug),
+                    "scopeRepositoryCount": scope_counts.get(slug, 0),
                     "repositories": [],
                 }
             if row["repo_uri"]:
@@ -845,8 +872,114 @@ class _Handler(ReadDeadlineHandlerMixin, BaseHTTPRequestHandler):
                         _provider_origins(row["provider"], self.config)),
                 })
 
+        if DEFAULT_APPLICATION not in {a["slug"] for a in apps.values()}:
+            apps[_stable_id("app", DEFAULT_APPLICATION)] = {
+                "id": _stable_id("app", DEFAULT_APPLICATION),
+                "slug": DEFAULT_APPLICATION,
+                "displayName": DEFAULT_APPLICATION,
+                "createdAt": "",
+                "system": True,
+                "legacy": False,
+                "scopeRepositoryCount": scope_counts.get(
+                    DEFAULT_APPLICATION, 0),
+                "repositories": [],
+            }
+
         result = {"applications": list(apps.values())}
         self._json_response(200, result, body)
+
+    def _repositories(self, body: bool) -> None:
+        """Read-only OCI scope Repository projection (management read face)."""
+        allowed = {"uri", "path", "application", "status", "limit", "offset"}
+        params: dict[str, str] = {}
+        if "?" in self.path:
+            parsed = parse_qs(self.path.split("?", 1)[1], keep_blank_values=False)
+            for key, values in parsed.items():
+                if key not in allowed:
+                    raise _HttpError(400, "bad_request",
+                                     f"unknown query parameter: {key}")
+                if len(values) > 1:
+                    raise _HttpError(400, "bad_request",
+                                     f"duplicate query parameter: {key}")
+                params[key] = values[0]
+
+        uri = params.get("uri")
+        if uri is not None:
+            try:
+                uri = _parse_oci_uri(uri)
+            except ValueError:
+                raise _HttpError(400, "bad_request",
+                                 "uri must be a canonical OCI repository URI")
+        path = params.get("path")
+        if path is not None and (not path or len(path) > 512):
+            raise _HttpError(400, "bad_request", "path is invalid")
+        application = params.get("application")
+        if application is not None and (not application
+                                        or len(application) > 512):
+            raise _HttpError(400, "bad_request", "application is invalid")
+        status = params.get("status")
+        if status is not None and status not in REPOSITORY_STATUS_VALUES:
+            raise _HttpError(400, "bad_request", "status is invalid")
+
+        limit = 200
+        if "limit" in params:
+            try:
+                limit = int(params["limit"])
+            except ValueError:
+                raise _HttpError(400, "bad_request",
+                                 "limit must be an integer")
+            if limit < 1 or limit > 200:
+                raise _HttpError(400, "bad_request", "limit must be 1-200")
+        offset = 0
+        if "offset" in params:
+            try:
+                offset = int(params["offset"])
+            except ValueError:
+                raise _HttpError(400, "bad_request",
+                                 "offset must be an integer")
+            if offset < 0 or offset > 10_000:
+                raise _HttpError(400, "bad_request",
+                                 "offset must be 0-10000")
+
+        query = (
+            "SELECT repository_uri, adapter_id, application, status, "
+            "managed_at FROM scope_repositories WHERE 1=1")
+        sql_params: list[Any] = []
+        if uri is not None:
+            query += " AND repository_uri = ?"
+            sql_params.append(uri)
+        if path is not None:
+            query += " AND repository_uri LIKE ? ESCAPE '\\'"
+            sql_params.append(f"%{_escape_like_pattern(path)}%")
+        if application is not None:
+            query += " AND application = ?"
+            sql_params.append(application)
+        if status is not None:
+            query += " AND status = ?"
+            sql_params.append(status)
+        query += " ORDER BY repository_uri ASC LIMIT ? OFFSET ?"
+        sql_params.extend([limit, offset])
+
+        try:
+            with database.open_connection(self.db_path) as conn:
+                rows = conn.execute(query, sql_params).fetchall()
+        except Exception:
+            raise _HttpError(503, "database_unavailable",
+                             "could not query repositories")
+
+        items = []
+        for row in rows:
+            repository_uri = row["repository_uri"]
+            items.append({
+                "uri": repository_uri,
+                "path": repository_uri.split("://", 1)[-1].partition("/")[2],
+                "application": row["application"],
+                "status": row["status"],
+                "adapterId": row["adapter_id"],
+                "managedAt": row["managed_at"],
+            })
+        self._json_response(
+            200, {"items": items, "limit": limit, "offset": offset}, body)
 
     # ---- revisions --------------------------------------------------------
 
@@ -4453,13 +4586,139 @@ def _enforce_tool_operation_gate(config, operation_type: str) -> None:
                             "Local tool operations are disabled in config")
 
 
+_MANAGEMENT_TOP_FIELDS = {
+    "create-application": frozenset({
+        "operationType", "target", "idempotencyKey"}),
+    "delete-application": frozenset({
+        "operationType", "target", "idempotencyKey"}),
+    "assign-repository-application": frozenset({
+        "operationType", "target", "idempotencyKey", "application"}),
+    "set-repository-status": frozenset({
+        "operationType", "target", "idempotencyKey", "status"}),
+}
+_MANAGEMENT_TARGET_FIELDS = {
+    "create-application": frozenset({"kind", "slug"}),
+    "delete-application": frozenset({"kind", "slug"}),
+    "assign-repository-application": frozenset({"kind", "uri"}),
+    "set-repository-status": frozenset({"kind", "uri"}),
+}
+
+
+def _repository_status(db_path: str, repository_uri: str) -> str | None:
+    with database.open_connection(db_path) as conn:
+        row = conn.execute(
+            "SELECT status FROM scope_repositories WHERE repository_uri = ?",
+            (repository_uri,),
+        ).fetchone()
+    return None if row is None else row["status"]
+
+
+def _reject_inactive_target(db_path: str, target: dict[str, Any]) -> None:
+    """Tier 1/2 creation gate: an inactive repository accepts no new work."""
+    raw_uri = target.get("repositoryUri")
+    if raw_uri is None:
+        raw_uri = target.get("uri")
+    if not isinstance(raw_uri, str):
+        return
+    try:
+        uri = _parse_oci_uri(raw_uri)
+    except ValueError:
+        return
+    if _repository_status(db_path, uri) == "inactive":
+        raise _HttpError(409, ERR_REPOSITORY_INACTIVE,
+                         "the repository is inactive")
+
+
+def _management_error_status(code: str) -> int:
+    if code == ERR_APPLICATION_NOT_FOUND or code == ERR_REPOSITORY_NOT_FOUND:
+        return 404
+    if code in (ERR_APPLICATION_EXISTS, ERR_APPLICATION_RESERVED,
+                ERR_OPERATION_IN_PROGRESS, ERR_IDEMPOTENCY_CONFLICT):
+        return 409
+    return 400
+
+
+def _create_management_operation_api(
+    handler: Any, body_obj: dict[str, Any], body: bool,
+) -> None:
+    operation_type = body_obj["operationType"]
+    allowed = _MANAGEMENT_TOP_FIELDS[operation_type]
+    for key in body_obj:
+        if key not in allowed:
+            raise _HttpError(400, "bad_request",
+                             f"unknown top-level field for {operation_type}")
+    target = body_obj.get("target")
+    if not isinstance(target, dict):
+        raise _HttpError(400, "bad_request", "target must be an object")
+    for key in target:
+        if key not in _MANAGEMENT_TARGET_FIELDS[operation_type]:
+            raise _HttpError(400, "bad_request",
+                             f"unknown target field for {operation_type}")
+
+    header_key = handler.headers.get("Idempotency-Key")
+    body_key = body_obj.get("idempotencyKey")
+    if isinstance(body_key, str):
+        body_key = body_key.strip() or None
+    if header_key is not None:
+        header_key = header_key.strip() or None
+    if header_key is not None and body_key is not None \
+            and header_key != body_key:
+        raise _HttpError(400, ERR_INVALID_IDEMPOTENCY_KEY,
+                         "Idempotency-Key header and body disagree")
+    idempotency_key = header_key if header_key is not None else body_key
+    if not idempotency_key:
+        raise _HttpError(400, ERR_INVALID_IDEMPOTENCY_KEY,
+                         "an explicit Idempotency-Key is required")
+
+    application = body_obj.get("application")
+    if operation_type == "assign-repository-application" \
+            and not isinstance(application, str):
+        raise _HttpError(400, ERR_INVALID_APPLICATION_SLUG,
+                         "application is required")
+    status = body_obj.get("status")
+    if operation_type == "set-repository-status" \
+            and not isinstance(status, str):
+        raise _HttpError(400, ERR_INVALID_REPOSITORY_STATUS,
+                         "status is required")
+
+    with database.open_connection(handler.db_path) as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            result = create_management_operation(
+                conn,
+                operation_type=operation_type,
+                target=target,
+                requested_by="api",
+                idempotency_key=idempotency_key,
+                application=application,
+                status=status,
+            )
+            conn.commit()
+        except ValueError as exc:
+            conn.rollback()
+            msg = str(exc)
+            code = msg.split(":", 1)[0] or "bad_request"
+            raise _HttpError(_management_error_status(code), code, msg)
+        except Exception:
+            conn.rollback()
+            raise
+
+    if result["noop"]:
+        handler._json_response(200, {"changed": False}, body)
+        return
+    status_code = 201 if result["created"] else 200
+    handler._json_response(status_code, result["operation"], body)
+
+
 def _create_operation(self, body: bool) -> None:  # type: ignore[no-untyped-def]
     # self is _Handler instance.
     # Validate admin token.
     _ops_check_admin_token(self)
 
-    # Check ops enabled.
-    if not _ops_enabled(self.config):
+    is_v2 = isinstance(self.config, _V2ReadOnlyConfig)
+
+    # v1 keeps the existing operations-enabled gate before body parsing.
+    if not is_v2 and not _ops_enabled(self.config):
         raise _HttpError(503, ERR_OPERATIONS_DISABLED,
                         "Operations are disabled in local config")
 
@@ -4491,11 +4750,27 @@ def _create_operation(self, body: bool) -> None:  # type: ignore[no-untyped-def]
         raise _HttpError(400, "bad_request", "request body was not fully read")
 
     body_obj = _parse_json_strict(raw)
+    if not isinstance(body_obj, dict):
+        raise _HttpError(400, "bad_request", "request body must be an object")
 
     # Validate request shape.
     operation_type = body_obj.get("operationType")
     if not isinstance(operation_type, str) or not operation_type.strip():
         raise _HttpError(400, "bad_request", "operationType is required")
+
+    # Management Operations are v2-only and never consult the Tier 2
+    # allow-list.  v1 rejects them with the stable version gate after the
+    # Admin Token and before replay or any mutable validation.
+    if operation_type in MANAGEMENT_OPERATION_TYPES:
+        if not is_v2:
+            raise _HttpError(503, ERR_OPERATIONS_DISABLED,
+                             "Operations are disabled in local config")
+        _create_management_operation_api(self, body_obj, body)
+        return
+
+    if not _ops_enabled(self.config):
+        raise _HttpError(503, ERR_OPERATIONS_DISABLED,
+                        "Operations are disabled in local config")
 
     # Verify-upstream creation gate: assert the read-only Verify-Upstream
     # consumer contract before the first verify-upstream facade read so an
@@ -4617,6 +4892,11 @@ def _create_operation(self, body: bool) -> None:  # type: ignore[no-untyped-def]
                 raise _HttpError(503, ERR_SIGNING_DISABLED,
                                 "CRL observation attestation is disabled in local config")
 
+        # Tier 1/2: a repository set inactive accepts no new evidence,
+        # completion or sync Operation.  Running Operations are unaffected.
+        if target_kind in ("ociArtifact", "ociRepository"):
+            _reject_inactive_target(self.db_path, target)
+
         # Idempotency key from header or body.
         idempotency_key = self.headers.get("Idempotency-Key")
         if not idempotency_key:
@@ -4677,6 +4957,9 @@ def _create_operation(self, body: bool) -> None:  # type: ignore[no-untyped-def]
                 # the creation transaction (design §7.2/§11).
                 status = 409
                 code = ERR_OPERATION_ALREADY_RUNNING
+            elif msg.startswith(ERR_REPOSITORY_INACTIVE):
+                status = 409
+                code = ERR_REPOSITORY_INACTIVE
             elif msg.startswith(ERR_TARGET_NOT_FOUND):
                 status = 404
                 code = ERR_TARGET_NOT_FOUND
@@ -4797,6 +5080,9 @@ def _artifact_sync_evidence(self, artifact_id: str) -> None:  # type: ignore[no-
             if scope_row is None:
                 raise _HttpError(403, "repository_not_in_scope",
                                  "the artifact repository is not in scope")
+            if scope_row["status"] == "inactive":
+                raise _HttpError(409, ERR_REPOSITORY_INACTIVE,
+                                 "the repository is inactive")
             adapter_id = scope_row["adapter_id"]
             application = scope_row["application"]
     except _HttpError:
@@ -4857,6 +5143,9 @@ def _artifact_sync_evidence(self, artifact_id: str) -> None:  # type: ignore[no-
             if msg.startswith(ERR_IDEMPOTENCY_CONFLICT):
                 status = 409
                 code = ERR_IDEMPOTENCY_CONFLICT
+            elif msg.startswith(ERR_REPOSITORY_INACTIVE):
+                status = 409
+                code = ERR_REPOSITORY_INACTIVE
             elif msg.startswith(ERR_INVALID_TARGET):
                 status = 400
                 code = ERR_INVALID_TARGET
@@ -6056,6 +6345,8 @@ def _main_v2(
     value — including the legacy ``0.0.0.0`` default — is refused here and by
     the Developer Alpha launcher.
     """
+    for warning in getattr(doc, "config_warnings", ()):
+        print(f"CONFIG WARNING: {warning}", file=sys.stderr)
     data_dir = os.environ.get("CRL_DATA_DIR", None) or doc.runtime.data_dir
     listen_host = os.environ.get("CRL_BIND_HOST", None) or doc.runtime.listen_host
     listen_port = int(os.environ.get("CRL_BIND_PORT", str(doc.runtime.listen_port)))
@@ -6090,13 +6381,19 @@ def _main_v2(
         applied = migrate(db_conn)
         if applied:
             print(f"Migrations applied: {applied}")
+        from .config_v2_assembly import require_target_applications
+        require_target_applications(db_conn, doc)
+    except ConfigV2Error as exc:
+        db_conn.close()
+        print(f"CONFIG ERROR: {exc}", file=sys.stderr)
+        sys.exit(2)
     except Exception:
         db_conn.close()
         raise
     finally:
         db_conn.close()
-
-    server = create_server(config, config.db_path, scope_runtime=scope_runtime)
+    server = create_server(
+        config, config.db_path, scope_runtime=scope_runtime)
     print(f"Control Plane {config.listen_host}:{config.listen_port}")
     print(f"Data directory: {config.data_dir}")
     print("[main] read-only Web + /scope console (configuration v2)")

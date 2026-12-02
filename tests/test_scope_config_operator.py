@@ -15,6 +15,7 @@ import json as _jsonmod
 import os
 import re
 import socket
+import sqlite3
 import sys
 import tempfile
 import threading
@@ -28,6 +29,8 @@ json = _jsonmod  # module-level json alias (helpers below use json.dumps)
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
+from crl import scope_config_operator as scope_operator_module
+from crl.api import _V2ReadOnlyConfig, create_server
 from crl.config_v2_assembly import DictSecretResolver
 from crl.config_v2 import validate_and_build_config_v2
 from crl.database import connect, migrate
@@ -1024,6 +1027,158 @@ class SelectionSyncEnqueueTests(OperatorHttpCase):
         self.assertIn(op_id.encode(), body)
         self.assertIn(b"queued", body)
 
+    def _queue_counts(self):
+        conn = connect(os.path.join(self._data_dir, "crl.db"))
+        try:
+            return {
+                table: conn.execute(
+                    f"SELECT COUNT(*) AS n FROM {table}").fetchone()["n"]
+                for table in ("operations", "operation_events",
+                              "scope_repositories")
+            }
+        finally:
+            conn.close()
+
+    def _seed_scope_rows(self, rows, origin="http://127.0.0.1:5200"):
+        conn = connect(os.path.join(self._data_dir, "crl.db"))
+        try:
+            conn.execute("PRAGMA foreign_keys = ON")
+            conn.execute(
+                "INSERT OR IGNORE INTO operations (id, operation_type, "
+                "target_kind, target_uri, request_json, requested_by, "
+                "idempotency_key, status, created_at, queued_at, updated_at) "
+                "VALUES ('op-seed', 'sync-repository-selection', "
+                "'ociRepository', 'selection', '{}', 'test', 'key-op-seed', "
+                "'succeeded', '2026-01-01T00:00:00+00:00', "
+                "'2026-01-01T00:00:00+00:00', "
+                "'2026-01-01T00:00:00+00:00')")
+            for repository, status in rows:
+                conn.execute(
+                    "INSERT INTO scope_repositories (repository_uri, "
+                    "adapter_id, application, managed_at, "
+                    "source_operation_id, status) VALUES (?, 'oci.shop', "
+                    "'shop', '2026-01-01T00:00:00+00:00', 'op-seed', ?)",
+                    (scope_repository_uri(origin, repository), status))
+            conn.commit()
+        finally:
+            conn.close()
+
+    def _scope_status(self, repository, origin="http://127.0.0.1:5200"):
+        conn = connect(os.path.join(self._data_dir, "crl.db"))
+        try:
+            row = conn.execute(
+                "SELECT status FROM scope_repositories WHERE repository_uri = ?",
+                (scope_repository_uri(origin, repository),)).fetchone()
+        finally:
+            conn.close()
+        return None if row is None else row["status"]
+
+    def _operation(self, operation_id):
+        conn = connect(os.path.join(self._data_dir, "crl.db"))
+        try:
+            row = conn.execute(
+                "SELECT operation_type, status FROM operations WHERE id = ?",
+                (operation_id,)).fetchone()
+        finally:
+            conn.close()
+        return dict(row)
+
+    def test_inactive_repository_confirm_is_409_with_zero_enqueue(self):
+        self._seed_scope_rows([("team/app", "inactive")])
+        before = self._queue_counts()
+        status, _h, body = self._select_and_confirm()
+        self.assertEqual(status, 409)
+        self.assertRefused(status, body, "repository_inactive")
+        self.assertEqual(self._queue_counts(), before)
+        self.assertFalse(self.runtime.session.confirmed)
+        self.assertEqual(self._scope_status("team/app"), "inactive")
+
+    def test_mixed_active_inactive_batch_is_rejected_whole(self):
+        self._seed_scope_rows([
+            ("team/app", "active"),
+            ("team/web", "inactive"),
+        ])
+        self._choose(adapter="oci.shop")
+        self._post("/select", [("single", "team/app")])
+        self._post("/select", [("single", "team/web")])
+        before = self._queue_counts()
+        version = self.runtime.session.version
+        status, _h, body = self._post(
+            "/confirm", [("version", str(version)),
+                         ("confirm_ack", "on")])
+        self.assertEqual(status, 409)
+        self.assertRefused(status, body, "repository_inactive")
+        self.assertEqual(self._queue_counts(), before)
+        self.assertFalse(self.runtime.session.confirmed)
+        self.assertEqual(self._scope_status("team/app"), "active")
+        self.assertEqual(self._scope_status("team/web"), "inactive")
+
+    def test_active_repository_confirm_still_enqueues(self):
+        self._seed_scope_rows([("team/app", "active")])
+        before = self._queue_counts()
+        status, _h, _b = self._select_and_confirm()
+        self.assertEqual(status, 303)
+        self.assertTrue(self.runtime.session.confirmed)
+        after = self._queue_counts()
+        self.assertEqual(after["operations"], before["operations"] + 1)
+        self.assertEqual(after["operation_events"],
+                         before["operation_events"] + 1)
+        self.assertEqual(after["scope_repositories"],
+                         before["scope_repositories"])
+        operation = self._operation(self.runtime.session.last_operation_id)
+        self.assertEqual(operation["operation_type"],
+                         "sync-repository-selection")
+        self.assertEqual(operation["status"], "queued")
+
+    def test_scope_status_check_shares_the_queue_transaction(self):
+        self._seed_scope_rows([("team/app", "active")])
+        real_create = scope_operator_module.create_operation
+        attempts = []
+
+        def _wrapped_create(conn, **kwargs):
+            attempts.append(conn.in_transaction)
+            competitor = sqlite3.connect(
+                os.path.join(self._data_dir, "crl.db"), timeout=0)
+            try:
+                competitor.execute("BEGIN IMMEDIATE")
+                competitor.execute(
+                    "UPDATE scope_repositories SET status = 'inactive' "
+                    "WHERE repository_uri = ?",
+                    (scope_repository_uri(
+                        "http://127.0.0.1:5200", "team/app"),))
+                competitor.commit()
+                attempts.append("committed")
+            except sqlite3.OperationalError:
+                attempts.append("blocked")
+                competitor.rollback()
+            finally:
+                competitor.close()
+            return real_create(conn, **kwargs)
+
+        with unittest.mock.patch(
+                "crl.scope_config_operator.create_operation",
+                _wrapped_create):
+            status, _h, _b = self._select_and_confirm()
+        self.assertEqual(status, 303)
+        self.assertEqual(attempts, [True, "blocked"])
+        self.assertEqual(self._scope_status("team/app"), "active")
+        self.assertEqual(
+            self._operation(self.runtime.session.last_operation_id)["status"],
+            "queued")
+
+    def test_scope_confirm_uses_shared_gate_when_entry_check_is_absent(self):
+        self._seed_scope_rows([("team/app", "inactive")])
+        before = self._queue_counts()
+        with unittest.mock.patch.object(
+                scope_operator_module.ScopeConsoleMixin,
+                "_reject_inactive_selection_targets",
+                lambda *_a, **_k: None):
+            status, _h, body = self._select_and_confirm()
+        self.assertEqual(status, 409)
+        self.assertRefused(status, body, "repository_inactive")
+        self.assertEqual(self._queue_counts(), before)
+        self.assertFalse(self.runtime.session.confirmed)
+
     def test_ce_follow_not_baked_into_confirmed_request(self):
         # CE-FOLLOW-NOT-BAKED: the enqueued request carries only the follow
         # shape (empty tags/digests); any preview-time tag list is never
@@ -1070,6 +1225,111 @@ class SelectionSyncEnqueueTests(OperatorHttpCase):
         status, _h, body = self._get("/status")
         self.assertEqual(status, 200)
         self.assertIn(b"No sync Operation", body)
+
+
+class MergedApiScopeInactiveGateTests(unittest.TestCase):
+    """BACKEND-R4-B1: the real merged API ``/scope`` mount enforces the gate.
+
+    Exercises the production mount (``crl.api.create_server`` with a scope
+    runtime), not only the standalone handler, for an inactive repository.
+    """
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.data_dir = tmp.name
+        self.db_path = os.path.join(self.data_dir, "crl.db")
+        conn = connect(self.db_path)
+        migrate(conn)
+        conn.close()
+        raw = _base_doc()
+        raw["runtime"] = {**raw["runtime"], "data_dir": self.data_dir}
+        doc = validate_and_build_config_v2(raw)
+        self.runtime = build_runtime(
+            doc=doc, base_raw=raw, resolver=DictSecretResolver({}),
+            listen_host="127.0.0.1", port=0, data_dir=self.data_dir)
+        config = _V2ReadOnlyConfig(
+            doc, data_dir=self.data_dir, listen_host="127.0.0.1",
+            listen_port=0)
+        self.server = create_server(
+            config, self.db_path, scope_runtime=self.runtime)
+        self.runtime.port = self.server.server_address[1]
+        self.thread = threading.Thread(
+            target=self.server.serve_forever, daemon=True)
+        self.thread.start()
+        self.addCleanup(self.thread.join, 5)
+        self.addCleanup(self.server.server_close)
+        self.addCleanup(self.server.shutdown)
+        self.origin = f"http://127.0.0.1:{self.runtime.port}"
+
+    def _post(self, path, fields):
+        body = urllib.parse.urlencode(fields).encode()
+        headers = {
+            "Content-Type": "application/x-www-form-urlencoded",
+            "Content-Length": str(len(body)),
+            "Origin": self.origin,
+        }
+        conn = http.client.HTTPConnection(
+            "127.0.0.1", self.runtime.port, timeout=10)
+        self.addCleanup(conn.close)
+        conn.request("POST", path, body=body, headers=headers)
+        response = conn.getresponse()
+        payload = response.read()
+        response.close()
+        return response.status, payload
+
+    def _seed_inactive(self, repository):
+        conn = connect(self.db_path)
+        try:
+            conn.execute("PRAGMA foreign_keys = ON")
+            conn.execute(
+                "INSERT INTO operations (id, operation_type, target_kind, "
+                "target_uri, request_json, requested_by, idempotency_key, "
+                "status, created_at, queued_at, updated_at) VALUES "
+                "('op-seed', 'sync-repository-selection', 'ociRepository', "
+                "'selection', '{}', 'test', 'key-op-seed', 'succeeded', "
+                "'2026-01-01T00:00:00+00:00', '2026-01-01T00:00:00+00:00', "
+                "'2026-01-01T00:00:00+00:00')")
+            conn.execute(
+                "INSERT INTO scope_repositories (repository_uri, adapter_id, "
+                "application, managed_at, source_operation_id, status) "
+                "VALUES (?, 'oci.shop', 'shop', "
+                "'2026-01-01T00:00:00+00:00', 'op-seed', 'inactive')",
+                (scope_repository_uri("http://127.0.0.1:5200", repository),))
+            conn.commit()
+        finally:
+            conn.close()
+
+    def _counts(self):
+        conn = connect(self.db_path)
+        try:
+            return {
+                table: conn.execute(
+                    f"SELECT COUNT(*) AS n FROM {table}").fetchone()["n"]
+                for table in ("operations", "operation_events")
+            }
+        finally:
+            conn.close()
+
+    def test_merged_api_scope_confirm_rejects_inactive_with_zero_enqueue(self):
+        self._seed_inactive("team/app")
+        before = self._counts()
+        csrf = self.runtime.session.csrf_token
+        status, _b = self._post("/scope/select", {
+            "csrf_token": csrf, "adapter_id": "oci.shop"})
+        self.assertEqual(status, 303)
+        status, _b = self._post("/scope/select", {
+            "csrf_token": csrf, "single": "team/app"})
+        self.assertEqual(status, 303)
+        status, body = self._post("/scope/confirm", {
+            "csrf_token": csrf,
+            "version": str(self.runtime.session.version),
+            "confirm_ack": "on",
+        })
+        self.assertEqual(status, 409)
+        self.assertIn(b"repository_inactive", body)
+        self.assertEqual(self._counts(), before)
+        self.assertFalse(self.runtime.session.confirmed)
 
 
 class ScopeGroupedSelectionCounterexampleTests(OperatorHttpCase):

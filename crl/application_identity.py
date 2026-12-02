@@ -22,8 +22,8 @@ APPLICATION_KEY_MAX_LENGTH = 512
 LEGACY_APPLICATION_MAX_LENGTH = 128
 DISPLAY_NAME_MAX_LENGTH = 128
 
-LEGACY_APPLICATION_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
-_APPLICATION_PATH_RE = re.compile(r"^[A-Za-z0-9._-]+(?:/[A-Za-z0-9._-]+)*$")
+_SIMPLE_APPLICATION_PATTERN = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}")
+_APPLICATION_PATH_RE = re.compile(r"[A-Za-z0-9._-]+(?:/[A-Za-z0-9._-]+)*")
 
 
 class ApplicationIdentityError(ValueError):
@@ -115,7 +115,7 @@ def normalize_application_key(value: Any) -> str:
         raise ApplicationIdentityError("invalid_application")
     if path.startswith("/") or path.endswith("/") or "//" in path:
         raise ApplicationIdentityError("invalid_application")
-    if not _APPLICATION_PATH_RE.match(path):
+    if not _APPLICATION_PATH_RE.fullmatch(path):
         raise ApplicationIdentityError("invalid_application")
     if any(segment in (".", "..") for segment in path.split("/")):
         raise ApplicationIdentityError("invalid_application")
@@ -132,8 +132,41 @@ def is_valid_application_key(value: Any) -> bool:
     return True
 
 
+def is_simple_application_slug(value: Any) -> bool:
+    """Strict full-match simple application slug.
+
+    The whole value must be ``[A-Za-z0-9][A-Za-z0-9._-]{0,127}``.  Control
+    characters and any whitespace are rejected explicitly, so a trailing
+    newline/tab/CR can never be accepted and no ``strip`` repair is performed.
+    """
+    if not isinstance(value, str):
+        return False
+    if any(ord(ch) < 0x20 or ord(ch) == 0x7F or ch.isspace() for ch in value):
+        return False
+    return _SIMPLE_APPLICATION_PATTERN.fullmatch(value) is not None
+
+
+def normalize_simple_application_slug(value: Any) -> str:
+    """Return the exact simple slug or raise a stable identity error."""
+    if not is_simple_application_slug(value):
+        raise ApplicationIdentityError("invalid_application_slug")
+    return value
+
+
 def is_legacy_application_key(value: Any) -> bool:
-    return isinstance(value, str) and bool(LEGACY_APPLICATION_RE.match(value))
+    return is_simple_application_slug(value)
+
+
+def normalize_application_reference(value: Any) -> str:
+    """Validate a user-facing application reference (simple or O2 key).
+
+    Runtime-created applications use the simple legacy-compatible slug; O2
+    keys remain readable so configuration targets and scope rows written by an
+    earlier lineage keep working.
+    """
+    if is_legacy_application_key(value):
+        return value
+    return normalize_application_key(value)
 
 
 def application_key_for_origin_path(

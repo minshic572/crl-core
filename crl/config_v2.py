@@ -81,6 +81,7 @@ from .adapters.v2_capability_matrix import (
 from .application_identity import (
     ApplicationIdentityError,
     normalize_application_key,
+    normalize_application_reference,
     normalize_display_name,
 )
 from .upstream_config import (
@@ -635,6 +636,9 @@ class ValidatedConfigDocument:
     operations: OperationsV2 = field(default_factory=disabled_operations_v2)
     # Optional Verifier call-token selector (discovery role projection).
     verifier_token_env: str | None = None
+    # Bounded, non-secret compatibility warnings (e.g. deprecated
+    # ``applications[]`` accepted but never seeded).
+    config_warnings: tuple[str, ...] = ()
     # Cross-reference indexes (immutable mapping proxies).
     adapter_by_id: dict = field(default_factory=dict)
     application_by_slug: dict = field(default_factory=dict)
@@ -1076,7 +1080,7 @@ def _parse_target(raw: Any, *, applications: frozenset[str]) -> TargetV2:
     if kind not in ("source_repository", "oci_repository"):
         raise ConfigV2Error("config_v2.targets[].kind is invalid")
     try:
-        application = normalize_application_key(raw.get("application"))
+        application = normalize_application_reference(raw.get("application"))
     except ApplicationIdentityError as exc:
         raise ConfigV2Error(
             f"config_v2.targets[].application {exc.code}") from None
@@ -1707,13 +1711,23 @@ def validate_and_build_config_v2(raw: dict[str, Any]) -> ValidatedConfigDocument
         )
 
     adapters = tuple(_parse_adapter(a) for a in adapters_raw)
-    applications = tuple(_parse_application(a) for a in applications_raw)
-    app_slugs = frozenset(a.slug for a in applications)
+    # U1 frozen: ``applications[]`` is accepted but has no runtime effect.
+    # It never seeds a row, never authorizes a target and never resurrects a
+    # deleted application, so no entry value is interpreted here.
+    applications: tuple[ApplicationV2, ...] = ()
     policies = tuple(_parse_policy(p) for p in policies_raw)
-    targets = tuple(_parse_target(t, applications=app_slugs) for t in targets_raw)
+    targets = tuple(_parse_target(t, applications=frozenset())
+                    for t in targets_raw)
 
     _cross_reference(adapters, applications, targets, policies)
     _validate_and_collect_env_selectors(adapters)
+
+    warnings: list[str] = []
+    if applications_raw:
+        # U1 frozen: the legacy list is accepted for compatibility but has no
+        # runtime effect.  Applications are created only by the explicit
+        # create-application Operation; nothing is seeded or resurrected.
+        warnings.append("applications_deprecated_ignored")
 
     return ValidatedConfigDocument(
         config_version=version,
@@ -1725,6 +1739,7 @@ def validate_and_build_config_v2(raw: dict[str, Any]) -> ValidatedConfigDocument
         policies=policies,
         operations=operations,
         verifier_token_env=verifier_token_env,
+        config_warnings=tuple(warnings),
     )
 
 

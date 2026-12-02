@@ -572,6 +572,50 @@ class SelectionSyncWorkerTests(unittest.TestCase):
         self.assertEqual(op["status"], "failed")
         self.assertEqual(op["error_code"], "invalid_target")
 
+    def _seed_scope_status(self, repository: str, status: str) -> None:
+        with open_connection(self.db_path) as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            conn.execute(
+                "INSERT INTO operations (id, operation_type, target_kind, "
+                "target_uri, target_digest, target_id, request_json, "
+                "requested_by, idempotency_key, status, attempt_count, "
+                "max_attempts, created_at, queued_at, updated_at) VALUES "
+                "('op-scope-seed', 'sync-repository-selection', "
+                "'ociRepository', 'selection', NULL, NULL, '{}', 'seed', "
+                "'scope-seed-key', 'succeeded', 0, 1, 't', 't', 't')")
+            conn.execute(
+                "INSERT INTO scope_repositories (repository_uri, adapter_id, "
+                "application, managed_at, source_operation_id, status) "
+                "VALUES (?, 'oci.default', ?, 't', 'op-scope-seed', ?)",
+                (scope_repository_uri(self.registry.origin, repository),
+                 APPLICATION, status))
+            conn.commit()
+
+    def test_queued_selection_for_inactive_repository_fails_preflight(self):
+        self.registry.put_tag(
+            REPOSITORY, "latest", _manifest_body("inactive"), MEDIA_MANIFEST)
+        self._seed_scope_status(REPOSITORY, "inactive")
+        request = {
+            "schema": "crl-repository-selection-sync-v1",
+            "adapterId": "oci.default",
+            "targets": [{"repository": REPOSITORY, "tags": [], "digests": [],
+                         "application": APPLICATION,
+                         "followRepositoryTags": True}],
+        }
+        self._insert_operation(
+            "op-inactive-preflight", request, "inactive-preflight")
+        op_id = "op-inactive-preflight"
+        self.assertEqual(self._run(self._raw_doc(), op_id), 1)
+        op = self._operation(op_id)
+        self.assertEqual(op["status"], "failed")
+        self.assertEqual(op["error_code"], "repository_inactive")
+        self.assertEqual(self._counts()["artifacts"], 0)
+        with open_connection(self.db_path) as conn:
+            observations = conn.execute(
+                "SELECT COUNT(*) AS n FROM repository_observations"
+            ).fetchone()["n"]
+        self.assertEqual(observations, 0)
+
 
 class Tier0WiringTests(unittest.TestCase):
     """Tier 0 observation is wired into the selection-sync production path.

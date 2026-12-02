@@ -84,8 +84,19 @@ CRL 是一个多源软件供应链安全证据管理平台。它围绕不可变�
 - application 是分组标签，不是授权条件。scope 纳入的 target 与
   `scope_repositories.application` 固定为 `default`，选择台不提供 application/昵称输入、
   不做闭集；`default` 由既有 Worker 在同一成功事务内按需创建或复用，不创建其他 application。
-  其他 application 的分配归未来 Application/Repository 模块或非 scope 服务端路径；昵称
-  仅为展示信息，重复导入不覆盖既有昵称。
+- Application/Repository 管理只通过 `/api/v1/operations` 的四类管理 Operation 入队，由
+  Worker 执行：创建/删除 Application、修改 Repository 归属、设置 Repository
+  `active`/`inactive`。新 Application 用简单逻辑名（唯一、不可改名、无昵称）；`default`
+  系统保留；旧 O2 名可读/可分配/可删除但不能新建。删除 Application 会把
+  `scope_repositories`、`artifacts`、`evidence_records`、`repositories` 的引用在同一
+  Worker 事务迁到 `default`，失败整体回滚。
+- 配置 `applications[]` 已废弃：接受但忽略并告警，不种入、不复活；`targets[].application`
+  只能引用 `default` 或运行时已存在的 slug，缺失时 fail-closed。
+- v2 管理写面只受 Admin Token 与显式 `Idempotency-Key` 约束，在 `operations` 缺省/为空时
+  仍可用；管理类型不属于 Tier 2 允许列表，写入 `allowed_operation_types` 属非法配置。v1
+  读面不变，管理写返回稳定 `503 operations_disabled`。
+- Repository `inactive` 仍在 scope：Tier 0 跳过，新 Tier 1/2 以 `repository_inactive`
+  拒绝，已运行 Operation 跑完，可重新激活；仍由既有读 API 返回其 artifacts/evidence。
 - 选择台是 8090 Web 平面的 `/scope` 模块（由 `python -m crl.api` 提供），与只读 API 共用
   单一监听；独立 8081 监听外壳已退役。选择台的只读 Provider inventory/resolve 是请求线程
   内具名有界例外，确认仍只入队 Operation。

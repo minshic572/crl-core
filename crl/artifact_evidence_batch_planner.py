@@ -94,6 +94,7 @@ RC_REGISTRY_PRESENCE_UNKNOWN = "registry_presence_unknown"
 RC_ARTIFACT_IDENTITY_CHANGED = "artifact_identity_changed"
 RC_MANAGED_PROJECT_APPLICATION_CONFLICT = "managed_project_application_conflict"
 RC_TARGET_NOT_ALLOWED = "target_not_allowed"
+RC_REPOSITORY_INACTIVE = "repository_inactive"
 RC_OPERATION_ALREADY_ACTIVE = "operation_already_active"
 RC_ALREADY_SATISFIED = "already_satisfied"
 RC_DEPENDENCY_FAILED = "dependency_failed"
@@ -276,6 +277,19 @@ def _scope_status(
             "reasonCode": "target_not_allowed",
             "projectId": None,
             "projectName": None,
+            "projectPrefix": None,
+        }
+    status = conn.execute(
+        "SELECT status FROM scope_repositories WHERE repository_uri = ?",
+        (repository_uri,),
+    ).fetchone()
+    if status is not None and status["status"] == "inactive":
+        return {
+            "source": "scope_repositories",
+            "effective": False,
+            "reasonCode": RC_REPOSITORY_INACTIVE,
+            "projectId": None,
+            "projectName": scope.get("project_name"),
             "projectPrefix": None,
         }
     return {

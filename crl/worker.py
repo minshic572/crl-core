@@ -533,6 +533,16 @@ class Worker:
 
         self._config = config
         self._db_path = config.db_path
+        doc = getattr(config, "_doc", None)
+        if isinstance(config, _V2WorkerConfig) and doc is not None \
+                and getattr(doc, "targets", ()):
+            from .config_v2 import ConfigV2Error
+            from .config_v2_assembly import require_target_applications
+            with open_connection(self._db_path) as conn:
+                try:
+                    require_target_applications(conn, doc)
+                except ConfigV2Error as exc:
+                    raise ConfigError(str(exc)) from None
         self._running = True
         self._current_operation: str | None = None
         self._claimed_count = 0
@@ -635,6 +645,25 @@ class Worker:
     # Main loop
     # ----------------------------------------------------------------
 
+    def _claimable_operation_types(self) -> frozenset[str] | None:
+        """Management-only v2 deployments claim only management Operations.
+
+        A valid v2 document with an empty/default ``operations`` block and no
+        selection gate is a supported management-only deployment.  Tier 2
+        types remain unclaimable in it instead of being claimed and blocked.
+        Every other deployment keeps the pre-existing claim surface.
+        """
+        if not isinstance(self._config, _V2WorkerConfig):
+            return None
+        doc = getattr(self._config, "_doc", None)
+        ops = getattr(doc, "operations", None)
+        if ops is None or ops.declares_completion:
+            return None
+        if getattr(self._config, "ops_selection_enabled", False):
+            return None
+        from .operations.queue import MANAGEMENT_OPERATION_TYPES
+        return MANAGEMENT_OPERATION_TYPES
+
     def run_once(self, operation_id: str | None = None) -> int:
         """Claim and execute one operation. Returns exit code."""
         from .operations.queue import claim_next, start_worker_run
@@ -660,6 +689,7 @@ class Worker:
                     self._config.ops_worker_id,
                     self._config.ops_lease_seconds,
                     operation_id=operation_id,
+                    claimable_types=self._claimable_operation_types(),
                 )
         except Exception as exc:
             self._stop_worker_run(
@@ -850,45 +880,53 @@ class Worker:
 
         exit_code = 0
         try:
+            from .operations.queue import MANAGEMENT_OPERATION_TYPES
             # Phase G2: re-validate the managed project scope for OCI
             # operations before any handler runs.  The Worker never trusts the
             # creation-time scope state — a revoked scope blocks the operation
             # without calling any external tool or writing any projection.
-            selection_block = self._selection_gate_preflight(op_type)
-            if selection_block is not None:
-                result = selection_block
+            inactive_block = self._repository_inactive_preflight(
+                claimed, op_type)
+            if op_type in MANAGEMENT_OPERATION_TYPES:
+                result = self._management_preflight(claimed, op_type)
+            elif inactive_block is not None:
+                result = inactive_block
             else:
-                scope_block = self._managed_scope_preflight(claimed, op_type)
-                if scope_block is not None:
-                    result = scope_block
-                elif op_type == "verify-artifact":
-                    result = self._handle_verify_artifact(claimed)
-                elif op_type == "sign-evidence":
-                    result = self._handle_sign_evidence(claimed)
-                elif op_type in ("scan-source", "trusted-build"):
-                    result = self._handle_gitea_dispatch(claimed, op_type)
-                elif op_type == "scan-image":
-                    result = self._handle_scan_image(claimed)
-                elif op_type == "generate-image-sbom":
-                    result = self._handle_generate_image_sbom(claimed)
-                elif op_type == "generate-artifact-sbom":
-                    result = self._handle_generate_artifact_sbom(claimed)
-                elif op_type == "scan-artifact-vulnerabilities":
-                    result = self._handle_scan_artifact_vulnerabilities(claimed)
-                elif op_type == "verify-upstream":
-                    result = self._handle_verify_upstream(claimed)
-                elif op_type == "attest-crl-observation":
-                    result = self._handle_attest_crl_observation(claimed)
-                elif op_type == "complete-artifact-evidence-batch":
-                    result = self._handle_complete_artifact_evidence_batch(claimed)
-                elif op_type == "sync-repository-selection":
-                    result = self._handle_sync_repository_selection(claimed)
+                selection_block = self._selection_gate_preflight(op_type)
+                if selection_block is not None:
+                    result = selection_block
                 else:
-                    result = {
-                        "status": "failed",
-                        "error_code": "unsupported_operation_type",
-                        "error_message": f"unknown operation type: {op_type}",
-                    }
+                    scope_block = self._managed_scope_preflight(claimed, op_type)
+                    if scope_block is not None:
+                        result = scope_block
+                    elif op_type == "verify-artifact":
+                        result = self._handle_verify_artifact(claimed)
+                    elif op_type == "sign-evidence":
+                        result = self._handle_sign_evidence(claimed)
+                    elif op_type in ("scan-source", "trusted-build"):
+                        result = self._handle_gitea_dispatch(claimed, op_type)
+                    elif op_type == "scan-image":
+                        result = self._handle_scan_image(claimed)
+                    elif op_type == "generate-image-sbom":
+                        result = self._handle_generate_image_sbom(claimed)
+                    elif op_type == "generate-artifact-sbom":
+                        result = self._handle_generate_artifact_sbom(claimed)
+                    elif op_type == "scan-artifact-vulnerabilities":
+                        result = self._handle_scan_artifact_vulnerabilities(claimed)
+                    elif op_type == "verify-upstream":
+                        result = self._handle_verify_upstream(claimed)
+                    elif op_type == "attest-crl-observation":
+                        result = self._handle_attest_crl_observation(claimed)
+                    elif op_type == "complete-artifact-evidence-batch":
+                        result = self._handle_complete_artifact_evidence_batch(claimed)
+                    elif op_type == "sync-repository-selection":
+                        result = self._handle_sync_repository_selection(claimed)
+                    else:
+                        result = {
+                            "status": "failed",
+                            "error_code": "unsupported_operation_type",
+                            "error_message": f"unknown operation type: {op_type}",
+                        }
         except ConfigFacadeIncomplete as exc:
             # R4-F1: a missing declared config-facade attribute anywhere in the
             # preflight or handler region converges to the stable, attributable
@@ -930,6 +968,11 @@ class Worker:
                 max_events = self._config.ops_max_events_per_operation
                 if event_count >= max_events:
                     pass  # Don't add more events.
+
+                if op_type in MANAGEMENT_OPERATION_TYPES \
+                        and result.get("status") == "succeeded":
+                    result = self._apply_management_operation_tx(
+                        conn, claimed)
 
                 # Phase G2/G5-R2: re-validate the Artifact identity + current
                 # managed/legacy scope and the current Operation authorization
@@ -1387,6 +1430,11 @@ class Worker:
                     result_object_sha256=result.get("result_object_sha256"),
                     event_type=("blocked"
                                 if result.get("status") == "blocked"
+                                else "failed"
+                                if op_type in MANAGEMENT_OPERATION_TYPES
+                                and result.get("status") == "failed"
+                                else "status_changed"
+                                if op_type in MANAGEMENT_OPERATION_TYPES
                                 else "external_result"
                                 if op_type in ("verify-artifact",
                                                "sign-evidence",
@@ -1440,6 +1488,394 @@ class Worker:
             exit_code = 1
 
         return exit_code
+
+    def _management_request(
+        self, claimed: dict[str, Any],
+    ) -> dict[str, Any]:
+        with open_connection(self._db_path) as conn:
+            row = conn.execute(
+                "SELECT request_json FROM operations WHERE id = ?",
+                (claimed["id"],),
+            ).fetchone()
+        if row is None:
+            return {}
+        try:
+            payload = json.loads(row["request_json"])
+        except (json.JSONDecodeError, TypeError):
+            return {}
+        return payload if isinstance(payload, dict) else {}
+
+    def _management_preflight(
+        self, claimed: dict[str, Any], op_type: str,
+    ) -> dict[str, Any]:
+        from .operations.queue import _non_management_conflict
+        if op_type not in ("delete-application",
+                           "assign-repository-application"):
+            return {"status": "succeeded"}
+        request = self._management_request(claimed)
+        target = request.get("target") or {}
+        with open_connection(self._db_path) as conn:
+            if op_type == "delete-application":
+                conflict = _non_management_conflict(
+                    conn, app_slug=target.get("slug"))
+            else:
+                conflict = _non_management_conflict(
+                    conn, repository_uri=target.get("uri"))
+        if conflict:
+            return {
+                "status": "failed",
+                "error_code": "operation_in_progress",
+                "error_message": (
+                    "a non-management operation affects this target"),
+                "event_message": (
+                    "management operation rejected: operation_in_progress"),
+                "event_details_json": "{}",
+            }
+        return {"status": "succeeded"}
+
+    def _repository_inactive_preflight(
+        self, claimed: dict[str, Any], op_type: str,
+    ) -> dict[str, Any] | None:
+        from .operations.queue import MANAGEMENT_OPERATION_TYPES
+        if op_type in MANAGEMENT_OPERATION_TYPES:
+            return None
+        uris: list[str] = []
+        if claimed.get("target_kind") == "ociArtifact":
+            uri = claimed.get("target_uri")
+            if isinstance(uri, str) and uri:
+                uris.append(uri)
+        elif op_type == "sync-repository-selection":
+            doc = getattr(self._config, "scope_document", None)
+            if doc is None:
+                return None
+            request = self._management_request(claimed).get("request") or {}
+            adapter = doc.adapter_by_id.get(request.get("adapterId"))
+            if adapter is None or adapter.registry_origin is None:
+                return None
+            from .scope_repositories import (
+                ScopePersistenceError,
+                scope_repository_uri,
+            )
+            for entry in request.get("targets", []):
+                if not isinstance(entry, dict):
+                    continue
+                try:
+                    uris.append(scope_repository_uri(
+                        adapter.registry_origin, entry.get("repository")))
+                except (ScopePersistenceError, TypeError):
+                    continue
+        else:
+            return None
+        if not uris:
+            return None
+        with open_connection(self._db_path) as conn:
+            placeholders = ",".join("?" for _ in uris)
+            row = conn.execute(
+                "SELECT 1 FROM scope_repositories "
+                "WHERE status = 'inactive' "
+                f"AND repository_uri IN ({placeholders}) LIMIT 1",
+                tuple(uris),
+            ).fetchone()
+        if row is None:
+            return None
+        return {
+            "status": "failed",
+            "error_code": "repository_inactive",
+            "error_message": "the repository is inactive",
+            "event_message": "operation rejected: repository_inactive",
+            "event_details_json": "{}",
+        }
+
+    def _management_application_identity(
+        self,
+        conn: Any,
+        slug: str,
+        created_at: Any,
+        queued_at: str,
+        now: str,
+    ) -> tuple[str | None, str | None]:
+        from .operations.queue import ensure_default_application
+        if slug == "default":
+            return ensure_default_application(conn, now), None
+        if not isinstance(slug, str) or not isinstance(created_at, str):
+            return None, "application_not_found"
+        row = conn.execute(
+            "SELECT id, created_at FROM applications WHERE slug = ?",
+            (slug,),
+        ).fetchone()
+        if row is None or row["created_at"] != created_at \
+                or not (row["created_at"] < queued_at):
+            return None, "application_not_found"
+        return row["id"], None
+
+    @staticmethod
+    def _management_failure(
+        code: str, message: str,
+    ) -> dict[str, Any]:
+        return {
+            "status": "failed",
+            "error_code": code,
+            "error_message": message,
+            "event_message": f"management operation failed: {code}",
+            "event_details_json": "{}",
+        }
+
+    def _apply_management_operation_tx(
+        self, conn: Any, claimed: dict[str, Any],
+    ) -> dict[str, Any]:
+        """Apply one management Operation inside the terminal transaction."""
+        from .application_identity import is_simple_application_slug
+        from .operations.queue import (
+            _non_management_conflict,
+            ensure_default_application,
+        )
+        from .shared import stable_id
+
+        operation = conn.execute(
+            "SELECT operation_type, target_kind, target_uri, request_json, "
+            "queued_at FROM operations WHERE id = ?",
+            (claimed["id"],),
+        ).fetchone()
+        if operation is None:
+            return self._management_failure(
+                "operation_not_found", "operation not found")
+        try:
+            request = json.loads(operation["request_json"])
+        except (json.JSONDecodeError, TypeError):
+            return self._management_failure(
+                "invalid_target", "stored management request is invalid")
+        op_type = operation["operation_type"]
+        target = request.get("target") or {}
+        slug = target.get("slug")
+        uri = target.get("uri")
+        now = utcnow()
+
+        if op_type == "create-application":
+            if not is_simple_application_slug(slug):
+                return self._management_failure(
+                    "invalid_application_slug", "invalid application slug")
+            if slug.lower() == "default":
+                return self._management_failure(
+                    "application_reserved",
+                    "the default application is reserved")
+            if conn.execute(
+                    "SELECT 1 FROM applications WHERE slug = ?", (slug,),
+            ).fetchone() is not None:
+                return self._management_failure(
+                    "application_exists", "application already exists")
+            app_id = stable_id("app", slug)
+            conn.execute("SAVEPOINT crl_management")
+            try:
+                conn.execute(
+                    "INSERT INTO applications "
+                    "(id, slug, display_name, created_at) VALUES (?, ?, ?, ?)",
+                    (app_id, slug, slug, now),
+                )
+            except Exception:
+                conn.execute("ROLLBACK TO crl_management")
+                conn.execute("RELEASE crl_management")
+                return self._management_failure(
+                    "management_persistence_failed",
+                    "application could not be created")
+            conn.execute("RELEASE crl_management")
+            details = {
+                "applicationId": app_id,
+                "applicationSlug": slug,
+                "createdAt": now,
+            }
+            return {
+                "status": "succeeded",
+                "result_json": json.dumps(
+                    {"application": details}, sort_keys=True),
+                "event_message": "application created",
+                "event_details_json": json.dumps(details, sort_keys=True),
+            }
+
+        if op_type == "delete-application":
+            if slug == "default":
+                return self._management_failure(
+                    "application_reserved",
+                    "the default application is reserved")
+            app_row = conn.execute(
+                "SELECT id, created_at FROM applications WHERE slug = ?",
+                (slug,),
+            ).fetchone()
+            created_at = request.get("applicationCreatedAt")
+            if app_row is None or not isinstance(created_at, str) \
+                    or app_row["created_at"] != created_at \
+                    or not (app_row["created_at"] < operation["queued_at"]):
+                return self._management_failure(
+                    "application_not_found", "application not found")
+            if _non_management_conflict(conn, app_slug=slug):
+                return self._management_failure(
+                    "operation_in_progress",
+                    "a non-management operation affects this application")
+            try:
+                default_id = ensure_default_application(conn, now)
+            except Exception:
+                return self._management_failure(
+                    "management_persistence_failed",
+                    "management persistence failed")
+            app_id = app_row["id"]
+            conn.execute("SAVEPOINT crl_management")
+            try:
+                scope_moved = conn.execute(
+                    "UPDATE scope_repositories SET application = 'default' "
+                    "WHERE application = ?", (slug,)).rowcount
+                artifacts_moved = conn.execute(
+                    "UPDATE artifacts SET application_id = ? "
+                    "WHERE application_id = ?", (default_id, app_id)).rowcount
+                evidence_moved = conn.execute(
+                    "UPDATE evidence_records SET application_id = ? "
+                    "WHERE application_id = ?", (default_id, app_id)).rowcount
+                repositories_moved = conn.execute(
+                    "UPDATE repositories SET application_id = ? "
+                    "WHERE application_id = ?", (default_id, app_id)).rowcount
+                deleted = conn.execute(
+                    "DELETE FROM applications WHERE id = ? AND slug = ?",
+                    (app_id, slug)).rowcount
+                if deleted != 1:
+                    raise RuntimeError("application row changed")
+            except Exception:
+                conn.execute("ROLLBACK TO crl_management")
+                conn.execute("RELEASE crl_management")
+                return self._management_failure(
+                    "management_persistence_failed",
+                    "management persistence failed")
+            conn.execute("RELEASE crl_management")
+            details = {
+                "applicationId": app_id,
+                "applicationSlug": slug,
+                "createdAt": created_at,
+                "migrated": {
+                    "scopeRepositories": scope_moved,
+                    "artifacts": artifacts_moved,
+                    "evidenceRecords": evidence_moved,
+                    "repositories": repositories_moved,
+                },
+                "movedTo": "default",
+            }
+            return {
+                "status": "succeeded",
+                "result_json": json.dumps(
+                    {"deletedApplication": details}, sort_keys=True),
+                "event_message": "application deleted and references moved",
+                "event_details_json": json.dumps(details, sort_keys=True),
+            }
+
+        if op_type == "assign-repository-application":
+            application = request.get("application")
+            created_at = request.get("applicationCreatedAt")
+            try:
+                app_id, identity_error = self._management_application_identity(
+                    conn, application, created_at, operation["queued_at"], now)
+            except Exception:
+                return self._management_failure(
+                    "management_persistence_failed",
+                    "management persistence failed")
+            if identity_error is not None:
+                return self._management_failure(
+                    identity_error, "application not found")
+            if conn.execute(
+                    "SELECT 1 FROM scope_repositories "
+                    "WHERE repository_uri = ?", (uri,)).fetchone() is None:
+                return self._management_failure(
+                    "repository_not_found", "repository not in scope")
+            if _non_management_conflict(conn, repository_uri=uri):
+                return self._management_failure(
+                    "operation_in_progress",
+                    "a non-management operation affects this repository")
+            conn.execute("SAVEPOINT crl_management")
+            try:
+                scope_updated = conn.execute(
+                    "UPDATE scope_repositories SET application = ? "
+                    "WHERE repository_uri = ?",
+                    (application, uri)).rowcount
+                if scope_updated != 1:
+                    raise RuntimeError("repository row changed")
+                artifacts_updated = conn.execute(
+                    "UPDATE artifacts SET application_id = ? "
+                    "WHERE repository_uri = ?",
+                    (app_id, uri)).rowcount
+                evidence_updated = conn.execute(
+                    "UPDATE evidence_records SET application_id = ? "
+                    "WHERE artifact_id IN "
+                    "(SELECT id FROM artifacts WHERE repository_uri = ?)",
+                    (app_id, uri)).rowcount
+            except Exception:
+                conn.execute("ROLLBACK TO crl_management")
+                conn.execute("RELEASE crl_management")
+                return self._management_failure(
+                    "management_persistence_failed",
+                    "management persistence failed")
+            conn.execute("RELEASE crl_management")
+            details = {
+                "repositoryUri": uri,
+                "application": application,
+                "artifacts": artifacts_updated,
+                "evidenceRecords": evidence_updated,
+            }
+            return {
+                "status": "succeeded",
+                "result_json": json.dumps(
+                    {"assignment": details}, sort_keys=True),
+                "event_message": "repository application updated",
+                "event_details_json": json.dumps(details, sort_keys=True),
+            }
+
+        if op_type == "set-repository-status":
+            from .operations.queue import REPOSITORY_STATUS_VALUES
+            new_status = request.get("status")
+            if new_status not in REPOSITORY_STATUS_VALUES:
+                return self._management_failure(
+                    "invalid_repository_status", "invalid repository status")
+            application = request.get("applicationSlug")
+            created_at = request.get("applicationCreatedAt")
+            try:
+                _app_id, identity_error = self._management_application_identity(
+                    conn, application, created_at, operation["queued_at"], now)
+            except Exception:
+                return self._management_failure(
+                    "management_persistence_failed",
+                    "management persistence failed")
+            if identity_error is not None:
+                return self._management_failure(
+                    identity_error, "application not found")
+            if conn.execute(
+                    "SELECT 1 FROM scope_repositories "
+                    "WHERE repository_uri = ?", (uri,)).fetchone() is None:
+                return self._management_failure(
+                    "repository_not_found", "repository not in scope")
+            conn.execute("SAVEPOINT crl_management")
+            try:
+                updated = conn.execute(
+                    "UPDATE scope_repositories SET status = ? "
+                    "WHERE repository_uri = ?",
+                    (new_status, uri)).rowcount
+                if updated != 1:
+                    raise RuntimeError("repository row changed")
+            except Exception:
+                conn.execute("ROLLBACK TO crl_management")
+                conn.execute("RELEASE crl_management")
+                return self._management_failure(
+                    "management_persistence_failed",
+                    "management persistence failed")
+            conn.execute("RELEASE crl_management")
+            details = {
+                "repositoryUri": uri,
+                "status": new_status,
+                "application": application,
+            }
+            return {
+                "status": "succeeded",
+                "result_json": json.dumps(
+                    {"status": details}, sort_keys=True),
+                "event_message": "repository status updated",
+                "event_details_json": json.dumps(details, sort_keys=True),
+            }
+
+        return self._management_failure(
+            "unsupported_operation_type", "unknown management operation")
 
     def _selection_gate_preflight(
         self, op_type: str,
@@ -1715,25 +2151,12 @@ class Worker:
         return locator
 
     def _configured_application_display_names(self) -> dict[str, str]:
-        """Explicit ``applications[].display_name`` values from raw config.
+        """Legacy ``applications[]`` is ignored (U1 frozen).
 
-        Only an explicitly declared human-readable value participates in the
-        Worker's display-name precedence; an omitted value falls through to the
-        request nickname and then the key's last path component.
+        It never seeds an application or supplies a display name; a newly
+        created scope application falls back to the key's last path component.
         """
-        raw = getattr(self._config, "raw_document", None)
-        if not isinstance(raw, dict):
-            return {}
-        names: dict[str, str] = {}
-        for entry in raw.get("applications", []):
-            if not isinstance(entry, dict):
-                continue
-            slug = entry.get("slug")
-            display_name = entry.get("display_name")
-            if isinstance(slug, str) and "display_name" in entry \
-                    and isinstance(display_name, str):
-                names[slug] = display_name
-        return names
+        return {}
 
     def _handle_sync_repository_selection(
         self, claimed: dict[str, Any],
@@ -2101,8 +2524,16 @@ class Worker:
             conn.execute("BEGIN IMMEDIATE")
             try:
                 # Authorization is unchanged: only ``scope_repositories``
-                # decides whether a Repository may be observed.
+                # decides whether a Repository may be observed.  Tier 0 skips
+                # an inactive row; scope membership itself is untouched.
                 if not repository_is_in_scope(conn, repository_uri):
+                    conn.rollback()
+                    return
+                status = conn.execute(
+                    "SELECT status FROM scope_repositories "
+                    "WHERE repository_uri = ?", (repository_uri,),
+                ).fetchone()
+                if status is None or status["status"] != "active":
                     conn.rollback()
                     return
                 summary = observe_repository(
@@ -2275,6 +2706,7 @@ class Worker:
         with open_connection(self._db_path) as conn:
             rows = conn.execute(
                 "SELECT repository_uri, adapter_id FROM scope_repositories "
+                "WHERE status = 'active' "
                 "ORDER BY repository_uri ASC, adapter_id ASC",
             ).fetchall()
         return [(row["repository_uri"], row["adapter_id"]) for row in rows]
@@ -5278,20 +5710,15 @@ def main() -> None:
     from .config_v2 import ValidatedConfigDocument
 
     if isinstance(loaded, ValidatedConfigDocument):
+        for warning in getattr(loaded, "config_warnings", ()):
+            print(json.dumps({"warning": warning}), file=sys.stderr)
         selection_enabled = os.environ.get(
             "CRL_REPOSITORY_SELECTION_OPERATIONS_ENABLED") == "1"
         admin_token = os.environ.get("CRL_ADMIN_TOKEN", "")
-        ops = getattr(loaded, "operations", None)
-        completion_declared = bool(
-            ops is not None and ops.declares_completion)
-        # Startup truth table (design §4.3): a completion-only Worker may start
-        # without the selection env gate and without an Admin Token; the
-        # selection gate additionally requires the Admin Token.
-        if not selection_enabled and not completion_declared:
-            print(json.dumps({"error": "config_error",
-                              "message": "repository scope operations are "
-                                         "not enabled"}), file=sys.stderr)
-            sys.exit(2)
+        # Management Operations are always claimable in a valid v2 document,
+        # including an empty/default ``operations`` block; the selection gate
+        # additionally requires the Admin Token.  Tier 2 types remain
+        # unclaimable unless their block explicitly allows them.
         if selection_enabled and not admin_token:
             print(json.dumps({"error": "config_error",
                               "message": "CRL_ADMIN_TOKEN is required for "

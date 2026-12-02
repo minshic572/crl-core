@@ -69,20 +69,36 @@ HTTP 仅允许字面 loopback（`127.0.0.1` / `::1`），固定服务 path 前�
 示例：`config.v2.developer-alpha.example.json` 给出 `operations` 的**关闭态**，
 `config.v2.operations.example.json` 给出**开启态**（工具/端点/verifier）。
 
-#### `applications`（application 身份与昵称）
+#### `applications`（Application 逻辑分组）
 
 application 是分组标签，不是信任主键或授权条件；授权仍只由 `scope_repositories` 的精确
-Repository URI 决定。v2 的稳定 key 为 `default` 或
-`<规范 registry authority>/<repository path 前缀>`（合法 IPv6 authority 使用方括号，例如
-`[2001:db8::1]:5080/a`），最长 512 字符；authority 委托现有 canonical OCI/origin 规范化，
-不另写 IPv4/IPv6/DNS 词法。
+Repository URI 决定。新 Application 只用简单逻辑名（`[A-Za-z0-9][A-Za-z0-9._-]*`，1–128
+字符，按字面唯一、不可改名、无昵称）；`default` 为系统保留项，不可创建/删除/改名。
+旧 O2 形态（`authority/path`，含 `/`）作为 legacy 可读、可分配、可删除，但不能新建。
 
-`applications[]` 只是预声明种子，不属于 scope 纳入输入：`/scope` 选择台不提供
-application/昵称输入、不做闭集，scope 纳入的 target 与 `scope_repositories.application`
-固定为 `default`；该行由既有 Worker 在范围纳入成功的同一事务内按需创建或复用（id 由 slug
-稳定派生，既有 `display_name` 不覆盖）。昵称 `display_name` 仍用于非 scope 路径（导入/API），
-仅在首次创建时生效，不唯一、不参与身份或授权，重复导入不覆盖既有昵称。根节点固定为
-`default`。
+配置中的 `applications[]` 已废弃：仍被接受以兼容旧文档，但不解释、不种入、重启后不复活，
+并产生有界告警。`targets[].application` 只能写 `default` 或运行中已存在的 slug；目标缺失
+application 时 fail-closed，不隐式建行。
+
+创建/删除 Application、修改 Repository 归属与 active/inactive 都只能通过四类管理
+Operation（`create-application`、`delete-application`、
+`assign-repository-application`、`set-repository-status`）入队，由 Worker 在事务内执行。
+删除非 `default` Application 会把 `scope_repositories`、`artifacts`、`evidence_records`、
+`repositories` 的引用在同一 Worker 事务迁到 `default`，并保留 Operation 台账。
+管理写面在 v2 **恒可用**，只受 Admin Token、显式 `Idempotency-Key` 与请求形状约束；它不经
+`operations.allowed_operation_types` 开关，在 `operations` 缺省/为空时仍可创建和执行，把
+管理类型写入该列表属非法配置。v1 读面不变，四类管理写返回稳定 `503 operations_disabled`。
+
+`GET /api/v1/applications` 返回 `system`/`legacy`/`scopeRepositoryCount`，兼容字段
+`displayName` 固定等于 slug（deprecated）。`GET /api/v1/repositories` 只读投影
+`scope_repositories`，支持 `uri`（精确）、`path`（子串）、`application`（精确 slug）与
+`status` 筛选，默认 `limit=200`（1–200），`offset` 0–10000，不读取 `limits.page_size`/
+`max_pages`。
+
+Repository 的 `inactive` 状态不移除 scope 行：Tier 0 周期观察跳过；新的 Tier 1/2
+（sync-evidence/follow、批量子 Operation 与操作资格面）以 `repository_inactive` 拒绝；
+已运行中的 Operation 继续到终态；重新 `active` 即恢复；重新纳入不隐式激活。inactive 仓的
+artifacts/evidence 仍由既有读 API 返回。
 
 #### `operations.trusted_upstreams`（verify-upstream）
 
