@@ -12,6 +12,7 @@
   <nav>
     <a href="#" class="nav-dashboard active">Dashboard</a>
     <a href="#" class="nav-applications">Applications</a>
+    <a href="#" class="nav-repositories">Repositories</a>
     <a href="#" class="nav-artifacts">Artifacts</a>
     <a href="#" class="nav-revisions">Revisions</a>
     <a href="#" class="nav-builds">Builds</a>
@@ -75,8 +76,67 @@
   <!-- Applications View -->
   <div id="view-applications" class="hidden">
     <h2 class="page-title">Applications</h2>
+
+    <section class="detail-card" id="application-create-panel">
+      <h3>Create application</h3>
+      <form id="application-create-form">
+        <div class="form-field">
+          <label for="application-create-slug">Slug</label>
+          <input type="text" id="application-create-slug" name="slug"
+                 maxlength="128" autocomplete="off" spellcheck="false"
+                 placeholder="payments">
+        </div>
+        <p class="obs-note">
+          Simple logical name: 1&ndash;128 characters, starting with a letter or
+          digit, followed by letters, digits, dot, underscore or hyphen.
+          <code>default</code> is reserved for the system.
+        </p>
+        <div class="form-actions">
+          <button type="submit" id="application-create-submit" class="btn">Create application</button>
+        </div>
+      </form>
+    </section>
+
+    <div id="application-write-status" class="status-line" role="status" aria-live="polite"></div>
+
     <div id="applications-list" class="card-list">
       <div class="empty-state"><p>Loading&hellip;</p></div>
+    </div>
+  </div>
+
+  <!-- Repositories View -->
+  <div id="view-repositories" class="hidden">
+    <h2 class="page-title">Repositories</h2>
+    <div class="filter-bar">
+      <input type="text" id="repository-filter-uri" placeholder="Exact OCI URI (oci://&hellip;)&hellip;">
+      <input type="text" id="repository-filter-path" placeholder="Path contains&hellip;">
+      <select id="repository-filter-application" aria-label="Filter by application">
+        <option value="">All applications</option>
+      </select>
+      <select id="repository-filter-status" aria-label="Filter by status">
+        <option value="">All statuses</option>
+        <option value="active">active</option>
+        <option value="inactive">inactive</option>
+      </select>
+      <select id="repository-limit" aria-label="Rows per page">
+        <option value="50">50 rows</option>
+        <option value="100">100 rows</option>
+        <option value="200" selected>200 rows</option>
+      </select>
+      <button type="button" id="repository-filter-apply" class="btn">Apply filters</button>
+      <button type="button" id="repository-filter-reset" class="btn">Reset</button>
+    </div>
+
+    <div id="repository-write-status" class="status-line" role="status" aria-live="polite"></div>
+
+    <div id="repositories-list" class="card-list">
+      <div class="empty-state"><p>Loading&hellip;</p></div>
+    </div>
+
+    <div class="pagination-bar">
+      <button type="button" id="repository-prev" class="btn" disabled>Previous</button>
+      <span id="repository-page-info" class="obs-note"></span>
+      <button type="button" id="repository-next" class="btn" disabled>Next</button>
     </div>
   </div>
 

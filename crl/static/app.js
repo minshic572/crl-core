@@ -20,6 +20,7 @@
   // Views.
   var viewDashboard = document.getElementById("view-dashboard");
   var viewApplications = document.getElementById("view-applications");
+  var viewRepositories = document.getElementById("view-repositories");
   var viewRevisions = document.getElementById("view-revisions");
   var viewArtifacts = document.getElementById("view-artifacts");
   var viewBuilds = document.getElementById("view-builds");
@@ -33,6 +34,21 @@
 
   // Lists.
   var applicationsList = document.getElementById("applications-list");
+  var applicationCreateForm = document.getElementById("application-create-form");
+  var applicationCreateSlug = document.getElementById("application-create-slug");
+  var applicationWriteStatus = document.getElementById("application-write-status");
+  var repositoriesList = document.getElementById("repositories-list");
+  var repositoryFilterUri = document.getElementById("repository-filter-uri");
+  var repositoryFilterPath = document.getElementById("repository-filter-path");
+  var repositoryFilterApplication = document.getElementById("repository-filter-application");
+  var repositoryFilterStatus = document.getElementById("repository-filter-status");
+  var repositoryLimit = document.getElementById("repository-limit");
+  var repositoryFilterApply = document.getElementById("repository-filter-apply");
+  var repositoryFilterReset = document.getElementById("repository-filter-reset");
+  var repositoryWriteStatus = document.getElementById("repository-write-status");
+  var repositoryPrev = document.getElementById("repository-prev");
+  var repositoryNext = document.getElementById("repository-next");
+  var repositoryPageInfo = document.getElementById("repository-page-info");
   var revisionsList = document.getElementById("revisions-list");
   var artifactsList = document.getElementById("artifacts-list");
   var artifactSearch = document.getElementById("artifact-search");
@@ -266,6 +282,35 @@
         "The admin token is incorrect or its scope was denied.",
       bad_request:
         "The request was rejected by the server. Check the form values.",
+      operations_disabled:
+        "Operations are disabled for this deployment configuration.",
+      invalid_application_slug:
+        "Application names must be 1-128 characters: a letter or digit " +
+        "followed by letters, digits, dot, underscore or hyphen.",
+      application_exists:
+        "An application with this slug already exists.",
+      application_not_found:
+        "The application no longer exists.",
+      application_reserved:
+        "The application name 'default' is reserved for the system.",
+      repository_not_found:
+        "The repository is not in the authoritative scope.",
+      invalid_repository_status:
+        "Repository status must be active or inactive.",
+      repository_inactive:
+        "The repository is inactive; new Tier 1/2 work is rejected until " +
+        "it is reactivated.",
+      operation_in_progress:
+        "A non-management operation affects this target. Wait for it to " +
+        "finish and retry.",
+      invalid_idempotency_key:
+        "An explicit Idempotency-Key is required.",
+      unsupported_media_type:
+        "The request must use Content-Type application/json.",
+      request_too_large:
+        "The request body is too large.",
+      database_unavailable:
+        "The platform database is temporarily unavailable. Retry shortly.",
       // Operation execution failures against external services.  The most
       // common 404 cause is that the target image is no longer present in
       // Harbor (deleted or its tag was overwritten) — the CRL projection is
@@ -490,7 +535,7 @@
     var errors = [];
     if (!Array.isArray(rules)) return ["Rules must be a list"];
     if (rules.length > 100) return ["A profile may have at most 100 rules"];
-    var seen = {};
+    var seen = Object.create(null);
     rules.forEach(function (r, i) {
       var label = "Rule " + (i + 1);
       if (!r || typeof r !== "object") {
@@ -773,6 +818,7 @@
   var navLinks = {
     dashboard: document.querySelector(".nav-dashboard"),
     applications: document.querySelector(".nav-applications"),
+    repositories: document.querySelector(".nav-repositories"),
     artifacts: document.querySelector(".nav-artifacts"),
     revisions: document.querySelector(".nav-revisions"),
     builds: document.querySelector(".nav-builds"),
@@ -797,6 +843,7 @@
     var vid = view.id;
     if (vid === "view-dashboard" && navLinks.dashboard) navLinks.dashboard.classList.add("active");
     if (vid === "view-applications" && navLinks.applications) navLinks.applications.classList.add("active");
+    if (vid === "view-repositories" && navLinks.repositories) navLinks.repositories.classList.add("active");
     if (vid === "view-artifacts" && navLinks.artifacts) navLinks.artifacts.classList.add("active");
     if (vid === "view-revisions" && navLinks.revisions) navLinks.revisions.classList.add("active");
     if (vid === "view-builds" && navLinks.builds) navLinks.builds.classList.add("active");
@@ -827,6 +874,12 @@
   if (navLinks.applications) {
     navLinks.applications.addEventListener("click", function (e) {
       e.preventDefault(); showView(viewApplications); loadApplications();
+    });
+  }
+  if (navLinks.repositories) {
+    navLinks.repositories.addEventListener("click", function (e) {
+      e.preventDefault(); showView(viewRepositories);
+      loadApplications().then(function () { loadRepositories(); });
     });
   }
   if (navLinks.revisions) {
@@ -882,11 +935,148 @@
     });
   }
 
-  // ---- applications page ------------------------------------------------
+  // ---- applications + repositories management ---------------------------
+
+  var applicationsCache = [];
+  var managementIntents = Object.create(null);
+  var repositoriesState = {
+    items: [],
+    limit: 200,
+    offset: 0,
+    filters: { uri: "", path: "", application: "", status: "" },
+  };
+
+  function applicationLabel(slug) {
+    return slug === "default" ? "Default (system)" : (slug || "");
+  }
+
+  function isSimpleApplicationSlug(slug) {
+    return typeof slug === "string" &&
+      /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/.test(slug);
+  }
+
+  function setStatusLine(el, message, kind) {
+    if (!el) return;
+    el.textContent = message || "";
+    el.className = "status-line" + (kind ? " status-line-" + kind : "");
+  }
+
+  function managementErrorText(err) {
+    if (!err) return "The request failed.";
+    var code = err.code || "";
+    var copy = code ? operationErrorCopy(code) : null;
+    var head = [];
+    if (code) head.push(code);
+    if (err.status) head.push("HTTP " + err.status);
+    var detail = copy || err.message || "The request failed.";
+    return head.length ? head.join(" \u00b7 ") + " \u2014 " + detail : detail;
+  }
+
+  function readAPIJSON(url) {
+    return adminFetchJSON(url, "GET", undefined, { token: "" })
+      .then(function (result) { return result.data; });
+  }
+
+  function refreshApplicationOptions() {
+    if (!repositoryFilterApplication) return;
+    var selected = repositoryFilterApplication.value;
+    var seen = Object.create(null);
+    seen.default = true;
+    var slugs = ["default"];
+    applicationsCache.forEach(function (app) {
+      if (app && app.slug && !seen[app.slug]) {
+        seen[app.slug] = true;
+        slugs.push(app.slug);
+      }
+    });
+    var html = '<option value="">All applications</option>';
+    slugs.forEach(function (slug) {
+      html += '<option value="' + escHtml(slug) + '"' +
+        (slug === selected ? " selected" : "") + ">" +
+        escHtml(applicationLabel(slug)) + '</option>';
+    });
+    repositoryFilterApplication.innerHTML = html;
+    if (selected && slugs.indexOf(selected) === -1) {
+      repositoryFilterApplication.value = "";
+      repositoriesState.filters.application = "";
+    }
+  }
+
+  function refreshManagementData() {
+    loadApplications();
+    if (currentView === viewRepositories) loadRepositories();
+  }
+
+  function trackManagementOperation(op, statusEl, refresh) {
+    if (!op || !op.links || !op.links.self) {
+      setStatusLine(statusEl, "The server did not return an operation to track.", "error");
+      refresh();
+      return;
+    }
+    setStatusLine(
+      statusEl,
+      "Queued " + (op.operationType || "operation") +
+        ". It will run after earlier management operations.",
+      "info");
+    startOperationPolling(op.links.self, {
+      onDone: function (detail) {
+        if (detail.status === "succeeded") {
+          setStatusLine(statusEl, "Succeeded: " + (detail.operationType || op.operationType) + ".", "ok");
+        } else {
+          setStatusLine(statusEl, "Failed (" + detail.status + "): " + managementErrorText({
+            code: detail.error && detail.error.code,
+            message: detail.error && detail.error.message,
+          }), "error");
+        }
+        refresh();
+      },
+      onTimeout: function () {
+        setStatusLine(statusEl, "The operation is still queued or running. Refresh to check again.", "info");
+      },
+      onInvalid: function () {
+        setStatusLine(statusEl, "The operation was queued, but its status link is invalid.", "error");
+      },
+    });
+    refresh();
+  }
+
+  function submitManagementAction(actionKey, payload, statusEl, refresh) {
+    if (!adminTokenHas()) {
+      setStatusLine(statusEl, "Admin token required. Connect in the Admin Token bar.", "error");
+      return Promise.resolve(false);
+    }
+    var fingerprint = JSON.stringify(payload);
+    var intent = managementIntents[actionKey];
+    if (!intent || intent.fingerprint !== fingerprint) {
+      intent = { key: generateIdempotencyKey(), fingerprint: fingerprint };
+      managementIntents[actionKey] = intent;
+    }
+    var body = {};
+    Object.keys(payload).forEach(function (key) { body[key] = payload[key]; });
+    body.idempotencyKey = intent.key;
+    setStatusLine(statusEl, "Submitting\u2026", "info");
+    return adminFetchJSON("/api/v1/operations", "POST", body, {
+      idempotencyKey: intent.key,
+    }).then(function (result) {
+      delete managementIntents[actionKey];
+      var data = result.data || {};
+      if (data.changed === false) {
+        setStatusLine(statusEl, "No change \u2014 the requested state already matches.", "info");
+        refresh();
+        return true;
+      }
+      trackManagementOperation(data, statusEl, refresh);
+      return true;
+    }).catch(function (err) {
+      if (err && err.status) delete managementIntents[actionKey];
+      setStatusLine(statusEl, managementErrorText(err), "error");
+      return false;
+    });
+  }
 
   function loadApplications() {
     applicationsList.innerHTML = '<div class="empty-state"><p>Loading&hellip;</p></div>';
-    fetchJSON("/api/v1/applications")
+    return readAPIJSON("/api/v1/applications")
       .then(function (data) { renderApplications(data.applications || []); })
       .catch(function (err) {
         applicationsList.innerHTML =
@@ -895,37 +1085,338 @@
   }
 
   function renderApplications(apps) {
+    var seenSlugs = Object.create(null);
+    var uniqueApps = [];
+    apps.forEach(function (app) {
+      if (!app || typeof app.slug !== "string") return;
+      if (seenSlugs[app.slug]) return;
+      seenSlugs[app.slug] = true;
+      uniqueApps.push(app);
+    });
+    var orderedApps = [];
+    var defaultApp = null;
+    uniqueApps.forEach(function (app) {
+      if (app.slug === "default" && defaultApp === null) {
+        defaultApp = app;
+      } else {
+        orderedApps.push(app);
+      }
+    });
+    if (defaultApp !== null) orderedApps.unshift(defaultApp);
+    apps = orderedApps;
+    applicationsCache = apps.slice();
+    refreshApplicationOptions();
+
     if (!apps.length) {
       applicationsList.innerHTML =
-        '<div class="empty-state"><h3>No Applications</h3><p>Sync Gitea and Harbor to see applications here.</p></div>';
+        '<div class="empty-state"><h3>No Applications</h3><p>Create an application to group OCI repositories.</p></div>';
       return;
     }
 
     var html = "";
     apps.forEach(function (app) {
-      html += '<div class="detail-card">';
-      html += '<h3>' + escHtml(app.displayName) + '</h3>';
-      html += '<dl><dt>Slug</dt><dd><code>' + escHtml(app.slug) + "</code></dd>";
-      html += "<dt>Created</dt><dd>" + escHtml(app.createdAt) + "</dd>";
-      html += "<dt>Platform ID</dt><dd><code>" + escHtml(app.id) + "</code></dd></dl>";
-
-      if (app.repositories && app.repositories.length) {
-        html += '<h4 class="subheading">Repositories</h4>';
-        html += '<ul class="link-list">';
-        app.repositories.forEach(function (repo) {
-          html += "<li>";
-          html += badge(repo.provider, repo.provider);
-          html += " <code>" + escHtml(repo.canonicalUri) + "</code>";
-          html += extLink(repo.webUrl);
-          html += "</li>";
-        });
-        html += "</ul>";
+      var system = app.system === true || app.slug === "default";
+      var legacy = app.legacy === true;
+      html += '<div class="detail-card" data-application="' + escHtml(app.slug) + '">';
+      html += "<h3><code>" + escHtml(app.slug) + "</code>";
+      if (system) html += " " + badge("System", "info");
+      if (legacy) html += " " + badge("Legacy", "warning");
+      html += "</h3>";
+      html += "<dl>";
+      html += "<dt>Scope repositories</dt><dd>" +
+        escHtml(String(app.scopeRepositoryCount || 0)) + "</dd>";
+      html += "<dt>Created</dt><dd>" +
+        escHtml(app.createdAt || (system ? "system" : "\u2014")) + "</dd>";
+      html += "</dl>";
+      if (!system) {
+        html += '<div class="form-actions">';
+        html += '<button type="button" class="btn btn-danger application-delete" data-slug="' +
+          escHtml(app.slug) + '">Delete application</button>';
+        html += "</div>";
       }
-
       html += "</div>";
     });
 
     applicationsList.innerHTML = html;
+  }
+
+  function submitCreateApplication() {
+    var slug = applicationCreateSlug ? applicationCreateSlug.value.trim() : "";
+    if (!slug) {
+      setStatusLine(applicationWriteStatus, "Enter an application slug.", "error");
+      return;
+    }
+    if (!isSimpleApplicationSlug(slug)) {
+      setStatusLine(applicationWriteStatus,
+        "invalid_application_slug \u2014 use 1-128 characters starting with a " +
+        "letter or digit; dot, underscore and hyphen are allowed after it.", "error");
+      return;
+    }
+    if (slug.toLowerCase() === "default") {
+      setStatusLine(applicationWriteStatus,
+        "application_reserved \u2014 'default' is reserved for the system.", "error");
+      return;
+    }
+    submitManagementAction(
+      "create-application",
+      {
+        operationType: "create-application",
+        target: { kind: "application", slug: slug },
+      },
+      applicationWriteStatus,
+      refreshManagementData
+    ).then(function (accepted) {
+      if (accepted && applicationCreateSlug) applicationCreateSlug.value = "";
+    });
+  }
+
+  function submitDeleteApplication(slug) {
+    if (!window.confirm(
+        'Delete application "' + slug +
+        '"? All scope references will be moved to Default (system).')) {
+      return;
+    }
+    submitManagementAction(
+      "delete-application:" + slug,
+      {
+        operationType: "delete-application",
+        target: { kind: "application", slug: slug },
+      },
+      applicationWriteStatus,
+      refreshManagementData
+    );
+  }
+
+  function repositoryOptionHtml(slug, selected) {
+    return '<option value="' + escHtml(slug) + '"' +
+      (slug === selected ? " selected" : "") + ">" +
+      escHtml(applicationLabel(slug)) + "</option>";
+  }
+
+  function repositoryApplicationSelect(repo) {
+    var current = repo.application || "default";
+    var seen = Object.create(null);
+    seen.default = true;
+    var html = '<select class="repository-app-select" data-uri="' +
+      escHtml(repo.uri) + '" data-current="' + escHtml(current) +
+      '" aria-label="Application for ' + escHtml(repo.uri) + '">';
+    html += repositoryOptionHtml("default", current);
+    applicationsCache.forEach(function (app) {
+      if (app && app.slug && !seen[app.slug]) {
+        seen[app.slug] = true;
+        html += repositoryOptionHtml(app.slug, current);
+      }
+    });
+    if (!seen[current]) html += repositoryOptionHtml(current, current);
+    html += "</select>";
+    return html;
+  }
+
+  function repositoryStatusBadge(status) {
+    return badge(status || "unknown", status === "active" ? "success" : "warning");
+  }
+
+  function updateRepositoryPagination() {
+    if (repositoryPrev) repositoryPrev.disabled = repositoriesState.offset <= 0;
+    if (repositoryNext) {
+      repositoryNext.disabled =
+        repositoriesState.items.length < repositoriesState.limit;
+    }
+    if (repositoryPageInfo) {
+      repositoryPageInfo.textContent = "Offset " + repositoriesState.offset +
+        " \u00b7 " + repositoriesState.items.length + " row(s) \u00b7 limit " +
+        repositoriesState.limit;
+    }
+  }
+
+  function renderRepositories(data) {
+    var items = data.items || [];
+    repositoriesState.items = items;
+    repositoriesState.limit = Number(data.limit) || repositoriesState.limit;
+    repositoriesState.offset = Number(data.offset) || 0;
+
+    if (!items.length) {
+      repositoriesList.innerHTML =
+        '<div class="empty-state"><h3>No Repositories</h3><p>' +
+        "No OCI scope repositories match the current filters.</p></div>";
+      updateRepositoryPagination();
+      return;
+    }
+
+    var html = '<div class="table-scroll"><table class="repo-table">';
+    html += "<thead><tr><th>URI</th><th>Path</th><th>Application</th>" +
+      "<th>Status</th></tr></thead><tbody>";
+    items.forEach(function (repo) {
+      var inactive = repo.status === "inactive";
+      html += "<tr>";
+      html += '<td><code class="break-all">' + escHtml(repo.uri) + "</code></td>";
+      html += "<td><code>" + escHtml(repo.path) + "</code></td>";
+      html += "<td>" + repositoryApplicationSelect(repo) + "</td>";
+      html += "<td>" + repositoryStatusBadge(repo.status);
+      html += '<div class="repo-actions">';
+      html += '<button type="button" class="btn repository-status-toggle" data-uri="' +
+        escHtml(repo.uri) + '" data-status="' + escHtml(repo.status) + '">' +
+        (inactive ? "Activate" : "Deactivate") + "</button>";
+      html += "</div></td>";
+      html += "</tr>";
+    });
+    html += "</tbody></table></div>";
+    repositoriesList.innerHTML = html;
+    updateRepositoryPagination();
+  }
+
+  function loadRepositories() {
+    repositoriesList.innerHTML = '<div class="empty-state"><p>Loading&hellip;</p></div>';
+    var filters = repositoriesState.filters;
+    var params = [];
+    if (filters.uri) params.push("uri=" + encodeURIComponent(filters.uri));
+    if (filters.path) params.push("path=" + encodeURIComponent(filters.path));
+    if (filters.application) {
+      params.push("application=" + encodeURIComponent(filters.application));
+    }
+    if (filters.status) params.push("status=" + encodeURIComponent(filters.status));
+    params.push("limit=" + encodeURIComponent(String(repositoriesState.limit)));
+    params.push("offset=" + encodeURIComponent(String(repositoriesState.offset)));
+
+    return readAPIJSON("/api/v1/repositories?" + params.join("&"))
+      .then(function (data) { renderRepositories(data); })
+      .catch(function (err) {
+        repositoriesState.items = [];
+        repositoriesList.innerHTML =
+          '<div class="error-state"><p>Failed to load repositories: ' +
+          escHtml(managementErrorText(err)) + "</p></div>";
+        updateRepositoryPagination();
+      });
+  }
+
+  function applyRepositoryFilters() {
+    repositoriesState.filters = {
+      uri: repositoryFilterUri ? repositoryFilterUri.value.trim() : "",
+      path: repositoryFilterPath ? repositoryFilterPath.value.trim() : "",
+      application: repositoryFilterApplication ? repositoryFilterApplication.value : "",
+      status: repositoryFilterStatus ? repositoryFilterStatus.value : "",
+    };
+    repositoriesState.limit = repositoryLimit ? Number(repositoryLimit.value) : 200;
+    if (!(repositoriesState.limit >= 1 && repositoriesState.limit <= 200)) {
+      repositoriesState.limit = 200;
+    }
+    repositoriesState.offset = 0;
+    loadRepositories();
+  }
+
+  function resetRepositoryFilters() {
+    if (repositoryFilterUri) repositoryFilterUri.value = "";
+    if (repositoryFilterPath) repositoryFilterPath.value = "";
+    if (repositoryFilterApplication) repositoryFilterApplication.value = "";
+    if (repositoryFilterStatus) repositoryFilterStatus.value = "";
+    if (repositoryLimit) repositoryLimit.value = "200";
+    repositoriesState.filters = { uri: "", path: "", application: "", status: "" };
+    repositoriesState.limit = 200;
+    repositoriesState.offset = 0;
+    loadRepositories();
+  }
+
+  function changeRepositoryApplication(select) {
+    var uri = select.getAttribute("data-uri");
+    var previous = select.getAttribute("data-current");
+    var application = select.value;
+    if (!uri || application === previous) return;
+    if (!adminTokenHas()) {
+      select.value = previous;
+      setStatusLine(repositoryWriteStatus,
+        "Admin token required. Connect in the Admin Token bar.", "error");
+      return;
+    }
+    if (!window.confirm(
+        'Move repository "' + uri + '" to application "' +
+        applicationLabel(application) + '"?')) {
+      select.value = previous;
+      return;
+    }
+    submitManagementAction(
+      "assign-repository-application:" + uri,
+      {
+        operationType: "assign-repository-application",
+        target: { kind: "ociRepository", uri: uri },
+        application: application,
+      },
+      repositoryWriteStatus,
+      refreshManagementData
+    );
+  }
+
+  function toggleRepositoryStatus(button) {
+    var uri = button.getAttribute("data-uri");
+    var current = button.getAttribute("data-status");
+    var status = current === "active" ? "inactive" : "active";
+    if (!uri) return;
+    if (!adminTokenHas()) {
+      setStatusLine(repositoryWriteStatus,
+        "Admin token required. Connect in the Admin Token bar.", "error");
+      return;
+    }
+    if (!window.confirm(
+        'Set repository "' + uri + '" to ' + status + '?')) {
+      return;
+    }
+    submitManagementAction(
+      "set-repository-status:" + uri,
+      {
+        operationType: "set-repository-status",
+        target: { kind: "ociRepository", uri: uri },
+        status: status,
+      },
+      repositoryWriteStatus,
+      refreshManagementData
+    );
+  }
+
+  if (applicationCreateForm) {
+    applicationCreateForm.addEventListener("submit", function (e) {
+      e.preventDefault();
+      submitCreateApplication();
+    });
+  }
+  if (applicationsList) {
+    applicationsList.addEventListener("click", function (e) {
+      var button = e.target && e.target.closest
+        ? e.target.closest(".application-delete") : null;
+      if (!button) return;
+      submitDeleteApplication(button.getAttribute("data-slug"));
+    });
+  }
+  if (repositoriesList) {
+    repositoriesList.addEventListener("change", function (e) {
+      if (e.target && e.target.classList &&
+          e.target.classList.contains("repository-app-select")) {
+        changeRepositoryApplication(e.target);
+      }
+    });
+    repositoriesList.addEventListener("click", function (e) {
+      var button = e.target && e.target.closest
+        ? e.target.closest(".repository-status-toggle") : null;
+      if (!button) return;
+      toggleRepositoryStatus(button);
+    });
+  }
+  if (repositoryFilterApply) {
+    repositoryFilterApply.addEventListener("click", applyRepositoryFilters);
+  }
+  if (repositoryFilterReset) {
+    repositoryFilterReset.addEventListener("click", resetRepositoryFilters);
+  }
+  if (repositoryPrev) {
+    repositoryPrev.addEventListener("click", function () {
+      repositoriesState.offset = Math.max(
+        0, repositoriesState.offset - repositoriesState.limit);
+      loadRepositories();
+    });
+  }
+  if (repositoryNext) {
+    repositoryNext.addEventListener("click", function () {
+      repositoriesState.offset += repositoriesState.limit;
+      loadRepositories();
+    });
   }
 
   // ---- revisions page ---------------------------------------------------
@@ -1332,7 +1823,7 @@
     if (!Array.isArray(ops) || ops.length !== G5_OPERATION_TYPES.length) {
       return "operations list is invalid";
     }
-    var seen = {};
+    var seen = Object.create(null);
     for (var i = 0; i < ops.length; i++) {
       var op = ops[i];
       if (!op || typeof op !== "object") return "operation entry is invalid";
@@ -2331,7 +2822,7 @@
   ];
 
   var aebSelection = {
-    ids: {},
+    ids: Object.create(null),
     generation: 0,
     previewMode: null,
     preview: null,
@@ -2380,7 +2871,7 @@
   }
 
   function aebSetSelection(ids) {
-    var next = {};
+    var next = Object.create(null);
     (ids || []).forEach(function (id) {
       if (isValidArtifactId(id)) next[id] = true;
     });
@@ -2420,7 +2911,7 @@
 
   function aebClearSelection() {
     aebStopPolling();
-    aebSelection.ids = {};
+    aebSelection.ids = Object.create(null);
     aebSelection.preview = null;
     aebSelection.previewMode = null;
     aebSelection.batch = null;
@@ -2433,7 +2924,7 @@
 
   function aebSelectAllShown() {
     var shown = aebShownArtifactIds();
-    var next = {};
+    var next = Object.create(null);
     shown.forEach(function (id) { next[id] = true; });
     aebSelection.ids = next;
     renderArtifacts(artifactsCache || []);
@@ -3593,7 +4084,7 @@
     }
     Promise.all(urls.map(function (u) { return fetchJSON(u); }))
       .then(function (results) {
-        var seen = {};
+        var seen = Object.create(null);
         var merged = [];
         results.forEach(function (res) {
           (res.links || []).forEach(function (l) {
@@ -4143,6 +4634,9 @@
       renderSyncStatus: renderSyncStatus,
       renderDataQuality: renderDataQuality,
       renderApplications: renderApplications,
+      renderRepositories: renderRepositories,
+      submitManagementAction: submitManagementAction,
+      managementErrorText: managementErrorText,
       renderBuilds: renderBuilds,
       renderRevisions: renderRevisions,
       renderArtifacts: renderArtifacts,

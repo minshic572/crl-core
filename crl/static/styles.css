@@ -575,6 +575,84 @@ legend {
   cursor: not-allowed;
 }
 
+/* ---- Phase G4: Application / Repository management ------------------- */
+
+.status-line {
+  min-height: 1.25rem;
+  margin: 0.25rem 0 0.75rem;
+  font-size: 0.85rem;
+  color: var(--color-muted);
+}
+
+.status-line-info  { color: var(--color-accent); }
+.status-line-ok    { color: var(--color-success); }
+.status-line-error { color: var(--color-danger); }
+
+.repo-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 0.85rem;
+}
+
+.repo-table th {
+  text-align: left;
+  color: var(--color-muted);
+  font-weight: 600;
+  border-bottom: 1px solid var(--color-border);
+  padding: 0.4rem 0.6rem;
+  white-space: nowrap;
+}
+
+.repo-table td {
+  padding: 0.5rem 0.6rem;
+  border-bottom: 1px solid var(--color-border);
+  vertical-align: top;
+  word-break: break-word;
+}
+
+.repo-table tr:last-child td {
+  border-bottom: none;
+}
+
+.repo-table code {
+  font-size: 0.78rem;
+  background: #f1f3f5;
+  padding: 0.1em 0.3em;
+  border-radius: 3px;
+}
+
+.repo-table select {
+  width: 100%;
+  min-width: 9rem;
+  padding: 0.35rem 0.4rem;
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius);
+  font-family: inherit;
+  background: var(--color-surface);
+}
+
+.repo-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.4rem;
+  margin-top: 0.35rem;
+}
+
+.repo-actions .btn {
+  margin-bottom: 0;
+}
+
+.pagination-bar {
+  display: flex;
+  align-items: center;
+  gap: 0.75rem;
+  margin-top: 1rem;
+}
+
+.pagination-bar .btn {
+  margin-bottom: 0;
+}
+
 /* ---- Phase G4: rule builder ------------------------------------------- */
 
 .rule-card {
