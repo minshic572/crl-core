@@ -986,6 +986,44 @@ class SourceCollection:
                 )
 
 
+def deduplicate_source_revisions(
+    revisions: list[SourceRevision],
+    quality: list[DataQualityCandidate],
+) -> tuple[tuple[SourceRevision, ...], tuple[DataQualityCandidate, ...]]:
+    """Collapse duplicate commit identities before the SourceCollection.
+
+    A complete SHA keeps exactly one Revision.  An identical duplicate record
+    is dropped silently; a duplicate carrying different metadata is not
+    allowed to overwrite the first (stable-order) projection and is isolated
+    as a ``duplicate_commit_conflict`` DataQualityCandidate.  The helper is
+    pure and shared by every Source Adapter so the duplicate rule cannot
+    diverge between providers.
+    """
+    retained: dict[str, SourceRevision] = {}
+    ordered: list[SourceRevision] = []
+    for revision in revisions:
+        existing = retained.get(revision.commit_sha)
+        if existing is None:
+            retained[revision.commit_sha] = revision
+            ordered.append(revision)
+            continue
+        if (
+            existing.ref == revision.ref
+            and existing.committed_at == revision.committed_at
+        ):
+            continue
+        quality.append(DataQualityCandidate(
+            resource_kind="commit",
+            external_ref=revision.commit_sha,
+            issue_code="duplicate_commit_conflict",
+            safe_message=(
+                "duplicate commit metadata conflicts with the retained "
+                "revision"
+            ),
+        ))
+    return tuple(ordered), tuple(quality)
+
+
 @dataclass(slots=True, frozen=True)
 class CICollection:
     """Canonical CI build-run snapshot from a CI Adapter."""

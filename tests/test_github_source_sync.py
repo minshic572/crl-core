@@ -30,7 +30,11 @@ from crl.github_source_sync import (
     COLLECTOR,
     GitHubSyncError,
     run_github_source_ci_sync,
+    run_source_ci_sync,
 )
+from crl.imports import begin_sync_run
+
+_LEGACY_TARGET_KEY = "github:app"
 from tests.adapter_contracts import (
     GitHubRecordingTransport,
     load_github_fixture,
@@ -120,7 +124,7 @@ class _Temp022Db(unittest.TestCase):
             "last_success_at, last_error_code, last_error_message, "
             "last_run_id FROM sync_checkpoints "
             "WHERE collector = ? AND target_key = ?",
-            (COLLECTOR, "github:app"),
+            (COLLECTOR, _LEGACY_TARGET_KEY),
         ).fetchone()
 
 
@@ -224,6 +228,195 @@ class SuccessfulImportTests(_Temp022Db):
         self.assertIsNotNone(checkpoint["last_success_at"])
         conn.close()
         self.assertEqual(first["status"], second["status"])
+
+    def test_persisted_duplicate_sha_conflict_preserves_projection(self):
+        sha = "a" * 40
+        first_commits = [{
+            "sha": sha,
+            "ref": "persisted",
+            "commit": {"author": {"date": "2026-01-01T00:00:00Z"}},
+        }]
+        first = self._run(route_github_ok(
+            GitHubRecordingTransport(),
+            repository=load_github_fixture("repository.json"),
+            commits=first_commits,
+            runs=load_github_fixture("actions_runs_empty.json"),
+        ))
+        self.assertEqual(first["status"], "succeeded")
+        conn = self._db()
+        before = conn.execute(
+            "SELECT id, commit_sha, ref, committed_at FROM source_revisions",
+        ).fetchone()
+        conn.close()
+
+        conflict_commits = [
+            {
+                "sha": sha,
+                "ref": "first-in-batch",
+                "commit": {"author": {"date": "2026-02-01T00:00:00Z"}},
+            },
+            {
+                "sha": sha,
+                "ref": "second-in-batch",
+                "commit": {"author": {"date": "2026-03-01T00:00:00Z"}},
+            },
+        ]
+        second = self._run(route_github_ok(
+            GitHubRecordingTransport(),
+            repository=load_github_fixture("repository.json"),
+            commits=conflict_commits,
+            runs=load_github_fixture("actions_runs_empty.json"),
+        ))
+        self.assertEqual(second["status"], "succeeded_with_warnings")
+
+        conn = self._db()
+        rows = conn.execute(
+            "SELECT id, commit_sha, ref, committed_at FROM source_revisions",
+        ).fetchall()
+        dq = conn.execute(
+            "SELECT issue_code, active FROM data_quality_issues "
+            "WHERE issue_code = 'duplicate_commit_conflict'",
+        ).fetchall()
+        conn.close()
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(dict(rows[0]), dict(before))
+        self.assertEqual(len(dq), 1)
+        self.assertEqual(dq[0]["active"], 1)
+
+    def test_invalid_first_ref_isolated_and_valid_duplicate_wins(self):
+        sha = "a" * 40
+        commits = [
+            {"sha": sha, "ref": {}, "commit": {
+                "author": {"date": "2026-01-01T00:00:00Z"}}},
+            {"sha": sha, "ref": "valid", "commit": {
+                "author": {"date": "2026-02-01T00:00:00Z"}}},
+        ]
+        result = self._run(route_github_ok(
+            GitHubRecordingTransport(),
+            repository=load_github_fixture("repository.json"),
+            commits=commits,
+            runs=load_github_fixture("actions_runs_empty.json"),
+        ))
+        self.assertEqual(result["status"], "succeeded_with_warnings")
+        conn = self._db()
+        revision = conn.execute(
+            "SELECT commit_sha, ref, committed_at FROM source_revisions",
+        ).fetchone()
+        dq = conn.execute(
+            "SELECT issue_code, active FROM data_quality_issues "
+            "WHERE issue_code = 'invalid_commit'",
+        ).fetchone()
+        checkpoint = self._checkpoint(conn)
+        conn.close()
+        self.assertEqual(
+            (revision["commit_sha"], revision["ref"], revision["committed_at"]),
+            (sha, "valid", "2026-02-01T00:00:00Z"),
+        )
+        self.assertEqual((dq["issue_code"], dq["active"]),
+                         ("invalid_commit", 1))
+        self.assertIsNotNone(checkpoint["last_success_at"])
+
+    def test_invalid_committed_at_isolated(self):
+        sha = "a" * 40
+        commits = [
+            {"sha": sha, "ref": "invalid-first", "commit": {
+                "author": {"date": {}}}},
+            {"sha": sha, "ref": "valid", "commit": {
+                "author": {"date": "2026-02-01T00:00:00Z"}}},
+        ]
+        result = self._run(route_github_ok(
+            GitHubRecordingTransport(),
+            repository=load_github_fixture("repository.json"),
+            commits=commits,
+            runs=load_github_fixture("actions_runs_empty.json"),
+        ))
+        self.assertEqual(result["status"], "succeeded_with_warnings")
+        conn = self._db()
+        revision = conn.execute(
+            "SELECT ref, committed_at FROM source_revisions",
+        ).fetchone()
+        dq = conn.execute(
+            "SELECT COUNT(*) AS n FROM data_quality_issues "
+            "WHERE issue_code = 'invalid_commit' AND active = 1",
+        ).fetchone()["n"]
+        conn.close()
+        self.assertEqual((revision["ref"], revision["committed_at"]),
+                         ("valid", "2026-02-01T00:00:00Z"))
+        self.assertEqual(dq, 1)
+
+    def test_all_invalid_duplicate_sha_fails_closed(self):
+        sha = "a" * 40
+        commits = [
+            {"sha": sha, "ref": {}, "commit": {
+                "author": {"date": "2026-01-01T00:00:00Z"}}},
+            {"sha": sha, "ref": [], "commit": {
+                "author": {"date": "2026-02-01T00:00:00Z"}}},
+        ]
+        result = self._run(route_github_ok(
+            GitHubRecordingTransport(),
+            repository=load_github_fixture("repository.json"),
+            commits=commits,
+            runs=load_github_fixture("actions_runs_empty.json"),
+        ))
+        self.assertEqual(result["status"], "failed")
+        conn = self._db()
+        counts = {
+            table: conn.execute(
+                f"SELECT COUNT(*) AS n FROM {table}").fetchone()["n"]
+            for table in ("repositories", "source_revisions", "build_runs")
+        }
+        checkpoint = self._checkpoint(conn)
+        conn.close()
+        self.assertEqual(counts, {
+            "repositories": 0,
+            "source_revisions": 0,
+            "build_runs": 0,
+        })
+        self.assertIsNone(checkpoint["last_success_at"])
+
+    def test_legacy_and_v2_github_identities_are_separate(self):
+        legacy = self._run(route_github_ok(
+            GitHubRecordingTransport(),
+            repository=load_github_fixture("repository.json"),
+            commits=load_github_fixture("commits.json"),
+            runs=load_github_fixture("actions_runs_empty.json"),
+        ))
+        self.assertEqual(legacy["status"], "succeeded")
+        self.assertEqual(legacy["collector"], "github")
+
+        v2_transport = route_github_ok(
+            GitHubRecordingTransport(),
+            repository=load_github_fixture("repository.json"),
+            commits=load_github_fixture("commits.json"),
+            runs=load_github_fixture("actions_runs_empty.json"),
+        )
+        v2 = run_source_ci_sync(
+            self.doc, "github:app", self.db_path, self.resolver,
+            transport=v2_transport,
+        )
+        self.assertEqual(v2["status"], "succeeded")
+        self.assertEqual(v2["collector"], "source-github")
+
+        conn = self._db()
+        legacy_run = conn.execute(
+            "SELECT collector, target_key FROM sync_runs "
+            "WHERE collector = 'github'").fetchone()
+        v2_run = conn.execute(
+            "SELECT collector, target_key FROM sync_runs "
+            "WHERE collector = 'source-github'").fetchone()
+        legacy_checkpoint = conn.execute(
+            "SELECT collector, target_key FROM sync_checkpoints "
+            "WHERE collector = 'github'").fetchone()
+        v2_checkpoint = conn.execute(
+            "SELECT collector, target_key FROM sync_checkpoints "
+            "WHERE collector = 'source-github'").fetchone()
+        conn.close()
+        self.assertEqual(tuple(legacy_run), ("github", "github:app"))
+        self.assertEqual(tuple(legacy_checkpoint), ("github", "github:app"))
+        self.assertEqual(tuple(v2_run),
+                         ("source-github", "https://github.com/acme/app"))
+        self.assertEqual(tuple(v2_checkpoint),
+                         ("source-github", "https://github.com/acme/app"))
 
     def test_malformed_subrecords_import_valid_siblings_with_dq(self):
         transport = route_github_ok(
@@ -732,6 +925,66 @@ class GiteaV2FactoryTests(_Temp022Db):
         )
         self.assertEqual(fake.authorize_calls, [])
         self.assertEqual(binding.target_key, "gitea:app")
+
+
+class LegacyOwnershipIsolationTests(_Temp022Db):
+    _URI = "https://github.com/acme/app"
+
+    def _uri_key_doc(self):
+        config = _base_config()
+        config["targets"][0]["key"] = self._URI
+        path = self.tmp / "config-uri-key.json"
+        path.write_text(json.dumps(config), encoding="utf-8")
+        return load_config_v2(str(path))
+
+    def _seed_v2_owner(self, stale: bool) -> None:
+        begin_sync_run(
+            self.db_path, "source-github", self._URI, "v2-owner")
+        if stale:
+            conn = self._db()
+            try:
+                conn.execute(
+                    "UPDATE sync_runs SET started_at = ? WHERE id = 'v2-owner'",
+                    ("2020-01-01T00:00:00+00:00",),
+                )
+                conn.commit()
+            finally:
+                conn.close()
+
+    def _run_legacy(self, doc):
+        transport = route_github_ok(
+            GitHubRecordingTransport(),
+            repository=load_github_fixture("repository.json"),
+            commits=load_github_fixture("commits.json"),
+            runs=load_github_fixture("actions_runs_empty.json"),
+        )
+        return run_github_source_ci_sync(
+            doc, self._URI, self.db_path, self.resolver,
+            transport=transport,
+        )
+
+    def _assert_legacy_isolated(self, *, stale: bool) -> None:
+        self._seed_v2_owner(stale)
+        result = self._run_legacy(self._uri_key_doc())
+        self.assertEqual(result["status"], "succeeded")
+        conn = self._db()
+        try:
+            owner = conn.execute(
+                "SELECT status, finished_at, error_code FROM sync_runs "
+                "WHERE id = 'v2-owner'").fetchone()
+            legacy = conn.execute(
+                "SELECT collector, target_key, status FROM sync_runs "
+                "WHERE collector = 'github'").fetchone()
+        finally:
+            conn.close()
+        self.assertEqual(tuple(owner), ("running", None, None))
+        self.assertEqual(tuple(legacy), ("github", self._URI, "succeeded"))
+
+    def test_legacy_github_is_not_busy_from_v2_owner(self):
+        self._assert_legacy_isolated(stale=False)
+
+    def test_legacy_github_does_not_take_over_stale_v2_owner(self):
+        self._assert_legacy_isolated(stale=True)
 
 
 if __name__ == "__main__":

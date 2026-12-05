@@ -187,6 +187,7 @@ def sync_platform_built_paths(
     now: str | None = None,
     data_quality_issues: list[dict[str, Any]] | None = None,
     target_key: str = "",
+    collector: str = "origin-recompute",
 ) -> None:
     """Mirror every *verified* trusted source link into a platform-built path.
 
@@ -283,7 +284,7 @@ def sync_platform_built_paths(
             verified_link_ids.discard(link["id"])
             if data_quality_issues is not None:
                 data_quality_issues.append({
-                    "collector": "origin-recompute",
+                    "collector": collector,
                     "target_key": target_key or "",
                     "resource_kind": "artifact_origin",
                     "external_ref": artifact_id,
@@ -623,6 +624,7 @@ def _emit_protected_class_dq(
     origin_class: str,
     path_type: str,
     target_key: str,
+    collector: str = "origin-recompute",
 ) -> None:
     """Append a stable, bounded, idempotent DQ for a protected-class conflict.
 
@@ -635,7 +637,7 @@ def _emit_protected_class_dq(
     if data_quality_issues is None:
         return
     data_quality_issues.append({
-        "collector": "origin-recompute",
+        "collector": collector,
         "target_key": target_key or "",
         "resource_kind": "artifact_origin",
         "external_ref": artifact_id,
@@ -655,6 +657,7 @@ def recompute_current_origin(
     data_quality_issues: list[dict[str, Any]] | None = None,
     target_key: str = "",
     display_names: dict[str, str] | None = None,
+    collector: str = "origin-recompute",
 ) -> bool:
     """Deterministically recompute the current origin from the path table.
 
@@ -670,7 +673,8 @@ def recompute_current_origin(
     sync_platform_built_paths(
         conn, artifact_id, now=now,
         data_quality_issues=data_quality_issues,
-        target_key=target_key)
+        target_key=target_key,
+        collector=collector)
     sync_upstream_paths(conn, artifact_id, now=now)
 
     current = conn.execute(
@@ -687,7 +691,7 @@ def recompute_current_origin(
         if strongest is not None:
             _emit_protected_class_dq(
                 data_quality_issues, artifact_id, current["origin_class"],
-                strongest["path_type"], target_key)
+                strongest["path_type"], target_key, collector)
         return False
 
     strongest = _strongest_active_verified_path(conn, artifact_id)

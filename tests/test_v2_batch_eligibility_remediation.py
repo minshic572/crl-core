@@ -484,6 +484,7 @@ EXPECTED_CONFIG_RECEIVER_FUNCTIONS_BY_MODULE: dict[str, tuple[str, ...]] = {
         "_build_syft_registry_env",
         "_build_trivy_registry_env",
         "_collect_corrupt_sbom_evidence",
+        "_collect_source_sync_targets",
         "_execute",
         "_handle_attest_crl_observation",
         "_handle_complete_artifact_evidence_batch",
@@ -502,13 +503,13 @@ EXPECTED_CONFIG_RECEIVER_FUNCTIONS_BY_MODULE: dict[str, tuple[str, ...]] = {
         "_managed_scope_recheck_in_tx",
         "_reconcile_artifact_evidence_batches",
         "_resolve_scan_platform",
+        "_run_cycle",
         "_run_syft_sbom_and_store",
         "_run_trivy_scan_and_record",
         "_upstream_execution_snapshot",
         "_vendor_cosign_startup_preflight",
         "_write_result_object_with_lease",
         "recover_stale",
-        "run_once",
     ),
 }
 

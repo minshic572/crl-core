@@ -82,8 +82,12 @@ def parse_commit(
         author = commit_info.get("author") or commit_info.get("committer")
         if isinstance(author, dict):
             committed_at = author.get("date")
+    if committed_at is not None and not isinstance(committed_at, str):
+        raise ValueError("commit[committed_at] must be a string or null")
 
     ref = commit_json.get("ref")
+    if ref is not None and not isinstance(ref, str):
+        raise ValueError("commit[ref] must be a string or null")
 
     revision_id = stable_id("rev", f"{repository_id}:{sha}")
 

@@ -329,6 +329,7 @@ def _sync_gitea_target(
             pages_fetched=pages_fetched,
             records_seen=records_seen,
             ci_capability_message=ci_capability_message,
+            legacy_close_ci_dq_on_missing=True,
         )
 
         warnings: list[str] = []

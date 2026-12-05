@@ -68,6 +68,7 @@ from .contracts import (
     SnapshotAuthority,
     SourceCollection,
     SourceImportBatch,
+    deduplicate_source_revisions,
     validate_build_run,
 )
 
@@ -334,6 +335,8 @@ def build_source_collection(
                 issue_code="invalid_commit",
                 safe_message=_COMMIT_PARSE_ERROR_MESSAGE,
             ))
+
+    revisions, quality = deduplicate_source_revisions(revisions, quality)
 
     return SourceCollection(
         target_key=target_key,

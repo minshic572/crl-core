@@ -164,6 +164,69 @@ def _resolve_old_dq_issues(
         )
 
 
+_SOURCE_DQ_RESOURCE_KINDS = ("repository", "commit")
+_CI_DQ_RESOURCE_KINDS = ("workflow_run",)
+_ORIGIN_DQ_RESOURCE_KINDS = ("artifact_origin",)
+
+
+def _resolve_dq_domain(
+    conn: sqlite3.Connection,
+    collector: str,
+    target_key: str,
+    resource_kinds: tuple[str, ...],
+    current_dq_ids: set[str],
+    now: str,
+) -> None:
+    """Close the old issues of ONE collector/domain and reopen this batch's.
+
+    Source and CI issues close independently; the collector/target filter also
+    keeps legacy ``gitea``/``github``/``origin-recompute`` control rows out of
+    the source-sync namespace even when their literal target key equals a
+    canonical repository URI.
+    """
+    if not resource_kinds:
+        return
+    placeholders = ",".join("?" for _ in resource_kinds)
+    conn.execute(
+        "UPDATE data_quality_issues SET active = 0, resolved_at = ? "
+        "WHERE collector = ? AND target_key = ? AND active = 1 "
+        f"AND resource_kind IN ({placeholders})",
+        (now, collector, target_key, *resource_kinds),
+    )
+    for dq_id in current_dq_ids:
+        conn.execute(
+            "UPDATE data_quality_issues SET active = 1, resolved_at = NULL "
+            "WHERE id = ?",
+            (dq_id,),
+        )
+
+
+def _resolve_origin_dq_domain(
+    conn: sqlite3.Connection,
+    collector: str,
+    target_key: str,
+    recomputed_artifact_ids: set[str],
+    current_dq_ids: set[str],
+    now: str,
+) -> None:
+    """Close Origin DQ only for Artifacts actually recomputed in this batch."""
+    if recomputed_artifact_ids:
+        placeholders = ",".join("?" for _ in recomputed_artifact_ids)
+        conn.execute(
+            "UPDATE data_quality_issues SET active = 0, resolved_at = ? "
+            "WHERE collector = ? AND target_key = ? AND active = 1 "
+            "AND resource_kind = 'artifact_origin' "
+            f"AND external_ref IN ({placeholders})",
+            (now, collector, target_key, *sorted(recomputed_artifact_ids)),
+        )
+    for dq_id in current_dq_ids:
+        conn.execute(
+            "UPDATE data_quality_issues SET active = 1, resolved_at = NULL "
+            "WHERE id = ?",
+            (dq_id,),
+        )
+
+
 def _upsert_checkpoint(
     conn: sqlite3.Connection,
     collector: str,
@@ -196,6 +259,9 @@ def import_source_batch(
     pages_fetched: int = 0,
     records_seen: int = 0,
     ci_capability_message: str | None = None,
+    control_target_key: str | None = None,
+    origin_collector: str = "origin-recompute",
+    legacy_close_ci_dq_on_missing: bool = False,
 ) -> tuple[int, int, int]:
     """Import one canonical source batch atomically.
 
@@ -204,6 +270,10 @@ def import_source_batch(
     all in one transaction.  Returns ``(records_imported,
     records_quarantined, total)``.  Raises on batch-level invariant or
     database failure — the whole transaction rolls back.
+
+    ``control_target_key`` overrides ONLY the sync-run/checkpoint/DQ/Origin
+    control identity (source sync uses the canonical Source Repository URI);
+    adapter binding and external-link subjects keep the configured target key.
     """
     if not isinstance(batch, SourceImportBatch):
         raise AdapterContractError("batch must be a SourceImportBatch")
@@ -222,7 +292,13 @@ def import_source_batch(
     _validate_batch_binding(batch, descriptor)
 
     source = batch.source
-    target_key = source.target_key
+    target_key = control_target_key or source.target_key
+    if not isinstance(target_key, str) or not target_key:
+        raise AdapterContractError(
+            "control_target_key must be a non-empty string")
+    if not isinstance(origin_collector, str) or not origin_collector:
+        raise AdapterContractError(
+            "origin_collector must be a non-empty string")
     ci_capability_missing = (
         batch.ci is None and batch.ci_availability is Availability.MISSING
     )
@@ -248,8 +324,10 @@ def import_source_batch(
             })
 
     _add_quality(source.quality)
+    source_issue_count = len(data_quality_issues)
     if batch.ci is not None:
         _add_quality(batch.ci.quality)
+    ci_issue_end = len(data_quality_issues)
     if ci_capability_missing:
         data_quality_issues.append({
             "collector": collector,
@@ -262,23 +340,24 @@ def import_source_batch(
         })
         records_quarantined += 1
 
-    dq_ids: set[str] = set()
-
-    def _collect_dq_ids() -> None:
-        for dq in data_quality_issues:
-            dq_ids.add(make_dq_id(
+    def _dq_ids(issues: list[dict[str, Any]]) -> set[str]:
+        return {
+            make_dq_id(
                 dq["collector"], dq["target_key"],
                 dq["resource_kind"], dq.get("external_ref"),
                 dq["issue_code"],
-            ))
+            )
+            for dq in issues
+        }
 
     with database.open_connection(db_path) as conn:
         with conn:
             _require_running_sync_run(conn, run_id, collector, target_key)
-            imported = _import_source_tx(
-                conn, batch, data_quality_issues,
+            origin_start = len(data_quality_issues)
+            imported, recomputed_artifact_ids = _import_source_tx(
+                conn, batch, target_key, origin_collector,
+                data_quality_issues,
             )
-            _collect_dq_ids()
             records_imported = imported
 
             _upsert_external_links(conn, batch, descriptor)
@@ -288,7 +367,35 @@ def import_source_batch(
                 _upsert_data_quality_issue(conn, dq, now)
 
             if source.authority is SnapshotAuthority.AUTHORITATIVE:
-                _resolve_old_dq_issues(conn, target_key, dq_ids, now)
+                _resolve_dq_domain(
+                    conn, collector, target_key,
+                    _SOURCE_DQ_RESOURCE_KINDS,
+                    _dq_ids(data_quality_issues[:source_issue_count]),
+                    now,
+                )
+                ci_current_issues = data_quality_issues[
+                    source_issue_count:ci_issue_end]
+                if ci_capability_missing and legacy_close_ci_dq_on_missing:
+                    # Legacy v1 keeps its baseline authoritative-Source DQ
+                    # lifecycle: a capability-missing batch still closes older
+                    # workflow-run DQ, while the current capability DQ is
+                    # re-opened below.  v2 leaves the flag off (R4 §5).
+                    ci_current_issues = [data_quality_issues[ci_issue_end]]
+                if batch.ci is not None or (
+                    ci_capability_missing and legacy_close_ci_dq_on_missing
+                ):
+                    _resolve_dq_domain(
+                        conn, collector, target_key,
+                        _CI_DQ_RESOURCE_KINDS,
+                        _dq_ids(ci_current_issues),
+                        now,
+                    )
+                _resolve_origin_dq_domain(
+                    conn, origin_collector, target_key,
+                    recomputed_artifact_ids,
+                    _dq_ids(data_quality_issues[origin_start:]),
+                    now,
+                )
                 _upsert_checkpoint(conn, collector, target_key, run_id)
 
             status = (
@@ -391,13 +498,27 @@ def _require_running_sync_run(
 def _import_source_tx(
     conn: sqlite3.Connection,
     batch: SourceImportBatch,
+    origin_target_key: str,
+    origin_collector: str,
     data_quality_issues: list[dict[str, Any]],
-) -> int:
+) -> tuple[int, set[str]]:
     """Canonical application/repository/revision/run upserts inside the
-    caller's transaction.  Returns records_imported — the caller counts
-    quarantined sub-records from the batch quality candidates."""
+    caller's transaction.  Returns ``(records_imported, recomputed_artifact_ids)``
+    — the caller counts quarantined sub-records from the batch quality
+    candidates and closes only the Origin DQ of the actually recomputed
+    Artifacts."""
     source = batch.source
     records_imported = 0
+    # A duplicate SHA conflict keeps the persisted Revision projection exactly:
+    # the batch's first record may be inserted when no row exists, but it must
+    # never update an already-persisted ref/committed_at (R4 §5, audit B1).
+    conflict_commit_shas = {
+        candidate.external_ref
+        for candidate in source.quality
+        if candidate.resource_kind == "commit"
+        and candidate.issue_code == "duplicate_commit_conflict"
+        and isinstance(candidate.external_ref, str)
+    }
 
     # 1. Upsert the application — persisted ID wins.
     existing_app = conn.execute(
@@ -456,11 +577,12 @@ def _import_source_tx(
         ).fetchone()
         if existing_rev:
             rev_id = existing_rev["id"]
-            conn.execute(
-                "UPDATE source_revisions SET ref = COALESCE(?, ref), "
-                "committed_at = COALESCE(?, committed_at) WHERE id = ?",
-                (rev.ref, rev.committed_at, rev_id),
-            )
+            if rev.commit_sha not in conflict_commit_shas:
+                conn.execute(
+                    "UPDATE source_revisions SET ref = COALESCE(?, ref), "
+                    "committed_at = COALESCE(?, committed_at) WHERE id = ?",
+                    (rev.ref, rev.committed_at, rev_id),
+                )
         else:
             rev_id = stable_id("rev", f"{repo_id}:{rev.commit_sha}")
             conn.execute(
@@ -529,6 +651,7 @@ def _import_source_tx(
     # R3-validated active paths.  Artifacts whose source links reference
     # build runs of this repository are re-evaluated in this same work
     # unit; one event time is captured for the whole batch.
+    recomputed_artifact_ids: set[str] = set()
     synced_build_run_ids = [
         row[0] for row in conn.execute(
             "SELECT id FROM build_runs WHERE repository_id = ?", (repo_id,)
@@ -547,14 +670,16 @@ def _import_source_tx(
         if art_ids_from_links:
             sync_event_now = utcnow()
             for art_id in art_ids_from_links:
+                recomputed_artifact_ids.add(art_id)
                 recompute_current_origin(
                     conn, art_id,
                     data_quality_issues=data_quality_issues,
-                    target_key=source.target_key,
+                    target_key=origin_target_key,
+                    collector=origin_collector,
                     now=sync_event_now,
                 )
 
-    return records_imported
+    return records_imported, recomputed_artifact_ids
 
 
 def _upsert_external_links(

@@ -72,6 +72,9 @@ class TransportError(Exception):
         self.code = code
         self.message = message
         self.status = status
+        # Number of HTTP attempts consumed before this error was surfaced.
+        # ``None`` for errors raised outside a retry loop.
+        self.attempts: int | None = None
         super().__init__(message)
 
 
@@ -165,8 +168,10 @@ Like ``get_json`` but also returns metadata from the final response.
             except TransportError as exc:
                 last_error = exc
                 if not self._should_retry(exc.code, exc.status):
+                    exc.attempts = attempt
                     raise
                 if attempt >= max_attempts:
+                    exc.attempts = attempt
                     raise
 
                 # Calculate backoff.
@@ -182,6 +187,7 @@ Like ``get_json`` but also returns metadata from the final response.
                     self._sleep(delay)
 
         assert last_error is not None
+        last_error.attempts = max_attempts
         raise last_error
 
     def _single_get(self, url: str) -> Any:

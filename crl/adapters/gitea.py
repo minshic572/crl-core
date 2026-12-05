@@ -57,6 +57,7 @@ from .contracts import (
     SnapshotAuthority,
     SourceCollection,
     SourceImportBatch,
+    deduplicate_source_revisions,
     validate_build_run,
 )
 
@@ -70,7 +71,6 @@ WORKFLOW_CAPABILITY_SYNC_WARNING = (
     "Gitea workflow run list endpoint not available — "
     "no build_runs created"
 )
-
 GITEA_IMPLEMENTATION = "builtin.gitea.v1"
 
 # Audit P1-4: DQ external references and Provider private ids are only
@@ -234,6 +234,8 @@ def build_source_collection(
                 issue_code="invalid_commit",
                 safe_message=_COMMIT_PARSE_ERROR_MESSAGE,
             ))
+
+    revisions, quality = deduplicate_source_revisions(revisions, quality)
 
     links: tuple[ExternalLinkCandidate, ...] = ()
     web_url = repo.web_url
@@ -423,6 +425,7 @@ class BuiltinGiteaAdapter:
         retry_base_seconds: int,
         retry_max_seconds: int,
         targets: Mapping[str, GiteaTargetSpec],
+        legacy_ci_404_compat: bool = True,
     ):
         if not isinstance(descriptor, AdapterDescriptor):
             raise AdapterContractError(
@@ -455,6 +458,7 @@ class BuiltinGiteaAdapter:
         self._retry_base_seconds = retry_base_seconds
         self._retry_max_seconds = retry_max_seconds
         self._targets = dict(targets)
+        self._legacy_ci_404_compat = legacy_ci_404_compat
 
     def _client_for(self, target_key: str) -> GiteaClient:
         try:
@@ -473,6 +477,7 @@ class BuiltinGiteaAdapter:
             max_attempts=self._max_attempts,
             retry_base_seconds=self._retry_base_seconds,
             retry_max_seconds=self._retry_max_seconds,
+            legacy_capability_404=self._legacy_ci_404_compat,
         )
 
     def _spec_for(self, target_key: str) -> GiteaTargetSpec:

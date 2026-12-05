@@ -44,6 +44,7 @@ class GiteaClient:
         max_attempts: int = 3,
         retry_base_seconds: int = 1,
         retry_max_seconds: int = 30,
+        legacy_capability_404: bool = False,
     ):
         self._transport = transport
         self._base = base_url.rstrip("/")
@@ -54,6 +55,7 @@ class GiteaClient:
         self.max_attempts = max_attempts
         self.retry_base_seconds = retry_base_seconds
         self.retry_max_seconds = retry_max_seconds
+        self._legacy_capability_404 = legacy_capability_404
 
         # Capability flags.
         self._workflow_runs_available: bool | None = None
@@ -80,11 +82,17 @@ class GiteaClient:
         )
 
     def _paginate(self, path_fmt: str, page_param: str = "page",
-                  limit_param: str = "limit") -> list[dict[str, Any]]:
+                  limit_param: str = "limit",
+                  capability_probe: bool = False) -> list[dict[str, Any]]:
         """Paginate through a list endpoint.
 
         Returns the concatenated list of items from all pages.
         Raises TransportError on pagination limit exceeded or shape errors.
+
+        ``capability_probe`` is the reviewed workflow-run capability gate: only
+        the FIRST HTTP attempt of the FIRST logical page may prove the endpoint
+        absent.  A 404 after a retry, after an accepted page, or on a later page
+        is a real failure and propagates.
         """
         all_items: list[dict[str, Any]] = []
         for page_num in range(1, self.max_pages + 1):
@@ -94,7 +102,24 @@ class GiteaClient:
             sep = "&" if "?" in path else "?"
             full_path = f"{path}{sep}{page_param}={page_num}&{limit_param}={self.page_size}"
 
-            data = self._get(full_path)
+            try:
+                data = self._get(full_path)
+            except TransportError as exc:
+                if capability_probe and exc.code == "http_404":
+                    # Legacy v1 keeps the baseline tolerant behavior: any
+                    # workflow-run 404 (after a retry or on a later page) is a
+                    # missing capability.  v2 source sync is stricter below.
+                    if self._legacy_capability_404:
+                        self._workflow_runs_available = False
+                        return []
+                    if (
+                        page_num == 1
+                        and not all_items
+                        and getattr(exc, "attempts", None) == 1
+                    ):
+                        self._workflow_runs_available = False
+                        return []
+                raise
 
             if not isinstance(data, list):
                 raise TransportError(
@@ -166,17 +191,13 @@ class GiteaClient:
         encoded_owner = quote(self.owner, safe="")
         encoded_repo = quote(self.repository, safe="")
         fmt = f"/api/v1/repos/{encoded_owner}/{encoded_repo}/actions/runs"
-        try:
-            return self._paginate(fmt, page_param="page", limit_param="limit")
-        except TransportError as exc:
-            # Only a reviewed 404 (endpoint absent on this Gitea version)
-            # latches the capability as missing.  401/403 are permission
-            # failures and propagate; the sync orchestrator maps them to
-            # a permanent auth failure (audit P1-4 remediation).
-            if exc.code == "http_404":
-                self._workflow_runs_available = False
-                return []
-            raise
+        # Only the first HTTP attempt of the first logical page may latch the
+        # capability as missing.  401/403 and every later/retried 404 propagate
+        # as real failures (audit P1-4 remediation, source-sync S4).
+        return self._paginate(
+            fmt, page_param="page", limit_param="limit",
+            capability_probe=True,
+        )
 
     @property
     def workflow_runs_capability_missing(self) -> bool:

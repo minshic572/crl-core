@@ -155,7 +155,10 @@ def build_gitea_binding(
         slug=target_v2.application, display_name=target_v2.application,
     )
 
-    repository_uri = f"{ui_origin.rstrip('/')}/{owner}/{repository}"
+    # Source-sync claim/checkpoint/DQ identity uses the API Origin (the same
+    # canonical URI the Gitea business import persists).  The UI Origin is a
+    # display deep link only and never participates in identity.
+    repository_uri = f"{api_origin.rstrip('/')}/{owner}/{repository}"
 
     if transport is None:
         transport = BoundedHTTPTransport(
@@ -180,6 +183,7 @@ def build_gitea_binding(
             owner=owner,
             repository=repository,
         )},
+        legacy_ci_404_compat=False,
     )
 
     registry = AdapterRegistry()

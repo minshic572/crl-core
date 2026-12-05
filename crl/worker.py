@@ -28,6 +28,7 @@ import re
 import signal
 import sys
 from bisect import bisect_left
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
@@ -106,6 +107,74 @@ _OCI_OPERATION_TYPES = frozenset({
 # unattempted Repository on a later interval as the scope grows.
 _TIER0_PERIODIC_REFRESH_INTERVAL_SECONDS = 3600.0
 _TIER0_PERIODIC_REFRESH_MAX_REPOSITORIES = 256
+
+# v2 Source sync scheduling (design R4 §2): fixed, non-configurable in-memory
+# cadence.  Only the v2 Worker --loop starts it; a restart resets the round
+# cursor, backoff and due timer to "startup complete + 900s" with no catch-up.
+_SOURCE_SYNC_INTERVAL_SECONDS = 900.0
+_SOURCE_SYNC_MAX_TARGETS_PER_ROUND = 8
+_SOURCE_SYNC_BACKOFF_BASE_SECONDS = 900.0
+_SOURCE_SYNC_BACKOFF_MAX_SECONDS = 3600.0
+# 900 → 1800 → 3600; later failures stay capped rather than growing an
+# unbounded integer exponent (audit B4).
+_SOURCE_SYNC_BACKOFF_MAX_DOUBLINGS = 2
+_SOURCE_SYNC_COLLECTORS = ("source-gitea", "source-github")
+_SOURCE_SYNC_SKIP_STATUSES = frozenset({
+    "skipped_backoff",
+    "skipped_busy",
+    "skipped_duplicate_repository",
+    "skipped_application_missing",
+    "skipped_unattributable_running",
+})
+
+
+@dataclass(slots=True, frozen=True)
+class _SourceSyncTarget:
+    target_key: str
+    repository_uri: str
+    collector: str
+    application: str
+
+
+@dataclass(slots=True)
+class _SourceSyncRound:
+    start: int
+    targets: list[_SourceSyncTarget]
+    index: int = 0
+    attempts: int = 0
+    op_credit_used: bool = False
+    tier0_credit_used: bool = False
+
+
+def _collect_source_sync_targets(config: Any) -> list[_SourceSyncTarget]:
+    """Read configured Source targets without resolving any secret."""
+    from .config_v2 import ValidatedConfigDocument
+    from .github_source_sync import canonical_source_repository_uri
+
+    doc = getattr(config, "_doc", None)
+    if not isinstance(doc, ValidatedConfigDocument):
+        return []
+    targets: list[_SourceSyncTarget] = []
+    for target in doc.targets:
+        if target.kind != "source_repository" or target.source_locator is None:
+            continue
+        adapter = doc.adapter_by_id.get(target.adapter)
+        if adapter is None:
+            continue
+        if adapter.kind == "gitea":
+            collector = "source-gitea"
+        elif adapter.kind == "github":
+            collector = "source-github"
+        else:
+            continue
+        targets.append(_SourceSyncTarget(
+            target_key=target.key,
+            repository_uri=canonical_source_repository_uri(doc, target),
+            collector=collector,
+            application=target.application,
+        ))
+    targets.sort(key=lambda t: (t.repository_uri, t.target_key))
+    return targets
 
 
 # ---------------------------------------------------------------------------
@@ -556,6 +625,30 @@ class Worker:
         self._tier0_periodic_last_refresh = _time.monotonic()
         self._tier0_periodic_resume: str | None = None
 
+        # v2 Source sync schedule/backoff state is process-memory only.  The
+        # first due time is stamped when ``run_loop`` starts, never derived
+        # from the database, and a restart simply resets it (design R4 §2).
+        from .config_v2 import ValidatedConfigDocument
+        self._source_sync_supported = isinstance(
+            getattr(config, "_doc", None), ValidatedConfigDocument)
+        self._source_sync_targets = _collect_source_sync_targets(config)
+        self._source_sync_now = _time.monotonic
+        self._source_sync_started = False
+        self._source_sync_next_due: float | None = None
+        self._source_sync_cursor = 0
+        self._source_sync_round: _SourceSyncRound | None = None
+        self._source_sync_backoff_until: dict[str, float] = {}
+        self._source_sync_failure_counts: dict[str, int] = {}
+        self._source_sync_runner = self._run_source_target
+        duplicate_counts: dict[str, int] = {}
+        for target in self._source_sync_targets:
+            duplicate_counts[target.repository_uri] = (
+                duplicate_counts.get(target.repository_uri, 0) + 1
+            )
+        self._source_sync_duplicate_uris = frozenset(
+            uri for uri, count in duplicate_counts.items() if count > 1
+        )
+
         # Validate required env vars.
         if not config.ops_enabled:
             raise ConfigError("operations.enabled is not set to true")
@@ -664,8 +757,15 @@ class Worker:
         from .operations.queue import MANAGEMENT_OPERATION_TYPES
         return MANAGEMENT_OPERATION_TYPES
 
-    def run_once(self, operation_id: str | None = None) -> int:
-        """Claim and execute one operation. Returns exit code."""
+    def _run_cycle(
+        self, operation_id: str | None = None,
+    ) -> tuple[bool, int]:
+        """Start one worker run, claim at most one Operation, execute it.
+
+        Returns ``(claimed, exit_code)``.  The idle side effects
+        (reconciliation and the periodic Tier 0 trigger) are the caller's
+        responsibility so the loop can interleave source-sync credits.
+        """
         from .operations.queue import claim_next, start_worker_run
 
         start_claimed = self._claimed_count
@@ -701,23 +801,11 @@ class Worker:
             raise
 
         if claimed is None:
-            # No queued operations.  Reconcile the active Artifact Evidence
-            # Batch so a crash-mid-materialize Batch is recovered even when
-            # the Worker is idle (RR-01): the coordinator either completes the
-            # incomplete materialization or terminates the Batch.
-            self._reconcile_artifact_evidence_batches()
-            # The idle branch is the single periodic Tier 0 trigger: no queued
-            # Operation and ``claim_next`` returned None.  The sweep is
-            # best-effort and time-gated: reconciliation may refill the queue
-            # just after this point, in which case at most one Repository is
-            # observed before the sweep yields.  It is never invoked from the
-            # HTTP request thread (design R3 §1/§2.2/§3).
-            self._maybe_run_tier0_periodic_refresh()
             self._stop_worker_run(
                 run_id, start_claimed, start_succeeded,
                 start_failed, start_blocked,
             )
-            return 0
+            return False, 0
 
         self._current_operation = claimed["id"]
         self._claimed_count += 1
@@ -728,7 +816,7 @@ class Worker:
             # reconcile the active Artifact Evidence Batch and enqueue its
             # next windowed wave of child Operations (best-effort).
             self._reconcile_artifact_evidence_batches()
-            return exit_code
+            return True, exit_code
         except Exception as exc:
             self._stop_worker_run(
                 run_id, start_claimed, start_succeeded,
@@ -744,6 +832,28 @@ class Worker:
                     start_failed, start_blocked,
                 )
             self._current_operation = None
+
+    def run_once(self, operation_id: str | None = None) -> int:
+        """Claim and execute one operation. Returns exit code.
+
+        Single-shot/default/recover modes never execute source sync.
+        """
+        claimed, exit_code = self._run_cycle(operation_id)
+        if claimed:
+            return exit_code
+        # No queued operations.  Reconcile the active Artifact Evidence Batch
+        # so a crash-mid-materialize Batch is recovered even when the Worker is
+        # idle (RR-01): the coordinator either completes the incomplete
+        # materialization or terminates the Batch.
+        self._reconcile_artifact_evidence_batches()
+        # The idle branch is the single periodic Tier 0 trigger: no queued
+        # Operation and ``claim_next`` returned None.  The sweep is
+        # best-effort and time-gated: reconciliation may refill the queue just
+        # after this point, in which case at most one Repository is observed
+        # before the sweep yields.  It is never invoked from the HTTP request
+        # thread (design R3 §1/§2.2/§3).
+        self._maybe_run_tier0_periodic_refresh()
+        return exit_code
 
     def _stop_worker_run(
         self,
@@ -780,20 +890,17 @@ class Worker:
 
     def run_loop(self) -> int:
         """Continuously claim and execute operations. Returns exit code."""
-        import time
-
         # Register signal handlers for clean shutdown.
         self._setup_signal_handlers()
+        # Source sync exists only in the v2 --loop path.  Startup/default/
+        # --run-once/--recover-stale never reach this method.
+        self._source_sync_start()
 
         while self._running:
-            exit_code = self.run_once()
+            exit_code = self._run_loop_iteration()
 
             if exit_code != 0 and exit_code != 0:
                 pass  # keep looping on execution failures
-
-            # Small sleep to prevent tight loop when no tasks.
-            if not self._has_queued_tasks():
-                time.sleep(5)
 
         # Signal handler caught shutdown — mark current operation.
         if self._current_operation is not None:
@@ -818,6 +925,321 @@ class Worker:
                     conn.rollback()
 
         return 0
+
+    # ----------------------------------------------------------------
+    # v2 Source sync scheduling (design R4 §2)
+    # ----------------------------------------------------------------
+
+    def _should_idle_wait(self) -> bool:
+        """Whether this decision point has no claimable work and no due timer.
+
+        Read-only: it must not claim, create a Worker run, or mutate the
+        queue.  Only a claimable Operation, a due source round, or a due
+        Tier 0 sweep bypasses the idle wait.
+        """
+        return (
+            not self._has_claimable_work()
+            and not self._source_sync_pending_now()
+            and not self._tier0_periodic_due()
+        )
+
+    def _run_loop_iteration(self) -> int:
+        """One serial decision point of the source/Tier 0/Operation table."""
+        if self._should_idle_wait():
+            # Preserve the existing idle Artifact Evidence Batch recovery even
+            # though the idle path no longer claims or writes a Worker run.
+            self._reconcile_artifact_evidence_batches()
+            if self._has_claimable_work():
+                # Reconciliation produced work: return without sleeping so the
+                # next decision can claim it.
+                return 0
+            # Wait BEFORE claim_next / worker_run creation.  An unclaimable
+            # queued row is not work and must not cause a claim attempt or a
+            # persistent worker run (R4 S1, audits B5/B5-R2).
+            import time as _time
+            _time.sleep(5)
+            return 0
+        now = self._source_sync_now()
+        if self._source_sync_pending(now):
+            round_state = self._source_sync_round
+            assert round_state is not None
+            # Tier 0 already used its one credit for this target: the source
+            # target must be serviced next, with no Operation inserted.
+            if round_state.tier0_credit_used:
+                self._source_sync_attempt_next_target(now)
+                return 0
+            if not round_state.op_credit_used:
+                claimed, exit_code = self._run_cycle()
+                if claimed:
+                    round_state.op_credit_used = True
+                    return exit_code
+            if not round_state.tier0_credit_used \
+                    and self._tier0_periodic_due():
+                self._maybe_run_tier0_periodic_refresh()
+                round_state.tier0_credit_used = True
+                return 0
+            self._source_sync_attempt_next_target(now)
+            return 0
+
+        claimed, exit_code = self._run_cycle()
+        if claimed:
+            # The Operation may have spanned the source due point.  Its
+            # terminal work consumes this target's Operation credit, so the
+            # next decision services a source target and never claims the next
+            # queued Operation first.
+            self._source_sync_mark_crossed_due(op_used=True)
+            return exit_code
+        self._reconcile_artifact_evidence_batches()
+        tier0_ran = self._maybe_run_tier0_periodic_refresh()
+        if tier0_ran:
+            # A Tier 0 sweep that spans the due point consumes its credit; the
+            # next decision services the source target before any Operation.
+            self._source_sync_mark_crossed_due(tier0_used=True)
+        return exit_code
+
+    def _source_sync_mark_crossed_due(
+        self, *, op_used: bool = False, tier0_used: bool = False,
+    ) -> None:
+        """Count an in-flight task against the source due point it crossed.
+
+        The just-finished Operation/Tier 0 started while source was not
+        pending.  If the clock has now crossed the due point, create the round
+        once and mark the task's credit so the next decision services exactly
+        one source target before any further Operation claim.
+        """
+        now = self._source_sync_now()
+        if not self._source_sync_pending(now):
+            return
+        round_state = self._source_sync_round
+        if round_state is None:
+            return
+        if op_used:
+            round_state.op_credit_used = True
+        if tier0_used:
+            round_state.tier0_credit_used = True
+
+    def _source_sync_start(self) -> None:
+        if not self._source_sync_supported:
+            self._source_sync_started = False
+            return
+        now = self._source_sync_now()
+        self._source_sync_started = True
+        self._source_sync_next_due = now + _SOURCE_SYNC_INTERVAL_SECONDS
+        self._source_sync_cursor = 0
+        self._source_sync_round = None
+        self._source_sync_backoff_until.clear()
+        self._source_sync_failure_counts.clear()
+
+    def _source_sync_pending_now(self) -> bool:
+        if not self._source_sync_started:
+            return False
+        if self._source_sync_round is not None:
+            return True
+        next_due = self._source_sync_next_due
+        return next_due is not None and self._source_sync_now() >= next_due
+
+    def _source_sync_pending(self, now: float) -> bool:
+        if not self._source_sync_started:
+            return False
+        if self._source_sync_round is not None:
+            return True
+        if self._source_sync_next_due is None or now < self._source_sync_next_due:
+            return False
+        total = len(self._source_sync_targets)
+        if total == 0:
+            # A zero-target round completes immediately and reschedules.
+            self._source_sync_next_due = now + _SOURCE_SYNC_INTERVAL_SECONDS
+            self._source_sync_cursor = 0
+            return False
+        if self._source_sync_cursor >= total:
+            self._source_sync_cursor = 0
+        start = self._source_sync_cursor
+        window = self._source_sync_targets[
+            start:start + _SOURCE_SYNC_MAX_TARGETS_PER_ROUND
+        ]
+        self._source_sync_round = _SourceSyncRound(start=start, targets=window)
+        return True
+
+    def _source_sync_attempt_next_target(self, now: float) -> None:
+        round_state = self._source_sync_round
+        if round_state is None:
+            return
+        now = self._source_sync_now()
+        if round_state.index >= len(round_state.targets):
+            self._source_sync_complete_round(now)
+            return
+        target = round_state.targets[round_state.index]
+        round_state.index += 1
+        round_state.attempts += 1
+        self._source_sync_service_target(target, now)
+        round_state.op_credit_used = False
+        round_state.tier0_credit_used = False
+        if round_state.attempts >= _SOURCE_SYNC_MAX_TARGETS_PER_ROUND \
+                or round_state.index >= len(round_state.targets):
+            self._source_sync_complete_round(self._source_sync_now())
+
+    def _source_sync_complete_round(self, now: float) -> None:
+        round_state = self._source_sync_round
+        total = len(self._source_sync_targets)
+        if round_state is not None and total:
+            self._source_sync_cursor = (
+                round_state.start + round_state.attempts
+            ) % total
+        else:
+            self._source_sync_cursor = 0
+        self._source_sync_round = None
+        self._source_sync_next_due = now + _SOURCE_SYNC_INTERVAL_SECONDS
+
+    def _source_sync_service_target(
+        self, target: _SourceSyncTarget, now: float,
+    ) -> None:
+        if target.repository_uri in self._source_sync_duplicate_uris:
+            self._source_sync_log(
+                target, "skipped_duplicate_repository",
+                "source_sync_duplicate_repository",
+            )
+            return
+        if not self._source_application_available(target.application):
+            self._source_sync_log(
+                target, "skipped_application_missing")
+            return
+        if self._source_sync_backoff_until.get(
+                target.repository_uri, 0.0) > now:
+            self._source_sync_log(target, "skipped_backoff")
+            return
+        preflight, expected_stale_run_id = self._source_running_preflight(target)
+        if preflight is not None:
+            self._source_sync_log(target, preflight)
+            return
+
+        from .github_source_sync import expected_stale_source_run
+
+        try:
+            with expected_stale_source_run(expected_stale_run_id):
+                result = self._source_sync_runner(target, now)
+        except Exception as exc:
+            text = str(exc)
+            code = (
+                "source_credentials_missing"
+                if "secret is missing" in text
+                else "source_sync_failed"
+            )
+            result = {
+                "status": "failed",
+                "errorCode": code,
+                "errorMessage": "source sync failed",
+            }
+
+        status = str(result.get("status", "failed"))
+        if status == "succeeded" or status == "succeeded_with_warnings":
+            self._source_sync_backoff_until.pop(target.repository_uri, None)
+            self._source_sync_failure_counts.pop(target.repository_uri, None)
+            self._source_sync_log(target, status)
+            return
+        if status in _SOURCE_SYNC_SKIP_STATUSES:
+            self._source_sync_log(target, status)
+            return
+
+        failures = self._source_sync_failure_counts.get(
+            target.repository_uri, 0) + 1
+        self._source_sync_failure_counts[target.repository_uri] = failures
+        exponent = min(
+            failures - 1, _SOURCE_SYNC_BACKOFF_MAX_DOUBLINGS)
+        delay = min(
+            _SOURCE_SYNC_BACKOFF_BASE_SECONDS * (2 ** exponent),
+            _SOURCE_SYNC_BACKOFF_MAX_SECONDS,
+        )
+        self._source_sync_backoff_until[target.repository_uri] = now + delay
+        code = result.get("errorCode")
+        if not isinstance(code, str) or not re.match(
+                r"^[a-z][a-z0-9_]{0,63}$", code):
+            code = "source_sync_failed"
+        self._source_sync_log(target, "failed", code)
+
+    def _source_application_available(self, application: str) -> bool:
+        from .application_identity import DEFAULT_APPLICATION
+
+        if application == DEFAULT_APPLICATION:
+            return True
+        with open_connection(self._db_path) as conn:
+            row = conn.execute(
+                "SELECT 1 FROM applications WHERE slug = ?",
+                (application,),
+            ).fetchone()
+        return row is not None
+
+    def _source_running_preflight(
+        self, target: _SourceSyncTarget,
+    ) -> tuple[str | None, str | None]:
+        """Return ``(skip_status, expected_stale_run_id)``.
+
+        No running row means a normal claim.  A single attributable stale
+        running row returns its identity so the claim transaction can prove it
+        is still the same running/stale owner before taking over.  A non-stale
+        or unattributable running row is a skip.
+        """
+        rows = self._source_running_rows(target.repository_uri)
+        if not rows:
+            return None, None
+        if len(rows) != 1:
+            return "skipped_unattributable_running", None
+
+        from datetime import datetime, timezone
+
+        from .imports import (
+            _is_stale_started,
+            SOURCE_STALE_AFTER_SECONDS,
+        )
+
+        # Ownership is per canonical URI across BOTH source collectors; a
+        # running row owned by the other provider is the same busy/stale
+        # owner, not an unrelated row.
+        started = _is_stale_started(
+            rows[0]["started_at"],
+            datetime.now(timezone.utc),
+            SOURCE_STALE_AFTER_SECONDS,
+        )
+        if started:
+            return None, rows[0]["id"]
+        return "skipped_busy", None
+
+    def _source_running_rows(self, repository_uri: str) -> list[Any]:
+        placeholders = ",".join("?" for _ in _SOURCE_SYNC_COLLECTORS)
+        with open_connection(self._db_path) as conn:
+            rows = conn.execute(
+                "SELECT id, collector, started_at FROM sync_runs "
+                "WHERE target_key = ? AND status = 'running' "
+                f"AND collector IN ({placeholders}) "
+                "ORDER BY started_at ASC, id ASC",
+                (repository_uri, *_SOURCE_SYNC_COLLECTORS),
+            ).fetchall()
+        return rows
+
+    def _source_sync_log(
+        self, target: _SourceSyncTarget, status: str,
+        error_code: str | None = None,
+    ) -> None:
+        payload: dict[str, Any] = {
+            "event": "source_sync",
+            "collector": target.collector,
+            "targetKey": target.target_key,
+            "repositoryUri": target.repository_uri,
+            "status": status,
+        }
+        if error_code is not None:
+            payload["errorCode"] = error_code
+        print(json.dumps(payload, ensure_ascii=False), file=sys.stdout)
+
+    def _run_source_target(
+        self, target: _SourceSyncTarget, now: float,
+    ) -> dict[str, Any]:
+        from .github_source_sync import run_source_ci_sync
+
+        doc = getattr(self._config, "_doc", None)
+        resolver = _EnvSecretResolver()
+        return run_source_ci_sync(
+            doc, target.target_key, self._db_path, resolver,
+        )
 
     def recover_stale(self) -> int:
         """Recover stale operations only. Returns exit code."""
@@ -2587,7 +3009,15 @@ class Worker:
     # Periodic Tier 0 refresh (fixed in-memory cadence)
     # ----------------------------------------------------------------
 
-    def _maybe_run_tier0_periodic_refresh(self) -> None:
+    def _tier0_periodic_due(self) -> bool:
+        import time
+
+        return (
+            time.monotonic() - self._tier0_periodic_last_refresh
+            >= _TIER0_PERIODIC_REFRESH_INTERVAL_SECONDS
+        )
+
+    def _maybe_run_tier0_periodic_refresh(self) -> bool:
         """Run one periodic Tier 0 sweep when the in-memory period elapsed.
 
         Called only from the idle branch of ``run_once`` when ``claim_next``
@@ -2606,11 +3036,9 @@ class Worker:
         """
         import time
 
-        now = time.monotonic()
-        if (now - self._tier0_periodic_last_refresh
-                < _TIER0_PERIODIC_REFRESH_INTERVAL_SECONDS):
-            return
-        self._tier0_periodic_last_refresh = now
+        if not self._tier0_periodic_due():
+            return False
+        self._tier0_periodic_last_refresh = time.monotonic()
         try:
             self._run_tier0_periodic_refresh()
         except Exception as exc:
@@ -2622,6 +3050,7 @@ class Worker:
                 }, ensure_ascii=False),
                 file=sys.stderr,
             )
+        return True
 
     def _run_tier0_periodic_refresh(self) -> None:
         """Sweep the in-scope Repositories via the shared observation path.
@@ -5279,6 +5708,53 @@ class Worker:
                 }, ensure_ascii=False),
                 file=sys.stderr,
             )
+
+    def _has_claimable_work(self) -> bool:
+        """Read-only "a claim_next call would return an Operation" check.
+
+        Mirrors the claim predicate (queued status, this Worker's claimable
+        type set, and the management lane's single-running rule) without
+        claiming, without writing a Worker run, and without mutating the
+        queue.  A queued row this Worker cannot claim is not work.
+        """
+        from .operations.queue import MANAGEMENT_OPERATION_TYPES
+
+        claimable = self._claimable_operation_types()
+        if claimable is not None and not claimable:
+            return False
+        management = tuple(sorted(MANAGEMENT_OPERATION_TYPES))
+        placeholders = ",".join("?" for _ in management)
+        type_sql = ""
+        type_params: tuple[str, ...] = ()
+        if claimable is not None:
+            closed = tuple(sorted(claimable))
+            type_sql = (
+                " AND operation_type IN ("
+                + ",".join("?" for _ in closed) + ")"
+            )
+            type_params = closed
+        with open_connection(self._db_path) as conn:
+            running_management = conn.execute(
+                "SELECT 1 FROM operations WHERE status = 'running' "
+                f"AND operation_type IN ({placeholders}) LIMIT 1",
+                management,
+            ).fetchone()
+            if running_management is None:
+                row = conn.execute(
+                    "SELECT 1 FROM operations WHERE status = 'queued' "
+                    f"AND operation_type IN ({placeholders})"
+                    f"{type_sql} LIMIT 1",
+                    (*management, *type_params),
+                ).fetchone()
+                if row is not None:
+                    return True
+            row = conn.execute(
+                "SELECT 1 FROM operations WHERE status = 'queued' "
+                f"AND operation_type NOT IN ({placeholders})"
+                f"{type_sql} LIMIT 1",
+                (*management, *type_params),
+            ).fetchone()
+            return row is not None
 
     def _has_queued_tasks(self) -> bool:
         """Check if there are queued operations."""

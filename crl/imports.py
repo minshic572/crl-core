@@ -165,6 +165,194 @@ def fail_sync_run(
             )
 
 
+SOURCE_STALE_AFTER_SECONDS = 6 * 3600
+SOURCE_SYNC_COLLECTORS = ("source-gitea", "source-github")
+
+
+def _parse_started_at(value: Any) -> Any:
+    from datetime import datetime, timezone
+
+    if not isinstance(value, str) or not value:
+        return None
+    try:
+        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        return None
+    return parsed.astimezone(timezone.utc)
+
+
+def _is_stale_started(
+    started_at: Any, now: Any, stale_after_seconds: int,
+) -> bool:
+    from datetime import timedelta
+
+    started = _parse_started_at(started_at)
+    if started is None:
+        return False
+    return (now - started) > timedelta(seconds=stale_after_seconds)
+
+
+def claim_source_sync_run(
+    db_path: str,
+    collector: str,
+    target_key: str,
+    run_id: str,
+    *,
+    now: str | None = None,
+    stale_after_seconds: int = SOURCE_STALE_AFTER_SECONDS,
+    expected_stale_run_id: str | None = None,
+) -> dict[str, Any]:
+    """Atomically claim the single running source-sync run for one URI.
+
+    A stale takeover (still ``running`` for more than six hours) is the ONLY
+    path that may terminate another owner's run.  It happens inside this
+    conditional transaction: the new run is inserted and verified first, then
+    the old still-running row is conditionally terminated; a failed condition
+    rolls the whole claim back.  A non-stale or unattributable running row
+    yields ``busy`` with no writes.
+
+    When *expected_stale_run_id* is supplied (from the Worker's stale
+    preflight), the transaction must still observe exactly that run, still
+    ``running`` and still stale.  If the old owner already committed a
+    terminal state (or the row is otherwise no longer the expected stale run),
+    the claim aborts with no new run and no writes.
+    """
+    from datetime import datetime, timezone
+
+    if not isinstance(run_id, str) or not run_id:
+        raise ValueError("run_id must be a non-empty string")
+    if not isinstance(stale_after_seconds, int) or stale_after_seconds < 0:
+        raise ValueError("stale_after_seconds must be a non-negative int")
+    parsed_now = _parse_started_at(now) if now is not None else None
+    if parsed_now is None:
+        parsed_now = datetime.now(timezone.utc)
+
+    with database.open_connection(db_path) as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            # v2 source collectors share one canonical-URI ownership scope;
+            # any other (legacy) collector owns only its own namespace.
+            if collector in SOURCE_SYNC_COLLECTORS:
+                scope_collectors = SOURCE_SYNC_COLLECTORS
+            else:
+                scope_collectors = (collector,)
+            placeholders = ",".join("?" for _ in scope_collectors)
+            rows = conn.execute(
+                "SELECT id, collector, status, started_at FROM sync_runs "
+                "WHERE target_key = ? AND status = 'running' "
+                f"AND collector IN ({placeholders}) "
+                "ORDER BY started_at ASC, id ASC",
+                (target_key, *scope_collectors),
+            ).fetchall()
+            stale_old_id: str | None = None
+            if expected_stale_run_id is not None:
+                if not isinstance(expected_stale_run_id, str) \
+                        or not expected_stale_run_id:
+                    raise ValueError(
+                        "expected_stale_run_id must be a non-empty string")
+                if len(rows) != 1 or rows[0]["id"] != expected_stale_run_id:
+                    conn.rollback()
+                    return {
+                        "status": "aborted",
+                        "previousRunId": expected_stale_run_id,
+                    }
+                if not _is_stale_started(
+                    rows[0]["started_at"], parsed_now, stale_after_seconds,
+                ):
+                    conn.rollback()
+                    return {
+                        "status": "aborted",
+                        "previousRunId": expected_stale_run_id,
+                    }
+                stale_old_id = expected_stale_run_id
+            elif len(rows) == 1:
+                if _is_stale_started(
+                    rows[0]["started_at"], parsed_now, stale_after_seconds,
+                ):
+                    stale_old_id = rows[0]["id"]
+                else:
+                    conn.rollback()
+                    return {"status": "busy", "previousRunId": rows[0]["id"]}
+            elif len(rows) > 1:
+                conn.rollback()
+                return {"status": "busy", "previousRunId": None}
+
+            conn.execute(
+                "INSERT INTO sync_runs (id, collector, target_key, status, "
+                "started_at, pages_fetched, records_seen, "
+                "records_imported, records_quarantined) "
+                "VALUES (?, ?, ?, 'running', ?, 0, 0, 0, 0)",
+                (run_id, collector, target_key,
+                 parsed_now.isoformat()),
+            )
+            if stale_old_id is not None:
+                cursor = conn.execute(
+                    "UPDATE sync_runs SET status = 'failed', finished_at = ?, "
+                    "error_code = 'stale_takeover', "
+                    "error_message = 'stale running sync run was taken over' "
+                    "WHERE id = ? AND target_key = ? "
+                    f"AND collector IN ({placeholders}) "
+                    "AND status = 'running'",
+                    (parsed_now.isoformat(), stale_old_id,
+                     target_key, *scope_collectors),
+                )
+                if cursor.rowcount != 1:
+                    raise RuntimeError(
+                        "stale takeover lost its conditional update")
+            conn.commit()
+            return {
+                "status": "takeover" if stale_old_id else "claimed",
+                "previousRunId": stale_old_id,
+            }
+        except Exception:
+            conn.rollback()
+            raise
+
+
+def fail_source_sync_run(
+    db_path: str,
+    collector: str,
+    target_key: str,
+    run_id: str,
+    error_code: str,
+    error_message: str,
+) -> bool:
+    """Conditionally fail a still-running source-sync run.
+
+    A successful (or otherwise terminal) run is never overwritten by a late
+    failure, and the checkpoint attempt/error fields are only touched when
+    this call actually terminated the run.  Returns whether the run was
+    terminated.
+    """
+    with database.open_connection(db_path) as conn:
+        with conn:
+            cursor = conn.execute(
+                "UPDATE sync_runs SET status = 'failed', finished_at = ?, "
+                "error_code = ?, error_message = ? "
+                "WHERE id = ? AND collector = ? AND target_key = ? "
+                "AND status = 'running'",
+                (utcnow(), error_code, error_message[:1024],
+                 run_id, collector, target_key),
+            )
+            if cursor.rowcount != 1:
+                return False
+            conn.execute(
+                "INSERT INTO sync_checkpoints "
+                "(collector, target_key, last_attempt_at, "
+                "last_error_code, last_error_message) "
+                "VALUES (?, ?, ?, ?, ?) "
+                "ON CONFLICT(collector, target_key) DO UPDATE SET "
+                "last_attempt_at = excluded.last_attempt_at, "
+                "last_error_code = excluded.last_error_code, "
+                "last_error_message = excluded.last_error_message",
+                (collector, target_key, utcnow(),
+                 error_code, error_message[:256]),
+            )
+            return True
+
+
 def _upsert_artifact_id(
     conn: sqlite3.Connection,
     art: Any,
