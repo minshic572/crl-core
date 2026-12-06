@@ -1358,6 +1358,13 @@ class _Handler(ReadDeadlineHandlerMixin, BaseHTTPRequestHandler):
     # ---- builds ------------------------------------------------------------
 
     def _builds(self, body: bool) -> None:
+        from .evidence_importer import (
+            TRUSTED_BUILD_LINK_SOURCES,
+            build_attribution_matches,
+            build_attribution_relation,
+            load_build_attribution,
+        )
+
         try:
             with database.open_connection(self.db_path) as conn:
                 revision = self._query_param("revision")
@@ -1368,9 +1375,11 @@ class _Handler(ReadDeadlineHandlerMixin, BaseHTTPRequestHandler):
                     "       b.workflow_name, b.status, b.conclusion, "
                     "       b.started_at, b.finished_at, "
                     "       r.canonical_uri AS repo_uri, r.web_url, "
+                    "       rev.commit_sha AS commit_sha, "
                     "       a.slug AS app_slug, a.display_name AS app_name "
                     "FROM build_runs b "
                     "JOIN repositories r ON r.id = b.repository_id "
+                    "LEFT JOIN source_revisions rev ON rev.id = b.revision_id "
                     "LEFT JOIN applications a ON a.id = r.application_id "
                 )
                 params: list[str] = []
@@ -1383,9 +1392,200 @@ class _Handler(ReadDeadlineHandlerMixin, BaseHTTPRequestHandler):
                 if conditions:
                     query += " WHERE " + " AND ".join(conditions)
 
-                query += " ORDER BY b.started_at DESC LIMIT 200"
+                query += (
+                    " ORDER BY COALESCE(b.started_at, ("
+                    "SELECT MAX(sal.observed_at) FROM source_artifact_links sal "
+                    "WHERE sal.build_run_id = b.id), b.id) DESC, b.id DESC "
+                    "LIMIT 200"
+                )
 
                 rows = conn.execute(query, params).fetchall()
+                missing_codes = {
+                    "unresolvable_head_sha": "unresolvableHeadSha",
+                    "unresolvable_source_commit": "unresolvableSourceCommit",
+                    "build_run_revision_conflict": "buildRunRevisionConflict",
+                    "build_run_attribution_conflict": "buildRunAttributionConflict",
+                    "build_run_attribution_inconsistent":
+                        "buildRunAttributionInconsistent",
+                }
+                missing_builds = {name: 0 for name in missing_codes.values()}
+                for dq in conn.execute(
+                    "SELECT issue_code, COUNT(*) AS n FROM data_quality_issues "
+                    "WHERE active = 1 AND issue_code IN ("
+                    + ",".join("?" for _ in missing_codes)
+                    + ") GROUP BY issue_code",
+                    tuple(missing_codes),
+                ).fetchall():
+                    missing_builds[missing_codes[dq["issue_code"]]] = dq["n"]
+
+                builds = []
+                for row in rows:
+                    link_rows = conn.execute(
+                        "SELECT l.id, l.source_repository_uri, l.link_source, "
+                        "       l.link_status, l.evidence_record_id, "
+                        "       l.build_run_id, l.provider, l.external_run_id, "
+                        "       l.attempt, l.source_revision_id, l.commit_sha, "
+                        "       l.artifact_id, l.artifact_repository_uri, "
+                        "       l.digest_hex, l.observed_at "
+                        "FROM source_artifact_links l "
+                        "WHERE l.build_run_id = ?",
+                        (row["id"],),
+                    ).fetchall()
+
+                    def relation_ok(link):
+                        if link["link_source"] not in TRUSTED_BUILD_LINK_SOURCES:
+                            return False
+                        loaded = load_build_attribution(conn, link["id"])
+                        if loaded is None:
+                            return False
+                        if not build_attribution_matches(
+                            link=loaded["link"],
+                            build_run=loaded["build_run"],
+                            revision=loaded["revision"],
+                            artifact=loaded["artifact"],
+                            canonical_repository_uri=loaded[
+                                "canonical_repository_uri"],
+                        ):
+                            return False
+                        loaded_link = loaded["link"]
+                        loaded_build = loaded["build_run"]
+                        loaded_revision = loaded["revision"]
+                        relation = build_attribution_relation(
+                            link_id=loaded_link["id"],
+                            link_source=loaded_link["link_source"],
+                            evidence_record_id=loaded_link[
+                                "evidence_record_id"],
+                            build_run_id=loaded_build["id"],
+                            provider=loaded_build["provider"],
+                            external_run_id=loaded_build["external_run_id"],
+                            attempt=loaded_build["attempt"],
+                            revision_id=loaded_revision["id"],
+                            commit_sha=loaded_link["commit_sha"],
+                            artifact_id=loaded_link["artifact_id"],
+                            artifact_repository_uri=loaded_link[
+                                "artifact_repository_uri"],
+                            digest_hex=loaded_link["digest_hex"],
+                        )
+                        return conn.execute(
+                            "SELECT 1 FROM build_artifacts WHERE build_run_id = ? "
+                            "AND artifact_id = ? AND relation = ? LIMIT 1",
+                            (loaded_build["id"], loaded_link["artifact_id"],
+                             relation),
+                        ).fetchone() is not None
+
+                    subjects: dict[tuple[str, str], dict[str, Any]] = {}
+                    unverified_ids: set[str] = set()
+                    observed_at = None
+                    for link in link_rows:
+                        if link["link_status"] == "verified":
+                            if relation_ok(link):
+                                key = (link["artifact_repository_uri"],
+                                       link["digest_hex"])
+                                subject = subjects.get(key)
+                                if subject is None:
+                                    subject = {
+                                        "repositoryUri": key[0],
+                                        "digest": key[1],
+                                        "platforms": set(),
+                                        "mediaType": None,
+                                        "linkSources": set(),
+                                        "artifactIds": [],
+                                        "observedAt": link["observed_at"],
+                                    }
+                                    subjects[key] = subject
+                                subject["linkSources"].add(link["link_source"])
+                                subject["artifactIds"].append(link["artifact_id"])
+                                if link["observed_at"] and (
+                                        subject["observedAt"] is None
+                                        or link["observed_at"] > subject["observedAt"]):
+                                    subject["observedAt"] = link["observed_at"]
+                        elif relation_ok(link):
+                            unverified_ids.add(link["id"])
+                        if link["observed_at"] and (
+                                observed_at is None
+                                or link["observed_at"] > observed_at):
+                            observed_at = link["observed_at"]
+
+                    artifacts = []
+                    for key in sorted(subjects):
+                        subject = subjects[key]
+                        artifact_rows = conn.execute(
+                            "SELECT id, media_type, platform_os, platform_arch "
+                            "FROM artifacts WHERE repository_uri = ? "
+                            "AND digest_algorithm = 'sha256' AND digest_hex = ? "
+                            "ORDER BY (platform_os IS NOT NULL OR "
+                            "platform_arch IS NOT NULL), id",
+                            key,
+                        ).fetchall()
+                        representative = (
+                            artifact_rows[0] if artifact_rows
+                            else None
+                        )
+                        platforms = []
+                        for art in artifact_rows:
+                            if art["platform_os"] or art["platform_arch"]:
+                                platforms.append(
+                                    f"{art['platform_os'] or 'unknown'}/"
+                                    f"{art['platform_arch'] or 'unknown'}")
+                        media_type = (
+                            representative["media_type"]
+                            if representative is not None
+                            else None
+                        )
+                        representative_id = (
+                            representative["id"] if representative is not None
+                            else sorted(subject["artifactIds"])[0]
+                        )
+                        artifacts.append({
+                            "id": representative_id,
+                            "repositoryUri": subject["repositoryUri"],
+                            "digest": subject["digest"],
+                            "platforms": sorted(set(platforms)),
+                            "mediaType": media_type,
+                            "linkSources": sorted(subject["linkSources"]),
+                        })
+
+                    verified_count = len(artifacts)
+                    unverified_count = len(unverified_ids)
+                    if verified_count and not unverified_count:
+                        artifact_state = "verified"
+                    elif verified_count and unverified_count:
+                        artifact_state = "partial_evidence"
+                    elif unverified_count:
+                        artifact_state = "unverified_only"
+                    else:
+                        artifact_state = "not_observed"
+
+                    b = {
+                        "id": row["id"],
+                        "repositoryId": row["repository_id"],
+                        "revisionId": row["revision_id"],
+                        "provider": row["provider"],
+                        "externalRunId": row["external_run_id"],
+                        "attempt": row["attempt"],
+                        "workflowName": row["workflow_name"],
+                        "status": row["status"],
+                        "conclusion": row["conclusion"],
+                        "startedAt": row["started_at"],
+                        "finishedAt": row["finished_at"],
+                        "commitSha": row["commit_sha"],
+                        "observedAt": observed_at or row["started_at"],
+                        "artifactCount": verified_count,
+                        "artifactState": artifact_state,
+                        "unverifiedRelationCount": unverified_count,
+                        "artifacts": artifacts,
+                        "repository": {
+                            "canonicalUri": row["repo_uri"],
+                            "webUrl": _safe_external_url_with_origin(
+                                row["web_url"],
+                                _provider_origins(row["provider"], self.config)),
+                        },
+                        "application": {
+                            "slug": row["app_slug"],
+                            "displayName": row["app_name"],
+                        },
+                    }
+                    builds.append(b)
 
         except _HttpError:
             raise
@@ -1393,33 +1593,11 @@ class _Handler(ReadDeadlineHandlerMixin, BaseHTTPRequestHandler):
             raise _HttpError(503, "database_unavailable",
                              "could not query builds")
 
-        builds = []
-        for row in rows:
-            b = {
-                "id": row["id"],
-                "repositoryId": row["repository_id"],
-                "revisionId": row["revision_id"],
-                "provider": row["provider"],
-                "externalRunId": row["external_run_id"],
-                "attempt": row["attempt"],
-                "workflowName": row["workflow_name"],
-                "status": row["status"],
-                "conclusion": row["conclusion"],
-                "startedAt": row["started_at"],
-                "finishedAt": row["finished_at"],
-                "repository": {
-                    "canonicalUri": row["repo_uri"],
-                    "webUrl": _safe_external_url_with_origin(
-                        row["web_url"], _provider_origins(row["provider"], self.config)),
-                },
-                "application": {
-                    "slug": row["app_slug"],
-                    "displayName": row["app_name"],
-                },
-            }
-            builds.append(b)
-
-        result = {"builds": builds, "limit": 200}
+        result = {
+            "builds": builds,
+            "limit": 200,
+            "missingBuilds": missing_builds,
+        }
         self._json_response(200, result, body)
 
     # ---- sync-status -------------------------------------------------------

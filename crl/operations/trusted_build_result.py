@@ -467,24 +467,13 @@ def write_trusted_build_source_link(
         )
         return _not_written("source_repository_mismatch")
 
-    # 5. Optional build_run linkage.
-    build_run_id: str | None = None
-    br_row = conn.execute(
-        "SELECT id FROM build_runs WHERE repository_id = ? AND provider = ? "
-        "AND external_run_id = ? AND attempt = ?",
-        (repo_row["id"], candidate["provider"],
-         candidate["external_run_id"], candidate["attempt"]),
-    ).fetchone()
-    if br_row is not None:
-        build_run_id = br_row["id"]
-
-    # 6. The artifact repository must be a canonical oci:// URI under the fixed
+    # 5. The artifact repository must be a canonical oci:// URI under the fixed
     #    Harbor origin and currently belong to an effective managed Project,
     #    resolved on the SAME connection (the Worker's terminal transaction).
     #    Phase G6: the legacy OCI allowlist no longer authorizes a verified
     #    link or a platform-built origin — only the current managed scope does.
-    #    Anything else must never create an artifact or a verified /
-    #    platform-built origin.
+    #    Anything else must never create an artifact, a BuildRun, a marker or a
+    #    verified / platform-built origin.
     artifact_repository_uri = _normalize_oci_repository_uri(
         candidate["artifact_repository_uri"]
     )
@@ -495,6 +484,104 @@ def write_trusted_build_source_link(
             "artifact repository is not a valid oci:// URI",
         )
         return _not_written("invalid_artifact_repository_uri")
+
+    # 6. Resolve the existing trusted-build-result Link by its stable identity
+    #    BEFORE creating a BuildRun or touching the Link/marker.  The incoming
+    #    result's own run identity must be complete and the one shared
+    #    attribution predicate must accept the full existing relationship.
+    from ..evidence_importer import (
+        _append_build_dq,
+        _find_build_run_id,
+        _source_link_id,
+        build_attribution_matches,
+        load_build_attribution,
+    )
+
+    incoming_provider = candidate["provider"]
+    incoming_run_id = candidate["external_run_id"]
+    incoming_attempt = candidate["attempt"]
+    incoming_digest_hex = str(candidate["digest_hex"])
+    identity_complete = (
+        isinstance(incoming_provider, str) and bool(incoming_provider)
+        and isinstance(incoming_run_id, str) and bool(incoming_run_id)
+        and isinstance(incoming_attempt, int)
+        and not isinstance(incoming_attempt, bool)
+        and incoming_attempt >= 1
+        and isinstance(source_revision_id, str) and bool(source_revision_id)
+    )
+    link_id = _source_link_id(
+        candidate["source_repository_uri"], candidate["commit_sha"],
+        artifact_repository_uri, incoming_digest_hex,
+        TRUSTED_BUILD_LINK_SOURCE,
+    )
+    existing_link = conn.execute(
+        "SELECT build_run_id, provider, external_run_id, attempt, "
+        "       source_revision_id, artifact_id FROM source_artifact_links "
+        "WHERE id = ?",
+        (link_id,),
+    ).fetchone()
+    existing_has_attribution = (
+        existing_link is not None
+        and (
+            existing_link["build_run_id"] is not None
+            or existing_link["provider"] is not None
+            or existing_link["external_run_id"] is not None
+            or existing_link["attempt"] is not None
+        )
+    )
+    conflict = False
+    if not identity_complete:
+        if not existing_has_attribution:
+            return _not_written("incomplete_run_identity")
+        conflict = True
+    elif existing_has_attribution:
+        incoming_build_run_id = _find_build_run_id(
+            conn,
+            repository_id=repo_row["id"],
+            provider=incoming_provider,
+            external_run_id=incoming_run_id,
+            attempt=incoming_attempt,
+        )
+        if incoming_build_run_id is None:
+            conflict = True
+        else:
+            loaded = load_build_attribution(conn, link_id)
+            expected = {
+                "link_id": link_id,
+                "link_source": TRUSTED_BUILD_LINK_SOURCE,
+                "source_repository_uri": candidate["source_repository_uri"],
+                "commit_sha": candidate["commit_sha"],
+                "artifact_id": existing_link["artifact_id"],
+                "artifact_repository_uri": artifact_repository_uri,
+                "digest_hex": incoming_digest_hex,
+                "digest_algorithm": "sha256",
+                "build_run_id": incoming_build_run_id,
+                "build_run_repository_id": repo_row["id"],
+                "provider": incoming_provider,
+                "external_run_id": incoming_run_id,
+                "attempt": incoming_attempt,
+                "revision_id": source_revision_id,
+                "revision_repository_id": repo_row["id"],
+                "revision_commit_sha": candidate["commit_sha"],
+            }
+            if loaded is None or not build_attribution_matches(
+                link=loaded["link"],
+                build_run=loaded["build_run"],
+                revision=loaded["revision"],
+                artifact=loaded["artifact"],
+                canonical_repository_uri=loaded["canonical_repository_uri"],
+                expected=expected,
+            ):
+                conflict = True
+    if conflict:
+        _append_build_dq(
+            dq_entries, target_key, "build_run_attribution_conflict",
+            str(incoming_run_id or "")[:64],
+            "trusted-build result run identity conflicts with the durable "
+            "Link attribution",
+            collector="trusted-build",
+        )
+        return _not_written("build_run_attribution_conflict")
 
     from ..project_scope import managed_scope_for_repository
 
@@ -509,7 +596,7 @@ def write_trusted_build_source_link(
         )
         return _not_written("artifact_repository_not_allowed")
 
-    # 7. Confirm-or-create the artifact by its immutable identity (repo + full
+    # 8. Confirm-or-create the artifact by its immutable identity (repo + full
     #    sha256 + platform-null).  Phase G6-R2: an existing row whose
     #    application_id is non-empty and different from the managed/source
     #    Application must fail closed — the generic ``_upsert_artifact_id``
@@ -538,7 +625,24 @@ def write_trusted_build_source_link(
         )
         return _not_written(artifact_failure)
 
-    # 8. Idempotent verified link upsert.
+    # 9. Verified BuildRun attribution only after every artifact URI/scope/
+    #    Application check passed.  A rejected result leaves no BuildRun or
+    #    marker behind.
+    from ..evidence_importer import _ensure_verified_build_run
+
+    build_run_id = _ensure_verified_build_run(
+        conn,
+        repository_id=repo_row["id"],
+        provider=str(candidate["provider"]),
+        external_run_id=candidate["external_run_id"],
+        attempt=candidate["attempt"],
+        revision_id=source_revision_id,
+        dq_entries=dq_entries,
+        dq_target_key=target_key,
+        dq_collector="trusted-build",
+    )
+
+    # 10. Idempotent verified link upsert.
     cand_dict: dict[str, object] = {
         "source_repository_uri": candidate["source_repository_uri"],
         "commit_sha": candidate["commit_sha"],
@@ -558,8 +662,15 @@ def write_trusted_build_source_link(
         now=now,
         created_by_operation_id=operation_id,
     )
+    from ..evidence_importer import (
+        _record_attribution_inconsistent,
+        _write_build_artifact_marker,
+    )
+    _write_build_artifact_marker(conn, link_id)
+    _record_attribution_inconsistent(
+        conn, link_id, dq_entries, target_key)
 
-    # 9. Link-C: keep artifact_origins consistent with the verified link.
+    # 11. Link-C: keep artifact_origins consistent with the verified link.
     assign_platform_built_origin_from_source_link(
         conn, artifact_id,
         operation_id=operation_id,
@@ -567,7 +678,7 @@ def write_trusted_build_source_link(
         target_key=target_key,
     )
 
-    # 9b. External-Origin Phase 6: mirror the verified source link into the
+    # 11b. External-Origin Phase 6: mirror the verified source link into the
     # platform-built path and recompute the current origin projection from the
     # active verified paths (design §8.4/§8.5).  The writer's own ``now`` is
     # passed through so the origin switch uses the SAME terminal-event time as

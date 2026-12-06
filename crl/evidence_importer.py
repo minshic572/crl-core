@@ -12,6 +12,7 @@ Handles:
 
 from __future__ import annotations
 
+import hashlib
 import json
 import sqlite3
 from typing import Any, Callable
@@ -607,6 +608,416 @@ def _source_link_id(
     return stable_id("scl", seed)
 
 
+TRUSTED_BUILD_LINK_SOURCES = frozenset({
+    "slsa-provenance",
+    "evidence-manifest",
+    "trusted-build-result",
+})
+
+_BUILD_ATTRIBUTION_LINK_COLUMNS = (
+    "id", "link_source", "evidence_record_id", "source_repository_uri",
+    "commit_sha", "artifact_id", "artifact_repository_uri", "digest_hex",
+    "build_run_id", "link_status", "provider", "external_run_id", "attempt",
+    "source_revision_id",
+)
+_BUILD_ATTRIBUTION_BUILD_RUN_COLUMNS = (
+    "id", "repository_id", "provider", "external_run_id", "attempt",
+    "revision_id",
+)
+_BUILD_ATTRIBUTION_REVISION_COLUMNS = (
+    "id", "repository_id", "commit_sha",
+)
+_BUILD_ATTRIBUTION_ARTIFACT_COLUMNS = (
+    "id", "repository_uri", "digest_algorithm", "digest_hex",
+)
+
+BUILD_ATTRIBUTION_LOADER_FIELDS = {
+    "link": frozenset(_BUILD_ATTRIBUTION_LINK_COLUMNS),
+    "build_run": frozenset(_BUILD_ATTRIBUTION_BUILD_RUN_COLUMNS),
+    "revision": frozenset(_BUILD_ATTRIBUTION_REVISION_COLUMNS),
+    "artifact": frozenset(_BUILD_ATTRIBUTION_ARTIFACT_COLUMNS),
+}
+
+BUILD_ATTRIBUTION_COMPARED_FIELDS = frozenset({
+    *(f"link.{column}" for column in _BUILD_ATTRIBUTION_LINK_COLUMNS
+      if column != "link_status"),
+    *(f"build_run.{column}" for column in _BUILD_ATTRIBUTION_BUILD_RUN_COLUMNS),
+    *(f"revision.{column}" for column in _BUILD_ATTRIBUTION_REVISION_COLUMNS),
+    *(f"artifact.{column}" for column in _BUILD_ATTRIBUTION_ARTIFACT_COLUMNS),
+    "canonical_repository_uri",
+    "stable_link_id",
+})
+
+BUILD_ATTRIBUTION_EXCLUDED_FIELDS = frozenset({
+    "link.link_status",
+    "build_run.status",
+    "build_run.conclusion",
+    "build_run.workflow_name",
+    "build_run.started_at",
+    "build_run.finished_at",
+    "link.observed_at",
+    "link.last_seen_at",
+})
+
+
+def build_attribution_relation(
+    *,
+    link_id: str,
+    link_source: str,
+    evidence_record_id: str | None,
+    build_run_id: str,
+    provider: str,
+    external_run_id: str,
+    attempt: int,
+    revision_id: str,
+    commit_sha: str,
+    artifact_id: str,
+    artifact_repository_uri: str,
+    digest_hex: str,
+) -> str:
+    """Deterministic A3 attribution binding for one concrete Link.
+
+    The binding covers the Link identity, BuildRun identity, Revision/Commit,
+    Artifact reference and OCI Subject.  Mutable link/run display metadata
+    (status, conclusion, workflow, times) is deliberately excluded.
+    """
+    payload = {
+        "v": 1,
+        "link_id": link_id,
+        "link_source": link_source,
+        "evidence_record_id": evidence_record_id or "",
+        "build_run_id": build_run_id,
+        "provider": provider,
+        "external_run_id": external_run_id,
+        "attempt": int(attempt),
+        "revision_id": revision_id,
+        "commit_sha": commit_sha,
+        "artifact_id": artifact_id,
+        "artifact_repository_uri": artifact_repository_uri,
+        "digest_hex": digest_hex,
+        "subject_repository_uri": artifact_repository_uri,
+        "subject_digest_hex": digest_hex,
+    }
+    seed = json.dumps(payload, sort_keys=True, separators=(",", ":"))
+    return "a3:" + hashlib.sha256(seed.encode("utf-8")).hexdigest()
+
+
+def _find_build_run_id(
+    conn: sqlite3.Connection,
+    *,
+    repository_id: str,
+    provider: str,
+    external_run_id: str,
+    attempt: int,
+) -> str | None:
+    row = conn.execute(
+        "SELECT id FROM build_runs WHERE repository_id = ? AND provider = ? "
+        "AND external_run_id = ? AND attempt = ?",
+        (repository_id, provider, external_run_id, attempt),
+    ).fetchone()
+    return row["id"] if row is not None else None
+
+
+def load_build_attribution(
+    conn: sqlite3.Connection,
+    link_id: str,
+) -> dict[str, Any] | None:
+    """Load every row needed by the single attribution predicate."""
+    link = conn.execute(
+        "SELECT " + ", ".join(_BUILD_ATTRIBUTION_LINK_COLUMNS)
+        + " FROM source_artifact_links WHERE id = ?",
+        (link_id,),
+    ).fetchone()
+    if link is None or link["build_run_id"] is None:
+        return None
+    build_run = conn.execute(
+        "SELECT " + ", ".join(_BUILD_ATTRIBUTION_BUILD_RUN_COLUMNS)
+        + " FROM build_runs WHERE id = ?",
+        (link["build_run_id"],),
+    ).fetchone()
+    if build_run is None or build_run["revision_id"] is None:
+        return None
+    revision = conn.execute(
+        "SELECT " + ", ".join(_BUILD_ATTRIBUTION_REVISION_COLUMNS)
+        + " FROM source_revisions WHERE id = ?",
+        (build_run["revision_id"],),
+    ).fetchone()
+    artifact = conn.execute(
+        "SELECT " + ", ".join(_BUILD_ATTRIBUTION_ARTIFACT_COLUMNS)
+        + " FROM artifacts WHERE id = ?",
+        (link["artifact_id"],),
+    ).fetchone()
+    repository = conn.execute(
+        "SELECT canonical_uri FROM repositories WHERE id = ?",
+        (build_run["repository_id"],),
+    ).fetchone()
+    if revision is None or artifact is None or repository is None:
+        return None
+    return {
+        "link": link,
+        "build_run": build_run,
+        "revision": revision,
+        "artifact": artifact,
+        "canonical_repository_uri": repository["canonical_uri"],
+    }
+
+
+def build_attribution_matches(
+    *,
+    link: Any,
+    build_run: Any,
+    revision: Any,
+    artifact: Any,
+    canonical_repository_uri: str | None,
+    expected: dict[str, Any] | None = None,
+) -> bool:
+    """Single complete-attribution predicate shared by every writer.
+
+    The predicate compares the concrete Link identity, the canonical source
+    Repository URI, Commit, Artifact reference, OCI subject, BuildRun identity
+    and Revision.  Mutable display/run metadata is intentionally excluded.
+    """
+    if link is None or build_run is None or revision is None \
+            or artifact is None or not canonical_repository_uri:
+        return False
+    if link["build_run_id"] != build_run["id"]:
+        return False
+    if link["provider"] != build_run["provider"]:
+        return False
+    if link["external_run_id"] != build_run["external_run_id"]:
+        return False
+    if link["attempt"] != build_run["attempt"]:
+        return False
+    if link["source_revision_id"] != build_run["revision_id"]:
+        return False
+    if build_run["revision_id"] != revision["id"]:
+        return False
+    if revision["repository_id"] != build_run["repository_id"]:
+        return False
+    if link["artifact_id"] != artifact["id"]:
+        return False
+    if link["artifact_repository_uri"] != artifact["repository_uri"]:
+        return False
+    if link["digest_hex"] != artifact["digest_hex"]:
+        return False
+    if artifact["digest_algorithm"] != "sha256":
+        return False
+    if link["source_repository_uri"] != canonical_repository_uri:
+        return False
+    if link["commit_sha"] != revision["commit_sha"]:
+        return False
+    if link["id"] != _source_link_id(
+        link["source_repository_uri"], link["commit_sha"],
+        link["artifact_repository_uri"], link["digest_hex"],
+        link["link_source"],
+    ):
+        return False
+    values = {
+        "link_id": link["id"],
+        "link_source": link["link_source"],
+        "evidence_record_id": link["evidence_record_id"],
+        "source_repository_uri": link["source_repository_uri"],
+        "commit_sha": link["commit_sha"],
+        "artifact_id": link["artifact_id"],
+        "artifact_repository_uri": link["artifact_repository_uri"],
+        "digest_hex": link["digest_hex"],
+        "digest_algorithm": artifact["digest_algorithm"],
+        "build_run_id": build_run["id"],
+        "build_run_repository_id": build_run["repository_id"],
+        "provider": build_run["provider"],
+        "external_run_id": build_run["external_run_id"],
+        "attempt": build_run["attempt"],
+        "revision_id": revision["id"],
+        "revision_repository_id": revision["repository_id"],
+        "revision_commit_sha": revision["commit_sha"],
+    }
+    if expected:
+        for key, value in expected.items():
+            if values.get(key) != value:
+                return False
+    return True
+
+
+def _append_build_dq(
+    dq_entries: list[dict[str, Any]],
+    target_key: str,
+    issue_code: str,
+    external_ref: Any,
+    message: str,
+    *,
+    collector: str = "oci_evidence",
+    resource_kind: str = "build_run",
+) -> None:
+    ref = external_ref if isinstance(external_ref, str) and external_ref else None
+    dq_entries.append({
+        "collector": collector,
+        "target_key": target_key,
+        "resource_kind": resource_kind,
+        "external_ref": ref,
+        "issue_code": issue_code,
+        "message": message[:1024],
+    })
+
+
+def _ensure_verified_build_run(
+    conn: sqlite3.Connection,
+    *,
+    repository_id: str,
+    provider: str | None,
+    external_run_id: Any,
+    attempt: Any,
+    revision_id: str | None,
+    dq_entries: list[dict[str, Any]],
+    dq_target_key: str,
+    dq_collector: str = "oci_evidence",
+    dq_resource_kind: str = "build_run",
+) -> str | None:
+    """Return the BuildRun ID for a complete verified run identity.
+
+    Creates a ``status='unknown'`` BuildRun when none exists.  A run identity
+    without a provider, external run ID, positive attempt or Revision yields no
+    BuildRun (attempt is never defaulted).  When the BuildRun already carries a
+    different non-empty Revision, the first Revision stays fixed, the conflict
+    is recorded and no attribution is returned.
+    """
+    if not isinstance(provider, str) or not provider:
+        return None
+    if not isinstance(external_run_id, str) or not external_run_id:
+        return None
+    if isinstance(attempt, bool) or not isinstance(attempt, int) or attempt < 1:
+        return None
+    if not isinstance(revision_id, str) or not revision_id:
+        return None
+
+    existing = conn.execute(
+        "SELECT id, revision_id FROM build_runs "
+        "WHERE repository_id = ? AND provider = ? "
+        "AND external_run_id = ? AND attempt = ?",
+        (repository_id, provider, external_run_id, attempt),
+    ).fetchone()
+    if existing is not None:
+        existing_revision = existing["revision_id"]
+        if existing_revision is not None and existing_revision != revision_id:
+            _append_build_dq(
+                dq_entries, dq_target_key, "build_run_revision_conflict",
+                external_run_id,
+                "verified Commit does not match the BuildRun's fixed Revision",
+                collector=dq_collector,
+                resource_kind=dq_resource_kind,
+            )
+            return None
+        if existing_revision is None:
+            conn.execute(
+                "UPDATE build_runs SET revision_id = ? WHERE id = ?",
+                (revision_id, existing["id"]),
+            )
+        return existing["id"]
+
+    build_id = stable_id(
+        "build",
+        f"{repository_id}:{provider}:{external_run_id}:{attempt}",
+    )
+    conn.execute(
+        "INSERT INTO build_runs (id, repository_id, revision_id, provider, "
+        "external_run_id, attempt, workflow_name, status, conclusion, "
+        "started_at, finished_at) VALUES (?, ?, ?, ?, ?, ?, NULL, 'unknown', "
+        "NULL, NULL, NULL)",
+        (build_id, repository_id, revision_id, provider, external_run_id,
+         attempt),
+    )
+    return build_id
+
+
+def _write_build_artifact_marker(
+    conn: sqlite3.Connection,
+    link_id: str,
+) -> bool:
+    """Write the A3 marker for one verified, fully consistent Link."""
+    loaded = load_build_attribution(conn, link_id)
+    if loaded is None:
+        return False
+    link = loaded["link"]
+    if link["link_status"] != "verified":
+        return False
+    if link["link_source"] not in TRUSTED_BUILD_LINK_SOURCES:
+        return False
+    if not build_attribution_matches(
+        link=link,
+        build_run=loaded["build_run"],
+        revision=loaded["revision"],
+        artifact=loaded["artifact"],
+        canonical_repository_uri=loaded["canonical_repository_uri"],
+    ):
+        return False
+    build_run = loaded["build_run"]
+    revision = loaded["revision"]
+    relation = build_attribution_relation(
+        link_id=link["id"],
+        link_source=link["link_source"],
+        evidence_record_id=link["evidence_record_id"],
+        build_run_id=build_run["id"],
+        provider=build_run["provider"],
+        external_run_id=build_run["external_run_id"],
+        attempt=build_run["attempt"],
+        revision_id=revision["id"],
+        commit_sha=link["commit_sha"],
+        artifact_id=link["artifact_id"],
+        artifact_repository_uri=link["artifact_repository_uri"],
+        digest_hex=link["digest_hex"],
+    )
+    conn.execute(
+        "INSERT OR IGNORE INTO build_artifacts "
+        "(build_run_id, artifact_id, relation) VALUES (?, ?, ?)",
+        (build_run["id"], link["artifact_id"], relation),
+    )
+    return True
+
+
+def _identity_complete(
+    provider: Any,
+    external_run_id: Any,
+    attempt: Any,
+    revision_id: Any,
+) -> bool:
+    return (
+        isinstance(provider, str) and bool(provider)
+        and isinstance(external_run_id, str) and bool(external_run_id)
+        and isinstance(attempt, int) and not isinstance(attempt, bool)
+        and attempt >= 1
+        and isinstance(revision_id, str) and bool(revision_id)
+    )
+
+
+def _record_attribution_inconsistent(
+    conn: sqlite3.Connection,
+    link_id: str,
+    dq_entries: list[dict[str, Any]],
+    dq_target_key: str,
+) -> None:
+    loaded = load_build_attribution(conn, link_id)
+    if loaded is not None and build_attribution_matches(
+        link=loaded["link"],
+        build_run=loaded["build_run"],
+        revision=loaded["revision"],
+        artifact=loaded["artifact"],
+        canonical_repository_uri=loaded["canonical_repository_uri"],
+    ):
+        return
+    link = conn.execute(
+        "SELECT build_run_id FROM source_artifact_links WHERE id = ?",
+        (link_id,),
+    ).fetchone()
+    if link is None or link["build_run_id"] is None:
+        return
+    _append_build_dq(
+        dq_entries, dq_target_key,
+        "build_run_attribution_inconsistent",
+        link_id,
+        "Link attribution does not match its referenced BuildRun/Revision/"
+        "Artifact/Repository",
+    )
+
+
 def _upsert_link_row(
     conn: sqlite3.Connection,
     cand: dict[str, Any],
@@ -623,6 +1034,7 @@ def _upsert_link_row(
     verification_record_id: str | None,
     now: str,
     created_by_operation_id: str | None = None,
+    preserve_provenance: bool = False,
 ) -> str:
     """Idempotently upsert one source_artifact_links row. Returns the link ID."""
     link_id = _source_link_id(
@@ -631,31 +1043,34 @@ def _upsert_link_row(
     )
     existing = conn.execute(
         "SELECT link_status, link_reason, evidence_record_id, "
-        "verification_record_id FROM source_artifact_links WHERE id = ?",
+        "verification_record_id, source_revision_id, build_run_id, provider, "
+        "external_run_id, attempt FROM source_artifact_links WHERE id = ?",
         (link_id,),
     ).fetchone()
 
     if existing:
-        if existing["link_status"] == "verified" and link_status == "not_verified":
-            # Trust invariant: an explicit ``verified`` proof is durable.  A
-            # later batch without a matching verification (ordinary re-scan)
-            # is not proof revocation, so it must not downgrade the row or
-            # clear the proof backrefs.  Only a new explicit ``verified``
-            # upgrade or an explicit ``rejected`` / ``execution_error`` may
-            # replace the status (those signals are written via the other
-            # branch below).  Refresh only the resolvable projection columns
-            # and last_seen_at here.
+        if preserve_provenance or (
+            existing["link_status"] == "verified"
+            and link_status == "not_verified"
+        ):
+            # A durable verified proof, its provenance pointers and its
+            # attribution tuple stay unchanged; a conflicting or incomplete
+            # re-verification only refreshes the observation time.
             conn.execute(
-                "UPDATE source_artifact_links SET "
-                "source_revision_id = ?, build_run_id = ?, provider = ?, "
-                "external_run_id = ?, attempt = ?, last_seen_at = ?, "
-                "created_by_operation_id = ? "
-                "WHERE id = ?",
-                (source_revision_id, build_run_id, provider,
-                 cand.get("external_run_id"), cand.get("attempt"),
-                 now, created_by_operation_id, link_id),
+                "UPDATE source_artifact_links SET last_seen_at = ?, "
+                "created_by_operation_id = ? WHERE id = ?",
+                (now, created_by_operation_id, link_id),
             )
         else:
+            allow_fill = existing["link_status"] != "verified" \
+                if link_status != "verified" else True
+
+            def _protected(column: str, incoming: Any) -> Any:
+                current = existing[column]
+                if current not in (None, ""):
+                    return current
+                return incoming if allow_fill else None
+
             conn.execute(
                 "UPDATE source_artifact_links SET "
                 "source_revision_id = ?, build_run_id = ?, provider = ?, "
@@ -664,8 +1079,11 @@ def _upsert_link_row(
                 "verification_record_id = ?, last_seen_at = ?, "
                 "created_by_operation_id = ? "
                 "WHERE id = ?",
-                (source_revision_id, build_run_id, provider,
-                 cand.get("external_run_id"), cand.get("attempt"),
+                (_protected("source_revision_id", source_revision_id),
+                 _protected("build_run_id", build_run_id),
+                 _protected("provider", provider),
+                 _protected("external_run_id", cand.get("external_run_id")),
+                 _protected("attempt", cand.get("attempt")),
                  link_status, link_reason, evidence_id,
                  verification_record_id, now, created_by_operation_id,
                  link_id),
@@ -752,6 +1170,8 @@ def _upsert_source_artifact_links(
             source_revision_id: str | None = None
             build_run_id: str | None = None
             link_reason: str | None = None
+            preserve_provenance = False
+            verified_candidate = False
 
             repo_row = conn.execute(
                 "SELECT id, provider FROM repositories WHERE canonical_uri = ?",
@@ -783,7 +1203,120 @@ def _upsert_source_artifact_links(
                     source_revision_id = rev_row["id"]
                     run_id = cand.get("external_run_id")
                     attempt = cand.get("attempt")
-                    if provider and run_id and attempt is not None:
+                    verified_candidate = verified_by_batch
+                    if verified_candidate:
+                        incoming_complete = _identity_complete(
+                            provider, run_id, attempt, source_revision_id)
+                        link_id = _source_link_id(
+                            cand["source_repository_uri"], cand["commit_sha"],
+                            repository_uri, digest_hex, cand["link_source"],
+                        )
+                        existing_link = conn.execute(
+                            "SELECT link_status, source_revision_id, "
+                            "       build_run_id, provider, external_run_id, "
+                            "       attempt FROM source_artifact_links "
+                            "WHERE id = ?",
+                            (link_id,),
+                        ).fetchone()
+                        incoming_build_run_id = (
+                            _find_build_run_id(
+                                conn,
+                                repository_id=repo_row["id"],
+                                provider=provider,
+                                external_run_id=run_id,
+                                attempt=attempt,
+                            ) if incoming_complete else None
+                        )
+                        existing_has_attribution = (
+                            existing_link is not None
+                            and (
+                                existing_link["build_run_id"] is not None
+                                or existing_link["provider"] is not None
+                                or existing_link["external_run_id"] is not None
+                                or existing_link["attempt"] is not None
+                            )
+                        )
+                        if not existing_has_attribution:
+                            if incoming_complete:
+                                build_run_id = _ensure_verified_build_run(
+                                    conn,
+                                    repository_id=repo_row["id"],
+                                    provider=provider,
+                                    external_run_id=run_id,
+                                    attempt=attempt,
+                                    revision_id=source_revision_id,
+                                    dq_entries=dq_entries,
+                                    dq_target_key=dq_target_key,
+                                )
+                        else:
+                            conflict = (
+                                not incoming_complete
+                                or incoming_build_run_id is None
+                            )
+                            if not conflict:
+                                loaded = load_build_attribution(conn, link_id)
+                                expected = {
+                                    "link_id": link_id,
+                                    "link_source": cand["link_source"],
+                                    "source_repository_uri":
+                                        cand["source_repository_uri"],
+                                    "commit_sha": cand["commit_sha"],
+                                    "artifact_id": artifact_id,
+                                    "artifact_repository_uri": repository_uri,
+                                    "digest_hex": digest_hex,
+                                    "digest_algorithm": "sha256",
+                                    "build_run_id": incoming_build_run_id,
+                                    "build_run_repository_id": repo_row["id"],
+                                    "provider": provider,
+                                    "external_run_id": run_id,
+                                    "attempt": attempt,
+                                    "revision_id": source_revision_id,
+                                    "revision_repository_id": repo_row["id"],
+                                    "revision_commit_sha": cand["commit_sha"],
+                                }
+                                if loaded is None or not build_attribution_matches(
+                                    link=loaded["link"],
+                                    build_run=loaded["build_run"],
+                                    revision=loaded["revision"],
+                                    artifact=loaded["artifact"],
+                                    canonical_repository_uri=loaded[
+                                        "canonical_repository_uri"],
+                                    expected=expected,
+                                ):
+                                    conflict = True
+                                    if loaded is not None and \
+                                            loaded["revision"]["id"] \
+                                            != source_revision_id:
+                                        _append_build_dq(
+                                            dq_entries, dq_target_key,
+                                            "build_run_revision_conflict",
+                                            str(run_id or "")[:64],
+                                            "verified Commit does not match "
+                                            "the BuildRun's fixed Revision",
+                                        )
+                            if conflict:
+                                preserve_provenance = True
+                                build_run_id = existing_link["build_run_id"]
+                                _append_build_dq(
+                                    dq_entries, dq_target_key,
+                                    "build_run_attribution_conflict",
+                                    str(run_id or "")[:64],
+                                    "verified run identity is incomplete or "
+                                    "conflicts with the durable Link "
+                                    "attribution",
+                                )
+                            else:
+                                build_run_id = _ensure_verified_build_run(
+                                    conn,
+                                    repository_id=repo_row["id"],
+                                    provider=provider,
+                                    external_run_id=run_id,
+                                    attempt=attempt,
+                                    revision_id=source_revision_id,
+                                    dq_entries=dq_entries,
+                                    dq_target_key=dq_target_key,
+                                )
+                    elif provider and run_id and attempt is not None:
                         br_row = conn.execute(
                             "SELECT id FROM build_runs WHERE repository_id = ? "
                             "AND provider = ? AND external_run_id = ? AND attempt = ?",
@@ -792,7 +1325,7 @@ def _upsert_source_artifact_links(
                         if br_row is not None:
                             build_run_id = br_row["id"]
 
-            link_status = "verified" if (verified_by_batch and link_reason is None) else "not_verified"
+            link_status = "verified" if verified_candidate else "not_verified"
             link_id = _upsert_link_row(
                 conn, cand, artifact_id, repository_uri, digest_hex,
                 source_revision_id=source_revision_id,
@@ -803,10 +1336,15 @@ def _upsert_source_artifact_links(
                 evidence_id=evidence_id,
                 verification_record_id=None,
                 now=now,
+                preserve_provenance=preserve_provenance,
             )
             touched_ids.append(link_id)
-            if link_status == "verified":
+            if link_status == "verified" and not preserve_provenance:
                 pending_verified.append(link_id)
+                if build_run_id is not None:
+                    _write_build_artifact_marker(conn, link_id)
+            _record_attribution_inconsistent(
+                conn, link_id, dq_entries, dq_target_key)
         except Exception as exc:
             _append_dq(
                 dq_entries, dq_target_key, "source_link_execution_error",

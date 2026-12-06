@@ -356,7 +356,7 @@ def import_source_batch(
             origin_start = len(data_quality_issues)
             imported, recomputed_artifact_ids = _import_source_tx(
                 conn, batch, target_key, origin_collector,
-                data_quality_issues,
+                data_quality_issues, collector=collector,
             )
             records_imported = imported
 
@@ -501,6 +501,8 @@ def _import_source_tx(
     origin_target_key: str,
     origin_collector: str,
     data_quality_issues: list[dict[str, Any]],
+    *,
+    collector: str | None = None,
 ) -> tuple[int, set[str]]:
     """Canonical application/repository/revision/run upserts inside the
     caller's transaction.  Returns ``(records_imported, recomputed_artifact_ids)``
@@ -610,15 +612,27 @@ def _import_source_tx(
                     "data-quality candidate"
                 )
             existing_build = conn.execute(
-                "SELECT id FROM build_runs "
+                "SELECT id, revision_id FROM build_runs "
                 "WHERE repository_id = ? AND provider = ? "
                 "AND external_run_id = ? AND attempt = ?",
                 (repo_id, run.provider, run.external_run_id, run.attempt),
             ).fetchone()
             if existing_build:
+                if existing_build["revision_id"] is not None \
+                        and existing_build["revision_id"] != revision_id:
+                    data_quality_issues.append({
+                        "collector": collector or origin_collector,
+                        "target_key": origin_target_key,
+                        "resource_kind": "workflow_run",
+                        "external_ref": run.external_run_id,
+                        "issue_code": "build_run_revision_conflict",
+                        "message": (
+                            "CI run head_sha does not match the BuildRun's "
+                            "fixed Revision"),
+                    })
                 conn.execute(
                     "UPDATE build_runs SET "
-                    "revision_id = COALESCE(?, revision_id), "
+                    "revision_id = COALESCE(revision_id, ?), "
                     "workflow_name = COALESCE(?, workflow_name), "
                     "status = ?, conclusion = ?, "
                     "started_at = COALESCE(?, started_at), "

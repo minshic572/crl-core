@@ -1470,22 +1470,51 @@
     if (query) { url += "?revision=" + encodeURIComponent(query); }
     buildsList.innerHTML = '<div class="empty-state"><p>Loading&hellip;</p></div>';
     fetchJSON(url)
-      .then(function (data) { renderBuilds(data.builds || []); })
+      .then(function (data) { renderBuilds(data); })
       .catch(function (err) {
         buildsList.innerHTML =
           '<div class="error-state"><p>Failed to load: ' + escHtml(err.message) + "</p></div>";
       });
   }
 
-  function renderBuilds(builds) {
+  function buildArtifactStateClass(state) {
+    if (state === "verified") return "success";
+    if (state === "partial_evidence") return "warning";
+    if (state === "unverified_only") return "info";
+    return "default";
+  }
+
+  function renderBuilds(data) {
+    var builds = (data && data.builds) || [];
+    var missing = (data && data.missingBuilds) || {};
+    var missingRows = [
+      ["Unresolvable head SHA", missing.unresolvableHeadSha],
+      ["Unresolvable source commit", missing.unresolvableSourceCommit],
+      ["Build/Revision conflict", missing.buildRunRevisionConflict],
+      ["Attribution conflict", missing.buildRunAttributionConflict],
+      ["Attribution inconsistent", missing.buildRunAttributionInconsistent],
+    ];
+    var html = "";
+    if (missingRows.some(function (row) { return row[1] > 0; })) {
+      html += '<div class="detail-card"><h3>Missing Build Data</h3><dl>';
+      missingRows.forEach(function (row) {
+        if (row[1] > 0) {
+          html += "<dt>" + escHtml(row[0]) + "</dt><dd>" +
+            escHtml(String(row[1])) + " active</dd>";
+        }
+      });
+      html += "</dl></div>";
+    }
+
     if (!builds.length) {
-      buildsList.innerHTML =
-        '<div class="empty-state"><h3>No Build Runs</h3><p>Sync Gitea to see build runs here.</p></div>';
+      buildsList.innerHTML = html +
+        '<div class="empty-state"><h3>No Build Runs</h3>' +
+        "<p>Sync Gitea to see build runs here.</p></div>";
       return;
     }
 
-    var html = "";
     builds.forEach(function (b) {
+      var state = b.artifactState || "not_observed";
       html += '<div class="detail-card">';
       html += '<h3>' + escHtml(b.workflowName || "Workflow #" + b.externalRunId) + "</h3>";
       html += "<dl>";
@@ -1493,11 +1522,52 @@
       html += "<dt>Status</dt><dd>" + badge(b.status, statusBadgeClass(b.status, b.conclusion)) + "</dd>";
       if (b.conclusion) html += "<dt>Conclusion</dt><dd>" + escHtml(b.conclusion) + "</dd>";
       html += "<dt>Provider</dt><dd>" + badge(b.provider, b.provider) + "</dd>";
+      if (b.commitSha) html += "<dt>Commit</dt><dd><code>" + escHtml(b.commitSha) + "</code></dd>";
       if (b.startedAt) html += "<dt>Started</dt><dd>" + escHtml(b.startedAt) + "</dd>";
       if (b.finishedAt) html += "<dt>Finished</dt><dd>" + escHtml(b.finishedAt) + "</dd>";
       html += "<dt>Repository</dt><dd><code>" + escHtml(b.repository.canonicalUri) + "</code>" + extLink(b.repository.webUrl) + "</dd>";
       if (b.application) html += "<dt>Application</dt><dd>" + escHtml(b.application.displayName || b.application.slug) + "</dd>";
+      html += "<dt>Artifact State</dt><dd>" +
+        badge(state, buildArtifactStateClass(state)) + "</dd>";
+      html += "<dt>Verified Artifacts</dt><dd>" +
+        escHtml(String(b.artifactCount || 0)) + "</dd>";
+      if (b.unverifiedRelationCount > 0) {
+        html += "<dt>Unverified Relations</dt><dd>" +
+          escHtml(String(b.unverifiedRelationCount)) + "</dd>";
+      }
       html += "<dt>Platform ID</dt><dd><code>" + escHtml(b.id) + "</code></dd></dl>";
+
+      if (b.artifacts && b.artifacts.length) {
+        html += '<h4>Build Outputs</h4>';
+        b.artifacts.forEach(function (art) {
+          var digestShort = art.digest ? art.digest.substring(0, 19) + "..." : "unknown";
+          html += '<div class="detail-card">';
+          html += '<h3><code class="mono-block">' + escHtml(digestShort) +
+            "</code></h3>";
+          html += "<dl>";
+          html += "<dt>Repository</dt><dd><code>" + escHtml(art.repositoryUri) + "</code></dd>";
+          html += '<dt>Digest</dt><dd><code class="break-all">' + escHtml(art.digest) + "</code></dd>";
+          if (art.platforms && art.platforms.length) {
+            html += "<dt>Platform</dt><dd>" + escHtml(art.platforms.join(", ")) + "</dd>";
+          }
+          if (art.mediaType) {
+            html += "<dt>Media Type</dt><dd><code>" + escHtml(art.mediaType) + "</code></dd>";
+          }
+          html += "<dt>Link Sources</dt><dd>";
+          (art.linkSources || []).forEach(function (source) {
+            html += badge(source, "default") + " ";
+          });
+          html += "</dd></dl>";
+          html += '<button type="button" class="btn" data-build-artifact-id="' +
+            escHtml(art.id) + '">View Artifact</button>';
+          html += "</div>";
+        });
+      } else {
+        var note = state === "unverified_only"
+          ? "Only unverified relations are marked for this build."
+          : "No verified artifacts observed for this build.";
+        html += '<p class="obs-note">' + escHtml(note) + "</p>";
+      }
       html += "</div>";
     });
 
@@ -3435,6 +3505,16 @@
       if (opBtn && isValidArtifactId(opBtn.getAttribute("data-origin-paths-id"))) {
         openArtifactOriginPaths(opBtn.getAttribute("data-origin-paths-id"));
       }
+    });
+  }
+  if (buildsList && buildsList.addEventListener) {
+    buildsList.addEventListener("click", function (e) {
+      var btn = drillDownClosest(e.target, buildsList, "data-build-artifact-id");
+      if (!btn) return;
+      var artifactId = btn.getAttribute("data-build-artifact-id");
+      if (!isValidArtifactId(artifactId)) return;
+      showView(viewArtifacts);
+      openArtifactEvidenceCompletion(artifactId);
     });
   }
   if (artifactEvidenceOperations && artifactEvidenceOperations.addEventListener) {
