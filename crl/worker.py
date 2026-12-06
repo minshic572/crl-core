@@ -2715,6 +2715,19 @@ class Worker:
         except OSError:
             pass
 
+        verifier_client = None
+        verifier_url = getattr(self._config, "verifier_url", None)
+        verifier_token = getattr(self._config, "verifier_token", None)
+        if verifier_url and verifier_token:
+            from .verifier_client import VerifierClient
+
+            verifier_client = VerifierClient(
+                verifier_url=verifier_url,
+                verifier_token=verifier_token,
+                timeout_seconds=getattr(
+                    self._config, "evidence_verifier_timeout_seconds", 30),
+            )
+
         summaries: list[dict[str, Any]] = []
         for entry, key in targeted:
             try:
@@ -2725,6 +2738,7 @@ class Worker:
                     max_object_bytes=selection_doc.limits.max_response_bytes,
                     evidence_lock_dir=evidence_lock_dir,
                     target_key=key,
+                    verifier_client=verifier_client,
                 )
             except Exception:
                 engine = {"status": "failed",

@@ -160,6 +160,96 @@ _SOURCE_LINK_SOURCES = frozenset({
 # bound, mirroring the migration 008 CHECK constraints.
 _FULL_HEX = set("0123456789abcdef")
 
+# Link-A data-quality redaction.  A Link-A diagnostic may quote an externally
+# supplied source URI, commit or Provider private identifier, so every Link-A
+# DQ field is replaced as a whole with a fixed category text that never depends
+# on the input.  The fixed mapping lives here because this module owns the
+# Link-A issue codes; persistence and read surfaces reuse it.
+LINK_A_COLLECTOR = "oci_evidence"
+LINK_A_RESOURCE_KIND = "source_artifact_link"
+LINK_A_REDACTED_EXTERNAL_REF = "source-artifact-link:redacted"
+
+_LINK_A_MESSAGES: dict[str, str] = {
+    "invalid_source_uri":
+        "Source repository URI rejected for source-artifact linking",
+    "missing_git_commit":
+        "Source commit is missing from the Link-A evidence identity",
+    "invalid_git_commit":
+        "Source commit is not a full lowercase 40- or 64-character hex SHA",
+    "source_subject_no_artifact":
+        "Link-A evidence subject does not match the target artifact",
+    "malformed_predicate":
+        "Link-A evidence predicate is malformed",
+    "malformed_resolved_dependency":
+        "Link-A evidence resolved dependency is malformed",
+    "invocation_id_parse_failed":
+        "Link-A build invocation metadata is malformed",
+    "invalid_statement":
+        "Link-A evidence statement is invalid",
+    "digest_mismatch":
+        "Link-A evidence digest does not match the target artifact",
+    "unresolvable_source_commit":
+        "Source commit is not in the Source Revision projection",
+    "source_link_execution_error":
+        "Source artifact link write failed",
+    "source_conflict":
+        "Source artifact link has conflicting commit identities",
+}
+
+_LINK_A_DEFAULT_MESSAGE = "Source artifact link diagnostic detail withheld"
+
+
+def link_a_dq_message(issue_code: str) -> str:
+    """Return the fixed, category-only message for a Link-A issue code."""
+    return _LINK_A_MESSAGES.get(issue_code, _LINK_A_DEFAULT_MESSAGE)
+
+
+def is_link_a_dq(collector: Any, resource_kind: Any, issue_code: Any) -> bool:
+    """Return True only for the Link-A discovery DQ projection.
+
+    The exact boundary is ``collector='oci_evidence'`` and
+    ``resource_kind='source_artifact_link'``.  Issue-code membership is not a
+    cross-collector fallback: Link-D / trusted-build rows share the same
+    resource kind and some issue codes, and their diagnostic text must remain
+    observable.
+    """
+    return (
+        collector == LINK_A_COLLECTOR
+        and resource_kind == LINK_A_RESOURCE_KIND
+    )
+
+
+def redact_link_a_dq_fields(
+    collector: str,
+    resource_kind: str,
+    issue_code: str,
+    message: Any,
+    external_ref: Any,
+) -> tuple[Any, Any]:
+    """Replace Link-A ``message`` / ``external_ref`` as whole fields."""
+    if not is_link_a_dq(collector, resource_kind, issue_code):
+        return message, external_ref
+    return link_a_dq_message(issue_code), LINK_A_REDACTED_EXTERNAL_REF
+
+
+def link_a_dq_external_ref_is_safe(
+    external_ref: Any, dq_id: Any = None,
+) -> bool:
+    """Return True only for the exact approved external reference.
+
+    The approved values are the bare canonical token or the canonical token
+    suffixed with this exact row's DQ ID.  Any other text, including a
+    canonical prefix with an unapproved suffix or another row's ID, is not
+    approved.
+    """
+    if not isinstance(external_ref, str):
+        return False
+    if external_ref == LINK_A_REDACTED_EXTERNAL_REF:
+        return True
+    if not isinstance(dq_id, str):
+        return False
+    return external_ref == f"{LINK_A_REDACTED_EXTERNAL_REF}:{dq_id}"
+
 
 @dataclass(slots=True)
 class SourceArtifactCandidate:
@@ -296,9 +386,16 @@ def _parse_invocation_id(invocation_id: Any) -> tuple[str | None, int | None]:
 
 
 def _issue(issue_code: str, message: str, external_ref: Any = None) -> dict[str, Any]:
-    """Build a DQ-like issue dict for the caller."""
-    ref = external_ref if isinstance(external_ref, str) and external_ref else None
-    return {"issue_code": issue_code, "message": message, "external_ref": ref}
+    """Build a fixed, source-free DQ-like issue dict for the caller."""
+    safe_message, safe_ref = redact_link_a_dq_fields(
+        LINK_A_COLLECTOR, LINK_A_RESOURCE_KIND, issue_code, message,
+        external_ref)
+    ref = safe_ref if isinstance(safe_ref, str) and safe_ref else None
+    return {
+        "issue_code": issue_code,
+        "message": safe_message,
+        "external_ref": ref,
+    }
 
 
 def _extract_slsa_candidates(

@@ -43,6 +43,7 @@ _EVIDENCE_REFERRER_MEDIA_TYPES = frozenset({
 _EVIDENCE_LAYER_MEDIA_TYPES = frozenset({
     "application/vnd.dsse.envelope.v1+json",
     "application/vnd.in-toto+json",
+    "application/vnd.dev.sigstore.bundle.v0.3+json",
 })
 
 _LAYER_MEDIA_MAX_LENGTH = 256

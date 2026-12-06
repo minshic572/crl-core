@@ -72,6 +72,7 @@ from .config_facade import (
 from .config_v2 import ConfigV2Error, ValidatedConfigDocument, load_config_auto
 from . import database
 from .database import connect, migrate  # used in main()
+from .dsse_parser import redact_link_a_dq_fields
 from .models import Summary
 from .application_identity import (
     DEFAULT_APPLICATION,
@@ -1652,14 +1653,18 @@ class _Handler(ReadDeadlineHandlerMixin, BaseHTTPRequestHandler):
 
         issues = []
         for row in rows:
+            message, external_ref = redact_link_a_dq_fields(
+                row["collector"], row["resource_kind"], row["issue_code"],
+                row["message"], row["external_ref"],
+            )
             issues.append({
                 "id": row["id"],
                 "collector": row["collector"],
                 "targetKey": row["target_key"],
                 "resourceKind": row["resource_kind"],
-                "externalRef": row["external_ref"],
+                "externalRef": external_ref,
                 "issueCode": row["issue_code"],
-                "message": row["message"],
+                "message": message,
                 "firstSeenAt": row["first_seen_at"],
                 "lastSeenAt": row["last_seen_at"],
                 "occurrenceCount": row["occurrence_count"],

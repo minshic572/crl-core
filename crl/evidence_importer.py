@@ -18,10 +18,16 @@ from typing import Any, Callable
 
 from . import database
 from .dsse_parser import (
+    LINK_A_REDACTED_EXTERNAL_REF,
+    LINK_A_RESOURCE_KIND,
     ParsedEvidence,
     SIGNATURE_PROFILE_NOT_APPLICABLE,
     SIGNATURE_PROFILE_UNSIGNED,
     classify_signature_profile,
+    is_link_a_dq,
+    link_a_dq_external_ref_is_safe,
+    link_a_dq_message,
+    redact_link_a_dq_fields,
     sanitize_signature_identity,
 )
 from .shared import stable_id, utcnow
@@ -924,39 +930,212 @@ def _upsert_data_quality_issue(
     """Upsert a data quality issue. Returns the issue ID."""
     from .sync_state import make_dq_id
 
+    message, external_ref = redact_link_a_dq_fields(
+        dq["collector"], dq["resource_kind"], dq["issue_code"],
+        dq.get("message", ""), dq.get("external_ref"),
+    )
     dq_id = make_dq_id(
         dq["collector"], dq["target_key"],
-        dq["resource_kind"], dq.get("external_ref"),
+        dq["resource_kind"], external_ref,
         dq["issue_code"],
     )
 
-    existing = conn.execute(
-        "SELECT id, occurrence_count FROM data_quality_issues WHERE id = ?",
-        (dq_id,),
-    ).fetchone()
+    existing = None
+    if external_ref is not None:
+        existing = conn.execute(
+            "SELECT id, occurrence_count FROM data_quality_issues "
+            "WHERE collector = ? AND target_key = ? AND resource_kind = ? "
+            "AND external_ref = ? AND issue_code = ?",
+            (dq["collector"], dq["target_key"], dq["resource_kind"],
+             external_ref, dq["issue_code"]),
+        ).fetchone()
+    if existing is None:
+        existing = conn.execute(
+            "SELECT id, occurrence_count FROM data_quality_issues WHERE id = ?",
+            (dq_id,),
+        ).fetchone()
 
     if existing:
+        target_id = existing["id"]
         conn.execute(
             "UPDATE data_quality_issues SET last_seen_at = ?, "
             "occurrence_count = ?, active = 1, message = ?, "
             "resolved_at = NULL WHERE id = ?",
             (now, existing["occurrence_count"] + 1,
-             dq.get("message", "")[:1024], dq_id),
+             message[:1024], target_id),
         )
-    else:
+        return target_id
+
+    conn.execute(
+        "INSERT INTO data_quality_issues "
+        "(id, collector, target_key, resource_kind, external_ref, "
+        "issue_code, message, first_seen_at, last_seen_at, "
+        "occurrence_count, active) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        (dq_id, dq["collector"], dq["target_key"],
+         dq["resource_kind"], external_ref,
+         dq["issue_code"], message[:1024],
+         now, now, 1, 1),
+    )
+    return dq_id
+
+
+def link_a_dq_redaction_status(conn: sqlite3.Connection) -> dict[str, Any]:
+    """Report whether every persisted Link-A DQ row is already fixed."""
+    rows = conn.execute(
+        "SELECT id, collector, resource_kind, issue_code, message, external_ref "
+        "FROM data_quality_issues WHERE resource_kind = ?",
+        (LINK_A_RESOURCE_KIND,),
+    ).fetchall()
+    rows = [
+        row for row in rows
+        if is_link_a_dq(row["collector"], row["resource_kind"],
+                        row["issue_code"])
+    ]
+    unsafe = 0
+    for row in rows:
+        if row["message"] != link_a_dq_message(row["issue_code"]):
+            unsafe += 1
+            continue
+        if not link_a_dq_external_ref_is_safe(row["external_ref"], row["id"]):
+            unsafe += 1
+    return {
+        "resource_kind": LINK_A_RESOURCE_KIND,
+        "rows_scanned": len(rows),
+        "unsafe_rows": unsafe,
+        "complete": unsafe == 0,
+    }
+
+
+def backfill_link_a_dq(conn: sqlite3.Connection) -> dict[str, Any]:
+    """One bounded idempotent replacement of persisted Link-A DQ text.
+
+    Only ``message`` and ``external_ref`` are changed.  Rows are never deleted
+    and every other column and table is left untouched.  The unique key
+    includes ``external_ref``, so when several old rows share the same
+    collector / target / issue code one row keeps the canonical fixed token and
+    the others receive a stable opaque suffix derived from their own DQ id
+    (never from the source value).
+
+    Rows whose target reference is currently occupied by another row are first
+    moved to temporary references that collide with no current or final value,
+    then written to their final values.  This makes swaps, one-way occupancy,
+    cycles and multiple groups conflict-free regardless of row order.
+    """
+    rows = conn.execute(
+        "SELECT id, collector, target_key, external_ref, issue_code, message, "
+        "resource_kind FROM data_quality_issues WHERE resource_kind = ? "
+        "ORDER BY collector, target_key, issue_code, id",
+        (LINK_A_RESOURCE_KIND,),
+    ).fetchall()
+    rows = [
+        row for row in rows
+        if is_link_a_dq(row["collector"], row["resource_kind"],
+                        row["issue_code"])
+    ]
+
+    groups: dict[tuple[str, str, str], list[Any]] = {}
+    for row in rows:
+        key = (row["collector"], row["target_key"], row["issue_code"])
+        groups.setdefault(key, []).append(row)
+
+    final_by_id: dict[str, tuple[str, str]] = {}
+    for group in groups.values():
+        canonical_id = next(
+            (row["id"] for row in group
+             if row["external_ref"] == LINK_A_REDACTED_EXTERNAL_REF),
+            group[0]["id"],
+        )
+        for row in group:
+            if row["id"] == canonical_id:
+                external_ref = LINK_A_REDACTED_EXTERNAL_REF
+            else:
+                external_ref = (
+                    f"{LINK_A_REDACTED_EXTERNAL_REF}:{row['id']}")
+            final_by_id[row["id"]] = (
+                link_a_dq_message(row["issue_code"]), external_ref)
+
+    updates: list[tuple[Any, str, str]] = []
+    external_changes: list[Any] = []
+    for row in rows:
+        message, external_ref = final_by_id[row["id"]]
+        if row["message"] == message and row["external_ref"] == external_ref:
+            continue
+        updates.append((row, message, external_ref))
+        if row["external_ref"] != external_ref:
+            external_changes.append(row)
+
+    if not updates:
+        status = link_a_dq_redaction_status(conn)
+        return {
+            "resource_kind": LINK_A_RESOURCE_KIND,
+            "rows_scanned": len(rows),
+            "rows_updated": 0,
+            "rows_unchanged": len(rows),
+            "unsafe_rows_remaining": status["unsafe_rows"],
+            "complete": status["complete"],
+        }
+
+    occupied = {
+        row["external_ref"]
+        for row in conn.execute(
+            "SELECT external_ref FROM data_quality_issues "
+            "WHERE external_ref IS NOT NULL").fetchall()
+    }
+    reserved = occupied | {
+        external_ref for _message, external_ref in final_by_id.values()
+    }
+
+    for row in external_changes:
+        base = f"{LINK_A_REDACTED_EXTERNAL_REF}:tmp:{row['id']}"
+        candidate = base
+        suffix = 1
+        while candidate in reserved:
+            suffix += 1
+            candidate = f"{base}:{suffix}"
+        reserved.add(candidate)
         conn.execute(
-            "INSERT INTO data_quality_issues "
-            "(id, collector, target_key, resource_kind, external_ref, "
-            "issue_code, message, first_seen_at, last_seen_at, "
-            "occurrence_count, active) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-            (dq_id, dq["collector"], dq["target_key"],
-             dq["resource_kind"], dq.get("external_ref"),
-             dq["issue_code"], dq.get("message", "")[:1024],
-             now, now, 1, 1),
+            "UPDATE data_quality_issues SET external_ref = ? WHERE id = ?",
+            (candidate, row["id"]),
         )
 
-    return dq_id
+    updated = 0
+    for row, message, external_ref in updates:
+        conn.execute(
+            "UPDATE data_quality_issues SET message = ?, external_ref = ? "
+            "WHERE id = ?",
+            (message, external_ref, row["id"]),
+        )
+        updated += 1
+
+    status = link_a_dq_redaction_status(conn)
+    return {
+        "resource_kind": LINK_A_RESOURCE_KIND,
+        "rows_scanned": len(rows),
+        "rows_updated": updated,
+        "rows_unchanged": len(rows) - updated,
+        "unsafe_rows_remaining": status["unsafe_rows"],
+        "complete": status["complete"],
+    }
+
+
+def backfill_link_a_dq_redaction(db_path: str) -> dict[str, Any]:
+    """Run the bounded one-time Link-A DQ diagnostic backfill.
+
+    Opens its own transaction, updates only ``message`` / ``external_ref`` on
+    Link-A DQ rows (active, resolved and historical), and returns the observed
+    completion counts.  It is idempotent and never deletes rows or touches
+    Evidence, Link, Revision or schema.
+    """
+    with database.open_connection(db_path) as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            result = backfill_link_a_dq(conn)
+            conn.commit()
+        except BaseException:
+            conn.rollback()
+            raise
+    return result
 
 
 def _resolve_old_oci_dq_issues(

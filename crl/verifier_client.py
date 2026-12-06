@@ -5,7 +5,8 @@ Calls the in-repo independent Verifier service (trust-services/verifier_service.
 with a fixed Trust Policy.  Distinguishes:
 - verified: HTTP 200, status='verified'
 - rejected: HTTP 422, Trust Policy not satisfied
-- execution_error: network error, timeout, 400, 401, 5xx, malformed response
+- execution_error: network error, timeout, 400, 401, 5xx, non-200 2xx,
+  malformed response
 
 No private key, no signer token, no Cosign CLI invocation.
 """
@@ -18,6 +19,7 @@ import time
 import urllib.error
 import urllib.request
 from typing import Any
+from urllib.parse import urlsplit
 
 # ---------------------------------------------------------------------------
 # Error codes
@@ -33,6 +35,22 @@ VERIFIER_TIMEOUT = "verifier_timeout"
 VERIFIER_NETWORK_ERROR = "verifier_network_error"
 VERIFIER_MALFORMED_RESPONSE = "verifier_malformed_response"
 VERIFIER_RESPONSE_TOO_LARGE = "verifier_response_too_large"
+VERIFIER_REDIRECT_REJECTED = "verifier_redirect_rejected"
+VERIFIER_ORIGIN_MISMATCH = "verifier_origin_mismatch"
+VERIFIER_IDENTITY_MISMATCH = "verifier_identity_mismatch"
+VERIFIER_UNEXPECTED_STATUS = "verifier_unexpected_status"
+
+
+# ---------------------------------------------------------------------------
+# Redirect policy
+# ---------------------------------------------------------------------------
+
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Refuse every 3xx so the authenticated request never leaves the
+    configured Verifier Origin (including same-Origin redirects)."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
 
 
 # ---------------------------------------------------------------------------
@@ -61,6 +79,21 @@ class VerifierClient:
         self._token = verifier_token
         self._timeout = timeout_seconds
         self._max_response_bytes = max_response_bytes
+        parsed = urlsplit(verifier_url)
+        if (
+            parsed.scheme not in ("http", "https")
+            or not parsed.netloc
+            or parsed.username is not None
+            or parsed.password is not None
+            or parsed.query
+            or parsed.fragment
+        ):
+            raise ValueError(
+                "verifier_url must be an http(s) origin without userinfo, "
+                "query or fragment"
+            )
+        self._origin = f"{parsed.scheme}://{parsed.netloc}"
+        self._opener = urllib.request.build_opener(_NoRedirectHandler())
 
     # ------------------------------------------------------------------
     # Health check
@@ -116,7 +149,7 @@ class VerifierClient:
         request_body = json.dumps({"imageRef": image_ref}).encode("utf-8")
 
         try:
-            data = self._post_json("/v1/verify", request_body, auth=True)
+            http_status, data = self._post_json("/v1/verify", request_body, auth=True)
         except VerifierError as exc:
             result["error_code"] = exc.code
             result["error_message"] = exc.message[:1024]
@@ -138,6 +171,14 @@ class VerifierClient:
                 result["status"] = VERIFIER_EXECUTION_ERROR
             return result
 
+        if http_status != 200:
+            result["status"] = VERIFIER_EXECUTION_ERROR
+            result["error_code"] = VERIFIER_UNEXPECTED_STATUS
+            result["error_message"] = (
+                f"Verifier returned HTTP {http_status}, expected 200"
+            )
+            return result
+
         if not isinstance(data, dict):
             result["status"] = VERIFIER_EXECUTION_ERROR
             result["error_code"] = VERIFIER_MALFORMED_RESPONSE
@@ -149,6 +190,14 @@ class VerifierClient:
         result["trust_policy_digest"] = tp_digest if isinstance(tp_digest, str) else None
 
         if verifier_status == "verified":
+            response_ref = data.get("imageRef")
+            if not isinstance(response_ref, str) or response_ref != image_ref:
+                result["status"] = VERIFIER_EXECUTION_ERROR
+                result["error_code"] = VERIFIER_IDENTITY_MISMATCH
+                result["error_message"] = (
+                    "Verifier verified imageRef does not match request"
+                )
+                return result
             result["status"] = VERIFIER_VERIFIED
             result["details"] = _sanitize_details(data)
         else:
@@ -161,8 +210,51 @@ class VerifierClient:
     # HTTP helpers
     # ------------------------------------------------------------------
 
+    def _request_origin(self, url: str) -> str | None:
+        parsed = urlsplit(url)
+        if not parsed.scheme or not parsed.netloc:
+            return None
+        return f"{parsed.scheme}://{parsed.netloc}"
+
+    def _check_request_origin(self, url: str) -> None:
+        if self._request_origin(url) != self._origin:
+            raise VerifierError(
+                VERIFIER_ORIGIN_MISMATCH,
+                "Verifier request URL origin does not match configured origin",
+            )
+
+    def _check_response_origin(self, resp) -> None:
+        if self._request_origin(resp.geturl()) != self._origin:
+            raise VerifierError(
+                VERIFIER_ORIGIN_MISMATCH,
+                "Verifier response origin does not match configured origin",
+            )
+
+    def _read_body(self, resp) -> bytes:
+        raw = resp.read(self._max_response_bytes + 1)
+        if len(raw) > self._max_response_bytes:
+            raise VerifierError(
+                VERIFIER_RESPONSE_TOO_LARGE,
+                "Verifier response exceeds size limit",
+            )
+        return raw
+
+    def _read_json_response(self, resp) -> Any:
+        with resp:
+            self._check_response_origin(resp)
+            return json.loads(self._read_body(resp).decode("utf-8"))
+
+    def _read_post_json_response(self, resp) -> tuple[int, Any]:
+        with resp:
+            self._check_response_origin(resp)
+            status = resp.status
+            if status != 200:
+                return status, None
+            return status, json.loads(self._read_body(resp).decode("utf-8"))
+
     def _get_json(self, path: str, auth: bool = False) -> Any:
         url = f"{self._base}{path}"
+        self._check_request_origin(url)
         req = urllib.request.Request(url, method="GET")
         req.add_header("Accept", "application/json")
         req.add_header("User-Agent", "CRL-ControlPlane-Slice4-Verifier/0.1")
@@ -170,15 +262,8 @@ class VerifierClient:
             req.add_header("Authorization", f"Bearer {self._token}")
 
         try:
-            resp = urllib.request.urlopen(req, timeout=self._timeout)
-            with resp:
-                raw = resp.read(self._max_response_bytes + 1)
-                if len(raw) > self._max_response_bytes:
-                    raise VerifierError(
-                        VERIFIER_RESPONSE_TOO_LARGE,
-                        "Verifier response exceeds size limit",
-                    )
-                return json.loads(raw.decode("utf-8"))
+            resp = self._opener.open(req, timeout=self._timeout)
+            return self._read_json_response(resp)
         except urllib.error.HTTPError as exc:
             try:
                 body = exc.read(self._max_response_bytes)
@@ -208,8 +293,9 @@ class VerifierClient:
                 raise VerifierError(VERIFIER_TIMEOUT, "Verifier request timed out")
             raise VerifierError(VERIFIER_NETWORK_ERROR, f"Verifier network error: {str(exc)[:200]}")
 
-    def _post_json(self, path: str, body: bytes, auth: bool = False) -> Any:
+    def _post_json(self, path: str, body: bytes, auth: bool = False) -> tuple[int, Any]:
         url = f"{self._base}{path}"
+        self._check_request_origin(url)
         req = urllib.request.Request(url, method="POST", data=body)
         req.add_header("Content-Type", "application/json")
         req.add_header("Accept", "application/json")
@@ -219,15 +305,8 @@ class VerifierClient:
             req.add_header("Authorization", f"Bearer {self._token}")
 
         try:
-            resp = urllib.request.urlopen(req, timeout=self._timeout)
-            with resp:
-                raw = resp.read(self._max_response_bytes + 1)
-                if len(raw) > self._max_response_bytes:
-                    raise VerifierError(
-                        VERIFIER_RESPONSE_TOO_LARGE,
-                        "Verifier response exceeds size limit",
-                    )
-                return json.loads(raw.decode("utf-8"))
+            resp = self._opener.open(req, timeout=self._timeout)
+            return self._read_post_json_response(resp)
         except urllib.error.HTTPError as exc:
             try:
                 body_raw = exc.read(self._max_response_bytes)
@@ -319,6 +398,8 @@ def _sanitize_details(data: dict[str, Any]) -> dict[str, Any]:
 
 
 def _http_error_code(status: int) -> str:
+    if 300 <= status < 400:
+        return VERIFIER_REDIRECT_REJECTED
     if status == 400:
         return "http_400"
     if status == 401:

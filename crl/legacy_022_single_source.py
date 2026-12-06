@@ -202,6 +202,8 @@ class Legacy022SingleSourcePersistenceAdapter:
         object_store: ObjectStore,
         target_source: ConfiguredOciEvidenceTargetSource,
         bindings_by_adapter_id: dict[str, GenericOciAdapterBinding],
+        verifier_client: Any | None = None,
+        source_origins: tuple[str, ...] | None = None,
     ):
         if not isinstance(target_source, ConfiguredOciEvidenceTargetSource):
             raise Legacy022PersistenceError(
@@ -213,6 +215,8 @@ class Legacy022SingleSourcePersistenceAdapter:
         self._store = object_store
         self._target_source = target_source
         self._bindings = dict(bindings_by_adapter_id)
+        self._verifier_client = verifier_client
+        self._source_origins = source_origins
 
     # -- fail-closed plan proof ---------------------------------------------
 
@@ -275,8 +279,9 @@ class Legacy022SingleSourcePersistenceAdapter:
             object_store=self._store,
             target_source=self._target_source,
             adapter_resolver=lambda _subject: adapter_wrapper,
-            verifier_client=None,
+            verifier_client=self._verifier_client,
             vendor_tool_factory=None,
+            source_origins=self._source_origins,
         )
         result = engine.discover(plan.subject)
         labeled = dict(result)
@@ -881,6 +886,7 @@ def run_generic_oci_single_source_discovery(
     target_key: str | None = None,
     artifact_id: str | None = None,
     allow_referrers_tag_fallback: bool = True,
+    verifier_client: Any | None = None,
 ) -> dict:
     """The explicit v2 generic-OCI single-source entry point.
 
@@ -999,16 +1005,26 @@ def run_generic_oci_single_source_discovery(
         allow_referrers_tag_fallback=allow_referrers_tag_fallback,
     )
 
+    source_origins = tuple(
+        adapter.ui_origin
+        for adapter in doc.adapters
+        if adapter.kind == "gitea"
+        and isinstance(adapter.ui_origin, str)
+        and adapter.ui_origin
+    )
     settings = V022CompatibilityEngineSettings(
         db_path=db_path,
         evidence_lock_path=str(Path(evidence_lock_dir) / "evidence.lock"),
         harbor_origin=_origin_of(facts.repository_uri),
+        verifier_url=doc.operations.verifier.verifier_url or "",
     )
     persistence = Legacy022SingleSourcePersistenceAdapter(
         settings=settings,
         object_store=ObjectStore(objects_dir, max_object_bytes),
         target_source=source,
         bindings_by_adapter_id={subject_adapter: binding},
+        verifier_client=verifier_client,
+        source_origins=source_origins,
     )
 
     # One generic OCI binding per run: canonical Artifact/Tag import first,

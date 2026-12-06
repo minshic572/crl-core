@@ -170,6 +170,7 @@ class EvidenceDiscoveryEngine:
         adapter_resolver: Callable[[AuthorizedArtifactSubject], Any],
         verifier_client=None,
         vendor_tool_factory: Callable[[str, frozenset[str]], Any] | None = None,
+        source_origins: tuple[str, ...] | None = None,
     ):
         self._config = config
         self._store = object_store
@@ -177,6 +178,19 @@ class EvidenceDiscoveryEngine:
         self._adapter_resolver = adapter_resolver
         self._verifier_client = verifier_client
         self._vendor_tool_factory = vendor_tool_factory
+        self._source_origins = source_origins
+
+    def _allowed_source_origins(self) -> list[str]:
+        """Return the fixed allowed source origins for Link-A extraction.
+
+        ``source_origins`` is the v2 assembly path.  When it is omitted, the
+        legacy single ``config.gitea_origin`` is used so v1 behavior is
+        unchanged.
+        """
+        if self._source_origins is not None:
+            return list(self._source_origins)
+        origin = getattr(self._config, "gitea_origin", None)
+        return [origin] if isinstance(origin, str) and origin else []
 
     def _lease_object(self, digest_hex: str, run_id: str) -> None:
         """Register a committed write lease before persisting an object.
@@ -732,7 +746,7 @@ class EvidenceDiscoveryEngine:
                     parsed.predicate_type,
                     repository_uri,
                     digest_hex,
-                    [self._config.gitea_origin],
+                    self._allowed_source_origins(),
                 )
                 for c in candidates:
                     source_candidates.append({

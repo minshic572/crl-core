@@ -709,6 +709,7 @@ class LayerMediaPolicyTests(unittest.TestCase):
 
     DSSE = "application/vnd.dsse.envelope.v1+json"
     IN_TOTO = "application/vnd.in-toto+json"
+    SIGSTORE_BUNDLE = "application/vnd.dev.sigstore.bundle.v0.3+json"
 
     def _adapter(self, layer_media, *, blob=b'{"payloadType":"x"}'):
         from crl.oci_client import OciEvidenceClient
@@ -788,3 +789,10 @@ class LayerMediaPolicyTests(unittest.TestCase):
                 self.assertEqual(result.value.media_type, media)
                 self.assertEqual(result.value.content_digest[7:],
                                  hashlib.sha256(blob).hexdigest())
+
+    def test_sigstore_bundle_layer_media_succeeds(self):
+        result, blob = self._fetch(self.SIGSTORE_BUNDLE)
+        self.assertEqual(result.status, AdapterStatus.SUCCEEDED)
+        self.assertEqual(result.value.media_type, self.SIGSTORE_BUNDLE)
+        self.assertEqual(result.value.content_digest[7:],
+                         hashlib.sha256(blob).hexdigest())

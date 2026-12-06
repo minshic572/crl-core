@@ -18,6 +18,7 @@ No external network: every server binds 127.0.0.1 on an ephemeral port.
 
 from __future__ import annotations
 
+import base64
 import hashlib
 import json
 import os
@@ -1362,6 +1363,413 @@ class GroupedSelectionCounterexampleTests(unittest.TestCase):
                 for row in observations))
             self.assertIsNone(latest_baseline(conn, canonical))
         self.assertIsNotNone(digest)
+
+
+class FakeVerifier:
+    """Loopback Verifier returning verified or a fixed 422 rejection."""
+
+    def __init__(self):
+        outer = self
+        self.status = 200
+        self.image_ref_override: str | None = None
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_POST(self):
+                length = int(self.headers.get("Content-Length") or 0)
+                raw = self.rfile.read(length) if length else b"{}"
+                try:
+                    body = json.loads(raw)
+                except ValueError:
+                    body = {}
+                payload = {
+                    "status": (
+                        "verified" if outer.status == 200 else "rejected"),
+                    "imageRef": (
+                        outer.image_ref_override
+                        if outer.image_ref_override is not None
+                        else body.get("imageRef")),
+                    "trustPolicyDigest": "sha256:" + "c" * 64,
+                    "signatureCount": 1,
+                    "attestations": [],
+                }
+                data = json.dumps(payload).encode()
+                self.send_response(outer.status)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+
+        self._server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.port = self._server.server_address[1]
+        self.origin = f"http://127.0.0.1:{self.port}"
+        self._thread = threading.Thread(
+            target=lambda: self._server.serve_forever(poll_interval=0.02),
+            daemon=True)
+        self._thread.start()
+
+    def close(self) -> None:
+        self._server.shutdown()
+        self._server.server_close()
+
+
+SOURCE_URI = "http://gitea.example:3000/admin/target-v3-cicd"
+SOURCE_COMMIT = "a" * 40
+
+
+class SourceLinkWiringTests(unittest.TestCase):
+    """Task 1.5: v2 selection discovery writes Link-A source links."""
+
+    def setUp(self):
+        self._tmpdir = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmpdir.cleanup)
+        self.data_dir = Path(self._tmpdir.name) / "data"
+        self.data_dir.mkdir(parents=True)
+        self.db_path = str(self.data_dir / "crl.db")
+        conn = connect(self.db_path)
+        migrate(conn)
+        conn.close()
+        self.registry = FakeOciRegistry()
+        self.addCleanup(self.registry.close)
+        self.verifier = FakeVerifier()
+        self.addCleanup(self.verifier.close)
+        self._env = unittest.mock.patch.dict(
+            os.environ,
+            {
+                "CRL_REPOSITORY_SELECTION_OPERATIONS_ENABLED": "1",
+                "CRL_VERIFIER_TOKEN": "test-verifier-token",
+            },
+        )
+        self._env.start()
+        self.addCleanup(self._env.stop)
+
+    # -- fixtures -----------------------------------------------------------
+
+    def _raw_doc(self) -> dict:
+        return {
+            "config_version": 2,
+            "runtime": {"data_dir": str(self.data_dir),
+                        "listen_host": "127.0.0.1", "listen_port": 8080},
+            "limits": {"request_timeout_seconds": 5,
+                       "max_response_bytes": 1 << 20,
+                       "max_pages": 4, "page_size": 10, "max_attempts": 2},
+            "adapters": [{
+                "id": "oci.default",
+                "implementation": "builtin.oci-distribution.v1",
+                "registry_origin": self.registry.origin,
+                "allow_http": True,
+                "registry_credential": {"type": "none"},
+                "token_realms": [],
+            }, {
+                "id": "gitea.default",
+                "implementation": "builtin.gitea.v1",
+                "api_origin": "http://gitea.example:3000",
+                "ui_origin": "http://gitea.example:3000",
+                "credential": {"type": "none"},
+            }],
+            "applications": [{"slug": APPLICATION}],
+            "targets": [],
+            "verification_policies": [],
+            "operations": {
+                "verifier": {
+                    "verifier_url": self.verifier.origin,
+                    "timeout_seconds": 5,
+                },
+            },
+        }
+
+    def _config(self, raw: dict) -> _V2WorkerConfig:
+        doc = validate_and_build_config_v2(raw)
+        return _V2WorkerConfig(
+            doc, data_dir=str(self.data_dir), admin_token="t",
+            raw_config_sha256="a" * 64, raw_document=raw)
+
+    def _enqueue(self, digest: str, key: str) -> str:
+        request = {
+            "schema": "crl-repository-selection-sync-v1",
+            "adapterId": "oci.default",
+            "targets": [{
+                "repository": REPOSITORY,
+                "tags": [],
+                "digests": [digest],
+                "application": APPLICATION,
+            }],
+        }
+        with open_connection(self.db_path) as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                result = create_operation(
+                    conn,
+                    operation_type=SELECTION_OPERATION_TYPE,
+                    target={"kind": SELECTION_TARGET_KIND,
+                            "uri": SELECTION_TARGET_URI},
+                    requested_by="scope-config-operator",
+                    idempotency_key=key,
+                    ops_config={},
+                    selection_request=request,
+                    selection_document=validate_and_build_config_v2(
+                        self._raw_doc()),
+                )
+                conn.commit()
+            except BaseException:
+                conn.rollback()
+                raise
+        return result["operation"]["id"]
+
+    def _run(self, operation_id: str) -> int:
+        worker = Worker(self._config(self._raw_doc()))
+        return worker.run_once(operation_id=operation_id)
+
+    def _seed_source(self, commit: str = SOURCE_COMMIT) -> None:
+        with open_connection(self.db_path) as conn:
+            conn.execute(
+                "INSERT OR IGNORE INTO applications "
+                "(id, slug, display_name, created_at) VALUES "
+                "('app-source', 'source-app', 'Source App', 't')")
+            conn.execute(
+                "INSERT INTO repositories "
+                "(id, application_id, canonical_uri, provider, web_url) "
+                "VALUES ('repo-source', 'app-source', ?, 'gitea', ?)",
+                (SOURCE_URI, SOURCE_URI))
+            conn.execute(
+                "INSERT INTO source_revisions "
+                "(id, repository_id, commit_sha, ref, committed_at) "
+                "VALUES (?, 'repo-source', ?, 'main', 't')",
+                (f"rev-{commit[:12]}", commit))
+            conn.commit()
+
+    def _seed_scope(self) -> None:
+        with open_connection(self.db_path) as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            conn.execute(
+                "INSERT INTO operations (id, operation_type, target_kind, "
+                "target_uri, target_digest, target_id, request_json, "
+                "requested_by, idempotency_key, status, attempt_count, "
+                "max_attempts, created_at, queued_at, updated_at) VALUES "
+                "('op-scl-scope-seed', 'sync-repository-selection', "
+                "'ociRepository', 'selection', NULL, NULL, '{}', 'seed', "
+                "'scl-scope-seed-key', 'succeeded', 0, 1, 't', 't', 't')")
+            conn.execute(
+                "INSERT INTO scope_repositories (repository_uri, adapter_id, "
+                "application, managed_at, source_operation_id, status) "
+                "VALUES (?, 'oci.default', ?, 't', 'op-scl-scope-seed', "
+                "'active')",
+                (scope_repository_uri(self.registry.origin, REPOSITORY),
+                 APPLICATION))
+            conn.commit()
+
+    def _slsa_envelope(
+        self, source_uri: str, commit: str, digest_hex: str,
+    ) -> bytes:
+        authority = self.registry.origin.split("://", 1)[1]
+        statement = {
+            "_type": "https://in-toto.io/Statement/v1",
+            "subject": [{
+                "name": f"{authority}/{REPOSITORY}",
+                "digest": {"sha256": digest_hex},
+            }],
+            "predicateType": "https://slsa.dev/provenance/v1",
+            "predicate": {
+                "buildDefinition": {
+                    "buildType": "https://cyberresilience.local/buildtypes/"
+                                 "docker-buildx/v1",
+                    "externalParameters": {},
+                    "internalParameters": {},
+                    "resolvedDependencies": [{
+                        "uri": source_uri,
+                        "digest": {"gitCommit": commit},
+                    }],
+                },
+                "runDetails": {
+                    "builder": {"id": "crl/test"},
+                    "metadata": {"invocationId": "run-1/1"},
+                },
+            },
+        }
+        payload = base64.b64encode(
+            json.dumps(statement).encode()).decode()
+        return json.dumps({
+            "payloadType": "application/vnd.in-toto+json",
+            "payload": payload,
+            "signatures": [{"sig": "AA==", "keyid": "test"}],
+        }).encode()
+
+    def _add_slsa_referrer(
+        self, digest_hex: str, source_uri: str, commit: str,
+    ) -> None:
+        envelope = self._slsa_envelope(source_uri, commit, digest_hex)
+        dsse_digest = self.registry.put_manifest(
+            REPOSITORY, envelope,
+            "application/vnd.dsse.envelope.v1+json")
+        index = {
+            "schemaVersion": 2,
+            "mediaType": MEDIA_INDEX,
+            "manifests": [{
+                "mediaType": "application/vnd.dsse.envelope.v1+json",
+                "digest": dsse_digest,
+                "size": len(envelope),
+                "annotations": {
+                    "dev.sigstore.bundle.predicateType":
+                        "https://slsa.dev/provenance/v1",
+                },
+            }],
+        }
+        self.registry.referrers[digest_hex] = json.dumps(index).encode()
+
+    def _links(self) -> list[dict]:
+        with open_connection(self.db_path) as conn:
+            rows = conn.execute(
+                "SELECT * FROM source_artifact_links").fetchall()
+        return [dict(row) for row in rows]
+
+    def _dq_codes(self) -> set[str]:
+        with open_connection(self.db_path) as conn:
+            rows = conn.execute(
+                "SELECT issue_code FROM data_quality_issues").fetchall()
+        return {row["issue_code"] for row in rows}
+
+    # -- success ------------------------------------------------------------
+
+    def test_selection_writes_verified_slsa_link(self):
+        body = _manifest_body("source-link")
+        digest = self.registry.put_manifest(
+            REPOSITORY, body, MEDIA_MANIFEST)
+        self._add_slsa_referrer(
+            digest[7:], SOURCE_URI, SOURCE_COMMIT)
+        self._seed_source()
+        self._seed_scope()
+
+        op_id = self._enqueue(digest, "scl-verified")
+        self.assertEqual(self._run(op_id), 0)
+
+        links = self._links()
+        self.assertEqual(len(links), 1)
+        link = links[0]
+        self.assertEqual(link["source_repository_uri"], SOURCE_URI)
+        self.assertEqual(link["commit_sha"], SOURCE_COMMIT)
+        self.assertEqual(link["artifact_repository_uri"],
+                         scope_repository_uri(
+                             self.registry.origin, REPOSITORY))
+        self.assertEqual(link["digest_hex"], digest[7:])
+        self.assertEqual(link["link_source"], "slsa-provenance")
+        self.assertEqual(link["link_status"], "verified")
+        self.assertIsNone(link["link_reason"])
+        self.assertIsNotNone(link["verification_record_id"])
+        self.assertEqual(link["source_revision_id"],
+                         f"rev-{SOURCE_COMMIT[:12]}")
+
+    def test_repeat_selection_keeps_one_link(self):
+        body = _manifest_body("source-link-idem")
+        digest = self.registry.put_manifest(
+            REPOSITORY, body, MEDIA_MANIFEST)
+        self._add_slsa_referrer(
+            digest[7:], SOURCE_URI, SOURCE_COMMIT)
+        self._seed_source()
+        self._seed_scope()
+
+        self.assertEqual(
+            self._run(self._enqueue(digest, "scl-idem-1")), 0)
+        self.assertEqual(
+            self._run(self._enqueue(digest, "scl-idem-2")), 0)
+        self.assertEqual(len(self._links()), 1)
+
+    # -- failures -----------------------------------------------------------
+
+    def test_unconfigured_origin_writes_no_link(self):
+        body = _manifest_body("source-link-evil")
+        digest = self.registry.put_manifest(
+            REPOSITORY, body, MEDIA_MANIFEST)
+        self._add_slsa_referrer(
+            digest[7:], "http://evil.example:3000/admin/target-v3-cicd",
+            SOURCE_COMMIT)
+        self._seed_source()
+        self._seed_scope()
+
+        self.assertEqual(
+            self._run(self._enqueue(digest, "scl-evil")), 0)
+        self.assertEqual(self._links(), [])
+        self.assertIn("invalid_source_uri", self._dq_codes())
+
+    def test_old_gitea_origin_is_not_equivalent(self):
+        body = _manifest_body("source-link-old-origin")
+        digest = self.registry.put_manifest(
+            REPOSITORY, body, MEDIA_MANIFEST)
+        self._add_slsa_referrer(
+            digest[7:], "http://gitea:3000/admin/target-v3-cicd",
+            SOURCE_COMMIT)
+        self._seed_source()
+        self._seed_scope()
+
+        self.assertEqual(
+            self._run(self._enqueue(digest, "scl-old-origin")), 0)
+        self.assertEqual(self._links(), [])
+        self.assertIn("invalid_source_uri", self._dq_codes())
+
+    def test_missing_commit_is_not_verified(self):
+        body = _manifest_body("source-link-missing-commit")
+        digest = self.registry.put_manifest(
+            REPOSITORY, body, MEDIA_MANIFEST)
+        missing_commit = "b" * 40
+        self._add_slsa_referrer(
+            digest[7:], SOURCE_URI, missing_commit)
+        self._seed_source(SOURCE_COMMIT)
+        self._seed_scope()
+
+        self.assertEqual(
+            self._run(self._enqueue(digest, "scl-missing-commit")), 0)
+        links = self._links()
+        self.assertEqual(len(links), 1)
+        self.assertEqual(links[0]["link_status"], "not_verified")
+        self.assertEqual(
+            links[0]["link_reason"], "unresolvable_source_commit")
+        self.assertNotIn(
+            "slsa-provenance:verified",
+            {f"{l['link_source']}:{l['link_status']}" for l in links})
+
+    def test_verifier_rejection_is_not_verified(self):
+        body = _manifest_body("source-link-rejected")
+        digest = self.registry.put_manifest(
+            REPOSITORY, body, MEDIA_MANIFEST)
+        self._add_slsa_referrer(
+            digest[7:], SOURCE_URI, SOURCE_COMMIT)
+        self._seed_source()
+        self._seed_scope()
+        self.verifier.status = 422
+
+        self.assertEqual(
+            self._run(self._enqueue(digest, "scl-verifier-rejected")), 0)
+        links = self._links()
+        self.assertEqual(len(links), 1)
+        self.assertEqual(links[0]["link_status"], "not_verified")
+        self.assertIsNone(links[0]["link_reason"])
+
+    def test_verifier_identity_mismatch_is_not_verified(self):
+        body = _manifest_body("source-link-mismatch")
+        digest = self.registry.put_manifest(
+            REPOSITORY, body, MEDIA_MANIFEST)
+        self._add_slsa_referrer(
+            digest[7:], SOURCE_URI, SOURCE_COMMIT)
+        self._seed_source()
+        self._seed_scope()
+        self.verifier.image_ref_override = (
+            f"harbor.example:5080/other/app@sha256:{'d' * 64}")
+
+        self.assertEqual(
+            self._run(self._enqueue(digest, "scl-verifier-mismatch")), 0)
+        links = self._links()
+        self.assertEqual(len(links), 1)
+        self.assertEqual(links[0]["link_status"], "not_verified")
+        self.assertNotIn(
+            "slsa-provenance:verified",
+            {f"{l['link_source']}:{l['link_status']}" for l in links})
+        with open_connection(self.db_path) as conn:
+            row = conn.execute(
+                "SELECT status, error_code FROM verification_records "
+                "ORDER BY verified_at DESC, id DESC LIMIT 1").fetchone()
+        self.assertEqual(row["status"], "execution_error")
+        self.assertEqual(row["error_code"], "verifier_identity_mismatch")
 
 
 if __name__ == "__main__":
