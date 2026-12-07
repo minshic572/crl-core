@@ -34,6 +34,7 @@ from .application_identity import (
     ApplicationIdentityError,
     derived_display_name,
     normalize_application_key,
+    normalize_application_reference,
     normalize_display_name,
 )
 from .shared import parse_canonical_oci_repository_uri, stable_id
@@ -71,7 +72,7 @@ def _require_adapter_id(value: Any) -> str:
 
 def _require_application(value: Any) -> str:
     try:
-        return normalize_application_key(value)
+        return normalize_application_reference(value)
     except ApplicationIdentityError:
         raise ScopePersistenceError("invalid_scope_application") from None
 

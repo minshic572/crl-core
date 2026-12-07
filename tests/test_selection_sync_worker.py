@@ -363,6 +363,41 @@ class SelectionSyncWorkerTests(unittest.TestCase):
         counts = self._counts()
         self.assertGreaterEqual(counts["artifacts"], 1)
 
+    def test_ce_selection_simple_slug_application_runs_discovery(self):
+        from crl.operations.queue import normalize_selection_request
+
+        body = _manifest_body("simple-slug")
+        digest = self.registry.put_manifest(REPOSITORY, body, MEDIA_MANIFEST)
+        raw = self._raw_doc()
+        request = {
+            "schema": "crl-repository-selection-sync-v1",
+            "adapterId": "oci.default",
+            "targets": [{
+                "repository": REPOSITORY, "tags": [], "digests": [digest],
+                "application": "target",
+            }],
+        }
+        canonical = normalize_selection_request(request)
+        self.assertEqual(canonical["targets"][0]["application"], "target")
+        op_id = self._enqueue(
+            adapter_id="oci.default",
+            targets=request["targets"],
+            key="simple-slug-key")
+        exit_code = self._run(raw, op_id)
+        self.assertEqual(exit_code, 0)
+        op = self._operation(op_id)
+        self.assertEqual(op["status"], "succeeded")
+        self.assertIsNone(op["error_code"])
+        self.assertGreaterEqual(self._counts()["artifacts"], 1)
+        canonical_uri = scope_repository_uri(
+            self.registry.origin, REPOSITORY)
+        with open_connection(self.db_path) as conn:
+            row = conn.execute(
+                "SELECT application FROM scope_repositories "
+                "WHERE repository_uri = ?", (canonical_uri,)).fetchone()
+        self.assertIsNotNone(row)
+        self.assertEqual(row["application"], "target")
+
     def test_repeat_execution_is_idempotent(self):
         body = _manifest_body("idem")
         digest = self.registry.put_manifest(REPOSITORY, body, MEDIA_MANIFEST)

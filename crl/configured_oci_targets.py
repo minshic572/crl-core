@@ -137,8 +137,8 @@ class GenericOciTargetFacts:
         if not isinstance(self.application, str) or not self.application:
             raise AdapterContractError("application must be a non-empty key")
         try:
-            from .application_identity import normalize_application_key
-            normalize_application_key(self.application)
+            from .application_identity import normalize_application_reference
+            normalize_application_reference(self.application)
         except Exception:
             raise AdapterContractError(
                 "application must be a valid application key") from None

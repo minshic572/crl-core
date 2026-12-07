@@ -285,6 +285,48 @@ class ApplicationIdentityTests(unittest.TestCase):
         finally:
             conn.close()
 
+    def test_ce_app_simple_slug_scope_write(self):
+        uri = scope_repository_uri(HARBOR_ORIGIN, "a/target")
+        self._record([(uri, "target")], op_id="op-simple-slug")
+        conn = database.connect(self.db_path)
+        try:
+            apps = _applications(conn)
+            self.assertIn("target", apps)
+            self.assertEqual(apps["target"]["id"], stable_id("app", "target"))
+            self.assertEqual(apps["target"]["display_name"], "target")
+            self.assertEqual(conn.execute(
+                "SELECT application FROM scope_repositories "
+                "WHERE repository_uri = ?", (uri,)).fetchone()["application"],
+                "target")
+            self.assertTrue(repository_is_in_scope(conn, uri))
+        finally:
+            conn.close()
+
+    def test_ce_app_simple_slug_invalid_scope_write_rejected(self):
+        uri = scope_repository_uri(HARBOR_ORIGIN, "a/target")
+        rejected = {
+            "empty": "",
+            "leading_space": " target",
+            "trailing_newline": "target\n",
+            "too_long": "a" * 129,
+            "o2_trailing_slash": "harbor.crl:5080/target/",
+            "o2_double_slash": "harbor.crl:5080//target",
+            "o2_dot_segment": "harbor.crl:5080/./target",
+            "o2_dotdot_segment": "harbor.crl:5080/../target",
+        }
+        for name, application in rejected.items():
+            with self.subTest(name=name):
+                with self.assertRaises(ScopePersistenceError):
+                    self._record([(uri, application)], op_id="op-bad-slug")
+        conn = database.connect(self.db_path)
+        try:
+            self.assertEqual(_applications(conn), {})
+            self.assertEqual(conn.execute(
+                "SELECT COUNT(*) AS n FROM scope_repositories"
+            ).fetchone()["n"], 0)
+        finally:
+            conn.close()
+
     def test_ce_app_error_actionable(self):
         html_text = error_page(
             "operator_unknown_application",

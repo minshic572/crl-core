@@ -12,6 +12,7 @@ import sqlite3
 import unittest
 
 from crl import database
+from crl.adapters.capabilities import AdapterContractError
 from crl.artifact_runtime import (
     ArtifactRuntimeError,
     revalidate_artifact_runtime,
@@ -203,6 +204,91 @@ class SingleAuthorityTests(unittest.TestCase):
                 targets[0]["target_key"].startswith(_DYNAMIC_TARGET_PREFIX))
         finally:
             conn.close()
+
+
+_APP_DEFAULT_FINGERPRINT = (
+    "382838b81ca13361d3aa759e35b60c4dde1852fd2923a1f625bd3cb95f2f7031")
+_APP_O2_FINGERPRINT = (
+    "aa7bc3d5b2470370dfbf6b09624b6c703e65d087e126a70f1544ecd2c8b3c4d3")
+
+
+def _application_facts(application: str) -> GenericOciTargetFacts:
+    return GenericOciTargetFacts(
+        target_key="generic-app",
+        application=application,
+        adapter_id="oci-1",
+        implementation="builtin.oci-distribution.v1",
+        registry_origin="http://registry.example.com",
+        repository="team/app",
+        digests=("sha256:" + "a" * 64,),
+        tags=(),
+        include_index_children=False,
+        max_index_children=1,
+        evidence_sources=(("oci-1", None),),
+        verification_policy_digests=(),
+    )
+
+
+class GenericApplicationFactsTests(unittest.TestCase):
+    """CE-GENERIC-APP-*: legacy simple slugs coexist with default/O2 keys."""
+
+    def test_ce_generic_app_simple_accept(self) -> None:
+        facts = _application_facts("target")
+        self.assertEqual(facts.application, "target")
+        self.assertEqual(
+            facts.repository_uri, "oci://registry.example.com/team/app")
+
+    def test_ce_generic_app_default_still_ok(self) -> None:
+        facts = _application_facts("default")
+        self.assertEqual(facts.application, "default")
+        self.assertEqual(
+            facts.scope_fingerprint, _APP_DEFAULT_FINGERPRINT)
+
+    def test_ce_generic_app_o2_still_ok(self) -> None:
+        facts = _application_facts("harbor.crl:5080/target-v3-cicd")
+        self.assertEqual(
+            facts.application, "harbor.crl:5080/target-v3-cicd")
+        self.assertEqual(facts.scope_fingerprint, _APP_O2_FINGERPRINT)
+
+    def test_ce_generic_app_invalid_reject(self) -> None:
+        rejected = {
+            "empty": "",
+            "leading_space": " target",
+            "trailing_space": "target ",
+            "trailing_newline": "target\n",
+            "trailing_tab": "target\t",
+            "trailing_cr": "target\r",
+            "nul": "tar\x00get",
+            "too_long_slug": "a" * 129,
+            "too_long_o2": "harbor.crl:5080/" + "a" * 500,
+            "o2_trailing_slash": "harbor.crl:5080/target/",
+            "o2_double_slash": "harbor.crl:5080//target",
+            "o2_dot_segment": "harbor.crl:5080/./target",
+            "o2_dotdot_segment": "harbor.crl:5080/../target",
+            "dot_only": ".",
+            "dotdot_only": "..",
+            "slash_only": "/",
+        }
+        for name, application in rejected.items():
+            with self.subTest(name=name):
+                with self.assertRaises(AdapterContractError):
+                    _application_facts(application)
+
+    def test_ce_authorization_unchanged(self) -> None:
+        facts = _application_facts("target")
+        self.assertEqual(facts.application, "target")
+        out_of_scope = ConfiguredOciEvidenceTargetSource(
+            {facts.target_key: facts},
+            artifact_projection=lambda uri: ((("a" * 64, "art-1"),), ()),
+            scope_membership=lambda uri: False,
+        )
+        self.assertEqual(out_of_scope.enumerate_authorized(), ())
+        in_scope = ConfiguredOciEvidenceTargetSource(
+            {facts.target_key: facts},
+            artifact_projection=lambda uri: ((("a" * 64, "art-1"),), ()),
+            scope_membership=lambda uri: True,
+        )
+        self.assertEqual(len(in_scope.enumerate_authorized()), 1)
 
 
 class ConfiguredTargetSourceTests(unittest.TestCase):
