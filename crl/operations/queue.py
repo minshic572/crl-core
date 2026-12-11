@@ -81,11 +81,13 @@ _VALID_OPERATION_TYPES = frozenset({
     # Application / Repository management (v2 basic management write surface).
     "create-application", "delete-application",
     "assign-repository-application", "set-repository-status",
+    # Per-evidence verification (external bundle / internal manifest).
+    "verify-evidence",
 })
 
 _VALID_TARGET_KINDS = frozenset({
     "ociArtifact", "sourceRevision", "ociRepository", "artifactSelection",
-    "application",
+    "application", "evidence",
 })
 
 MANAGEMENT_OPERATION_TYPES: frozenset[str] = frozenset({
@@ -303,6 +305,90 @@ def _validate_target(
             raise ValueError(
                 f"{code}: operation target is not currently allowed") from None
 
+        return {
+            "target_kind": target_kind,
+            "target_uri": repository_uri,
+            "target_digest": digest,
+            "target_id": artifact_id,
+        }
+
+    elif operation_type == "verify-evidence":
+        if target_kind != "evidence":
+            raise ValueError(
+                f"{ERR_INVALID_TARGET}: verify-evidence requires target.kind=evidence"
+            )
+        artifact_id = target.get("artifactId", "")
+        evidence_id = target.get("evidenceId", "")
+        repository_uri = target.get("repositoryUri", "")
+        digest = target.get("digest", "")
+        for name, value in (
+            ("artifactId", artifact_id),
+            ("evidenceId", evidence_id),
+            ("repositoryUri", repository_uri),
+            ("digest", digest),
+        ):
+            if not isinstance(value, str) or not value.strip():
+                raise ValueError(f"{ERR_INVALID_TARGET}: {name} is required")
+        artifact_id = artifact_id.strip()
+        evidence_id = evidence_id.strip()
+        repository_uri = repository_uri.strip()
+        digest = digest.strip()
+        try:
+            validate_sha256_digest(digest)
+        except ValueError as exc:
+            raise ValueError(f"{ERR_INVALID_TARGET}: {exc}")
+        digest_hex = digest[7:]
+        row = conn.execute(
+            "SELECT e.id, e.artifact_id, e.statement_sha256, "
+            "       a.repository_uri AS artifact_repository_uri, "
+            "       a.digest_hex AS artifact_digest_hex "
+            "FROM evidence_records e "
+            "JOIN artifacts a ON a.id = e.artifact_id "
+            "WHERE e.id = ?",
+            (evidence_id,),
+        ).fetchone()
+        if row is None:
+            raise ValueError(
+                f"{ERR_TARGET_NOT_FOUND}: evidence {evidence_id} not found")
+        if row["artifact_id"] != artifact_id:
+            raise ValueError(
+                f"{ERR_INVALID_TARGET}: evidence does not belong to artifact")
+        if row["artifact_repository_uri"] != repository_uri:
+            raise ValueError(
+                f"{ERR_INVALID_TARGET}: repositoryUri does not match artifact")
+        if row["statement_sha256"] != digest_hex:
+            raise ValueError(
+                f"{ERR_INVALID_TARGET}: digest does not match evidence statement")
+        from ..artifact_runtime import (
+            ERR_INVALID_ARTIFACT_PROJECTION,
+            ERR_TARGET_NOT_ALLOWED,
+            ERR_TARGET_NOT_FOUND,
+            ArtifactRuntimeError,
+            revalidate_artifact_runtime,
+        )
+        try:
+            revalidate_artifact_runtime(
+                conn,
+                artifact_id=artifact_id,
+                claimed_repository_uri=repository_uri,
+                claimed_digest_algorithm="sha256",
+                claimed_digest_hex=row["artifact_digest_hex"],
+            )
+        except ArtifactRuntimeError as exc:
+            code = exc.code
+            if code == ERR_TARGET_NOT_FOUND:
+                raise ValueError(
+                    f"{ERR_TARGET_NOT_FOUND}: artifact not found") from None
+            if code == ERR_INVALID_ARTIFACT_PROJECTION:
+                raise ValueError(
+                    f"{ERR_INVALID_ARTIFACT_PROJECTION}: artifact identity is "
+                    f"not canonical") from None
+            if code == ERR_TARGET_NOT_ALLOWED:
+                raise ValueError(
+                    f"{ERR_TARGET_NOT_ALLOWED}: repository is not in the "
+                    f"authoritative scope_repositories") from None
+            raise ValueError(
+                f"{code}: operation target is not currently allowed") from None
         return {
             "target_kind": target_kind,
             "target_uri": repository_uri,
@@ -1170,6 +1256,9 @@ def create_operation(
     repository_path: str | None = None,
     selection_request: dict[str, Any] | None = None,
     selection_document: Any = None,
+    batch_snapshot: dict[str, Any] | None = None,
+    expected_basis: dict[str, Any] | None = None,
+    verification_request: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Create an idempotent Operation in a single transaction.
 
@@ -1262,6 +1351,63 @@ def create_operation(
             raise ValueError(
                 f"{ERR_INVALID_TARGET}: verify-upstream requires upstreamId"
             )
+
+    batch_snapshot_payload: dict[str, str] | None = None
+    parsed_batch_snapshot = None
+    if operation_type == "attest-crl-observation":
+        from ..per_evidence_verification import (
+            PerEvidenceRequestError,
+            parse_batch_snapshot,
+        )
+        if batch_snapshot is not None:
+            try:
+                parsed_batch_snapshot = parse_batch_snapshot(batch_snapshot)
+                batch_snapshot_payload = parsed_batch_snapshot.to_json()
+            except PerEvidenceRequestError as exc:
+                raise ValueError(f"{exc.code}: {exc}") from None
+    elif batch_snapshot is not None:
+        raise ValueError(
+            f"{ERR_INVALID_TARGET}: manifestSnapshot is only accepted for "
+            f"attest-crl-observation"
+        )
+
+    verification_payload: dict[str, Any] | None = None
+    stored_basis: dict[str, str] | None = None
+    if operation_type == "verify-evidence":
+        from ..per_evidence_verification import (
+            DEFERRED_CAPABILITY,
+            MANIFEST_KIND,
+            PerEvidenceRequestError,
+            complete_basis,
+            external_request_metadata,
+            validate_request,
+        )
+        if not isinstance(verification_request, dict):
+            raise ValueError(
+                f"{ERR_INVALID_TARGET}: verify-evidence requires request")
+        if verification_request.get("kind") == MANIFEST_KIND:
+            raise ValueError(
+                f"{DEFERRED_CAPABILITY}: internal manifest verification is "
+                f"not available in this phase")
+        try:
+            verified_request, _raw_object = validate_request(
+                verification_request)
+        except PerEvidenceRequestError as exc:
+            raise ValueError(f"{exc.code}: {exc}") from None
+        values = complete_basis(expected_basis)
+        if values is not None:
+            stored_basis = {
+                "precisePolicyDigest": values[0],
+                "signerId": values[1],
+                "publicKeySha256": values[2],
+                "trustAnchorDigest": values[3],
+            }
+        verification_payload = external_request_metadata(verified_request)
+    elif verification_request is not None:
+        raise ValueError(
+            f"{ERR_INVALID_TARGET}: request is only accepted for "
+            f"verify-evidence"
+        )
 
     # Phase 2: repositoryPath is a verify-upstream-only selector.  Reject it
     # for every other operation type so a stray field can never be smuggled
@@ -1364,6 +1510,28 @@ def create_operation(
             raise ValueError(
                 f"{ERR_INVALID_TARGET}: invalid repository uri: {exc}")
         canonical_target = {"kind": "ociRepository", "uri": canonical_uri}
+    elif target_kind == "evidence":
+        allowed = {"kind", "artifactId", "evidenceId", "repositoryUri", "digest"}
+        for key in target:
+            if key not in allowed:
+                raise ValueError(
+                    f"{ERR_INVALID_TARGET}: unknown target field '{key}'"
+                )
+        from ..shared import parse_canonical_oci_repository_uri
+        try:
+            canonical_uri = parse_canonical_oci_repository_uri(
+                target.get("repositoryUri", "")
+            )
+        except ValueError as exc:
+            raise ValueError(
+                f"{ERR_INVALID_TARGET}: invalid repository uri: {exc}")
+        canonical_target = {
+            "kind": "evidence",
+            "artifactId": target.get("artifactId"),
+            "evidenceId": target.get("evidenceId"),
+            "repositoryUri": canonical_uri,
+            "digest": target.get("digest"),
+        }
     # Build the idempotency key first (before target validation so we
     # can check for conflicts).  For the selection sentinel the identity is
     # the canonical URI in target.uri.
@@ -1382,6 +1550,8 @@ def create_operation(
     seed_extra = None
     if operation_type == "verify-upstream" and final_repository_path is not None:
         seed_extra = f"{upstream_id}|{final_repository_path}"
+    elif operation_type == "verify-evidence":
+        seed_extra = canonical_target.get("evidenceId")
     effective_key = _compose_idempotency_key(
         operation_type, target_kind, key_uri, key_digest,
         idempotency_key, seed_extra=seed_extra,
@@ -1441,8 +1611,16 @@ def create_operation(
                 or stored_target.get("artifactId") != canonical_target.get("artifactId")
                 or stored_target.get("commitSha") != canonical_target.get("commitSha")
                 or stored_target.get("revisionId") != canonical_target.get("revisionId")
+                or stored_target.get("evidenceId") != canonical_target.get("evidenceId")
                 or stored_request.get("resultObjectSha256") != result_object_sha256
                 or stored_request.get("upstreamId") != upstream_id
+                or stored_request.get("manifestSnapshot") \
+                    != batch_snapshot_payload
+                or (operation_type == "verify-evidence"
+                    and (stored_request.get("verificationRequest")
+                         != verification_payload
+                         or stored_request.get("expectedBasis")
+                         != stored_basis))
                 or (operation_type == "verify-upstream"
                     and stored_upstream_path != final_repository_path)
                 or stored_request.get("request") != new_request):
@@ -1488,6 +1666,20 @@ def create_operation(
     # existing key returned above are never rolled back.
     _reject_inactive_operation_target(
         conn, operation_type, validated, selection_document)
+
+    if operation_type == "attest-crl-observation":
+        from ..per_evidence_verification import (
+            PerEvidenceRequestError,
+            complete_basis,
+            validate_batch_snapshot_current,
+        )
+        if complete_basis(expected_basis) is not None:
+            try:
+                validate_batch_snapshot_current(
+                    conn, validated["target_id"], parsed_batch_snapshot,
+                    expected_basis)
+            except PerEvidenceRequestError as exc:
+                raise ValueError(f"{exc.code}: {exc}") from None
 
     # Phase B/2: verify-upstream requires the configured trusted upstream to
     # explicitly allow the target repository (the optional targets list is a
@@ -1558,6 +1750,11 @@ def create_operation(
     if operation_type == SELECTION_OPERATION_TYPE:
         # The canonical, non-secret repository-selection request.
         request_payload["request"] = validated["request"]
+    if batch_snapshot_payload is not None:
+        request_payload["manifestSnapshot"] = batch_snapshot_payload
+    if verification_payload is not None:
+        request_payload["verificationRequest"] = verification_payload
+        request_payload["expectedBasis"] = stored_basis
     request_json = json.dumps(request_payload, ensure_ascii=False, sort_keys=True)
 
     # Insert operation.
@@ -1579,14 +1776,18 @@ def create_operation(
     )
 
     # Insert initial event (sequence=1).
+    created_details: dict[str, Any] = {}
+    if batch_snapshot_payload is not None:
+        created_details["manifestSnapshot"] = batch_snapshot_payload
     conn.execute(
         """
         INSERT INTO operation_events (
             operation_id, sequence, event_type, status, message,
             details_json, created_at
-        ) VALUES (?, 1, 'created', 'queued', 'operation created', '{}', ?)
+        ) VALUES (?, 1, 'created', 'queued', 'operation created', ?, ?)
         """,
-        (op_id, now),
+        (op_id, json.dumps(created_details, ensure_ascii=False,
+                           sort_keys=True), now),
     )
 
     return {
@@ -1667,10 +1868,15 @@ def claim_next(
         ).fetchone()
         if operation_id is not None:
             row = conn.execute(
-                f"SELECT id, operation_type, created_at FROM operations "
-                f"WHERE id = ? AND status = 'queued' AND {predicate}"
-                f"{type_sql}",
-                (operation_id, *predicate_params, *type_params),
+                f"SELECT id, operation_type, status, created_at FROM operations "
+                f"WHERE id = ? AND (status = 'queued' OR ("
+                f"status = 'running' AND operation_type = 'attest-crl-observation' "
+                f"AND lease_expires_at IS NOT NULL AND lease_expires_at < ? "
+                f"AND request_json LIKE '%\"signingRequestId\"%') OR ("
+                f"status = 'running' AND operation_type = 'verify-evidence' "
+                f"AND lease_expires_at IS NOT NULL AND lease_expires_at < ?)) "
+                f"AND {predicate}{type_sql}",
+                (operation_id, now, now, *predicate_params, *type_params),
             ).fetchone()
             if row is None:
                 conn.rollback()
@@ -1692,11 +1898,12 @@ def claim_next(
                     return None
             target_id = row["id"]
             target_type = row["operation_type"]
+            recovered = row["status"] == "running"
         else:
             row = None
             if running_management is None:
                 row = conn.execute(
-                    f"SELECT id, operation_type FROM operations "
+                    f"SELECT id, operation_type, status FROM operations "
                     f"WHERE status = 'queued' AND {predicate} "
                     f"AND operation_type IN ({mgmt_placeholders})"
                     f"{type_sql} "
@@ -1705,7 +1912,7 @@ def claim_next(
                 ).fetchone()
             if row is None:
                 row = conn.execute(
-                    f"SELECT id, operation_type FROM operations "
+                    f"SELECT id, operation_type, status FROM operations "
                     f"WHERE status = 'queued' AND {predicate} "
                     f"AND operation_type NOT IN ({mgmt_placeholders})"
                     f"{type_sql} "
@@ -1713,26 +1920,55 @@ def claim_next(
                     (*predicate_params, *mgmt_params, *type_params),
                 ).fetchone()
             if row is None:
+                row = conn.execute(
+                    f"SELECT id, operation_type, status FROM operations "
+                    f"WHERE status = 'running' "
+                    f"AND operation_type = 'attest-crl-observation' "
+                    f"AND lease_expires_at IS NOT NULL AND lease_expires_at < ? "
+                    f"AND request_json LIKE '%\"signingRequestId\"%' "
+                    f"AND {predicate}{type_sql} "
+                    f"ORDER BY created_at ASC, id ASC LIMIT 1",
+                    (now, *predicate_params, *type_params),
+                ).fetchone()
+            if row is None:
+                row = conn.execute(
+                    f"SELECT id, operation_type, status FROM operations "
+                    f"WHERE status = 'running' "
+                    f"AND operation_type = 'verify-evidence' "
+                    f"AND lease_expires_at IS NOT NULL AND lease_expires_at < ? "
+                    f"AND {predicate}{type_sql} "
+                    f"ORDER BY created_at ASC, id ASC LIMIT 1",
+                    (now, *predicate_params, *type_params),
+                ).fetchone()
+            if row is None:
                 conn.rollback()
                 return None
             target_id = row["id"]
             target_type = row["operation_type"]
+            recovered = row["status"] == "running"
 
         # Compute lease_expires_at in SQL using datetime() function.
         result = conn.execute(
             """
             UPDATE operations
             SET status = 'running',
-                attempt_count = attempt_count + 1,
+                attempt_count = attempt_count
+                    + CASE WHEN status = 'queued' THEN 1 ELSE 0 END,
                 worker_id = ?,
                 lease_token = ?,
                 lease_expires_at = datetime(?, '+' || ? || ' seconds'),
                 heartbeat_at = ?,
                 started_at = COALESCE(started_at, ?),
                 updated_at = ?
-            WHERE id = ? AND status = 'queued'
+            WHERE id = ? AND (status = 'queued' OR (
+                status = 'running' AND operation_type = 'attest-crl-observation'
+                AND lease_expires_at IS NOT NULL AND lease_expires_at < ?
+                AND request_json LIKE '%"signingRequestId"%') OR (
+                status = 'running' AND operation_type = 'verify-evidence'
+                AND lease_expires_at IS NOT NULL AND lease_expires_at < ?))
             """,
-            (worker_id, lease_token, now, lease_seconds, now, now, now, target_id),
+            (worker_id, lease_token, now, lease_seconds, now, now, now,
+             target_id, now, now),
         )
 
         if result.rowcount != 1:
@@ -1746,6 +1982,50 @@ def claim_next(
             "started_at FROM operations WHERE id = ?",
             (target_id,),
         ).fetchone()
+
+        # F4: the first-claim/recovery eligibility decision MUST happen inside
+        # the SAME transaction that just acquired the lease.  A rejection is
+        # written by the lease holder as the Operation terminal state (zero
+        # Verifier calls, zero per-evidence rows); the claim never commits an
+        # eligible-looking lease that a later connection would have to judge.
+        precommit_error = None
+        if updated["operation_type"] == "verify-evidence":
+            scope = conn.execute(
+                "SELECT status FROM scope_repositories "
+                "WHERE repository_uri = ?",
+                (updated["target_uri"],),
+            ).fetchone()
+            if scope is None:
+                precommit_error = "repository_not_in_scope"
+            elif not recovered and scope["status"] != "active":
+                precommit_error = "repository_inactive"
+            if precommit_error is not None:
+                finish_operation(
+                    conn,
+                    target_id,
+                    lease_token,
+                    "failed",
+                    error_code=precommit_error,
+                    error_message=(
+                        "verification target is not eligible at claim time"),
+                    event_message=(
+                        f"verify-evidence claim rejected: {precommit_error}"),
+                )
+                conn.commit()
+                return {
+                    "id": updated["id"],
+                    "operation_type": updated["operation_type"],
+                    "target_kind": updated["target_kind"],
+                    "target_uri": updated["target_uri"],
+                    "target_digest": updated["target_digest"],
+                    "target_id": updated["target_id"],
+                    "attempt_count": updated["attempt_count"],
+                    "recovered": recovered,
+                    "lease_token": lease_token,
+                    "lease_expires_at": updated["lease_expires_at"],
+                    "started_at": updated["started_at"],
+                    "precommit_error": precommit_error,
+                }
 
         # Compute next sequence.
         max_seq = conn.execute(
@@ -1774,6 +2054,7 @@ def claim_next(
             "target_digest": updated["target_digest"],
             "target_id": updated["target_id"],
             "attempt_count": updated["attempt_count"],
+            "recovered": recovered,
             "lease_token": lease_token,
             "lease_expires_at": updated["lease_expires_at"],
             "started_at": updated["started_at"],
@@ -1883,11 +2164,15 @@ def finish_operation(
             lease_token = NULL,
             lease_expires_at = NULL
         WHERE id = ? AND lease_token = ? AND status = 'running'
+          AND lease_token IS NOT NULL AND lease_token != ''
+          AND worker_id IS NOT NULL AND worker_id != ''
+          AND lease_expires_at IS NOT NULL AND lease_expires_at != ''
+          AND datetime(lease_expires_at) > datetime(?)
         """,
         (
             status, status_reason, error_code, error_message,
             result_json, result_object_uri, result_object_sha256,
-            now, now, operation_id, lease_token,
+            now, now, operation_id, lease_token, now,
         ),
     )
 
@@ -2028,6 +2313,11 @@ def recover_stale(conn: sqlite3.Connection, stale_running_after_seconds: int) ->
             SELECT id FROM operations
             WHERE status = 'running'
               AND lease_expires_at < datetime(?, '-' || ? || ' seconds')
+              AND NOT (
+                operation_type = 'attest-crl-observation'
+                AND request_json LIKE '%"signingRequestId"%'
+              )
+              AND operation_type <> 'verify-evidence'
             """,
             (now, stale_running_after_seconds),
         ).fetchall()

@@ -304,9 +304,19 @@ class SharedInactiveCreationGateTests(unittest.TestCase):
             with self.subTest(operation_type=operation_type):
                 with self.assertRaisesRegex(
                         ValueError, "^repository_inactive:"):
+                    kwargs = {}
+                    if operation_type == "attest-crl-observation":
+                        kwargs["batch_snapshot"] = {
+                            "setDigest": "0" * 64,
+                            "setDigestVersion": "v1",
+                            "precisePolicyDigest": "p",
+                            "signerId": "s",
+                            "publicKeySha256": "k",
+                            "trustAnchorDigest": "a",
+                        }
                     self._create(
                         operation_type, self._artifact_target(),
-                        f"inactive-{index}")
+                        f"inactive-{index}", **kwargs)
         self.assertEqual(self._counts(), before)
 
     def test_active_target_still_creates(self):

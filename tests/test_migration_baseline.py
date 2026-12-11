@@ -31,7 +31,8 @@ class BaselineMigrationTests(unittest.TestCase):
                 applied,
                 ["001_crl_core_baseline", "002_application_identity",
                  "003_scope_repository_status",
-                 "004_operations_management"])
+                 "004_operations_management",
+                 "005_per_evidence_verification"])
             tables = {
                 row["name"]
                 for row in conn.execute(
@@ -46,6 +47,8 @@ class BaselineMigrationTests(unittest.TestCase):
                 "artifact_tags",
                 "artifacts",
                 "operations",
+                "signed_manifest_objects",
+                "evidence_verification_records",
             ):
                 self.assertIn(required, tables)
         finally:
@@ -132,6 +135,8 @@ class BaselineMigrationTests(unittest.TestCase):
             ):
                 self.assertNotIn(forbidden, sql)
             self.assertIn("sync-repository-selection", sql)
+            self.assertIn("verify-evidence", sql)
+            self.assertIn("'evidence'", sql)
         finally:
             conn.close()
 
@@ -256,6 +261,122 @@ class BaselineMigrationTests(unittest.TestCase):
             ).fetchone()["sql"]
             self.assertIn("'assign-repository-application'", sql)
             self.assertIn("'application'", sql)
+            self.assertEqual(conn.execute(
+                "PRAGMA foreign_key_check").fetchall(), [])
+        finally:
+            conn.close()
+
+    def test_005_preserves_operations_columns_indexes_and_foreign_keys(
+        self,
+    ) -> None:
+        conn = _memory_conn()
+        real_migrations = database._migrations
+        try:
+            with unittest.mock.patch.object(
+                    database, "_migrations",
+                    side_effect=lambda: real_migrations()[:4]):
+                database.migrate(conn)
+            conn.execute(
+                "INSERT INTO operations (id, operation_type, target_kind, "
+                "target_uri, request_json, requested_by, idempotency_key, "
+                "status, created_at, queued_at, updated_at) VALUES "
+                "('op-old', 'verify-artifact', 'ociArtifact', 'oci://h/r', "
+                "'{}', 'test', 'key-old', 'succeeded', "
+                "'2026-01-01T00:00:00+00:00', "
+                "'2026-01-01T00:00:00+00:00', "
+                "'2026-01-01T00:00:00+00:00')")
+            conn.commit()
+            before_columns = [
+                tuple(row) for row in conn.execute(
+                    "PRAGMA table_info(operations)")]
+            before_indexes = {
+                row["name"]: [
+                    tuple(x) for x in conn.execute(
+                        f"PRAGMA index_xinfo('{row['name']}')")
+                ]
+                for row in conn.execute("PRAGMA index_list(operations)")
+            }
+            before_fks = [
+                tuple(row) for row in conn.execute(
+                    "PRAGMA foreign_key_list(operations)")]
+
+            database.migrate(conn)
+
+            after_columns = [
+                tuple(row) for row in conn.execute(
+                    "PRAGMA table_info(operations)")]
+            after_indexes = {
+                row["name"]: [
+                    tuple(x) for x in conn.execute(
+                        f"PRAGMA index_xinfo('{row['name']}')")
+                ]
+                for row in conn.execute("PRAGMA index_list(operations)")
+            }
+            after_fks = [
+                tuple(row) for row in conn.execute(
+                    "PRAGMA foreign_key_list(operations)")]
+            self.assertEqual(after_columns, before_columns)
+            self.assertEqual(after_indexes, before_indexes)
+            self.assertEqual(after_fks, before_fks)
+            self.assertEqual(
+                conn.execute("SELECT id FROM operations").fetchone()["id"],
+                "op-old")
+            sql = conn.execute(
+                "SELECT sql FROM sqlite_master WHERE name = 'operations'"
+            ).fetchone()["sql"]
+            self.assertIn("'verify-evidence'", sql)
+            self.assertIn("'evidence'", sql)
+            with self.assertRaises(sqlite3.IntegrityError):
+                conn.execute(
+                    "INSERT INTO operations (id, operation_type, target_kind, "
+                    "target_uri, request_json, requested_by, idempotency_key, "
+                    "status, created_at, queued_at, updated_at) VALUES "
+                    "('op-bad', 'not-a-type', 'ociArtifact', 'oci://h/r', "
+                    "'{}', 'test', 'key-bad', 'queued', 'x', 'x', 'x')")
+        finally:
+            conn.close()
+
+    def test_005_failure_rolls_back_to_004(self) -> None:
+        conn = _memory_conn()
+        real_migrations = database._migrations
+        try:
+            with unittest.mock.patch.object(
+                    database, "_migrations",
+                    side_effect=lambda: real_migrations()[:4]):
+                database.migrate(conn)
+            conn.execute(
+                "INSERT INTO operations (id, operation_type, target_kind, "
+                "target_uri, request_json, requested_by, idempotency_key, "
+                "status, created_at, queued_at, updated_at) VALUES "
+                "('op-keep', 'verify-artifact', 'ociArtifact', 'oci://h/r', "
+                "'{}', 'test', 'key-keep', 'succeeded', "
+                "'2026-01-01T00:00:00+00:00', "
+                "'2026-01-01T00:00:00+00:00', "
+                "'2026-01-01T00:00:00+00:00')")
+            conn.commit()
+            real = database._read_migration
+
+            def fake(name: str) -> str:
+                if name.startswith("005"):
+                    return "CREATE TABLE no_such_table ("
+                return real(name)
+
+            with unittest.mock.patch.object(
+                    database, "_read_migration", side_effect=fake):
+                with self.assertRaises(Exception):
+                    database.migrate(conn)
+            self.assertEqual(
+                [row["name"] for row in conn.execute(
+                    "SELECT name FROM schema_migrations ORDER BY version")],
+                ["001_crl_core_baseline", "002_application_identity",
+                 "003_scope_repository_status",
+                 "004_operations_management"])
+            self.assertEqual(conn.execute(
+                "SELECT id FROM operations").fetchone()["id"], "op-keep")
+            tables = {row["name"] for row in conn.execute(
+                "SELECT name FROM sqlite_master WHERE type = 'table'")}
+            self.assertNotIn("signed_manifest_objects", tables)
+            self.assertNotIn("evidence_verification_records", tables)
             self.assertEqual(conn.execute(
                 "PRAGMA foreign_key_check").fetchall(), [])
         finally:

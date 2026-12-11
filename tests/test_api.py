@@ -533,7 +533,7 @@ class AdminTokenRouteSetTests(unittest.TestCase):
                                  "X-CRL-Admin-Token": "wrong-token"})
                 self.assertEqual(status, 403, path)
                 self.assertEqual(
-                    parsed["error"]["code"], "admin_token_invalid", path)
+                    parsed["error"]["code"], "admin_token_required", path)
         self.assertEqual(self._write_counts(), before)
 
 
@@ -679,6 +679,7 @@ class V2MainStartupTests(unittest.TestCase):
                     conn.close()
                 self.assertIn("003_scope_repository_status", names)
                 self.assertIn("004_operations_management", names)
+                self.assertIn("005_per_evidence_verification", names)
 
 
 if __name__ == "__main__":

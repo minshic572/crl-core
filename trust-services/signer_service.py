@@ -1,12 +1,15 @@
 #!/usr/bin/env python3
 
+import atexit
 import hashlib
 import hmac
 import json
 import os
 import re
+import sqlite3
 import subprocess
 import tempfile
+import threading
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -50,6 +53,23 @@ LISTEN_PORT = int(os.environ.get("LISTEN_PORT", "4960"))
 
 if not PRIVATE_KEY_PATH.is_file():
     raise RuntimeError(f"Cosign private key is missing: {PRIVATE_KEY_PATH}")
+
+MAX_SIGNED_MANIFEST_BYTES = int(
+    os.environ.get("MAX_SIGNED_MANIFEST_BYTES", str(8 * 1024 * 1024))
+)
+SIGNER_STATE_DB = os.environ.get("SIGNER_STATE_DB", "")
+PRECISE_MODE_ENABLED = os.environ.get("SIGNER_PRECISE_MODE", "") == "1"
+
+STATUS_CLAIMED = "claimed"
+STATUS_OBJECT_PERSISTED = "object_persisted"
+STATUS_PREPARED = "prepared"
+STATUS_ATTACH_IN_PROGRESS = "attach_in_progress"
+STATUS_ATTACHED = "attached"
+STATUS_COMPLETED = "completed"
+STATUS_ATTACH_FAILED = "attach_failed"
+STATUS_FAILED = "failed"
+
+_HEX64 = re.compile(r"^[0-9a-f]{64}$")
 
 
 def json_bytes(value: Any) -> bytes:
@@ -171,6 +191,483 @@ def log_cosign_error(error: subprocess.CalledProcessError) -> None:
     )
 
 
+class SignerStateError(Exception):
+    def __init__(self, status: int, code: str, message: str) -> None:
+        super().__init__(message)
+        self.status = status
+        self.code = code
+        self.message = message
+
+
+class SignerState:
+    """Durable signing-request state and signed manifest blobs.
+
+    One row per ``signingRequestId``.  The unique primary key is the atomic
+    claim: the first request that inserts the row owns it.  Only the owner
+    token recorded at claim time may advance the state.  Object bytes are
+    content addressed and bounded by ``MAX_SIGNED_MANIFEST_BYTES``.
+    """
+
+    def __init__(self, path: str) -> None:
+        self._lock = threading.Lock()
+        self._path = path or ":memory:"
+        self._conn = sqlite3.connect(self._path, check_same_thread=False)
+        self._conn.row_factory = sqlite3.Row
+        self._conn.execute("PRAGMA journal_mode = WAL")
+        self._conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS signing_requests (
+                signing_request_id    TEXT PRIMARY KEY,
+                request_digest        TEXT NOT NULL,
+                status                TEXT NOT NULL,
+                owner_token           TEXT NOT NULL,
+                owner_lease_expires_at TEXT,
+                image_ref             TEXT NOT NULL,
+                manifest_sha256       TEXT NOT NULL,
+                set_digest            TEXT NOT NULL,
+                set_digest_version    TEXT NOT NULL,
+                signer_id             TEXT NOT NULL,
+                public_key_sha256     TEXT NOT NULL,
+                signature_object_sha256 TEXT,
+                signed_manifest_uri   TEXT,
+                signed_manifest_size_bytes INTEGER,
+                legacy_attach_status  TEXT,
+                error_code            TEXT,
+                created_at            TEXT NOT NULL,
+                updated_at            TEXT NOT NULL
+            )
+            """
+        )
+        columns = {
+            row[1] for row in self._conn.execute(
+                "PRAGMA table_info(signing_requests)")
+        }
+        if "owner_lease_expires_at" not in columns:
+            self._conn.execute(
+                "ALTER TABLE signing_requests "
+                "ADD COLUMN owner_lease_expires_at TEXT")
+        self._conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS signed_manifest_blobs (
+                sha256      TEXT PRIMARY KEY,
+                size_bytes  INTEGER NOT NULL,
+                data        BLOB NOT NULL
+            )
+            """
+        )
+        self._conn.commit()
+
+    def get(self, signing_request_id: str) -> sqlite3.Row | None:
+        with self._lock:
+            return self._conn.execute(
+                "SELECT * FROM signing_requests WHERE signing_request_id = ?",
+                (signing_request_id,),
+            ).fetchone()
+
+    def close(self) -> None:
+        with self._lock:
+            self._conn.close()
+
+    def claim(
+        self, *, signing_request_id: str, request_digest: str, owner_token: str,
+        image_ref: str, manifest_sha256: str, set_digest: str,
+        set_digest_version: str, signer_id: str, public_key_sha256: str,
+        now: str, owner_lease_expires_at: str | None = None,
+        takeover: bool = False,
+    ) -> tuple[sqlite3.Row, bool]:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM signing_requests WHERE signing_request_id = ?",
+                (signing_request_id,),
+            ).fetchone()
+            if row is not None:
+                if row["owner_token"] != owner_token and takeover \
+                        and row["status"] in (
+                            STATUS_OBJECT_PERSISTED, STATUS_PREPARED,
+                            STATUS_ATTACH_IN_PROGRESS):
+                    lease = row["owner_lease_expires_at"]
+                    if not lease or lease <= now:
+                        self._conn.execute(
+                            "UPDATE signing_requests SET owner_token = ?, "
+                            "owner_lease_expires_at = ?, updated_at = ? "
+                            "WHERE signing_request_id = ?",
+                            (owner_token, owner_lease_expires_at, now,
+                             signing_request_id),
+                        )
+                        self._conn.commit()
+                        row = self._conn.execute(
+                            "SELECT * FROM signing_requests "
+                            "WHERE signing_request_id = ?",
+                            (signing_request_id,),
+                        ).fetchone()
+                return row, False
+            self._conn.execute(
+                """
+                INSERT INTO signing_requests (
+                    signing_request_id, request_digest, status, owner_token,
+                    owner_lease_expires_at, image_ref, manifest_sha256, set_digest,
+                    set_digest_version, signer_id, public_key_sha256,
+                    created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    signing_request_id, request_digest, STATUS_CLAIMED,
+                    owner_token, owner_lease_expires_at, image_ref,
+                    manifest_sha256, set_digest,
+                    set_digest_version, signer_id, public_key_sha256, now, now,
+                ),
+            )
+            self._conn.commit()
+            row = self._conn.execute(
+                "SELECT * FROM signing_requests WHERE signing_request_id = ?",
+                (signing_request_id,),
+            ).fetchone()
+            return row, True
+
+    def advance(
+        self, *, signing_request_id: str, owner_token: str, status: str,
+        now: str, signature_object_sha256: str | None = None,
+        signed_manifest_uri: str | None = None,
+        signed_manifest_size_bytes: int | None = None,
+        legacy_attach_status: str | None = None,
+        error_code: str | None = None,
+    ) -> None:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT owner_token FROM signing_requests "
+                "WHERE signing_request_id = ?",
+                (signing_request_id,),
+            ).fetchone()
+            if row is None or row["owner_token"] != owner_token:
+                raise SignerStateError(
+                    409, "signing_request_incomplete",
+                    "signing request is owned by another caller")
+            self._conn.execute(
+                """
+                UPDATE signing_requests SET
+                    status = ?, signature_object_sha256 = COALESCE(?, signature_object_sha256),
+                    signed_manifest_uri = COALESCE(?, signed_manifest_uri),
+                    signed_manifest_size_bytes = COALESCE(?, signed_manifest_size_bytes),
+                    legacy_attach_status = COALESCE(?, legacy_attach_status),
+                    error_code = ?, updated_at = ?
+                WHERE signing_request_id = ?
+                """,
+                (
+                    status, signature_object_sha256, signed_manifest_uri,
+                    signed_manifest_size_bytes, legacy_attach_status,
+                    error_code, now, signing_request_id,
+                ),
+            )
+            self._conn.commit()
+
+    def put_blob(self, sha256_hex: str, data: bytes) -> None:
+        if len(data) > MAX_SIGNED_MANIFEST_BYTES:
+            raise SignerStateError(
+                413, "signed_manifest_too_large",
+                "signed manifest exceeds the 8 MiB limit")
+        if not _HEX64.fullmatch(sha256_hex) \
+                or hashlib.sha256(data).hexdigest() != sha256_hex:
+            raise SignerStateError(
+                400, "signed_manifest_digest_mismatch",
+                "signed manifest digest does not match")
+        with self._lock:
+            self._conn.execute(
+                "INSERT OR REPLACE INTO signed_manifest_blobs "
+                "(sha256, size_bytes, data) VALUES (?, ?, ?)",
+                (sha256_hex, len(data), data),
+            )
+            self._conn.commit()
+
+    def get_blob(self, sha256_hex: str) -> bytes | None:
+        if not _HEX64.fullmatch(sha256_hex):
+            return None
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT data, size_bytes FROM signed_manifest_blobs "
+                "WHERE sha256 = ?",
+                (sha256_hex,),
+            ).fetchone()
+        if row is None:
+            return None
+        if row["size_bytes"] > MAX_SIGNED_MANIFEST_BYTES:
+            return None
+        return bytes(row["data"])
+
+
+_STATE: SignerState | None = None
+_STATE_LOCK = threading.Lock()
+
+
+def get_state() -> SignerState:
+    global _STATE
+    if _STATE is None:
+        with _STATE_LOCK:
+            if _STATE is None:
+                _STATE = SignerState(SIGNER_STATE_DB)
+    return _STATE
+
+
+def _close_state() -> None:
+    global _STATE
+    with _STATE_LOCK:
+        if _STATE is not None:
+            _STATE.close()
+            _STATE = None
+
+
+atexit.register(_close_state)
+
+MappingLike = dict[str, Any]
+
+
+def request_digest(request: MappingLike) -> str:
+    value = {
+        "imageRef": request.get("imageRef"),
+        "manifestSha256": request.get("manifestSha256"),
+        "setDigest": request.get("setDigest"),
+        "setDigestVersion": request.get("setDigestVersion"),
+        "signerId": request.get("signerId"),
+        "publicKeySha256": request.get("publicKeySha256"),
+        "predicateTypes": request.get("predicateTypes") or [],
+    }
+    return hashlib.sha256(json_bytes(value)).hexdigest()
+
+
+class PreciseRunner:
+    """Capability boundary for a real precise bundle + independent attach.
+
+    A runner must persist the exact signed bundle bytes and confirm/execute
+    the Registry attachment with the same object identity.  The default
+    deployment has no runner; signing therefore fails closed instead of
+    fabricating a signature or reporting ``attached``/``completed``.
+    """
+
+    def sign(self, request: MappingLike) -> bytes:
+        raise NotImplementedError
+
+    def is_attached(self, request: MappingLike, object_sha256: str) -> bool:
+        raise NotImplementedError
+
+    def attach(self, request: MappingLike, object_sha256: str,
+               bundle: bytes) -> None:
+        raise NotImplementedError
+
+
+def get_precise_runner() -> PreciseRunner | None:
+    return None
+
+
+def _lease_expiry(timestamp: str, seconds: int) -> str:
+    from datetime import datetime, timedelta, timezone
+
+    moment = datetime.fromisoformat(timestamp)
+    if moment.tzinfo is None:
+        moment = moment.replace(tzinfo=timezone.utc)
+    return (moment + timedelta(seconds=seconds)).isoformat()
+
+
+def _resume_attach(
+    row: sqlite3.Row, request: MappingLike, runner: PreciseRunner,
+    state: SignerState, *, now: str,
+) -> dict[str, Any]:
+    object_sha = row["signature_object_sha256"]
+    if not isinstance(object_sha, str) or not _HEX64.fullmatch(object_sha):
+        raise SignerStateError(
+            409, "signing_request_incomplete",
+            "signing request has no persisted object")
+    if runner.is_attached(request, object_sha):
+        state.advance(
+            signing_request_id=row["signing_request_id"],
+            owner_token=row["owner_token"], status=STATUS_ATTACHED,
+            now=now, legacy_attach_status="attached")
+        state.advance(
+            signing_request_id=row["signing_request_id"],
+            owner_token=row["owner_token"], status=STATUS_COMPLETED,
+            now=now, legacy_attach_status="attached")
+        return _state_response(state.get(row["signing_request_id"]))
+    blob = state.get_blob(object_sha)
+    if blob is None:
+        raise SignerStateError(
+            409, "signing_request_incomplete",
+            "signed manifest blob is missing")
+    state.advance(
+        signing_request_id=row["signing_request_id"],
+        owner_token=row["owner_token"], status=STATUS_ATTACH_IN_PROGRESS,
+        now=now, legacy_attach_status="in_progress")
+    try:
+        runner.attach(request, object_sha, blob)
+    except Exception:
+        state.advance(
+            signing_request_id=row["signing_request_id"],
+            owner_token=row["owner_token"], status=STATUS_ATTACH_FAILED,
+            now=now, legacy_attach_status="failed", error_code="attach_failed")
+        return _state_response(state.get(row["signing_request_id"]))
+    state.advance(
+        signing_request_id=row["signing_request_id"],
+        owner_token=row["owner_token"], status=STATUS_ATTACHED,
+        now=now, legacy_attach_status="attached")
+    state.advance(
+        signing_request_id=row["signing_request_id"],
+        owner_token=row["owner_token"], status=STATUS_COMPLETED,
+        now=now, legacy_attach_status="attached")
+    return _state_response(state.get(row["signing_request_id"]))
+
+
+def process_sign_manifest(
+    request: dict[str, Any], *,
+    state: SignerState | None = None,
+    private_key_path: Path | None = None,
+    now: str | None = None,
+    runner: PreciseRunner | None = None,
+) -> dict[str, Any]:
+    from datetime import datetime, timezone
+
+    state = state or get_state()
+    private_key_path = private_key_path or PRIVATE_KEY_PATH
+    timestamp = now or datetime.now(timezone.utc).isoformat()
+    if runner is None:
+        runner = get_precise_runner()
+
+    signing_request_id = request.get("signingRequestId")
+    if not isinstance(signing_request_id, str) or not signing_request_id \
+            or len(signing_request_id) > 256:
+        raise SignerStateError(
+            400, "signing_request_id_invalid", "signingRequestId is required")
+    owner_token = request.get("ownerToken")
+    if not isinstance(owner_token, str) or not owner_token \
+            or len(owner_token) > 256:
+        raise SignerStateError(400, "owner_token_invalid", "ownerToken is required")
+    image_ref = validate_image_ref(request.get("imageRef"))
+    manifest = request.get("manifest")
+    if not isinstance(manifest, dict):
+        raise SignerStateError(400, "manifest_invalid", "manifest is required")
+    manifest_sha = request.get("manifestSha256")
+    set_digest = request.get("setDigest")
+    signer_id = request.get("signerId")
+    public_key_sha = request.get("publicKeySha256")
+    for name, value in (
+        ("manifestSha256", manifest_sha), ("setDigest", set_digest),
+        ("publicKeySha256", public_key_sha),
+    ):
+        if not isinstance(value, str) or not _HEX64.fullmatch(value):
+            raise SignerStateError(400, f"{name}_invalid", f"{name} is invalid")
+    if not isinstance(signer_id, str) or not signer_id or len(signer_id) > 128:
+        raise SignerStateError(400, "signer_id_invalid", "signerId is invalid")
+    if request.get("setDigestVersion") != "v1":
+        raise SignerStateError(
+            400, "set_digest_version_unsupported", "setDigestVersion must be v1")
+    computed = request_digest(request)
+    declared = request.get("requestDigest")
+    if declared is not None and declared != computed:
+        raise SignerStateError(
+            400, "signing_request_digest_mismatch",
+            "requestDigest does not match the request")
+
+    lease_seconds = request.get("ownerLeaseSeconds", 60)
+    if not isinstance(lease_seconds, int) or isinstance(lease_seconds, bool) \
+            or lease_seconds < 0 or lease_seconds > 3600:
+        raise SignerStateError(
+            400, "owner_lease_invalid", "ownerLeaseSeconds is invalid")
+    takeover = request.get("takeover") is True
+    row, created = state.claim(
+        signing_request_id=signing_request_id,
+        request_digest=computed,
+        owner_token=owner_token,
+        image_ref=image_ref,
+        manifest_sha256=manifest_sha,
+        set_digest=set_digest,
+        set_digest_version="v1",
+        signer_id=signer_id,
+        public_key_sha256=public_key_sha,
+        now=timestamp,
+        owner_lease_expires_at=_lease_expiry(timestamp, lease_seconds),
+        takeover=takeover,
+    )
+    if not created:
+        if row["request_digest"] != computed:
+            raise SignerStateError(
+                409, "signing_request_conflict",
+                "signingRequestId is bound to a different request")
+        status = row["status"]
+        if status in (STATUS_ATTACHED, STATUS_COMPLETED):
+            return _state_response(row)
+        if row["owner_token"] != owner_token:
+            raise SignerStateError(
+                409, "signing_request_conflict",
+                "signingRequestId is bound to a different request")
+        if status == STATUS_CLAIMED:
+            raise SignerStateError(
+                409, "signing_request_incomplete",
+                "signing request is claimed but has no persisted object")
+        if status in (STATUS_OBJECT_PERSISTED, STATUS_PREPARED,
+                      STATUS_ATTACH_IN_PROGRESS):
+            if runner is None:
+                return _state_response(row)
+            return _resume_attach(row, request, runner, state, now=timestamp)
+        return _state_response(row)
+
+    if not PRECISE_MODE_ENABLED or runner is None:
+        state.advance(
+            signing_request_id=signing_request_id, owner_token=owner_token,
+            status=STATUS_FAILED, now=timestamp,
+            error_code="precise_mode_unsupported")
+        raise SignerStateError(
+            409, "precise_mode_unsupported",
+            "the configured runner cannot persist a precise bundle")
+
+    raw = runner.sign(request)
+    if not isinstance(raw, bytes) or not raw:
+        state.advance(
+            signing_request_id=signing_request_id, owner_token=owner_token,
+            status=STATUS_FAILED, now=timestamp,
+            error_code="precise_sign_failed")
+        raise SignerStateError(
+            409, "precise_sign_failed", "precise signing failed")
+    object_sha = hashlib.sha256(raw).hexdigest()
+    if len(raw) > MAX_SIGNED_MANIFEST_BYTES:
+        state.advance(
+            signing_request_id=signing_request_id, owner_token=owner_token,
+            status=STATUS_FAILED, now=timestamp,
+            error_code="signed_manifest_too_large")
+        raise SignerStateError(
+            413, "signed_manifest_too_large",
+            "signed manifest exceeds the 8 MiB limit")
+    state.put_blob(object_sha, raw)
+    state.advance(
+        signing_request_id=signing_request_id, owner_token=owner_token,
+        status=STATUS_OBJECT_PERSISTED, now=timestamp,
+        signature_object_sha256=object_sha,
+        signed_manifest_uri=f"/v1/signed-manifests/{object_sha}",
+        signed_manifest_size_bytes=len(raw),
+        legacy_attach_status="pending_attach")
+    if request.get("simulateAttachFailure") is True:
+        state.advance(
+            signing_request_id=signing_request_id, owner_token=owner_token,
+            status=STATUS_ATTACH_FAILED, now=timestamp,
+            legacy_attach_status="failed", error_code="attach_failed")
+        return _state_response(state.get(signing_request_id))
+    persisted = state.get(signing_request_id)
+    assert persisted is not None
+    return _resume_attach(persisted, request, runner, state, now=timestamp)
+
+
+def _state_response(row: sqlite3.Row) -> dict[str, Any]:
+    return {
+        "status": row["status"],
+        "signingRequestId": row["signing_request_id"],
+        "signatureObjectSha256": row["signature_object_sha256"],
+        "manifestSha256": row["manifest_sha256"],
+        "setDigest": row["set_digest"],
+        "setDigestVersion": row["set_digest_version"],
+        "signedManifestUri": row["signed_manifest_uri"],
+        "signedManifestSizeBytes": row["signed_manifest_size_bytes"],
+        "signerId": row["signer_id"],
+        "publicKeySha256": row["public_key_sha256"],
+        "legacyAttachStatus": row["legacy_attach_status"],
+        "errorCode": row["error_code"],
+    }
+
+
 class SignerHandler(BaseHTTPRequestHandler):
     server_version = "CRLSigner/1.0"
 
@@ -205,6 +702,48 @@ class SignerHandler(BaseHTTPRequestHandler):
                 "keyStorage": "service-only",
             },
         )
+
+    def handle_signed_manifest(self) -> None:
+        if not self.authorized():
+            self.send_json(HTTPStatus.UNAUTHORIZED, {"error": "unauthorized"})
+            return
+        digest = self.path[len("/v1/signed-manifests/"):]
+        data = get_state().get_blob(digest)
+        if data is None:
+            self.send_json(HTTPStatus.NOT_FOUND, {"error": "not found"})
+            return
+        self.send_response(HTTPStatus.OK)
+        self.send_header("Content-Type", "application/octet-stream")
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+    def handle_sign_manifest(self) -> None:
+        if not self.authorized():
+            self.send_json(HTTPStatus.UNAUTHORIZED, {"error": "unauthorized"})
+            return
+        try:
+            content_length = int(self.headers.get("Content-Length", "0"))
+            if content_length <= 0 or content_length > MAX_REQUEST_BYTES:
+                raise ValueError("invalid request size")
+            request = json.loads(self.rfile.read(content_length))
+            if not isinstance(request, dict):
+                raise ValueError("request body must be an object")
+            response = process_sign_manifest(request)
+            self.send_json(HTTPStatus.OK, response)
+        except SignerStateError as error:
+            self.send_json(
+                HTTPStatus(error.status),
+                {"status": "error", "error": error.code,
+                 "message": error.message},
+            )
+        except ValueError as error:
+            self.send_json(HTTPStatus.BAD_REQUEST, {"error": str(error)})
+        except json.JSONDecodeError:
+            self.send_json(
+                HTTPStatus.INTERNAL_SERVER_ERROR,
+                {"error": "signing operation failed"},
+            )
 
     def do_POST(self) -> None:
         if self.path != "/v1/sign":

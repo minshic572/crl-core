@@ -72,10 +72,14 @@ def connect(db_path: str) -> sqlite3.Connection:
     _ensure_data_dir(db_path)
 
     conn = sqlite3.connect(db_path, check_same_thread=False)
-    conn.row_factory = sqlite3.Row
-    conn.execute("PRAGMA journal_mode = WAL")
-    conn.execute("PRAGMA foreign_keys = ON")
-    conn.execute("PRAGMA busy_timeout = 5000")
+    try:
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA journal_mode = WAL")
+        conn.execute("PRAGMA foreign_keys = ON")
+        conn.execute("PRAGMA busy_timeout = 5000")
+    except BaseException:
+        conn.close()
+        raise
     return conn
 
 
@@ -126,6 +130,8 @@ def _migrations() -> list[tuple[int, str, str]]:
          _read_migration("003_scope_repository_status.sql")),
         (4, "004_operations_management",
          _read_migration("004_operations_management.sql")),
+        (5, "005_per_evidence_verification",
+         _read_migration("005_per_evidence_verification.sql")),
     ]
 
 

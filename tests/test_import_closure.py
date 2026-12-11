@@ -54,7 +54,7 @@ crl.object_store crl.oci_client crl.oci_manifest_resolution crl.oci_transport
 crl.operations.crl_observation_manifest crl.operations.dispatch_client
 crl.operations.evidence_set crl.operations.scan_resolver
 crl.operations.signer_client crl.operations.tool_handlers
-crl.operations.upstream_verifier crl.origin_paths crl.policy
+crl.operations.upstream_verifier crl.origin_paths crl.per_evidence_verification crl.policy
 crl.policy_validation crl.provenance crl.sbom_validator
 crl.scope_config_inventory crl.scope_config_operator crl.scope_config_pages
 crl.scope_config_render crl.scope_config_session crl.shared crl.spki

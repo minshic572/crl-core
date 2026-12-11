@@ -95,7 +95,7 @@ _OCI_OPERATION_TYPES = frozenset({
     "verify-artifact", "scan-image", "generate-image-sbom",
     "sign-evidence", "verify-upstream",
     "generate-artifact-sbom", "scan-artifact-vulnerabilities",
-    "attest-crl-observation",
+    "attest-crl-observation", "verify-evidence",
 })
 
 # Tier 0 periodic observation (design R3 §3): a fixed, non-configurable in-memory
@@ -1272,6 +1272,14 @@ class Worker:
 
         op_type = claimed["operation_type"]
 
+        # F4: the claim transaction already acquired the lease AND evaluated
+        # eligibility atomically.  A rejected claim is already terminal (zero
+        # Verifier calls, zero per-evidence rows), so no handler may run and no
+        # second terminal write may happen here.
+        if claimed.get("precommit_error"):
+            self._failed_count += 1
+            return 1
+
         # Start heartbeat thread.
         import threading
         import time
@@ -1337,6 +1345,8 @@ class Worker:
                         result = self._handle_scan_artifact_vulnerabilities(claimed)
                     elif op_type == "verify-upstream":
                         result = self._handle_verify_upstream(claimed)
+                    elif op_type == "verify-evidence":
+                        result = self._handle_verify_evidence(claimed)
                     elif op_type == "attest-crl-observation":
                         result = self._handle_attest_crl_observation(claimed)
                     elif op_type == "complete-artifact-evidence-batch":
@@ -1386,6 +1396,9 @@ class Worker:
         with open_connection(self._db_path) as conn:
             conn.execute("BEGIN IMMEDIATE")
             try:
+                if op_type == "verify-evidence" \
+                        and not self._lease_still_owned(conn, claimed):
+                    raise _LeaseLostRollback()
                 event_count = get_event_count(conn, claimed["id"])
                 max_events = self._config.ops_max_events_per_operation
                 if event_count >= max_events:
@@ -1407,9 +1420,15 @@ class Worker:
                 # skipped.  Overwriting `result` with a blocked dict (without
                 # the projection keys) is what makes each "if X in result"
                 # guard below a no-op.
-                runtime_code = self._managed_scope_recheck_in_tx(
-                    conn, claimed, op_type)
-                if runtime_code is not None:
+                if op_type == "verify-evidence":
+                    runtime_code = None
+                else:
+                    runtime_code = self._managed_scope_recheck_in_tx(
+                        conn, claimed, op_type)
+                post_call = (
+                    op_type == "verify-evidence"
+                    and bool(result.get("per_evidence_records")))
+                if runtime_code is not None and not post_call:
                     result = {
                         "status": "blocked",
                         "error_code": runtime_code,
@@ -1423,6 +1442,29 @@ class Worker:
                         ),
                         "event_details_json": "{}",
                     }
+                if op_type in ("verify-evidence", "attest-crl-observation") \
+                        and "per_evidence_records" in result:
+                    pending_object = None
+                    signed = result.get("signed_manifest_object")
+                    if isinstance(signed, dict):
+                        pending_object = signed.get("signature_object_sha256")
+                    recheck_code = self._verify_evidence_terminal_recheck(
+                        conn, claimed, result,
+                        pending_object_sha256=pending_object)
+                    if recheck_code is not None:
+                        result = {
+                            "status": "failed",
+                            "error_code": recheck_code,
+                            "error_message": _runtime_blocked_message(
+                                recheck_code),
+                            "per_evidence_records": result.get(
+                                "per_evidence_records", []),
+                            "event_message": (
+                                "per-evidence verification object/set changed "
+                                f"before terminal commit: {recheck_code}"),
+                            "event_details_json": "{}",
+                        }
+
                 # Phase 3: after the external OCI fetch, re-validate the
                 # upstream config / canonical path / mode / targets / digest on
                 # this transaction connection before any declaration or origin
@@ -1604,6 +1646,63 @@ class Worker:
                             (entry["evidence_id"],),
                         )
                         _upsert_data_quality_issue(conn, entry, now_dq)
+
+                if "signed_manifest_object" in result:
+                    from .per_evidence_verification import (
+                        insert_signed_manifest_object,
+                    )
+                    smo = result["signed_manifest_object"]
+                    insert_signed_manifest_object(
+                        conn,
+                        artifact_id=smo["artifact_id"],
+                        subject_uri=smo["subject_uri"],
+                        subject_digest_hex=smo["subject_digest_hex"],
+                        signature_object_sha256=smo[
+                            "signature_object_sha256"],
+                        storage_uri=smo["storage_uri"],
+                        size_bytes=smo["size_bytes"],
+                        manifest_sha256=smo["manifest_sha256"],
+                        set_digest=smo["set_digest"],
+                        signer_id=smo["signer_id"],
+                        public_key_sha256=smo["public_key_sha256"],
+                        created_by_operation=claimed["id"],
+                        created_at=smo.get("created_at"),
+                    )
+
+                # Per-evidence verification conclusions are append-only.
+                if "per_evidence_records" in result:
+                    from .per_evidence_verification import (
+                        append_verification_record,
+                    )
+                    for record in result["per_evidence_records"]:
+                        append_verification_record(
+                            conn,
+                            evidence_id=record["evidence_id"],
+                            artifact_id=record["artifact_id"],
+                            operation_id=record["operation_id"],
+                            attempt_scope=record["attempt_scope"],
+                            kind=record["kind"],
+                            status=record["status"],
+                            signature_object_sha256=record.get(
+                                "signature_object_sha256"),
+                            manifest_sha256=record.get("manifest_sha256"),
+                            set_digest=record.get("set_digest"),
+                            set_digest_version=record.get(
+                                "set_digest_version"),
+                            member_identity_value=record.get(
+                                "member_identity"),
+                            precise_policy_digest=record.get(
+                                "precise_policy_digest"),
+                            signer_id=record.get("signer_id"),
+                            public_key_sha256=record.get(
+                                "public_key_sha256"),
+                            trust_anchor_digest=record.get(
+                                "trust_anchor_digest"),
+                            error_code=record.get("error_code"),
+                            error_message=record.get("error_message"),
+                            details=record.get("details"),
+                            verified_at=record.get("verified_at"),
+                        )
 
                 # Slice 6: signature record from sign-evidence handler.
                 if "signature_record" in result:
@@ -1859,6 +1958,7 @@ class Worker:
                                 if op_type in MANAGEMENT_OPERATION_TYPES
                                 else "external_result"
                                 if op_type in ("verify-artifact",
+                                               "verify-evidence",
                                                "sign-evidence",
                                                "scan-source",
                                                "trusted-build",
@@ -1911,6 +2011,33 @@ class Worker:
 
         return exit_code
 
+    def _lease_still_owned(
+        self, conn: Any, claimed: dict[str, Any],
+    ) -> bool:
+        from .shared import utcnow
+        claimed_token = claimed.get("lease_token")
+        if not isinstance(claimed_token, str) or not claimed_token:
+            return False
+        row = conn.execute(
+            "SELECT worker_id, lease_token, status, lease_expires_at "
+            "FROM operations WHERE id = ?",
+            (claimed["id"],),
+        ).fetchone()
+        if row is None or row["status"] != "running":
+            return False
+        if not isinstance(row["worker_id"], str) or not row["worker_id"]:
+            return False
+        if row["lease_token"] != claimed_token:
+            return False
+        expires = row["lease_expires_at"]
+        if not isinstance(expires, str) or not expires.strip():
+            return False
+        compare = conn.execute(
+            "SELECT datetime(?) > datetime(?) AS live",
+            (expires, utcnow()),
+        ).fetchone()
+        return bool(compare["live"])
+
     def _management_request(
         self, claimed: dict[str, Any],
     ) -> dict[str, Any]:
@@ -1961,8 +2088,10 @@ class Worker:
         from .operations.queue import MANAGEMENT_OPERATION_TYPES
         if op_type in MANAGEMENT_OPERATION_TYPES:
             return None
+        if op_type == "verify-evidence":
+            return None
         uris: list[str] = []
-        if claimed.get("target_kind") == "ociArtifact":
+        if claimed.get("target_kind") in ("ociArtifact", "evidence"):
             uri = claimed.get("target_uri")
             if isinstance(uri, str) and uri:
                 uris.append(uri)
@@ -2338,7 +2467,7 @@ class Worker:
         """
         if op_type not in _OCI_OPERATION_TYPES:
             return None
-        if claimed.get("target_kind") != "ociArtifact":
+        if claimed.get("target_kind") not in ("ociArtifact", "evidence"):
             return None
 
         # Current Operation type allowlist + applicable feature gates (G5-R2).
@@ -2359,6 +2488,9 @@ class Worker:
             if not self._config.ops_signing_enabled:
                 return _runtime_blocked_result("signing_disabled")
 
+        if op_type == "verify-evidence":
+            return None
+
         artifact_id = claimed.get("target_id") or ""
         target_uri = claimed.get("target_uri") or ""
         target_digest = claimed.get("target_digest") or ""
@@ -2371,6 +2503,14 @@ class Worker:
             revalidate_artifact_runtime,
         )
         with open_connection(self._db_path) as conn:
+            if claimed.get("target_kind") == "evidence":
+                artifact_row = conn.execute(
+                    "SELECT digest_hex FROM artifacts WHERE id = ?",
+                    (artifact_id,),
+                ).fetchone()
+                if artifact_row is None:
+                    return _runtime_blocked_result("target_not_found")
+                digest_hex = artifact_row["digest_hex"]
             try:
                 revalidate_artifact_runtime(
                     conn,
@@ -2413,7 +2553,7 @@ class Worker:
         ).fetchone()
         if row is None:
             return "target_not_found"
-        if row["target_kind"] != "ociArtifact":
+        if row["target_kind"] not in ("ociArtifact", "evidence"):
             return None
 
         if op_type not in self._config.ops_allowed_operation_types:
@@ -2436,6 +2576,14 @@ class Worker:
             ArtifactRuntimeError,
             revalidate_artifact_runtime,
         )
+        if row["target_kind"] == "evidence":
+            artifact_row = conn.execute(
+                "SELECT digest_hex FROM artifacts WHERE id = ?",
+                (artifact_id,),
+            ).fetchone()
+            if artifact_row is None:
+                return "target_not_found"
+            digest_hex = artifact_row["digest_hex"]
         try:
             revalidate_artifact_runtime(
                 conn,
@@ -3397,6 +3545,425 @@ class Worker:
         }
 
     # ----------------------------------------------------------------
+    # Handler: verify-evidence (per-evidence external bundle / manifest)
+    # ----------------------------------------------------------------
+
+    _VERIFY_EVIDENCE_REQUEST_KEYS = frozenset({
+        "operationType", "target", "verificationRequest", "expectedBasis",
+    })
+    _VERIFY_EVIDENCE_TARGET_KEYS = frozenset({
+        "kind", "artifactId", "evidenceId", "repositoryUri", "digest",
+    })
+
+    def _parse_verify_evidence_request(
+        self, claimed: dict[str, Any], conn: Any = None,
+    ) -> tuple[
+        dict[str, Any] | None, dict[str, Any] | None,
+        dict[str, str] | None, str | None,
+    ]:
+        if conn is not None:
+            row = conn.execute(
+                "SELECT request_json FROM operations WHERE id = ?",
+                (claimed["id"],),
+            ).fetchone()
+        else:
+            with open_connection(self._db_path) as conn2:
+                row = conn2.execute(
+                    "SELECT request_json FROM operations WHERE id = ?",
+                    (claimed["id"],),
+                ).fetchone()
+        if not row or not row["request_json"]:
+            return None, None, None, "verify_evidence_invalid_request_payload"
+        try:
+            payload = json.loads(row["request_json"])
+        except (json.JSONDecodeError, TypeError):
+            return None, None, None, "verify_evidence_invalid_request_payload"
+        if not isinstance(payload, dict) \
+                or set(payload) - self._VERIFY_EVIDENCE_REQUEST_KEYS:
+            return None, None, None, "verify_evidence_invalid_request_payload"
+        if payload.get("operationType") != "verify-evidence":
+            return None, None, None, "verify_evidence_invalid_request_payload"
+        target = payload.get("target")
+        if not isinstance(target, dict) \
+                or set(target) != self._VERIFY_EVIDENCE_TARGET_KEYS:
+            return None, None, None, "verify_evidence_invalid_request_payload"
+        if target.get("kind") != "evidence":
+            return None, None, None, "verify_evidence_invalid_request_payload"
+        if target.get("artifactId") != claimed.get("target_id"):
+            return None, None, None, "verify_evidence_target_mismatch"
+        if target.get("repositoryUri") != claimed.get("target_uri"):
+            return None, None, None, "verify_evidence_target_mismatch"
+        if target.get("digest") != claimed.get("target_digest"):
+            return None, None, None, "verify_evidence_target_mismatch"
+        if not isinstance(target.get("evidenceId"), str) \
+                or not target["evidenceId"]:
+            return None, None, None, "verify_evidence_invalid_request_payload"
+        request = payload.get("verificationRequest")
+        if request is not None and not isinstance(request, dict):
+            return None, None, None, "verify_evidence_invalid_request_payload"
+        from .per_evidence_verification import complete_basis
+        values = complete_basis(payload.get("expectedBasis"))
+        basis = None if values is None else {
+            "precisePolicyDigest": values[0],
+            "signerId": values[1],
+            "publicKeySha256": values[2],
+            "trustAnchorDigest": values[3],
+        }
+        return target, request, basis, None
+
+    def _precise_expected_basis(self) -> dict[str, str] | None:
+        values = {
+            "precisePolicyDigest": getattr(
+                self._config, "expected_precise_policy_digest", None),
+            "signerId": getattr(self._config, "expected_signer_id", None),
+            "publicKeySha256": getattr(
+                self._config, "expected_public_key_sha256", None),
+            "trustAnchorDigest": getattr(
+                self._config, "expected_trust_anchor_digest", None),
+        }
+        if not all(isinstance(v, str) and v for v in values.values()):
+            return None
+        return values
+
+    @staticmethod
+    def _object_digest_from_uri(uri: str) -> str | None:
+        if not isinstance(uri, str) or not uri.startswith("objects://sha256/"):
+            return None
+        raw = uri[len("objects://sha256/"):].replace("/", "")
+        return raw if re.fullmatch(r"[0-9a-f]{64}", raw) else None
+
+    def _manifest_members_for_artifact(
+        self, conn: Any, artifact_id: str,
+    ) -> list[Any]:
+        from .per_evidence_verification import crl_observation_members
+        return crl_observation_members(conn, artifact_id)
+
+    def _handle_verify_evidence(self, claimed: dict[str, Any]) -> dict[str, Any]:
+        if claimed.get("precommit_error"):
+            return self._verify_evidence_precall_failure(
+                claimed["precommit_error"])
+        from .object_store import ObjectStore
+        from .per_evidence_verification import (
+            EXTERNAL_BUNDLE_KIND, MANIFEST_PREDICATE,
+            PerEvidenceRequestError, build_external_request,
+            validate_external_request, validate_request_against_target,
+        )
+        from .verifier_client import VerifierClient
+
+        target, request_payload, basis, parse_error = (
+            self._parse_verify_evidence_request(claimed))
+        if parse_error is not None:
+            return self._verify_evidence_precall_failure(parse_error)
+        assert target is not None
+        evidence_id = target["evidenceId"]
+        artifact_id = target["artifactId"]
+        repository_uri = target["repositoryUri"]
+        statement_digest = target["digest"]
+        statement_hex = statement_digest[7:]
+
+        with open_connection(self._db_path) as conn:
+            evidence = conn.execute(
+                "SELECT id, artifact_id, subject_uri, subject_digest_hex, "
+                "       predicate_type, producer_id, envelope_sha256, "
+                "       envelope_size_bytes, envelope_storage_uri, "
+                "       statement_sha256 "
+                "FROM evidence_records WHERE id = ?",
+                (evidence_id,),
+            ).fetchone()
+            artifact = conn.execute(
+                "SELECT repository_uri, digest_hex FROM artifacts WHERE id = ?",
+                (artifact_id,),
+            ).fetchone()
+            scope_row = conn.execute(
+                "SELECT status FROM scope_repositories "
+                "WHERE repository_uri = ?",
+                (repository_uri,),
+            ).fetchone()
+        if evidence is None or artifact is None:
+            return self._verify_evidence_precall_failure(
+                "verify_evidence_target_not_found")
+        if scope_row is None:
+            return self._verify_evidence_precall_failure(
+                "repository_not_in_scope")
+        if evidence["artifact_id"] != artifact_id \
+                or evidence["subject_uri"] != repository_uri \
+                or evidence["statement_sha256"] != statement_hex \
+                or evidence["subject_digest_hex"] != artifact["digest_hex"]:
+            return self._verify_evidence_precall_failure(
+                "verify_evidence_target_mismatch")
+
+        if basis is None:
+            return self._verify_evidence_precall_failure(
+                "verifier_basis_unavailable")
+        # F3: a first execution must have BOTH the attempt's fixed basis and
+        # the current basis available at call time.  An unavailable current
+        # basis makes the attempt unable to participate in the current slot, so
+        # it fails before any Verifier call with zero per-evidence rows.  When
+        # both are available the fixed basis remains the ONLY basis used for
+        # the call and the terminal recheck (never the current config basis).
+        if not claimed.get("recovered") \
+                and self._precise_expected_basis() is None:
+            return self._verify_evidence_precall_failure(
+                "verifier_basis_unavailable")
+        if evidence["producer_id"] == "crl-observation" \
+                or evidence["predicate_type"] == MANIFEST_PREDICATE:
+            return self._verify_evidence_precall_failure("wrong_predicate")
+        if not isinstance(request_payload, dict):
+            return self._verify_evidence_precall_failure(
+                "verify_evidence_request_required")
+
+        store = ObjectStore(self._config.objects_dir)
+        try:
+            raw_object = store.get(evidence["envelope_sha256"])
+        except (ValueError, OSError):
+            raw_object = None
+        if raw_object is None:
+            return self._verify_evidence_precall_failure(
+                "evidence_object_missing")
+        if hashlib.sha256(raw_object).hexdigest() != evidence["envelope_sha256"] \
+                or len(raw_object) != evidence["envelope_size_bytes"]:
+            return self._verify_evidence_precall_failure(
+                "evidence_object_mismatch")
+
+        try:
+            if request_payload.get("protocolVersion") == "1":
+                call_request = dict(request_payload)
+                call_request["requestId"] = claimed["id"]
+            else:
+                call_request = build_external_request(
+                    request_payload, raw_object, request_id=claimed["id"])
+            request = validate_external_request(call_request)
+        except PerEvidenceRequestError as exc:
+            return self._verify_evidence_precall_failure(exc.code)
+
+        mismatch = validate_request_against_target(
+            request,
+            repository_uri=repository_uri,
+            subject_digest_hex=evidence["subject_digest_hex"],
+            predicate_type=evidence["predicate_type"],
+            statement_sha256=evidence["statement_sha256"],
+            envelope_sha256=evidence["envelope_sha256"],
+            envelope_size_bytes=evidence["envelope_size_bytes"],
+        )
+        if mismatch is not None:
+            return self._verify_evidence_precall_failure(mismatch)
+
+        client = VerifierClient(
+            verifier_url=self._config.verifier_url,
+            verifier_token=self._config.verifier_token,
+            timeout_seconds=self._config.evidence_verifier_timeout_seconds,
+            max_response_bytes=self._config.sync_max_response_bytes,
+        )
+        receipt = client.verify_evidence(
+            call_request, expected_basis=basis,
+            expected_statement_sha256=evidence["statement_sha256"],
+        )
+        trust = receipt.get("trust", {})
+        if receipt["status"] == "verified":
+            status = "verified"
+        elif receipt["status"] == "rejected":
+            status = "rejected"
+        else:
+            status = "execution_error"
+
+        record = self._verification_record_payload(
+            claimed, evidence, EXTERNAL_BUNDLE_KIND, status,
+            signature_object_sha256=evidence["envelope_sha256"],
+            attempt_scope="single",
+            trust=(trust if isinstance(trust, dict) and trust else basis),
+            error_code=receipt.get("error_code"),
+            error_message=receipt.get("error_message"),
+            details={
+                "receiptStatus": receipt["status"],
+                "objectSizeBytes": len(raw_object),
+            },
+        )
+
+        if status == "verified":
+            op_status, error_code, error_message = "succeeded", None, None
+        elif status == "rejected":
+            op_status = "failed"
+            error_code = "verifier_rejected"
+            error_message = "evidence was rejected by the precise trust policy"
+        else:
+            op_status = "failed"
+            error_code = receipt.get("error_code") or "verifier_execution_error"
+            error_message = (
+                receipt.get("error_message") or "precise verification failed")
+        return {
+            "status": op_status,
+            "error_code": error_code,
+            "error_message": error_message,
+            "per_evidence_records": [record],
+        }
+
+    def _verify_evidence_precall_failure(self, code: str) -> dict[str, Any]:
+        return {
+            "status": "failed",
+            "error_code": code,
+            "error_message": _runtime_blocked_message(code),
+        }
+
+    def _verify_evidence_terminal_recheck(
+        self, conn: Any, claimed: dict[str, Any], result: dict[str, Any],
+        *, pending_object_sha256: str | None = None,
+    ) -> str | None:
+        import hashlib as _hashlib
+        from .object_store import ObjectStore
+
+        records = [
+            record for record in (result.get("per_evidence_records") or [])
+            if isinstance(record, dict)
+        ]
+        if not records:
+            return None
+        operation = conn.execute(
+            "SELECT operation_type, target_kind, target_id, target_uri, "
+            "target_digest FROM operations WHERE id = ?",
+            (claimed["id"],),
+        ).fetchone()
+        if operation is None or operation["operation_type"] != "verify-evidence" \
+                or operation["target_kind"] != "evidence":
+            code = "verify_evidence_target_changed_in_flight"
+        else:
+            code = None
+        _target, _request, basis, _parse_error = (
+            self._parse_verify_evidence_request(claimed, conn))
+        expected_basis = None if basis is None else (
+            basis["precisePolicyDigest"], basis["signerId"],
+            basis["publicKeySha256"], basis["trustAnchorDigest"])
+        store = ObjectStore(self._config.objects_dir)
+        for record in records:
+            if code is not None:
+                break
+            if record.get("kind") != "external-bundle":
+                continue
+            artifact_id = operation["target_id"] or ""
+            repository_uri = operation["target_uri"] or ""
+            target_digest = operation["target_digest"] or ""
+            record_basis = (
+                record.get("precise_policy_digest"),
+                record.get("signer_id"),
+                record.get("public_key_sha256"),
+                record.get("trust_anchor_digest"),
+            )
+            if expected_basis is None:
+                code = "verifier_basis_unavailable"
+                break
+            if record.get("status") in ("verified", "rejected") \
+                    and record_basis != expected_basis:
+                code = "verifier_basis_changed_in_flight"
+                break
+            artifact = conn.execute(
+                "SELECT repository_uri, digest_hex FROM artifacts WHERE id = ?",
+                (artifact_id,),
+            ).fetchone()
+            scope = conn.execute(
+                "SELECT 1 FROM scope_repositories WHERE repository_uri = ?",
+                (repository_uri,),
+            ).fetchone()
+            evidence = conn.execute(
+                "SELECT artifact_id, subject_uri, subject_digest_hex, "
+                "       predicate_type, producer_id, statement_sha256, "
+                "       envelope_sha256, envelope_size_bytes "
+                "FROM evidence_records WHERE id = ?",
+                (record.get("evidence_id"),),
+            ).fetchone()
+            expected_subject = (
+                f"{repository_uri}@sha256:{evidence['subject_digest_hex']}"
+                if evidence is not None else None)
+            if artifact is None or scope is None or evidence is None \
+                    or record.get("artifact_id") != artifact_id \
+                    or artifact["repository_uri"] != repository_uri \
+                    or evidence["artifact_id"] != artifact_id \
+                    or evidence["subject_uri"] != repository_uri \
+                    or evidence["subject_digest_hex"] != artifact["digest_hex"] \
+                    or record.get("subject") != expected_subject \
+                    or record.get("predicate_type") \
+                    != evidence["predicate_type"] \
+                    or record.get("producer_id") != evidence["producer_id"] \
+                    or record.get("statement_sha256") \
+                    != evidence["statement_sha256"] \
+                    or target_digest != (
+                        "sha256:" + evidence["statement_sha256"]) \
+                    or record.get("signature_object_sha256") \
+                    != evidence["envelope_sha256"]:
+                code = "evidence_identity_changed_in_flight"
+                break
+            object_sha = evidence["envelope_sha256"]
+            try:
+                raw = store.get(object_sha)
+            except (ValueError, OSError):
+                raw = None
+            details = record.get("details") or {}
+            expected_size = details.get("objectSizeBytes")
+            if raw is None \
+                    or _hashlib.sha256(raw).hexdigest() != object_sha \
+                    or len(raw) != evidence["envelope_size_bytes"] \
+                    or (isinstance(expected_size, int)
+                        and len(raw) != expected_size):
+                code = "evidence_object_changed_in_flight"
+                break
+        if code is None:
+            return None
+        message = _runtime_blocked_message(code)
+        for record in records:
+            record["status"] = "execution_error"
+            record["error_code"] = code
+            record["error_message"] = message
+            record["verified_at"] = None
+            details = record.get("details")
+            if not isinstance(details, dict):
+                details = {}
+            details["reason"] = code
+            record["details"] = details
+        return code
+
+    def _verification_record_payload(
+        self, claimed: dict[str, Any], evidence: Any, kind: str, status: str,
+        *,
+        attempt_scope: str,
+        signature_object_sha256: str | None = None,
+        manifest_sha256: str | None = None,
+        set_digest: str | None = None,
+        set_digest_version: str | None = None,
+        member_identity_value: str | None = None,
+        trust: dict[str, Any] | None = None,
+        error_code: str | None = None,
+        error_message: str | None = None,
+        details: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        trust = trust or {}
+        return {
+            "evidence_id": evidence["id"],
+            "artifact_id": claimed["target_id"],
+            "operation_id": claimed["id"],
+            "attempt_scope": attempt_scope,
+            "kind": kind,
+            "status": status,
+            "subject": (
+                f"{evidence['subject_uri']}@sha256:"
+                f"{evidence['subject_digest_hex']}"),
+            "predicate_type": evidence["predicate_type"],
+            "producer_id": evidence["producer_id"],
+            "statement_sha256": evidence["statement_sha256"],
+            "signature_object_sha256": signature_object_sha256,
+            "manifest_sha256": manifest_sha256,
+            "set_digest": set_digest,
+            "set_digest_version": set_digest_version,
+            "member_identity": member_identity_value,
+            "precise_policy_digest": trust.get("precisePolicyDigest"),
+            "signer_id": trust.get("signerId"),
+            "public_key_sha256": trust.get("publicKeySha256"),
+            "trust_anchor_digest": trust.get("trustAnchorDigest"),
+            "error_code": error_code,
+            "error_message": error_message,
+            "details": details or {},
+            "verified_at": (
+                utcnow() if status in ("verified", "rejected") else None),
+        }
+
+    # ----------------------------------------------------------------
     # Handler: verify-upstream (Phase B + External-Origin Phase 3)
     # ----------------------------------------------------------------
 
@@ -4143,6 +4710,90 @@ class Worker:
     # Handler: attest-crl-observation (Phase E)
     # ----------------------------------------------------------------
 
+    def _load_enqueue_batch_snapshot(
+        self, claimed: dict[str, Any],
+    ) -> Any:
+        from .per_evidence_verification import operation_snapshot
+        with open_connection(self._db_path) as conn:
+            row = conn.execute(
+                "SELECT request_json, result_json FROM operations WHERE id = ?",
+                (claimed["id"],),
+            ).fetchone()
+        if row is None:
+            return None
+        return operation_snapshot(row)
+
+    def _attest_snapshot_terminal(
+        self, claimed: dict[str, Any], snapshot: Any, code: str,
+        status: str = "blocked",
+    ) -> dict[str, Any]:
+        import json as _json
+        payload: dict[str, Any] = {"manifestStatus": "failed"}
+        if snapshot is not None:
+            payload["manifestSnapshot"] = snapshot.to_json()
+        return {
+            "status": status,
+            "error_code": code,
+            "error_message": _runtime_blocked_message(code),
+            "result_json": _json.dumps(payload, ensure_ascii=False),
+        }
+
+    def _lease_still_held(
+        self, claimed: dict[str, Any], owner_token: str,
+    ) -> bool:
+        with open_connection(self._db_path) as conn:
+            row = conn.execute(
+                "SELECT lease_token, status FROM operations WHERE id = ?",
+                (claimed["id"],),
+            ).fetchone()
+        return row is not None and row["status"] == "running" \
+            and row["lease_token"] == owner_token
+
+    def _persist_signing_request(
+        self, claimed: dict[str, Any], signing_request_id: str,
+        request_digest: str, owner_token: str,
+    ) -> tuple[str, str, bool]:
+        import json as _json
+        with open_connection(self._db_path) as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                row = conn.execute(
+                    "SELECT request_json FROM operations WHERE id = ?",
+                    (claimed["id"],),
+                ).fetchone()
+                payload = {}
+                if row is not None and row["request_json"]:
+                    try:
+                        payload = _json.loads(row["request_json"])
+                    except (ValueError, TypeError):
+                        payload = {}
+                if not isinstance(payload, dict):
+                    payload = {}
+                stored_id = payload.get("signingRequestId")
+                stored_digest = payload.get("signingRequestDigest")
+                stored_owner = payload.get("signingRequestOwner")
+                takeover = bool(stored_owner and stored_owner != owner_token)
+                if isinstance(stored_id, str) and stored_id:
+                    signing_request_id = stored_id
+                    if isinstance(stored_digest, str) and stored_digest:
+                        request_digest = stored_digest
+                payload["signingRequestId"] = signing_request_id
+                payload["signingRequestDigest"] = request_digest
+                payload["signingRequestOwner"] = owner_token
+                updated = conn.execute(
+                    "UPDATE operations SET request_json = ?, updated_at = ? "
+                    "WHERE id = ? AND lease_token = ? AND status = 'running'",
+                    (_json.dumps(payload, ensure_ascii=False, sort_keys=True),
+                     utcnow(), claimed["id"], owner_token),
+                )
+                if updated.rowcount != 1:
+                    raise RuntimeError("worker_lease_lost")
+                conn.commit()
+            except Exception:
+                conn.rollback()
+                raise
+        return signing_request_id, request_digest, takeover
+
     def _handle_attest_crl_observation(
         self, claimed: dict[str, Any]
     ) -> dict[str, Any]:
@@ -4192,6 +4843,8 @@ class Worker:
                 ),
             }
         digest_hex = target_digest[7:]
+
+        current_members = []
 
         now = _utcnow()
 
@@ -4424,7 +5077,7 @@ class Worker:
             verifier_result = verifier_client.verify(image_ref)
 
         # ---- 7. Build terminal result (Transaction C happens in _execute) ----
-        return self._build_sign_evidence_terminal(
+        terminal = self._build_sign_evidence_terminal(
             claimed, artifact_id, target_uri, digest_hex,
             sign_record_id, signer_url_origin,
             evidence_set_sha256, evidence_manifest_sha256,
@@ -4433,6 +5086,297 @@ class Worker:
             verifier_result,
             is_already_signed=(existing is not None),
         )
+        return terminal
+
+    def _attest_precise_terminal(
+        self,
+        claimed: dict[str, Any],
+        artifact_id: str,
+        target_uri: str,
+        digest_hex: str,
+        image_ref: str,
+        manifest: dict[str, Any],
+        evidence_manifest_sha256: str,
+        items: list[Any],
+    ) -> dict[str, Any]:
+        import json as _json
+        precise = self._attest_precise_manifest(
+            claimed, artifact_id, target_uri, digest_hex,
+            image_ref, manifest, evidence_manifest_sha256, items,
+        )
+        if precise is None:
+            return self._attest_snapshot_terminal(
+                claimed, None, "verifier_basis_unavailable")
+        snapshot = precise.get("manifestSnapshot")
+        manifest_status = precise.get("manifestStatus")
+        payload: dict[str, Any] = {
+            "manifestStatus": manifest_status,
+            "manifestSnapshot": snapshot,
+        }
+        if manifest_status == "verified":
+            terminal: dict[str, Any] = {
+                "status": "succeeded",
+                "error_code": None,
+                "error_message": None,
+            }
+        else:
+            error_code = (
+                precise.get("preciseErrorCode")
+                or (
+                    "precise_attestation_rejected"
+                    if manifest_status == "rejected"
+                    else "precise_attestation_failed"
+                )
+            )
+            terminal = {
+                "status": "failed",
+                "error_code": error_code,
+                "error_message": _runtime_blocked_message(error_code),
+            }
+        terminal.update({
+            key: value for key, value in precise.items()
+            if key not in ("manifestSnapshot", "manifestStatus",
+                           "preciseErrorCode")
+        })
+        terminal["result_json"] = _json.dumps(payload, ensure_ascii=False)
+        return terminal
+
+    def _attest_precise_manifest(
+        self,
+        claimed: dict[str, Any],
+        artifact_id: str,
+        target_uri: str,
+        digest_hex: str,
+        image_ref: str,
+        manifest: dict[str, Any],
+        evidence_manifest_sha256: str,
+        items: list[Any],
+    ) -> dict[str, Any] | None:
+        from .object_store import ObjectStore
+        from .operations.signer_client import SignerClient
+        from .per_evidence_verification import (
+            ManifestMember, BatchSnapshot, compute_set_digest_v1,
+            normalize_members,
+        )
+        from .shared import stable_id
+        from .verifier_client import VerifierClient
+
+        basis = self._precise_expected_basis()
+        if basis is None:
+            return None
+        members = normalize_members([
+            ManifestMember(
+                producer_id="crl-observation",
+                predicate_type=item.predicate_type,
+                statement_sha256=item.statement_sha256,
+            )
+            for item in items
+        ])
+        set_digest = compute_set_digest_v1(members)
+        snapshot = BatchSnapshot(
+            set_digest=set_digest,
+            set_digest_version="v1",
+            precise_policy_digest=basis["precisePolicyDigest"],
+            signer_id=basis["signerId"],
+            public_key_sha256=basis["publicKeySha256"],
+            trust_anchor_digest=basis["trustAnchorDigest"],
+        )
+        predicate_types = sorted({m.predicate_type for m in members})
+        signing_request_id = stable_id(
+            "sreq",
+            f"{claimed['id']}\x1f{evidence_manifest_sha256}\x1f{set_digest}",
+        )
+        digest_input = {
+            "imageRef": image_ref,
+            "manifestSha256": evidence_manifest_sha256,
+            "setDigest": set_digest,
+            "setDigestVersion": "v1",
+            "signerId": basis["signerId"],
+            "publicKeySha256": basis["publicKeySha256"],
+            "predicateTypes": predicate_types,
+        }
+        request_digest = hashlib.sha256(
+            json.dumps(
+                digest_input, sort_keys=True, separators=(",", ":"),
+                ensure_ascii=False,
+            ).encode("utf-8")
+        ).hexdigest()
+        owner_token = claimed.get("lease_token") or claimed["id"]
+        signing_request_id, request_digest, takeover = (
+            self._persist_signing_request(
+                claimed, signing_request_id, request_digest, owner_token))
+
+        signer_client = SignerClient(
+            signer_url=self._config.signer_url,
+            signer_token=self._config.signer_token,
+            timeout_seconds=self._config.ops_signing_timeout_seconds,
+            max_request_bytes=self._config.ops_signing_max_request_bytes,
+            max_response_bytes=self._config.ops_signing_max_response_bytes,
+        )
+        sign_result = signer_client.sign_manifest({
+            "signingRequestId": signing_request_id,
+            "requestDigest": request_digest,
+            "ownerToken": owner_token,
+            "takeover": takeover,
+            "imageRef": image_ref,
+            "manifestSha256": evidence_manifest_sha256,
+            "setDigest": set_digest,
+            "setDigestVersion": "v1",
+            "manifest": manifest,
+            "signerId": basis["signerId"],
+            "publicKeySha256": basis["publicKeySha256"],
+            "predicateTypes": predicate_types,
+        })
+        result: dict[str, Any] = {
+            "manifestSnapshot": snapshot.to_json(),
+            "manifestStatus": "execution_error",
+            "preciseErrorCode": (
+                sign_result.get("error_code") or "precise_signing_failed"),
+        }
+        if sign_result["status"] not in (
+                "completed", "object_persisted", "prepared",
+                "attach_in_progress", "attached"):
+            return result
+        response = sign_result.get("response") or {}
+        object_sha = response.get("signatureObjectSha256")
+        raw = signer_client.fetch_signed_manifest(
+            response.get("signedManifestUri") or "")
+        if not isinstance(object_sha, str) or raw is None \
+                or len(raw) > 8 * 1024 * 1024 \
+                or hashlib.sha256(raw).hexdigest() != object_sha:
+            return result
+        if not self._lease_still_held(claimed, owner_token):
+            result["preciseErrorCode"] = "worker_lease_lost"
+            return result
+        try:
+            store = ObjectStore(self._config.objects_dir)
+            store.put(raw, object_sha)
+            storage_uri = "objects://sha256/" + object_sha
+        except ValueError:
+            return result
+        result["result_object_sha256"] = object_sha
+        result["result_object_uri"] = storage_uri
+        result["signed_manifest_object"] = {
+            "artifact_id": artifact_id,
+            "subject_uri": target_uri,
+            "subject_digest_hex": digest_hex,
+            "signature_object_sha256": object_sha,
+            "storage_uri": storage_uri,
+            "size_bytes": len(raw),
+            "manifest_sha256": evidence_manifest_sha256,
+            "set_digest": set_digest,
+            "signer_id": basis["signerId"],
+            "public_key_sha256": basis["publicKeySha256"],
+        }
+        import base64
+        request = {
+            "protocolVersion": "1",
+            "requestId": claimed["id"],
+            "kind": "crl-observation-manifest",
+            "object": {
+                "mediaType": "application/vnd.dev.sigstore.bundle.v0.3+json",
+                "encoding": "base64",
+                "bytes": base64.b64encode(raw).decode("ascii"),
+                "sha256": object_sha,
+                "sizeBytes": len(raw),
+            },
+            "statement": {
+                "predicateType": (
+                    "https://cyberresilience.local/attestations/"
+                    "crl-observation-manifest/v1"),
+            },
+            "subject": {
+                "repositoryUri": target_uri,
+                "digest": "sha256:" + digest_hex,
+            },
+            "manifest": {
+                "sha256": evidence_manifest_sha256,
+                "setDigest": set_digest,
+                "setDigestVersion": "v1",
+            },
+        }
+        from .per_evidence_verification import derive_statement_sha256
+        try:
+            expected_statement = derive_statement_sha256(raw)
+        except ValueError:
+            expected_statement = None
+        verifier = VerifierClient(
+            verifier_url=self._config.verifier_url,
+            verifier_token=self._config.verifier_token,
+            timeout_seconds=self._config.evidence_verifier_timeout_seconds,
+            max_response_bytes=self._config.sync_max_response_bytes,
+        )
+        receipt = verifier.verify_evidence(
+            request, expected_basis=basis,
+            expected_statement_sha256=expected_statement,
+        )
+        trust = receipt.get("trust", {})
+        if receipt["status"] == "verified":
+            result["manifestStatus"] = "verified"
+            result["per_evidence_records"] = [
+                self._batch_member_record(
+                    claimed, artifact_id, item, "verified",
+                    set_digest=set_digest, basis=basis,
+                    signature_object_sha256=object_sha,
+                    manifest_sha256=evidence_manifest_sha256,
+                    trust=trust,
+                )
+                for item in items
+            ]
+        elif receipt["status"] == "rejected":
+            result["manifestStatus"] = "rejected"
+            result["preciseErrorCode"] = "precise_attestation_rejected"
+        else:
+            result["manifestStatus"] = "execution_error"
+            result["preciseErrorCode"] = (
+                receipt.get("error_code") or "precise_verification_failed")
+        return result
+
+    def _batch_member_record(
+        self,
+        claimed: dict[str, Any],
+        artifact_id: str,
+        item: Any,
+        status: str,
+        *,
+        set_digest: str,
+        basis: dict[str, str],
+        signature_object_sha256: str | None = None,
+        manifest_sha256: str | None = None,
+        trust: dict[str, Any] | None = None,
+        error_code: str | None = None,
+    ) -> dict[str, Any]:
+        from .per_evidence_verification import ManifestMember
+        member = ManifestMember(
+            producer_id="crl-observation",
+            predicate_type=item.predicate_type,
+            statement_sha256=item.statement_sha256,
+        )
+        trust = trust or {}
+        return {
+            "evidence_id": item.evidence_id,
+            "artifact_id": artifact_id,
+            "operation_id": claimed["id"],
+            "attempt_scope": "batch",
+            "kind": "crl-observation-manifest",
+            "status": status,
+            "signature_object_sha256": signature_object_sha256,
+            "manifest_sha256": manifest_sha256,
+            "set_digest": set_digest,
+            "set_digest_version": "v1",
+            "member_identity": member.identity,
+            "precise_policy_digest": trust.get(
+                "precisePolicyDigest", basis.get("precisePolicyDigest")),
+            "signer_id": trust.get("signerId", basis.get("signerId")),
+            "public_key_sha256": trust.get(
+                "publicKeySha256", basis.get("publicKeySha256")),
+            "trust_anchor_digest": trust.get(
+                "trustAnchorDigest", basis.get("trustAnchorDigest")),
+            "error_code": error_code,
+            "error_message": None,
+            "details": {"reason": error_code} if error_code else {},
+            "verified_at": utcnow() if status == "verified" else None,
+        }
 
     def _build_sign_evidence_terminal(
         self,
@@ -5951,6 +6895,13 @@ class _V2WorkerConfig:
         self.ops_tool_output_max_bytes = ops.tool.output_max_bytes
         self.verifier_url = ops.verifier.verifier_url
         self.evidence_verifier_timeout_seconds = ops.verifier.timeout_seconds
+        self.expected_precise_policy_digest = (
+            ops.verifier.expected_precise_policy_digest)
+        self.expected_signer_id = ops.verifier.expected_signer_id
+        self.expected_public_key_sha256 = (
+            ops.verifier.expected_public_key_sha256)
+        self.expected_trust_anchor_digest = (
+            ops.verifier.expected_trust_anchor_digest)
         self.signer_url = ops.signing.signer_url
         self.ops_signing_signer_id = ops.signing.signer_id
         self.ops_signing_timeout_seconds = ops.signing.timeout_seconds
@@ -6004,6 +6955,8 @@ class _V2WorkerConfig:
         theirs.
         """
         if operation_type == "verify-artifact":
+            return bool(self.verifier_token)
+        if operation_type == "verify-evidence":
             return bool(self.verifier_token)
         if operation_type == "attest-crl-observation":
             return bool(self.verifier_token and self.signer_token)

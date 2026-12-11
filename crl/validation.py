@@ -124,6 +124,8 @@ _VALID_OPERATION_TYPES = frozenset(
         "scan-artifact-vulnerabilities",
         # Phase E — CRL Observation Attestation.
         "attest-crl-observation",
+        # Per-evidence verification.
+        "verify-evidence",
     }
 )
 
@@ -140,7 +142,7 @@ def validate_operation_type(value: str) -> str:
 # Target kind
 # ---------------------------------------------------------------------------
 
-_VALID_TARGET_KINDS = frozenset({"ociArtifact", "sourceRevision"})
+_VALID_TARGET_KINDS = frozenset({"ociArtifact", "sourceRevision", "evidence"})
 
 
 def validate_target_kind(value: str) -> str:

@@ -369,7 +369,8 @@ class ApplicationIdentityTests(unittest.TestCase):
             applied = database.migrate(conn)
             self.assertEqual(applied, [
                 "002_application_identity", "003_scope_repository_status",
-                "004_operations_management"])
+                "004_operations_management",
+                "005_per_evidence_verification"])
             after = dict(conn.execute(
                 "SELECT repository_uri, adapter_id, application, managed_at, "
                 "source_operation_id FROM scope_repositories").fetchone())

@@ -13,6 +13,7 @@ No private key, no signer token, no Cosign CLI invocation.
 
 from __future__ import annotations
 
+import http.client
 import json
 import re
 import time
@@ -288,6 +289,11 @@ class VerifierClient:
                 VERIFIER_MALFORMED_RESPONSE,
                 "Verifier response is not valid JSON",
             )
+        except (http.client.IncompleteRead, http.client.HTTPException):
+            raise VerifierError(
+                VERIFIER_MALFORMED_RESPONSE,
+                "Verifier response was incomplete",
+            ) from None
         except OSError as exc:
             if "timed out" in str(exc).lower():
                 raise VerifierError(VERIFIER_TIMEOUT, "Verifier request timed out")
@@ -331,10 +337,145 @@ class VerifierClient:
                 VERIFIER_MALFORMED_RESPONSE,
                 "Verifier response is not valid JSON",
             )
+        except (http.client.IncompleteRead, http.client.HTTPException):
+            raise VerifierError(
+                VERIFIER_MALFORMED_RESPONSE,
+                "Verifier response was incomplete",
+            ) from None
         except OSError as exc:
             if "timed out" in str(exc).lower():
                 raise VerifierError(VERIFIER_TIMEOUT, "Verifier request timed out")
             raise VerifierError(VERIFIER_NETWORK_ERROR, f"Verifier network error: {str(exc)[:200]}")
+
+    def verify_evidence(
+        self,
+        request: dict[str, Any],
+        *,
+        expected_basis: dict[str, str],
+        expected_statement_sha256: str | None = None,
+    ) -> dict[str, Any]:
+        """POST /v1/verify-evidence and enforce the full acceptance rule."""
+        result: dict[str, Any] = {
+            "status": VERIFIER_EXECUTION_ERROR,
+            "error_code": None,
+            "error_message": None,
+            "receipt": {},
+            "trust": {},
+        }
+        try:
+            status, data = self._post_json(
+                "/v1/verify-evidence",
+                json.dumps(
+                    request, sort_keys=True, separators=(",", ":"),
+                    ensure_ascii=False,
+                ).encode("utf-8"),
+                auth=True,
+            )
+        except VerifierError as exc:
+            result["error_code"] = exc.code
+            result["error_message"] = "precise verification request failed"
+            return result
+
+        if status != 200:
+            result["error_code"] = _http_error_code(status)
+            result["error_message"] = f"Verifier HTTP {status}"
+            return result
+        if not isinstance(data, dict):
+            result["error_code"] = VERIFIER_MALFORMED_RESPONSE
+            return result
+
+        receipt_status = data.get("status")
+        if receipt_status not in (VERIFIER_VERIFIED, VERIFIER_REJECTED):
+            result["error_code"] = VERIFIER_MALFORMED_RESPONSE
+            return result
+
+        obj = request.get("object", {})
+        statement = request.get("statement", {})
+        subject = request.get("subject", {})
+        receipt_obj = data.get("object", {})
+        trust = data.get("trust", {})
+        error = data.get("error")
+
+        mismatch = False
+        if data.get("requestId") != request.get("requestId"):
+            mismatch = True
+        if data.get("binding") != "bound_full":
+            mismatch = True
+        if not isinstance(receipt_obj, dict):
+            mismatch = True
+        else:
+            for key in ("sha256", "sizeBytes", "mediaType"):
+                if receipt_obj.get(key) != obj.get(key):
+                    mismatch = True
+            expected_statement = statement.get("sha256")
+            if expected_statement is None:
+                expected_statement = expected_statement_sha256
+            if expected_statement is None:
+                if not is_sha256_hex(receipt_obj.get("statementSha256")):
+                    mismatch = True
+            elif receipt_obj.get("statementSha256") != expected_statement:
+                mismatch = True
+            if receipt_obj.get("predicateType") != statement.get("predicateType"):
+                mismatch = True
+            if receipt_obj.get("subject") != subject:
+                mismatch = True
+            requested_manifest = request.get("manifest")
+            if requested_manifest is not None:
+                receipt_manifest = receipt_obj.get("manifest")
+                if not isinstance(receipt_manifest, dict):
+                    mismatch = True
+                else:
+                    for key in ("sha256", "setDigest", "setDigestVersion"):
+                        if receipt_manifest.get(key) != requested_manifest.get(key):
+                            mismatch = True
+        if mismatch:
+            result["error_code"] = VERIFIER_IDENTITY_MISMATCH
+            return result
+
+        if not isinstance(trust, dict):
+            result["error_code"] = VERIFIER_MALFORMED_RESPONSE
+            return result
+        for key in (
+            "precisePolicyDigest", "signerId", "publicKeySha256",
+            "trustAnchorDigest",
+        ):
+            if trust.get(key) != expected_basis.get(key):
+                result["error_code"] = VERIFIER_IDENTITY_MISMATCH
+                return result
+
+        if receipt_status == VERIFIER_VERIFIED:
+            if error is not None:
+                result["error_code"] = VERIFIER_MALFORMED_RESPONSE
+                return result
+        else:
+            code = error.get("code") if isinstance(error, dict) else None
+            if code not in ("signature_not_trusted", "no_signature"):
+                result["error_code"] = VERIFIER_MALFORMED_RESPONSE
+                return result
+
+        result["status"] = receipt_status
+        result["receipt"] = {
+            "requestId": data.get("requestId"),
+            "status": receipt_status,
+            "binding": data.get("binding"),
+            "object": {
+                "sha256": receipt_obj.get("sha256"),
+                "sizeBytes": receipt_obj.get("sizeBytes"),
+                "mediaType": receipt_obj.get("mediaType"),
+                "statementSha256": receipt_obj.get("statementSha256"),
+                "predicateType": receipt_obj.get("predicateType"),
+                "subject": receipt_obj.get("subject"),
+                "manifest": receipt_obj.get("manifest"),
+            },
+            "error": error,
+        }
+        result["trust"] = {
+            "precisePolicyDigest": trust.get("precisePolicyDigest"),
+            "signerId": trust.get("signerId"),
+            "publicKeySha256": trust.get("publicKeySha256"),
+            "trustAnchorDigest": trust.get("trustAnchorDigest"),
+        }
+        return result
 
 
 # ---------------------------------------------------------------------------
@@ -349,6 +490,21 @@ class VerifierError(Exception):
         self.message = message
         self.response_body: Any = None
         super().__init__(message)
+
+
+# ---------------------------------------------------------------------------
+# Precise per-evidence bundle verification
+# ---------------------------------------------------------------------------
+
+_SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
+
+
+def is_sha256_hex(value: Any) -> bool:
+    return isinstance(value, str) and bool(_SHA256_HEX_RE.fullmatch(value))
+
+
+def _verify_evidence_declared() -> None:
+    """Marker kept for import-closure tests."""
 
 
 # ---------------------------------------------------------------------------

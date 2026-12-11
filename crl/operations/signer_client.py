@@ -19,6 +19,7 @@ Design constraints (SLICE-6-DETAILED-DESIGN §7-8):
 
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 import urllib.error
@@ -345,9 +346,105 @@ class SignerClient:
                 f"Signer network error: {str(exc)[:200]}",
             )
 
+    def sign_manifest(
+        self, request_body: dict[str, Any],
+    ) -> dict[str, Any]:
+        """POST /v1/sign-manifest — precise manifest signing with replay."""
+        result: dict[str, Any] = {
+            "status": "execution_error",
+            "error_code": None,
+            "error_message": None,
+            "response": {},
+        }
+        body_bytes = json.dumps(
+            request_body, ensure_ascii=False,
+            sort_keys=True, separators=(",", ":"),
+        ).encode("utf-8")
+        if len(body_bytes) > self._max_request_bytes:
+            result["error_code"] = "request_too_large"
+            result["error_message"] = "Signer request exceeds size limit"
+            return result
+        try:
+            data = self._post_json("/v1/sign-manifest", body_bytes, auth=True)
+        except SignerError as exc:
+            status = "execution_error"
+            if exc.code in ("signing_request_incomplete",
+                            "signing_request_conflict",
+                            "precise_mode_unsupported"):
+                status = "execution_error"
+            elif exc.code == "http_409":
+                payload = getattr(exc, "response_body", {}) or {}
+                code = payload.get("error")
+                result["error_code"] = code or exc.code
+                result["error_message"] = str(
+                    payload.get("message", ""))[:1024]
+                return result
+            result["status"] = status
+            result["error_code"] = exc.code
+            result["error_message"] = exc.message[:1024]
+            return result
+        if not isinstance(data, dict):
+            result["error_code"] = SIGNER_MALFORMED_RESPONSE
+            return result
+        status = data.get("status")
+        object_sha = data.get("signatureObjectSha256")
+        if status == "completed":
+            result["status"] = "completed"
+        elif status in ("attach_failed", "failed"):
+            result["status"] = status
+            result["error_code"] = data.get("errorCode") or status
+        elif status in ("object_persisted", "prepared", "attach_in_progress",
+                        "attached"):
+            result["status"] = status
+        else:
+            result["error_code"] = SIGNER_MALFORMED_RESPONSE
+            return result
+        if status != "failed" and not (
+                isinstance(object_sha, str) and len(object_sha) == 64):
+            result["error_code"] = SIGNER_MALFORMED_RESPONSE
+            return result
+        result["response"] = {
+            "signingRequestId": data.get("signingRequestId"),
+            "signatureObjectSha256": object_sha,
+            "manifestSha256": data.get("manifestSha256"),
+            "setDigest": data.get("setDigest"),
+            "setDigestVersion": data.get("setDigestVersion"),
+            "signedManifestUri": data.get("signedManifestUri"),
+            "signedManifestSizeBytes": data.get("signedManifestSizeBytes"),
+            "signerId": data.get("signerId"),
+            "publicKeySha256": data.get("publicKeySha256"),
+            "legacyAttachStatus": data.get("legacyAttachStatus"),
+        }
+        return result
+
+    def fetch_signed_manifest(self, uri: str) -> bytes | None:
+        """Fetch a fixed Signer-origin signed manifest by digest reference."""
+        if not isinstance(uri, str) or not uri.startswith(
+                "/v1/signed-manifests/"):
+            return None
+        digest = uri[len("/v1/signed-manifests/"):]
+        if len(digest) != 64 or any(c not in "0123456789abcdef" for c in digest):
+            return None
+        url = f"{self._base}{uri}"
+        req = urllib.request.Request(url, method="GET")
+        req.add_header("Accept", "application/octet-stream")
+        req.add_header("Authorization", f"Bearer {self._token}")
+        opener = urllib.request.build_opener(_NoRedirectHandler())
+        try:
+            resp = opener.open(req, timeout=self._timeout)
+            with resp:
+                raw = resp.read(8 * 1024 * 1024 + 1)
+        except (urllib.error.URLError, OSError):
+            return None
+        if len(raw) > 8 * 1024 * 1024:
+            return None
+        if hashlib.sha256(raw).hexdigest() != digest:
+            return None
+        return raw
+
     def _post_json(self, path: str, body: bytes, auth: bool = False) -> Any:
-        """POST a JSON endpoint. Only allowed paths: /v1/sign."""
-        if path not in ("/v1/sign",):
+        """POST a JSON endpoint. Allowed paths: /v1/sign, /v1/sign-manifest."""
+        if path not in ("/v1/sign", "/v1/sign-manifest"):
             raise SignerError(
                 "signer_client_bad_path",
                 f"POST {path} is not an allowed Signer endpoint"

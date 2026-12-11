@@ -233,6 +233,7 @@ _REFERENCED_SHA256_COLUMNS: tuple[tuple[str, str], ...] = (
     ("upstream_origin_declarations", "manifest_sha256"),
     ("vendor_signature_verifications", "envelope_or_payload_sha256"),
     ("operation_signature_records", "evidence_manifest_sha256"),
+    ("signed_manifest_objects", "signature_object_sha256"),
 )
 
 _DEFAULT_ORPHAN_TTL_SECONDS = 3600

@@ -308,7 +308,9 @@ _VALID_OPERATION_TYPES = frozenset({
     # enqueued by the batch API (never by a client loop of single Operations);
     # the Worker coordinator materialises the batch and windows child
     # Operations.
+    # Operations (existing) plus per-evidence verification.
     "complete-artifact-evidence-batch",
+    "verify-evidence",
 })
 
 _WORKER_ID_RE = re.compile(r"^[A-Za-z0-9._-]{1,64}$")

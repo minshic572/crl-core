@@ -111,6 +111,47 @@ class CrlObservationEvidence:
 # Selector
 # ---------------------------------------------------------------------------
 
+def select_crl_observation_member_rows(
+    conn: sqlite3.Connection,
+    *,
+    artifact_id: str,
+    repository_uri: str,
+    digest_hex: str,
+    predicate_types: frozenset[str] | set[str] | None = None,
+) -> list[sqlite3.Row]:
+    """The single member-selection function shared by signer and queue.
+
+    The filter is the exact subject + CRL observation producer identity and the
+    ordering is ``last_seen_at DESC, observed_at DESC, id DESC`` per predicate.
+    """
+    predicates = sorted(predicate_types or CRL_OBSERVATION_PREDICATES)
+    placeholders = ",".join("?" for _ in predicates)
+    return conn.execute(
+        f"""
+        SELECT * FROM (
+          SELECT id, producer_id, predicate_type, statement_sha256,
+                 statement_storage_uri, crl_tool_name, crl_tool_version,
+                 crl_vuln_db_version, crl_config_digest, crl_started_at,
+                 crl_finished_at, observed_at, last_seen_at,
+                 ROW_NUMBER() OVER (
+                   PARTITION BY predicate_type
+                   ORDER BY last_seen_at DESC, observed_at DESC, id DESC
+                 ) AS rn
+          FROM evidence_records
+          WHERE artifact_id = ?
+            AND subject_uri = ?
+            AND subject_digest_hex = ?
+            AND producer_id = ?
+            AND discovery_method = 'crl_observation'
+            AND predicate_type IN ({placeholders})
+        ) WHERE rn = 1
+        ORDER BY predicate_type ASC
+        """,
+        (artifact_id, repository_uri, digest_hex, CRL_OBSERVATION_PRODUCER,
+         *predicates),
+    ).fetchall()
+
+
 def select_crl_observation_evidence_by_predicate(
     conn: sqlite3.Connection,
     object_store: ObjectStore,
@@ -145,25 +186,14 @@ def select_crl_observation_evidence_by_predicate(
             "message": "unsupported CRL observation predicate",
         }
 
-    row = conn.execute(
-        """
-        SELECT id, predicate_type, statement_sha256,
-               statement_storage_uri,
-               crl_tool_name, crl_tool_version, crl_vuln_db_version,
-               crl_config_digest, crl_started_at, crl_finished_at,
-               observed_at, last_seen_at
-        FROM evidence_records
-        WHERE artifact_id = ?
-          AND subject_uri = ?
-          AND subject_digest_hex = ?
-          AND predicate_type = ?
-          AND producer_id = 'crl-observation'
-          AND discovery_method = 'crl_observation'
-        ORDER BY last_seen_at DESC, observed_at DESC, id DESC
-        LIMIT 1
-        """,
-        (artifact_id, repository_uri, digest_hex, predicate_type),
-    ).fetchone()
+    rows = select_crl_observation_member_rows(
+        conn,
+        artifact_id=artifact_id,
+        repository_uri=repository_uri,
+        digest_hex=digest_hex,
+        predicate_types=frozenset({predicate_type}),
+    )
+    row = rows[0] if rows else None
 
     if row is None:
         return None, ERR_INCOMPLETE_CRL_OBSERVATION_EVIDENCE, {

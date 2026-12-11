@@ -1042,6 +1042,7 @@ EXPECTED_V2_OPERATION_TYPES = frozenset({
     "verify-artifact",
     "verify-upstream",
     "complete-artifact-evidence-batch",
+    "verify-evidence",
 })
 EXPECTED_OPERATIONS_KEYS = frozenset({
     "allowed_operation_types", "allow_tool_operations", "tool", "verifier",

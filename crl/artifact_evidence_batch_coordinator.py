@@ -992,6 +992,11 @@ def _map_create_error(message: str) -> str:
     text = (message or "").split(":", 1)[0].strip()
     stable = {
         "invalid_target": "invalid_target",
+        "manifest_snapshot_required": "manifest_snapshot_required",
+        "manifest_snapshot_set_digest_mismatch":
+            "manifest_snapshot_set_digest_mismatch",
+        "manifest_snapshot_basis_mismatch":
+            "manifest_snapshot_basis_mismatch",
         "target_not_found": "target_not_found",
         "target_not_allowed": "target_not_allowed",
         "invalid_artifact_projection": "invalid_artifact_projection",

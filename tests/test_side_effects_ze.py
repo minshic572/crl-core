@@ -41,12 +41,16 @@ def _seed_operation(conn, op_id=_OP, *, status="succeeded",
     conn.execute(
         "INSERT INTO operations (id, operation_type, target_kind, target_uri, "
         "request_json, requested_by, idempotency_key, status, lease_token, "
-        "result_object_sha256, created_at, queued_at, started_at, updated_at) "
+        "worker_id, lease_expires_at, result_object_sha256, created_at, "
+        "queued_at, started_at, updated_at) "
         "VALUES (?, 'sync-repository-selection', 'ociRepository', 'selection', "
-        "'{}', 'test', ?, ?, ?, ?, '2026-01-01T00:00:00+00:00', "
+        "'{}', 'test', ?, ?, ?, ?, ?, ?, '2026-01-01T00:00:00+00:00', "
         "'2026-01-01T00:00:00+00:00', '2026-01-01T00:00:00+00:00', "
         "'2026-01-01T00:00:00+00:00')",
-        (op_id, f"key-{op_id}", status, lease_token, result_object_sha256),
+        (op_id, f"key-{op_id}", status, lease_token,
+         "w1" if lease_token else None,
+         "2999-01-01T00:00:00+00:00" if lease_token else None,
+         result_object_sha256),
     )
 
 

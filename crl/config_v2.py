@@ -152,12 +152,13 @@ V2_OPERATION_TYPES = frozenset({
     "verify-artifact",
     "verify-upstream",
     "complete-artifact-evidence-batch",
+    "verify-evidence",
 })
 _V2_MAX_ALLOWED_OPERATION_TYPES = len(V2_OPERATION_TYPES)
 # Types backed by the server-fixed Trivy endpoint (frozen implementation
 # contract): listing any of them requires ``operations.tool.trivy_server_url``.
 V2_TRIVY_BACKED_OPERATION_TYPES = frozenset({"scan-artifact-vulnerabilities"})
-_V2_VERIFIER_BACKED_OPERATION_TYPES = frozenset({"verify-artifact"})
+_V2_VERIFIER_BACKED_OPERATION_TYPES = frozenset({"verify-artifact", "verify-evidence"})
 
 _MAX_COMPLETION_BASE_URL_LENGTH = 2048
 _SIGNER_ID_RE = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
@@ -544,6 +545,10 @@ class ToolSettingsV2:
 class VerifierSettingsV2:
     verifier_url: str | None
     timeout_seconds: int
+    expected_precise_policy_digest: str | None = None
+    expected_signer_id: str | None = None
+    expected_public_key_sha256: str | None = None
+    expected_trust_anchor_digest: str | None = None
 
 
 @dataclass(slots=True, frozen=True)
@@ -1344,7 +1349,11 @@ _OPERATIONS_KNOWN_KEYS = frozenset({
 _TOOL_KNOWN_KEYS = frozenset({
     "trivy_server_url", "timeout_seconds", "output_max_bytes",
 })
-_VERIFIER_SETTINGS_KNOWN_KEYS = frozenset({"verifier_url", "timeout_seconds"})
+_VERIFIER_SETTINGS_KNOWN_KEYS = frozenset({
+    "verifier_url", "timeout_seconds", "expected_precise_policy_digest",
+    "expected_signer_id", "expected_public_key_sha256",
+    "expected_trust_anchor_digest",
+})
 _SIGNING_KNOWN_KEYS = frozenset({
     "enabled", "signer_id", "signer_url", "timeout_seconds",
     "max_request_bytes", "max_response_bytes", "require_verified_before_signing",
@@ -1420,7 +1429,28 @@ def _parse_verifier_settings(value: Any) -> VerifierSettingsV2:
         value.get("timeout_seconds", 30), "operations.verifier.timeout_seconds",
         lo=1, hi=300,
     )
-    return VerifierSettingsV2(verifier_url=verifier_url, timeout_seconds=timeout)
+    return VerifierSettingsV2(
+        verifier_url=verifier_url,
+        timeout_seconds=timeout,
+        expected_precise_policy_digest=_optional_basis_string(
+            value.get("expected_precise_policy_digest"),
+            "operations.verifier.expected_precise_policy_digest"),
+        expected_signer_id=_optional_basis_string(
+            value.get("expected_signer_id"),
+            "operations.verifier.expected_signer_id"),
+        expected_public_key_sha256=_optional_basis_string(
+            value.get("expected_public_key_sha256"),
+            "operations.verifier.expected_public_key_sha256"),
+        expected_trust_anchor_digest=_optional_basis_string(
+            value.get("expected_trust_anchor_digest"),
+            "operations.verifier.expected_trust_anchor_digest"),
+    )
+
+
+def _optional_basis_string(value: Any, name: str) -> str | None:
+    if value is None:
+        return None
+    return _require_str(value, name, max_length=256)
 
 
 def _parse_signing_settings(value: Any) -> SigningSettingsV2:
@@ -1539,10 +1569,10 @@ def _validate_operations_cross(ops: OperationsV2) -> None:
             "config_v2.operations.tool.trivy_server_url is required when a "
             "Trivy-backed operation type is listed"
         )
-    if "verify-artifact" in types and ops.verifier.verifier_url is None:
+    if types & {"verify-artifact", "verify-evidence"} and ops.verifier.verifier_url is None:
         raise ConfigV2Error(
             "config_v2.operations.verifier.verifier_url is required when "
-            "'verify-artifact' is listed"
+            "'verify-artifact' or 'verify-evidence' is listed"
         )
     if "attest-crl-observation" in types:
         if ops.signing.signer_url is None or ops.verifier.verifier_url is None:

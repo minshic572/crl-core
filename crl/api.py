@@ -50,6 +50,7 @@ import hashlib
 import json
 import os
 import re
+import socket
 import sys
 import threading
 import time
@@ -315,10 +316,13 @@ _G5_EVIDENCE_COMPLETION_TYPES = frozenset({
     "attest-crl-observation",
     "verify-artifact",
     "verify-upstream",
+    "verify-evidence",
 })
 
 # Allowed ociArtifact target fields for the G5 payload contract.
-_G5_TARGET_KEYS = frozenset({"kind", "artifactId", "repositoryUri", "digest"})
+_G5_TARGET_KEYS = frozenset({
+    "kind", "artifactId", "repositoryUri", "digest", "evidenceId",
+})
 
 # Tool-operation types whose creation requires ``ops_allow_tool_operations``
 # (the existing fail-fast creation gate, retained unchanged).
@@ -360,6 +364,46 @@ _LINK_STATUS_VALUES = frozenset(
 # A full Git commit SHA: 40 or 64 lowercase hex (matching migration 008).
 _COMMIT_SHA_40_64_RE = re.compile(r"^[0-9a-f]{40}$|^[0-9a-f]{64}$")
 
+ENQUEUE_TOTAL_DEADLINE_SECONDS = 30.0
+
+
+def _enqueue_clock() -> float:
+    return time.monotonic()
+
+
+def _enqueue_deadline(accepted_at: float) -> float:
+    return accepted_at + ENQUEUE_TOTAL_DEADLINE_SECONDS
+
+
+def _require_enqueue_time(deadline_at: float | None) -> None:
+    if deadline_at is not None and _enqueue_clock() >= deadline_at:
+        raise _EnqueueDeadlineExpired()
+
+
+def _commit_enqueue_transaction(
+    conn: Any, deadline_at: float | None, created: bool,
+) -> None:
+    """Single enqueue commit boundary (R11 P1-DEADLINE).
+
+    The accept-anchored absolute deadline is checked immediately before the
+    SQLite commit call, after every pre-commit step, so a delay injected at
+    this boundary still rolls back with zero Operation/created rows.  Once the
+    commit call starts it is never rolled back; a later expiry drops only the
+    response.
+    """
+    if deadline_at is not None and created:
+        _require_enqueue_time(deadline_at)
+    conn.commit()
+
+
+class _EnqueueDeadlineExpired(Exception):
+    """Raised when the accept-anchored enqueue deadline has expired.
+
+    The connection is closed without a readable response (R11 P1-DEADLINE):
+    pre-commit expiry must leave zero Operation rows, and post-commit expiry
+    drops only the late response while the persisted Operation continues.
+    """
+
 
 # ---------------------------------------------------------------------------
 # Request handler
@@ -380,6 +424,31 @@ class _Handler(ReadDeadlineHandlerMixin, BaseHTTPRequestHandler):
     # Inbound request-read total deadline D, frozen for the whole 8090 process
     # (API and /scope alike): request line + headers + body must arrive in D.
     read_deadline_seconds = SCOPE_REQUEST_READ_DEADLINE_SECONDS
+
+    def setup(self) -> None:
+        # t0 is the socket accept instant recorded by the server's
+        # ``get_request`` hook, not handler/setup entry.  ``setup`` still runs
+        # before any request byte is read, but with a synchronous keep-alive
+        # or a delayed request line the two instants differ; only the accept
+        # instant is the R11 P1-DEADLINE t0.
+        accepted = None
+        accepted_map = getattr(self.server, "_accepted_at_by_fd", None)
+        if accepted_map is not None:
+            try:
+                accepted = accepted_map.get(self.request.fileno())
+            except OSError:
+                accepted = None
+        if accepted is None:
+            accepted = _enqueue_clock()
+        self._request_accepted_at = accepted
+        super().setup()
+
+    def _abort_connection(self) -> None:
+        self.close_connection = True
+        try:
+            self.connection.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
 
     @property
     def _allowed_origins(self) -> list[str]:
@@ -428,6 +497,12 @@ class _Handler(ReadDeadlineHandlerMixin, BaseHTTPRequestHandler):
                 return
             self._check_content_length()
             self._route("POST")
+        except _EnqueueDeadlineExpired:
+            # R11 P1-DEADLINE: expiry closes the connection with no readable
+            # response; it is never reported as a 408.
+            self._abort_connection()
+        except TimeoutError:
+            self._abort_connection()
         except _HttpError as exc:
             self._http_error_response(exc)
         except Exception:
@@ -2015,6 +2090,24 @@ class _Handler(ReadDeadlineHandlerMixin, BaseHTTPRequestHandler):
                     (row["artifact_id"],),
                 ).fetchall()
 
+                from .per_evidence_verification import (
+                    current_evidence_slot,
+                )
+                from .object_store import ObjectStore
+                pev_row = current_evidence_slot(
+                    conn, row["artifact_id"], evidence_id,
+                    basis=(
+                        getattr(self.config, "expected_precise_policy_digest",
+                                None),
+                        getattr(self.config, "expected_signer_id", None),
+                        getattr(self.config, "expected_public_key_sha256",
+                                None),
+                        getattr(self.config, "expected_trust_anchor_digest",
+                                None),
+                    ),
+                    object_store=ObjectStore(self.objects_dir),
+                )
+
         except _HttpError:
             raise
         except Exception:
@@ -2057,6 +2150,21 @@ class _Handler(ReadDeadlineHandlerMixin, BaseHTTPRequestHandler):
                  "verifiedAt": vr["verified_at"], "errorCode": vr["error_code"]}
                 for vr in ver_rows
             ],
+            "perEvidenceVerification": (
+                None if pev_row is None else {
+                    "status": pev_row["status"],
+                    "attemptScope": pev_row["attemptScope"],
+                    "kind": pev_row["kind"],
+                    "setDigest": pev_row["setDigest"],
+                    "signatureObjectSha256": pev_row["signatureObjectSha256"],
+                    "precisePolicyDigest": pev_row["precisePolicyDigest"],
+                    "signerId": pev_row["signerId"],
+                    "publicKeySha256": pev_row["publicKeySha256"],
+                    "trustAnchorDigest": pev_row["trustAnchorDigest"],
+                    "verifiedAt": pev_row["verifiedAt"],
+                    "errorCode": pev_row["errorCode"],
+                }
+            ),
             "downloadAvailable": False,
         }
         self._json_response(200, detail, body)
@@ -3150,6 +3258,46 @@ class _Handler(ReadDeadlineHandlerMixin, BaseHTTPRequestHandler):
                 payload = compute_artifact_eligibility(
                     conn, self.config, self.objects_dir, artifact_id,
                 )
+                from .per_evidence_verification import (
+                    compute_per_evidence_gap,
+                    evidence_status_priority,
+                )
+                from .object_store import ObjectStore
+                per_evidence_gap = compute_per_evidence_gap(
+                    conn, artifact_id,
+                    basis=(
+                        getattr(self.config, "expected_precise_policy_digest",
+                                None),
+                        getattr(self.config, "expected_signer_id", None),
+                        getattr(self.config, "expected_public_key_sha256",
+                                None),
+                        getattr(self.config, "expected_trust_anchor_digest",
+                                None),
+                    ),
+                    object_store=ObjectStore(self.objects_dir),
+                )
+                slots = per_evidence_gap["evidence"]["items"]
+                verification_status = evidence_status_priority(
+                    [slot["status"] for slot in slots])
+                payload["gaps"]["artifactVerification"] = {
+                    "status": verification_status,
+                    "verifiedEvidenceCount": (
+                        per_evidence_gap["evidence"]["verifiedEvidenceCount"]),
+                    "candidateCount": (
+                        per_evidence_gap["evidence"]["candidateCount"]),
+                    "verifiedEvidenceSetDigest": (
+                        per_evidence_gap["evidence"]
+                        ["verifiedEvidenceSetDigest"]),
+                    "verifiedEvidenceSetDigestVersion": (
+                        per_evidence_gap["evidence"]
+                        ["verifiedEvidenceSetDigestVersion"]),
+                    "latestVerifiedObservedAt": (
+                        per_evidence_gap["latestVerifiedObservedAt"]),
+                    "latestObservedAt": per_evidence_gap["latestObservedAt"],
+                    "basisAvailable": per_evidence_gap["evidence"]
+                    ["basisAvailable"],
+                }
+                payload["perEvidenceGap"] = per_evidence_gap
         except InvalidArtifactIdError:
             raise _HttpError(400, "bad_request", "invalid artifact ID")
         except ArtifactNotFoundError:
@@ -3528,6 +3676,26 @@ class _Handler(ReadDeadlineHandlerMixin, BaseHTTPRequestHandler):
                     art["last_seen_at"],
                     _latest_baseline(conn, art["repository_uri"]),
                 )
+
+                from .per_evidence_verification import (
+                    compute_per_evidence_gap,
+                )
+                from .object_store import ObjectStore
+                per_evidence_gap = compute_per_evidence_gap(
+                    conn, artifact_id,
+                    basis=(
+                        getattr(self.config, "expected_precise_policy_digest",
+                                None),
+                        getattr(self.config, "expected_signer_id", None),
+                        getattr(self.config, "expected_public_key_sha256",
+                                None),
+                        getattr(self.config, "expected_trust_anchor_digest",
+                                None),
+                    ),
+                    object_store=ObjectStore(self.objects_dir),
+                )
+                currentness = per_evidence_gap["evidence"]
+                verified_ev = currentness["verifiedEvidenceCount"]
         except _HttpError:
             raise
         except Exception:
@@ -3535,6 +3703,15 @@ class _Handler(ReadDeadlineHandlerMixin, BaseHTTPRequestHandler):
                              "could not query artifact detail")
 
         result = {
+            "verifiedEvidenceCount": verified_ev,
+            "verifiedEvidenceSetDigest":
+                currentness["verifiedEvidenceSetDigest"],
+            "verifiedEvidenceSetDigestVersion":
+                currentness["verifiedEvidenceSetDigestVersion"],
+            "latestVerifiedObservedAt":
+                per_evidence_gap["latestVerifiedObservedAt"],
+            "latestObservedAt": per_evidence_gap["latestObservedAt"],
+            "perEvidenceGap": per_evidence_gap,
             "artifact": {
                 "id": art["id"],
                 "artifactId": art["id"],
@@ -3706,16 +3883,31 @@ class _Handler(ReadDeadlineHandlerMixin, BaseHTTPRequestHandler):
         )
 
     def _json_response(self, status: int, obj: Any, body: bool,
-                       *, raw: bytes | None = None) -> None:
+                       *, raw: bytes | None = None,
+                       deadline_at: float | None = None) -> None:
         if raw is None:
             raw = _json_bytes(obj)
+        self._apply_write_deadline(deadline_at)
         self.send_response(status)
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Content-Length", str(len(raw)))
         self._security_headers()
+        self._apply_write_deadline(deadline_at)
         self.end_headers()
         if body:
+            self._apply_write_deadline(deadline_at)
             self.wfile.write(raw)
+
+    def _apply_write_deadline(self, deadline_at: float | None) -> None:
+        if deadline_at is None:
+            return
+        remaining = deadline_at - _enqueue_clock()
+        if remaining <= 0:
+            raise _EnqueueDeadlineExpired()
+        try:
+            self.connection.settimeout(remaining)
+        except OSError:
+            raise _EnqueueDeadlineExpired()
 
 
 # ---------------------------------------------------------------------------
@@ -4712,6 +4904,28 @@ def _ops_enabled(config) -> bool:
     return bool(getattr(config, "ops_enabled", False))
 
 
+def _expected_basis_for_attestation(config):
+    return {
+        "precisePolicyDigest": getattr(
+            config, "expected_precise_policy_digest", None),
+        "signerId": getattr(config, "expected_signer_id", None),
+        "publicKeySha256": getattr(
+            config, "expected_public_key_sha256", None),
+        "trustAnchorDigest": getattr(
+            config, "expected_trust_anchor_digest", None),
+    }
+
+
+def _derive_attestation_snapshot(config, conn, target):
+    from .per_evidence_verification import derive_batch_snapshot
+
+    return derive_batch_snapshot(
+        conn,
+        str(target.get("artifactId", "")),
+        _expected_basis_for_attestation(config),
+    )
+
+
 def _ops_check_admin_token(handler) -> None:
     """Validate the X-CRL-Admin-Token header."""
     token = handler.headers.get("X-CRL-Admin-Token")
@@ -4725,7 +4939,7 @@ def _ops_check_admin_token(handler) -> None:
                         "X-CRL-Admin-Token header is required")
     import hmac
     if not hmac.compare_digest(token, admin_token):
-        raise _HttpError(403, ERR_ADMIN_TOKEN_INVALID,
+        raise _HttpError(403, ERR_ADMIN_TOKEN_REQUIRED,
                         "invalid admin token")
 
 
@@ -4913,7 +5127,8 @@ def _create_operation(self, body: bool) -> None:  # type: ignore[no-untyped-def]
 
     # Read body.  Content-Length missing/invalid/negative/oversized, a short
     # read or trailing bytes fail before Operation creation.
-    max_body = 65536
+    from .per_evidence_verification import MAX_REQUEST_BYTES
+    max_body = MAX_REQUEST_BYTES
     cl_str = self.headers.get("Content-Length", "0")
     try:
         cl = int(cl_str)
@@ -4940,6 +5155,17 @@ def _create_operation(self, body: bool) -> None:  # type: ignore[no-untyped-def]
     operation_type = body_obj.get("operationType")
     if not isinstance(operation_type, str) or not operation_type.strip():
         raise _HttpError(400, "bad_request", "operationType is required")
+    if operation_type != "verify-evidence" and cl > 65536:
+        raise _HttpError(413, ERR_REQUEST_TOO_LARGE,
+                         "request body exceeds the applicable limit")
+
+    deadline_at = None
+    if operation_type == "verify-evidence":
+        accepted_at = getattr(self, "_request_accepted_at", None)
+        if accepted_at is None:
+            accepted_at = _enqueue_clock()
+        deadline_at = _enqueue_deadline(accepted_at)
+        _require_enqueue_time(deadline_at)
 
     # Management Operations are v2-only and never consult the Tier 2
     # allow-list.  v1 rejects them with the stable version gate after the
@@ -4971,6 +5197,15 @@ def _create_operation(self, body: bool) -> None:  # type: ignore[no-untyped-def]
     if not isinstance(target, dict):
         raise _HttpError(400, "bad_request", "target must be an object")
 
+    if operation_type in ("verify-evidence", "attest-crl-observation"):
+        header_key = self.headers.get("Idempotency-Key")
+        if isinstance(header_key, str):
+            header_key = header_key.strip() or None
+        if not header_key:
+            raise _HttpError(
+                400, "idempotency_key_required",
+                "an explicit Idempotency-Key is required")
+
     target_kind = target.get("kind")
     if not isinstance(target_kind, str) or not target_kind.strip():
         raise _HttpError(400, "bad_request", "target.kind is required")
@@ -4990,6 +5225,8 @@ def _create_operation(self, body: bool) -> None:  # type: ignore[no-untyped-def]
         if operation_type == "verify-upstream":
             allowed_top = allowed_top | frozenset(
                 {"upstreamId", "repositoryPath"})
+        if operation_type == "verify-evidence":
+            allowed_top = allowed_top | frozenset({"request"})
         for key in body_obj:
             if key not in allowed_top:
                 raise _HttpError(
@@ -5032,6 +5269,29 @@ def _create_operation(self, body: bool) -> None:  # type: ignore[no-untyped-def]
             raise _HttpError(400, "repository_path_too_long",
                              "repositoryPath exceeds 512 UTF-8 bytes")
 
+    verification_request = None
+    if operation_type == "verify-evidence":
+        from .per_evidence_verification import (
+            DEFERRED_CAPABILITY,
+            MANIFEST_KIND,
+            PerEvidenceRequestError,
+            validate_request,
+        )
+        raw_request = body_obj.get("request")
+        if not isinstance(raw_request, dict):
+            raise _HttpError(
+                400, "verify_evidence_request_required",
+                "request must be an object")
+        if raw_request.get("kind") == MANIFEST_KIND:
+            raise _HttpError(
+                400, DEFERRED_CAPABILITY,
+                "internal manifest verification is not available in this phase")
+        try:
+            validate_request(raw_request)
+        except PerEvidenceRequestError as exc:
+            raise _HttpError(400, exc.code, "verification request is invalid")
+        verification_request = raw_request
+
     # Depth mapping (F1 remediation): every subsequent facade read in the
     # creation path converges to the stable 500 config_facade_incomplete
     # instead of a generic internal_error, so a contract that lost a member is
@@ -5047,6 +5307,8 @@ def _create_operation(self, body: bool) -> None:  # type: ignore[no-untyped-def]
             "generate-artifact-sbom", "scan-artifact-vulnerabilities",
             # Phase E — CRL Observation Attestation.
             "attest-crl-observation",
+            # Per-evidence verification (external bundle / internal manifest).
+            "verify-evidence",
         }
         if operation_type not in _valid_types:
             raise _HttpError(400, "bad_request",
@@ -5077,12 +5339,14 @@ def _create_operation(self, body: bool) -> None:  # type: ignore[no-untyped-def]
 
         # Tier 1/2: a repository set inactive accepts no new evidence,
         # completion or sync Operation.  Running Operations are unaffected.
-        if target_kind in ("ociArtifact", "ociRepository"):
+        if target_kind in ("ociArtifact", "ociRepository", "evidence"):
             _reject_inactive_target(self.db_path, target)
 
-        # Idempotency key from header or body.
+        # Idempotency key: the precise write actions accept only the explicit
+        # header; other Operation types keep the legacy header-or-body replay.
         idempotency_key = self.headers.get("Idempotency-Key")
-        if not idempotency_key:
+        if not idempotency_key and operation_type not in (
+                "verify-evidence", "attest-crl-observation"):
             idempotency_key = body_obj.get("idempotencyKey")
         if isinstance(idempotency_key, str):
             idempotency_key = idempotency_key.strip()
@@ -5109,6 +5373,7 @@ def _create_operation(self, body: bool) -> None:  # type: ignore[no-untyped-def]
     with database.open_connection(self.db_path) as conn:
         conn.execute("BEGIN IMMEDIATE")
         try:
+            from .per_evidence_verification import expected_basis_from_config
             result = create_operation(
                 conn,
                 operation_type=operation_type,
@@ -5123,8 +5388,15 @@ def _create_operation(self, body: bool) -> None:  # type: ignore[no-untyped-def]
                     if operation_type == "verify-upstream"
                     else None
                 ),
+                verification_request=verification_request,
+                expected_basis=(
+                    expected_basis_from_config(self.config)
+                    if operation_type == "verify-evidence"
+                    else None
+                ),
             )
-            conn.commit()
+            _commit_enqueue_transaction(
+                conn, deadline_at, bool(result.get("created")))
         except ValueError as exc:
             conn.rollback()
             msg = str(exc)
@@ -5168,6 +5440,9 @@ def _create_operation(self, body: bool) -> None:  # type: ignore[no-untyped-def]
                 # is sanitized and never echoes the raw invalid path.
                 status = 400
                 code = msg.split(":", 1)[0]
+            elif msg.startswith("manifest_snapshot_"):
+                status = 400
+                code = msg.split(":", 1)[0]
             elif msg.startswith(ERR_INVALID_TARGET):
                 status = 400
                 code = ERR_INVALID_TARGET
@@ -5182,8 +5457,16 @@ def _create_operation(self, body: bool) -> None:  # type: ignore[no-untyped-def]
             conn.rollback()
             raise
 
+    if deadline_at is not None and _enqueue_clock() >= deadline_at:
+        # The Operation is already persisted (commit boundary crossed); R11
+        # P1-DEADLINE drops only the late response.  No rollback, no cancel,
+        # no duplicate (idempotency key) — the Worker continues from the same
+        # persisted Operation.
+        self._abort_connection()
+        return
     status_code = 201 if result["created"] else 200
-    self._json_response(status_code, result["operation"], body)
+    self._json_response(
+        status_code, result["operation"], body, deadline_at=deadline_at)
 
 
 # --------------- POST /api/v1/artifacts/{id}/sync-evidence --------
@@ -5444,6 +5727,42 @@ def _operations_list(self, body: bool) -> None:  # type: ignore[no-untyped-def]
 
 # --------------- GET /api/v1/operations/{id} ----------------------
 
+def _public_operation_request(
+    operation_type: Any, payload: Any,
+) -> Any:
+    if operation_type != "verify-evidence" or not isinstance(payload, dict):
+        return payload
+    target = payload.get("target")
+    request = payload.get("verificationRequest")
+    safe_request = None
+    if isinstance(request, dict):
+        obj = request.get("object")
+        statement = request.get("statement")
+        subject = request.get("subject")
+        safe_request = {
+            "kind": request.get("kind"),
+            "object": None if not isinstance(obj, dict) else {
+                "mediaType": obj.get("mediaType"),
+                "sha256": obj.get("sha256"),
+                "sizeBytes": obj.get("sizeBytes"),
+            },
+            "statement": None if not isinstance(statement, dict) else {
+                "sha256": statement.get("sha256"),
+                "predicateType": statement.get("predicateType"),
+            },
+            "subject": None if not isinstance(subject, dict) else {
+                "repositoryUri": subject.get("repositoryUri"),
+                "digest": subject.get("digest"),
+            },
+        }
+    return {
+        "operationType": payload.get("operationType"),
+        "target": target,
+        "verificationRequest": safe_request,
+        "expectedBasis": payload.get("expectedBasis"),
+    }
+
+
 def _operation_detail(self, operation_id: str, body: bool) -> None:  # type: ignore[no-untyped-def]
     if not operation_id or len(operation_id) > 128:
         raise _HttpError(400, "bad_request", "invalid operation ID")
@@ -5516,7 +5835,8 @@ def _operation_detail(self, operation_id: str, body: bool) -> None:  # type: ign
 
     if row["request_json"]:
         try:
-            detail["request"] = json.loads(row["request_json"])
+            detail["request"] = _public_operation_request(
+                row["operation_type"], json.loads(row["request_json"]))
         except json.JSONDecodeError:
             pass
     if row["error_code"]:
@@ -6198,6 +6518,26 @@ def _fail_closed_decision(
 # Server factory
 # ---------------------------------------------------------------------------
 
+class _EnqueueHTTPServer(HTTPServer):
+    """HTTPServer that records the socket accept instant as the t0 anchor."""
+
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        self._accepted_at_by_fd: dict[int, float] = {}
+        super().__init__(*args, **kwargs)
+
+    def get_request(self) -> tuple[Any, Any]:
+        request, address = super().get_request()
+        self._accepted_at_by_fd[request.fileno()] = _enqueue_clock()
+        return request, address
+
+    def close_request(self, request: Any) -> None:
+        try:
+            self._accepted_at_by_fd.pop(request.fileno(), None)
+        except OSError:
+            pass
+        super().close_request(request)
+
+
 def create_server(
     config: Config, db_path: str, scope_runtime: Any = None,
 ) -> HTTPServer:
@@ -6217,7 +6557,8 @@ def create_server(
     BoundHandler.objects_dir = config.objects_dir
     BoundHandler.scope_runtime = scope_runtime
 
-    return HTTPServer((config.listen_host, config.listen_port), BoundHandler)
+    return _EnqueueHTTPServer(
+        (config.listen_host, config.listen_port), BoundHandler)
 
 
 # ---------------------------------------------------------------------------
@@ -6426,6 +6767,13 @@ class _V2ReadOnlyConfig:
         # configured registry-level upstream (no separate writable switch).
         self.trusted_upstreams = list(ops.trusted_upstreams)
         self.user_declared_upstreams_enabled = bool(self.trusted_upstreams)
+        self.expected_precise_policy_digest = (
+            ops.verifier.expected_precise_policy_digest)
+        self.expected_signer_id = ops.verifier.expected_signer_id
+        self.expected_public_key_sha256 = (
+            ops.verifier.expected_public_key_sha256)
+        self.expected_trust_anchor_digest = (
+            ops.verifier.expected_trust_anchor_digest)
         # The repository-selection handler needs the validated v2 document.
         self.scope_document = doc
         self.raw_document: dict = {}
