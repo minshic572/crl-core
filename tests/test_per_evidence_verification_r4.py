@@ -112,7 +112,7 @@ class Phase2ExposureTests(unittest.TestCase):
             base + "/v1/sign", method="POST", data=b"{}")
         self.assertEqual(status, 401)
 
-    def test_verifier_precise_route_rejects_manifest_kind(self) -> None:
+    def test_verifier_precise_route_accepts_manifest_kind(self) -> None:
         server, _thread = self._serve(self.verifier.VerifierHandler)
         base = f"http://127.0.0.1:{server.server_port}"
         body = json.dumps({
@@ -124,7 +124,7 @@ class Phase2ExposureTests(unittest.TestCase):
             base + "/v1/verify-evidence", method="POST", data=body,
             token="test-verifier-token")
         self.assertEqual(status, 400)
-        self.assertEqual(parsed, {"error": "kind is not supported"})
+        self.assertNotEqual(parsed, {"error": "kind is not supported"})
 
 
 if __name__ == "__main__":

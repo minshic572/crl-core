@@ -5272,8 +5272,6 @@ def _create_operation(self, body: bool) -> None:  # type: ignore[no-untyped-def]
     verification_request = None
     if operation_type == "verify-evidence":
         from .per_evidence_verification import (
-            DEFERRED_CAPABILITY,
-            MANIFEST_KIND,
             PerEvidenceRequestError,
             validate_request,
         )
@@ -5282,10 +5280,6 @@ def _create_operation(self, body: bool) -> None:  # type: ignore[no-untyped-def]
             raise _HttpError(
                 400, "verify_evidence_request_required",
                 "request must be an object")
-        if raw_request.get("kind") == MANIFEST_KIND:
-            raise _HttpError(
-                400, DEFERRED_CAPABILITY,
-                "internal manifest verification is not available in this phase")
         try:
             validate_request(raw_request)
         except PerEvidenceRequestError as exc:

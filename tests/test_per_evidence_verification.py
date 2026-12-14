@@ -36,6 +36,12 @@ def _body(kind: str = "external-bundle", **overrides):
     if statement_sha is not None:
         body["statement"]["sha256"] = statement_sha
     if kind == "crl-observation-manifest":
+        body["object"] = {
+            "mediaType": pev.BUNDLE_MEDIA_TYPE,
+            "sha256": pev.sha256_hex(raw),
+            "sizeBytes": len(raw),
+        }
+        body["statement"]["predicateType"] = pev.MANIFEST_PREDICATE
         body["manifest"] = {
             "sha256": "2" * 64,
             "setDigest": "3" * 64,
@@ -483,15 +489,16 @@ class VerifierServiceValidationTests(unittest.TestCase):
         prepared = self.module._validate_precise_request(request)
         self.assertEqual(prepared["predicate_type"], "https://cyclonedx.org/bom")
 
-    def test_manifest_kind_is_rejected_in_phase1(self):
+    def test_manifest_kind_is_accepted(self):
         request, payload = self._request("crl-observation-manifest")
         members = [{
-            "predicateType": "https://cyclonedx.org/bom",
+            "predicateType": pev.MANIFEST_PREDICATE,
             "producerId": "crl-observation",
             "statementSha256": "1" * 64,
         }]
+        payload["predicateType"] = pev.MANIFEST_PREDICATE
         payload["predicate"] = {"evidence": [{
-            "predicateType": "https://cyclonedx.org/bom",
+            "predicateType": pev.MANIFEST_PREDICATE,
             "producerId": "crl-observation",
             "statementSha256": "sha256:" + "1" * 64,
         }]}
@@ -512,13 +519,15 @@ class VerifierServiceValidationTests(unittest.TestCase):
             "sizeBytes": len(raw),
         })
         request["statement"].pop("sha256")
+        request["statement"]["predicateType"] = pev.MANIFEST_PREDICATE
         request["manifest"] = {
             "sha256": manifest_sha,
             "setDigest": set_digest,
             "setDigestVersion": "v1",
         }
-        with self.assertRaisesRegex(ValueError, "^kind is not supported$"):
-            self.module._validate_precise_request(request)
+        prepared = self.module._validate_precise_request(request)
+        self.assertEqual(prepared["manifest"]["sha256"], manifest_sha)
+        self.assertEqual(prepared["manifest"]["setDigest"], set_digest)
 
     def test_predicate_uri_vectors_match_api_and_do_not_echo(self):
         invalid = [

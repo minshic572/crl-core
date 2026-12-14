@@ -1443,7 +1443,8 @@ class Worker:
                         "event_details_json": "{}",
                     }
                 if op_type in ("verify-evidence", "attest-crl-observation") \
-                        and "per_evidence_records" in result:
+                        and ("per_evidence_records" in result
+                             or "manifest_result" in result):
                     pending_object = None
                     signed = result.get("signed_manifest_object")
                     if isinstance(signed, dict):
@@ -1459,6 +1460,8 @@ class Worker:
                                 recheck_code),
                             "per_evidence_records": result.get(
                                 "per_evidence_records", []),
+                            "result_json": result.get("result_json"),
+                            "manifest_result": result.get("manifest_result"),
                             "event_message": (
                                 "per-evidence verification object/set changed "
                                 f"before terminal commit: {recheck_code}"),
@@ -3550,6 +3553,7 @@ class Worker:
 
     _VERIFY_EVIDENCE_REQUEST_KEYS = frozenset({
         "operationType", "target", "verificationRequest", "expectedBasis",
+        "manifestVerificationSnapshot",
     })
     _VERIFY_EVIDENCE_TARGET_KEYS = frozenset({
         "kind", "artifactId", "evidenceId", "repositoryUri", "digest",
@@ -3559,7 +3563,7 @@ class Worker:
         self, claimed: dict[str, Any], conn: Any = None,
     ) -> tuple[
         dict[str, Any] | None, dict[str, Any] | None,
-        dict[str, str] | None, str | None,
+        dict[str, str] | None, dict[str, Any] | None, str | None,
     ]:
         if conn is not None:
             row = conn.execute(
@@ -3573,34 +3577,34 @@ class Worker:
                     (claimed["id"],),
                 ).fetchone()
         if not row or not row["request_json"]:
-            return None, None, None, "verify_evidence_invalid_request_payload"
+            return None, None, None, None, "verify_evidence_invalid_request_payload"
         try:
             payload = json.loads(row["request_json"])
         except (json.JSONDecodeError, TypeError):
-            return None, None, None, "verify_evidence_invalid_request_payload"
+            return None, None, None, None, "verify_evidence_invalid_request_payload"
         if not isinstance(payload, dict) \
                 or set(payload) - self._VERIFY_EVIDENCE_REQUEST_KEYS:
-            return None, None, None, "verify_evidence_invalid_request_payload"
+            return None, None, None, None, "verify_evidence_invalid_request_payload"
         if payload.get("operationType") != "verify-evidence":
-            return None, None, None, "verify_evidence_invalid_request_payload"
+            return None, None, None, None, "verify_evidence_invalid_request_payload"
         target = payload.get("target")
         if not isinstance(target, dict) \
                 or set(target) != self._VERIFY_EVIDENCE_TARGET_KEYS:
-            return None, None, None, "verify_evidence_invalid_request_payload"
+            return None, None, None, None, "verify_evidence_invalid_request_payload"
         if target.get("kind") != "evidence":
-            return None, None, None, "verify_evidence_invalid_request_payload"
+            return None, None, None, None, "verify_evidence_invalid_request_payload"
         if target.get("artifactId") != claimed.get("target_id"):
-            return None, None, None, "verify_evidence_target_mismatch"
+            return None, None, None, None, "verify_evidence_target_mismatch"
         if target.get("repositoryUri") != claimed.get("target_uri"):
-            return None, None, None, "verify_evidence_target_mismatch"
+            return None, None, None, None, "verify_evidence_target_mismatch"
         if target.get("digest") != claimed.get("target_digest"):
-            return None, None, None, "verify_evidence_target_mismatch"
+            return None, None, None, None, "verify_evidence_target_mismatch"
         if not isinstance(target.get("evidenceId"), str) \
                 or not target["evidenceId"]:
-            return None, None, None, "verify_evidence_invalid_request_payload"
+            return None, None, None, None, "verify_evidence_invalid_request_payload"
         request = payload.get("verificationRequest")
         if request is not None and not isinstance(request, dict):
-            return None, None, None, "verify_evidence_invalid_request_payload"
+            return None, None, None, None, "verify_evidence_invalid_request_payload"
         from .per_evidence_verification import complete_basis
         values = complete_basis(payload.get("expectedBasis"))
         basis = None if values is None else {
@@ -3609,7 +3613,15 @@ class Worker:
             "publicKeySha256": values[2],
             "trustAnchorDigest": values[3],
         }
-        return target, request, basis, None
+        from .per_evidence_verification import parse_manifest_snapshot
+        raw_snapshot = payload.get("manifestVerificationSnapshot")
+        snapshot = None
+        if raw_snapshot is not None:
+            try:
+                snapshot = parse_manifest_snapshot(raw_snapshot)
+            except ValueError:
+                return None, None, None, None, "verify_evidence_invalid_request_payload"
+        return target, request, basis, snapshot, None
 
     def _precise_expected_basis(self) -> dict[str, str] | None:
         values = {
@@ -3644,17 +3656,21 @@ class Worker:
                 claimed["precommit_error"])
         from .object_store import ObjectStore
         from .per_evidence_verification import (
-            EXTERNAL_BUNDLE_KIND, MANIFEST_PREDICATE,
+            EXTERNAL_BUNDLE_KIND, MANIFEST_KIND, MANIFEST_PREDICATE,
             PerEvidenceRequestError, build_external_request,
             validate_external_request, validate_request_against_target,
         )
         from .verifier_client import VerifierClient
 
-        target, request_payload, basis, parse_error = (
+        target, request_payload, basis, manifest_snapshot, parse_error = (
             self._parse_verify_evidence_request(claimed))
         if parse_error is not None:
             return self._verify_evidence_precall_failure(parse_error)
         assert target is not None
+        if isinstance(request_payload, dict) \
+                and request_payload.get("kind") == MANIFEST_KIND:
+            return self._handle_verify_evidence_manifest(
+                claimed, target, request_payload, basis, manifest_snapshot)
         evidence_id = target["evidenceId"]
         artifact_id = target["artifactId"]
         repository_uri = target["repositoryUri"]
@@ -3797,6 +3813,273 @@ class Worker:
             "per_evidence_records": [record],
         }
 
+    def _manifest_result(
+        self, status: str, binding: dict[str, Any], *,
+        called: bool, in_set: bool, code: str | None = None,
+        receipt_status: str | None = None, object_size: int | None = None,
+    ) -> dict[str, Any]:
+        if not isinstance(binding, dict):
+            binding = {
+                "objectSha256": "0" * 64,
+                "objectSizeBytes": 0,
+                "mediaType": "",
+                "predicateType": "",
+                "repositoryUri": "",
+                "subjectDigestHex": "",
+                "manifestSha256": "0" * 64,
+                "setDigest": "0" * 64,
+                "setDigestVersion": "v1",
+            }
+        payload = {
+            "manifestStatus": status,
+            "manifestSha256": binding["manifestSha256"],
+            "setDigest": binding["setDigest"],
+            "setDigestVersion": binding["setDigestVersion"],
+            "signatureObjectSha256": binding["objectSha256"],
+            "targetInSet": in_set,
+        }
+        if code is not None:
+            payload["reason"] = code
+        return {
+            "manifest_result": {
+                "called": called,
+                "binding": binding,
+                "targetInSet": in_set,
+                "receiptStatus": receipt_status,
+                "objectSizeBytes": object_size,
+            },
+            "result_json": json.dumps(
+                payload, ensure_ascii=False, sort_keys=True, separators=(",", ":")),
+        }
+
+    def _manifest_precall_failure(
+        self, code: str, binding: dict[str, Any] | None = None,
+        *, in_set: bool = False,
+    ) -> dict[str, Any]:
+        if binding is None:
+            binding = {
+                "objectSha256": "0" * 64,
+                "objectSizeBytes": 0,
+                "mediaType": "",
+                "predicateType": "",
+                "repositoryUri": "",
+                "subjectDigestHex": "",
+                "manifestSha256": "0" * 64,
+                "setDigest": "0" * 64,
+                "setDigestVersion": "v1",
+            }
+        result = {
+            "status": "failed",
+            "error_code": code,
+            "error_message": _runtime_blocked_message(code),
+        }
+        result.update(self._manifest_result(
+            "execution_error", binding, called=False, in_set=in_set, code=code))
+        return result
+
+    def _handle_verify_evidence_manifest(
+        self, claimed: dict[str, Any], target: dict[str, Any],
+        request_payload: dict[str, Any], basis: dict[str, str] | None,
+        manifest_snapshot: dict[str, Any] | None,
+    ) -> dict[str, Any]:
+        from .object_store import ObjectStore
+        from .per_evidence_verification import (
+            MANIFEST_PREDICATE, PerEvidenceRequestError,
+            build_manifest_request, compute_set_digest_v1,
+            crl_observation_members, derive_manifest_bundle, evidence_identity,
+            member_identity, parse_manifest_request_metadata,
+            parse_manifest_snapshot, select_signed_manifest_object,
+        )
+        from .verifier_client import VerifierClient
+
+        try:
+            binding = parse_manifest_request_metadata(request_payload)
+        except PerEvidenceRequestError as exc:
+            return self._manifest_precall_failure(exc.code)
+        if manifest_snapshot is None:
+            return self._manifest_precall_failure(
+                "manifest_snapshot_missing", binding)
+        try:
+            frozen = parse_manifest_snapshot(manifest_snapshot)
+        except PerEvidenceRequestError as exc:
+            return self._manifest_precall_failure(exc.code, binding)
+        if frozen["setDigest"] != binding["setDigest"] \
+                or frozen["setDigestVersion"] != binding["setDigestVersion"]:
+            return self._manifest_precall_failure(
+                "manifest_snapshot_mismatch", binding)
+        binding = dict(binding)
+        binding["setDigest"] = frozen["setDigest"]
+        binding["setDigestVersion"] = frozen["setDigestVersion"]
+        evidence_id = target["evidenceId"]
+        artifact_id = target["artifactId"]
+        repository_uri = target["repositoryUri"]
+
+        with open_connection(self._db_path) as conn:
+            evidence = conn.execute(
+                "SELECT id, artifact_id, subject_uri, subject_digest_hex, "
+                "       predicate_type, producer_id, envelope_sha256, "
+                "       envelope_size_bytes, envelope_storage_uri, "
+                "       statement_sha256 "
+                "FROM evidence_records WHERE id = ?",
+                (evidence_id,),
+            ).fetchone()
+            artifact = conn.execute(
+                "SELECT repository_uri, digest_hex FROM artifacts WHERE id = ?",
+                (artifact_id,),
+            ).fetchone()
+            scope_row = conn.execute(
+                "SELECT status FROM scope_repositories "
+                "WHERE repository_uri = ?",
+                (repository_uri,),
+            ).fetchone()
+            if evidence is None or artifact is None:
+                return self._manifest_precall_failure(
+                    "verify_evidence_target_not_found", binding)
+            if scope_row is None:
+                return self._manifest_precall_failure(
+                    "repository_not_in_scope", binding)
+            if evidence["artifact_id"] != artifact_id \
+                    or evidence["subject_uri"] != repository_uri \
+                    or evidence["statement_sha256"] != target["digest"][7:] \
+                    or evidence["subject_digest_hex"] != artifact["digest_hex"]:
+                return self._manifest_precall_failure(
+                    "verify_evidence_target_mismatch", binding)
+            if binding["predicateType"] != MANIFEST_PREDICATE:
+                return self._manifest_precall_failure("wrong_predicate", binding)
+            if binding["repositoryUri"] != repository_uri \
+                    or binding["subjectDigestHex"] != artifact["digest_hex"]:
+                return self._manifest_precall_failure("subject_mismatch", binding)
+            if basis is None:
+                return self._manifest_precall_failure(
+                    "verifier_basis_unavailable", binding)
+
+            object_row = select_signed_manifest_object(
+                conn, artifact_id, subject_uri=repository_uri,
+                subject_digest_hex=artifact["digest_hex"],
+                manifest_sha256=binding["manifestSha256"],
+                set_digest=binding["setDigest"],
+                set_digest_version=binding["setDigestVersion"])
+            if object_row is None:
+                return self._manifest_precall_failure(
+                    "manifest_object_missing", binding)
+            if object_row["signature_object_sha256"] != binding["objectSha256"] \
+                    or object_row["size_bytes"] != binding["objectSizeBytes"]:
+                return self._manifest_precall_failure(
+                    "manifest_object_mismatch", binding)
+
+            members = crl_observation_members(conn, artifact_id)
+            current_set_digest = compute_set_digest_v1(members) if members else None
+            member_keys = {
+                (member.predicate_type, member.producer_id,
+                 member.statement_sha256) for member in members}
+            in_set = evidence_identity(evidence)[1:] in member_keys
+
+        store = ObjectStore(self._config.objects_dir)
+        object_sha = object_row["signature_object_sha256"]
+        try:
+            raw_object = store.get(object_sha)
+        except (ValueError, OSError):
+            raw_object = None
+        if raw_object is None:
+            return self._manifest_precall_failure(
+                "manifest_object_missing", binding, in_set=in_set)
+        if hashlib.sha256(raw_object).hexdigest() != object_sha \
+                or len(raw_object) != object_row["size_bytes"] \
+                or len(raw_object) != binding["objectSizeBytes"]:
+            return self._manifest_precall_failure(
+                "manifest_object_mismatch", binding, in_set=in_set)
+        try:
+            derived = derive_manifest_bundle(raw_object)
+        except PerEvidenceRequestError as exc:
+            return self._manifest_precall_failure(
+                exc.code, binding, in_set=in_set)
+        if derived["predicateType"] != MANIFEST_PREDICATE \
+                or derived["manifestSha256"] != binding["manifestSha256"] \
+                or derived["setDigest"] != binding["setDigest"]:
+            return self._manifest_precall_failure(
+                "manifest_content_mismatch", binding, in_set=in_set)
+        expected_subject_name = repository_uri[len("oci://"):] \
+            if repository_uri.startswith("oci://") else repository_uri
+        if derived["subjectName"] != expected_subject_name \
+                or derived["subjectDigestHex"] != artifact["digest_hex"]:
+            return self._manifest_precall_failure(
+                "subject_mismatch", binding, in_set=in_set)
+        if current_set_digest is None \
+                or binding["setDigest"] != current_set_digest \
+                or object_row["set_digest"] != current_set_digest:
+            return self._manifest_precall_failure(
+                "manifest_set_digest_not_current", binding, in_set=in_set)
+
+        try:
+            call_request = build_manifest_request(
+                request_payload, raw_object, request_id=claimed["id"],
+                statement_sha256=derived["statementSha256"],
+                snapshot=manifest_snapshot)
+        except PerEvidenceRequestError as exc:
+            return self._manifest_precall_failure(
+                exc.code, binding, in_set=in_set)
+        client = VerifierClient(
+            verifier_url=self._config.verifier_url,
+            verifier_token=self._config.verifier_token,
+            timeout_seconds=self._config.evidence_verifier_timeout_seconds,
+            max_response_bytes=self._config.sync_max_response_bytes,
+        )
+        receipt = client.verify_evidence(
+            call_request, expected_basis=basis,
+            expected_statement_sha256=derived["statementSha256"],
+        )
+        trust = receipt.get("trust", {})
+        if receipt["status"] == "verified":
+            status = "verified"
+        elif receipt["status"] == "rejected":
+            status = "rejected"
+        else:
+            status = "execution_error"
+
+        records: list[dict[str, Any]] = []
+        if status == "verified" and in_set:
+            records.append(self._verification_record_payload(
+                claimed, evidence, "crl-observation-manifest", status,
+                signature_object_sha256=object_sha,
+                attempt_scope="single",
+                manifest_sha256=binding["manifestSha256"],
+                set_digest=binding["setDigest"],
+                set_digest_version=binding["setDigestVersion"],
+                member_identity_value=member_identity(
+                    evidence["producer_id"], evidence["predicate_type"],
+                    evidence["statement_sha256"]),
+                trust=(trust if isinstance(trust, dict) and trust else basis),
+                error_code=receipt.get("error_code"),
+                error_message=receipt.get("error_message"),
+                details={
+                    "receiptStatus": receipt["status"],
+                    "objectSizeBytes": len(raw_object),
+                    "targetInSet": True,
+                },
+            ))
+
+        if status == "verified":
+            op_status, error_code, error_message = "succeeded", None, None
+        elif status == "rejected":
+            op_status = "failed"
+            error_code = "verifier_rejected"
+            error_message = "manifest was rejected by the precise trust policy"
+        else:
+            op_status = "failed"
+            error_code = receipt.get("error_code") or "verifier_execution_error"
+            error_message = (
+                receipt.get("error_message") or "precise manifest verification failed")
+        result: dict[str, Any] = {
+            "status": op_status,
+            "error_code": error_code,
+            "error_message": error_message,
+            "per_evidence_records": records,
+        }
+        result.update(self._manifest_result(
+            status, binding, called=True, in_set=in_set,
+            receipt_status=receipt["status"], object_size=len(raw_object)))
+        return result
+
     def _verify_evidence_precall_failure(self, code: str) -> dict[str, Any]:
         return {
             "status": "failed",
@@ -3810,6 +4093,10 @@ class Worker:
     ) -> str | None:
         import hashlib as _hashlib
         from .object_store import ObjectStore
+
+        if isinstance(result.get("manifest_result"), dict):
+            return self._verify_evidence_manifest_terminal_recheck(
+                conn, claimed, result)
 
         records = [
             record for record in (result.get("per_evidence_records") or [])
@@ -3827,7 +4114,7 @@ class Worker:
             code = "verify_evidence_target_changed_in_flight"
         else:
             code = None
-        _target, _request, basis, _parse_error = (
+        _target, _request, basis, _snapshot, _parse_error = (
             self._parse_verify_evidence_request(claimed, conn))
         expected_basis = None if basis is None else (
             basis["precisePolicyDigest"], basis["signerId"],
@@ -3917,6 +4204,145 @@ class Worker:
                 details = {}
             details["reason"] = code
             record["details"] = details
+        return code
+
+    def _verify_evidence_manifest_terminal_recheck(
+        self, conn: Any, claimed: dict[str, Any], result: dict[str, Any],
+    ) -> str | None:
+        import hashlib as _hashlib
+        from .object_store import ObjectStore
+        from .per_evidence_verification import (
+            MANIFEST_PREDICATE, compute_set_digest_v1,
+            crl_observation_members, derive_manifest_bundle, evidence_identity,
+            select_signed_manifest_object,
+        )
+
+        marker = result.get("manifest_result")
+        if not isinstance(marker, dict) or not marker.get("called"):
+            return None
+        binding = marker.get("binding")
+        required = (
+            "objectSha256", "objectSizeBytes", "mediaType", "predicateType",
+            "repositoryUri", "subjectDigestHex", "manifestSha256",
+            "setDigest", "setDigestVersion")
+        if not isinstance(binding, dict) \
+                or any(key not in binding for key in required):
+            binding = None
+        else:
+            binding = dict(binding)
+        operation = conn.execute(
+            "SELECT operation_type, target_kind, target_id, target_uri, "
+            "target_digest FROM operations WHERE id = ?",
+            (claimed["id"],),
+        ).fetchone()
+        target, request_payload, basis, frozen_snapshot, parse_error = (
+            self._parse_verify_evidence_request(claimed, conn))
+        code: str | None = None
+        if operation is None or operation["operation_type"] != "verify-evidence" \
+                or operation["target_kind"] != "evidence" \
+                or parse_error is not None or target is None or binding is None:
+            code = "verify_evidence_target_changed_in_flight"
+        elif basis is None:
+            code = "verifier_basis_unavailable"
+        elif frozen_snapshot is None \
+                or frozen_snapshot["setDigest"] != binding["setDigest"] \
+                or frozen_snapshot["setDigestVersion"] != binding["setDigestVersion"]:
+            code = "manifest_snapshot_changed_in_flight"
+
+        artifact_id = operation["target_id"] or "" if operation is not None else ""
+        repository_uri = operation["target_uri"] or "" if operation is not None else ""
+        target_digest = (
+            operation["target_digest"] or "" if operation is not None else "")
+        store = ObjectStore(self._config.objects_dir)
+        if code is None:
+            fixed_basis = (
+                basis["precisePolicyDigest"], basis["signerId"],
+                basis["publicKeySha256"], basis["trustAnchorDigest"])
+            for record in result.get("per_evidence_records") or []:
+                if record.get("kind") != "crl-observation-manifest":
+                    continue
+                record_basis = (
+                    record.get("precise_policy_digest"),
+                    record.get("signer_id"),
+                    record.get("public_key_sha256"),
+                    record.get("trust_anchor_digest"),
+                )
+                if record_basis != fixed_basis:
+                    code = "verifier_basis_changed_in_flight"
+                    break
+            artifact = conn.execute(
+                "SELECT repository_uri, digest_hex FROM artifacts WHERE id = ?",
+                (artifact_id,),
+            ).fetchone()
+            scope = conn.execute(
+                "SELECT 1 FROM scope_repositories WHERE repository_uri = ?",
+                (repository_uri,),
+            ).fetchone()
+            evidence = conn.execute(
+                "SELECT * FROM evidence_records WHERE id = ?",
+                (target["evidenceId"],),
+            ).fetchone()
+            if artifact is None or scope is None or evidence is None \
+                    or artifact["repository_uri"] != repository_uri \
+                    or evidence["artifact_id"] != artifact_id \
+                    or evidence["subject_uri"] != repository_uri \
+                    or evidence["subject_digest_hex"] != artifact["digest_hex"] \
+                    or target_digest != ("sha256:" + evidence["statement_sha256"]) \
+                    or binding["repositoryUri"] != repository_uri \
+                    or binding["subjectDigestHex"] != artifact["digest_hex"]:
+                code = "evidence_identity_changed_in_flight"
+        if code is None:
+            members = crl_observation_members(conn, artifact_id)
+            current_set_digest = compute_set_digest_v1(members) if members else None
+            member_keys = {
+                (member.predicate_type, member.producer_id,
+                 member.statement_sha256) for member in members}
+            in_set = evidence_identity(evidence)[1:] in member_keys
+            if binding["setDigest"] != current_set_digest \
+                    or binding["setDigestVersion"] != "v1":
+                code = "manifest_set_digest_changed_in_flight"
+            elif in_set != bool(marker.get("targetInSet")):
+                code = "manifest_membership_changed_in_flight"
+            else:
+                object_row = select_signed_manifest_object(
+                    conn, artifact_id, subject_uri=repository_uri,
+                    subject_digest_hex=artifact["digest_hex"],
+                    manifest_sha256=binding["manifestSha256"],
+                    set_digest=binding["setDigest"],
+                    set_digest_version=binding["setDigestVersion"])
+                raw = None
+                if object_row is not None \
+                        and object_row["signature_object_sha256"] == binding["objectSha256"] \
+                        and object_row["size_bytes"] == binding["objectSizeBytes"]:
+                    try:
+                        raw = store.get(binding["objectSha256"])
+                    except (ValueError, OSError):
+                        raw = None
+                if raw is None \
+                        or _hashlib.sha256(raw).hexdigest() != binding["objectSha256"] \
+                        or len(raw) != binding["objectSizeBytes"]:
+                    code = "manifest_object_changed_in_flight"
+                else:
+                    try:
+                        derived = derive_manifest_bundle(raw)
+                    except Exception:
+                        derived = None
+                    if derived is None \
+                            or derived["predicateType"] != MANIFEST_PREDICATE \
+                            or derived["manifestSha256"] != binding["manifestSha256"] \
+                            or derived["setDigest"] != binding["setDigest"]:
+                        code = "manifest_content_changed_in_flight"
+        if code is None:
+            return None
+        result["status"] = "failed"
+        result["error_code"] = code
+        result["error_message"] = _runtime_blocked_message(code)
+        result["per_evidence_records"] = []
+        result.update(self._manifest_result(
+            "execution_error", binding, called=True,
+            in_set=bool(marker.get("targetInSet")), code=code,
+            receipt_status=marker.get("receiptStatus"),
+            object_size=marker.get("objectSizeBytes")))
         return code
 
     def _verification_record_payload(

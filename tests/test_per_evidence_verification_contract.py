@@ -214,7 +214,12 @@ def _external_request(
         "subject": {"repositoryUri": repository_uri, "digest": digest},
     }
     if kind == pev.MANIFEST_KIND:
-        request["statement"].pop("sha256")
+        request["object"] = {
+            "mediaType": pev.BUNDLE_MEDIA_TYPE,
+            "sha256": hashlib.sha256(raw).hexdigest(),
+            "sizeBytes": len(raw),
+        }
+        request["statement"] = {"predicateType": pev.MANIFEST_PREDICATE}
         request["manifest"] = {
             "sha256": "2" * 64,
             "setDigest": "3" * 64,
@@ -2181,7 +2186,8 @@ class ApiEnqueueTests(unittest.TestCase):
             "statement_sha256, statement_size_bytes, statement_storage_uri, "
             "statement_media_type, observed_at, last_seen_at, status, "
             "summary_json) VALUES ('ev','art','app','ociArtifact',?, 'sha256', "
-            "?, 'https://cyclonedx.org/bom','vendor','oci_referrers',?,1,?,?,1,"
+            "?, 'https://cyclonedx.org/bom','crl-observation','crl_observation',"
+            "?,1,?,?,1,"
             "?,'application/json','2026-01-01T00:00:00+00:00',"
             "'2026-01-01T00:00:00+00:00','discovered_unverified','{}')",
             (REPOSITORY, ARTIFACT_DIGEST_HEX, "1" * 64,
@@ -2270,16 +2276,23 @@ class ApiEnqueueTests(unittest.TestCase):
         self.assertEqual(after[1], before[1] + 1)
         self.assertEqual(after[2], before[2])
 
-    def test_manifest_enqueue_is_deferred_with_zero_writes(self) -> None:
+    def test_manifest_enqueue_is_accepted_with_one_operation(self) -> None:
         before = self._counts()
+        request = _external_request(kind=pev.MANIFEST_KIND)
+        request["manifest"]["setDigest"] = pev.compute_set_digest_v1([
+            pev.ManifestMember(
+                "crl-observation", "https://cyclonedx.org/bom", "1" * 64)])
         status, parsed = self._post({
             "operationType": "verify-evidence",
             "target": self._target(),
-            "request": _external_request(kind=pev.MANIFEST_KIND),
+            "request": request,
         })
-        self.assertEqual(status, 400)
-        self.assertEqual(parsed["error"]["code"], "deferred_capability")
-        self.assertEqual(self._counts(), before)
+        self.assertEqual(status, 201)
+        self.assertEqual(parsed["operationType"], "verify-evidence")
+        after = self._counts()
+        self.assertEqual(after[0], before[0] + 1)
+        self.assertEqual(after[1], before[1] + 1)
+        self.assertEqual(after[2], before[2])
 
     def test_invalid_request_is_invalid_not_rejected(self) -> None:
         before = self._counts()
@@ -2990,10 +3003,10 @@ class NamedCounterexampleTests(unittest.TestCase):
             RequestAndHashTests,
             "test_duplicate_identity_does_not_change_digest")
 
-    def test_r6_manifest_enqueue_deferred(self) -> None:
+    def test_r6_manifest_enqueue_accepted(self) -> None:
         self._run_case(
             ApiEnqueueTests,
-            "test_manifest_enqueue_is_deferred_with_zero_writes")
+            "test_manifest_enqueue_is_accepted_with_one_operation")
 
 
 class FormalWorkerDispatchTests(unittest.TestCase):

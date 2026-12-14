@@ -42,6 +42,10 @@ MAX_REQUEST_BYTES = int(os.environ.get("MAX_REQUEST_BYTES", str(64 * 1024)))
 PRECISE_MAX_REQUEST_BYTES = 24 * 1024 * 1024
 PRECISE_MAX_OBJECT_BYTES = 16 * 1024 * 1024
 PRECISE_BUNDLE_MEDIA_TYPE = "application/vnd.dev.sigstore.bundle.v0.3+json"
+MANIFEST_KIND = "crl-observation-manifest"
+MANIFEST_PREDICATE = (
+    "https://cyberresilience.local/attestations/"
+    "crl-observation-manifest/v1")
 _HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
 _SHA256_PREFIXED_RE = re.compile(r"^sha256:([0-9a-f]{64})$")
 _URI_SCHEME_RE = re.compile(r"^[A-Za-z][A-Za-z0-9+.-]*$")
@@ -229,8 +233,13 @@ def _validate_precise_request(request: dict[str, Any]) -> dict[str, Any]:
     if not isinstance(request_id, str) or not request_id or len(request_id) > 128:
         raise ValueError("requestId is invalid")
     kind = request.get("kind")
-    if kind != "external-bundle":
+    if kind not in ("external-bundle", MANIFEST_KIND):
         raise ValueError("kind is not supported")
+    if kind == MANIFEST_KIND \
+            and (not isinstance(request.get("statement"), dict)
+                 or request["statement"].get("predicateType")
+                 != MANIFEST_PREDICATE):
+        raise ValueError("statement.predicateType is not a manifest")
 
     obj = request.get("object")
     if not isinstance(obj, dict):

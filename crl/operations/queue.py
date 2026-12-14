@@ -1373,22 +1373,19 @@ def create_operation(
 
     verification_payload: dict[str, Any] | None = None
     stored_basis: dict[str, str] | None = None
+    manifest_declared = False
     if operation_type == "verify-evidence":
         from ..per_evidence_verification import (
-            DEFERRED_CAPABILITY,
             MANIFEST_KIND,
             PerEvidenceRequestError,
             complete_basis,
             external_request_metadata,
+            manifest_request_metadata,
             validate_request,
         )
         if not isinstance(verification_request, dict):
             raise ValueError(
                 f"{ERR_INVALID_TARGET}: verify-evidence requires request")
-        if verification_request.get("kind") == MANIFEST_KIND:
-            raise ValueError(
-                f"{DEFERRED_CAPABILITY}: internal manifest verification is "
-                f"not available in this phase")
         try:
             verified_request, _raw_object = validate_request(
                 verification_request)
@@ -1402,7 +1399,11 @@ def create_operation(
                 "publicKeySha256": values[2],
                 "trustAnchorDigest": values[3],
             }
-        verification_payload = external_request_metadata(verified_request)
+        if verified_request.kind == MANIFEST_KIND:
+            verification_payload = manifest_request_metadata(verified_request)
+            manifest_declared = True
+        else:
+            verification_payload = external_request_metadata(verified_request)
     elif verification_request is not None:
         raise ValueError(
             f"{ERR_INVALID_TARGET}: request is only accepted for "
@@ -1667,6 +1668,31 @@ def create_operation(
     _reject_inactive_operation_target(
         conn, operation_type, validated, selection_document)
 
+    # Phase 2 F1: the manifest execution snapshot is frozen inside this
+    # creation transaction from the server-side signed member set (the same
+    # member filter the signer path uses).  A client declaration that does not
+    # exactly equal the frozen setDigest/v1 is rejected with zero Operation
+    # writes; the declaration is never persisted as the snapshot.
+    manifest_snapshot_payload: dict[str, str] | None = None
+    if manifest_declared:
+        from ..per_evidence_verification import (
+            PerEvidenceRequestError,
+            derive_manifest_snapshot,
+        )
+        try:
+            manifest_snapshot_payload = derive_manifest_snapshot(
+                conn, validated["target_id"])
+        except PerEvidenceRequestError as exc:
+            raise ValueError(f"{exc.code}: {exc}") from None
+        declared_manifest = verification_payload["manifest"]
+        if (declared_manifest["setDigest"]
+                != manifest_snapshot_payload["setDigest"]
+                or declared_manifest["setDigestVersion"]
+                != manifest_snapshot_payload["setDigestVersion"]):
+            raise ValueError(
+                "manifest_snapshot_declared_mismatch: request setDigest does "
+                "not match the current server-side signed set")
+
     if operation_type == "attest-crl-observation":
         from ..per_evidence_verification import (
             PerEvidenceRequestError,
@@ -1755,6 +1781,9 @@ def create_operation(
     if verification_payload is not None:
         request_payload["verificationRequest"] = verification_payload
         request_payload["expectedBasis"] = stored_basis
+    if manifest_snapshot_payload is not None:
+        request_payload["manifestVerificationSnapshot"] = (
+            manifest_snapshot_payload)
     request_json = json.dumps(request_payload, ensure_ascii=False, sort_keys=True)
 
     # Insert operation.

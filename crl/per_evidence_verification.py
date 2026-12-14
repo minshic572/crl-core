@@ -278,6 +278,7 @@ class VerifiedRequest:
     kind: str
     raw_object: bytes
     object_sha256: str
+    object_size_bytes: int
     media_type: str
     statement_sha256: str | None
     predicate_type: str
@@ -294,6 +295,58 @@ _REQUEST_FIELDS = {
 }
 
 
+def _validate_manifest_request(
+    body: Mapping[str, Any], *, request_id: str,
+) -> VerifiedRequest:
+    obj = _require_object(body.get("object"), "object")
+    _require_only_keys(obj, {"mediaType", "sha256", "sizeBytes"})
+    if obj.get("mediaType") != BUNDLE_MEDIA_TYPE:
+        raise PerEvidenceRequestError(
+            "media_type_invalid", "object.mediaType is not bundle v0.3")
+    object_sha = normalize_sha256(obj.get("sha256"))
+    size = obj.get("sizeBytes")
+    if not isinstance(size, int) or isinstance(size, bool) or size < 0:
+        raise PerEvidenceRequestError(
+            "object_size_invalid", "object.sizeBytes is invalid")
+    if size > MAX_OBJECT_BYTES:
+        raise PerEvidenceRequestError(
+            "object_too_large", "object exceeds size limit", 413)
+
+    statement = _require_object(body.get("statement"), "statement")
+    _require_only_keys(statement, {"predicateType"})
+    predicate_type = normalize_predicate_uri(statement.get("predicateType"))
+
+    subject = _require_object(body.get("subject"), "subject")
+    _require_only_keys(subject, {"repositoryUri", "digest"})
+    repository_uri = normalize_oci_repository_uri(subject.get("repositoryUri"))
+    subject_digest_hex = normalize_oci_digest(subject.get("digest"))
+
+    manifest = _require_object(body.get("manifest"), "manifest")
+    _require_only_keys(manifest, {"sha256", "setDigest", "setDigestVersion"})
+    manifest_sha = normalize_sha256(manifest.get("sha256"))
+    set_digest = normalize_sha256(manifest.get("setDigest"))
+    set_digest_version = manifest.get("setDigestVersion")
+    if set_digest_version != SET_DIGEST_VERSION_V1:
+        raise PerEvidenceRequestError(
+            "set_digest_version_unsupported",
+            "manifest.setDigestVersion must be v1")
+    return VerifiedRequest(
+        request_id=request_id,
+        kind=MANIFEST_KIND,
+        raw_object=b"",
+        object_sha256=object_sha,
+        object_size_bytes=size,
+        media_type=BUNDLE_MEDIA_TYPE,
+        statement_sha256=None,
+        predicate_type=predicate_type,
+        repository_uri=repository_uri,
+        subject_digest_hex=subject_digest_hex,
+        manifest_sha256=manifest_sha,
+        set_digest=set_digest,
+        set_digest_version=set_digest_version,
+    )
+
+
 def validate_request(
     body: Mapping[str, Any], *, max_request_bytes: int = MAX_REQUEST_BYTES,
 ) -> tuple[VerifiedRequest, bytes]:
@@ -305,6 +358,8 @@ def validate_request(
     kind = body.get("kind")
     if kind not in (EXTERNAL_BUNDLE_KIND, MANIFEST_KIND):
         raise PerEvidenceRequestError("kind_invalid", "kind is not supported")
+    if kind == MANIFEST_KIND:
+        return _validate_manifest_request(body, request_id=request_id), b""
 
     obj = _require_object(body.get("object"), "object")
     _require_only_keys(obj, {"mediaType", "encoding", "bytes", "sha256", "sizeBytes"})
@@ -324,39 +379,26 @@ def validate_request(
     statement = _require_object(body.get("statement"), "statement")
     _require_only_keys(statement, {"sha256", "predicateType"})
     predicate_type = normalize_predicate_uri(statement.get("predicateType"))
-    statement_sha = statement.get("sha256")
-    if kind == EXTERNAL_BUNDLE_KIND:
-        statement_sha = normalize_sha256(statement_sha)
-    elif statement_sha is not None:
-        statement_sha = normalize_sha256(statement_sha)
+    statement_sha = normalize_sha256(statement.get("sha256"))
 
     subject = _require_object(body.get("subject"), "subject")
     _require_only_keys(subject, {"repositoryUri", "digest"})
     repository_uri = normalize_oci_repository_uri(subject.get("repositoryUri"))
     subject_digest_hex = normalize_oci_digest(subject.get("digest"))
 
-    manifest_sha = None
-    set_digest = None
-    set_digest_version = None
-    if kind == MANIFEST_KIND:
-        manifest = _require_object(body.get("manifest"), "manifest")
-        _require_only_keys(manifest, {"sha256", "setDigest", "setDigestVersion"})
-        manifest_sha = normalize_sha256(manifest.get("sha256"))
-        set_digest = normalize_sha256(manifest.get("setDigest"))
-        set_digest_version = manifest.get("setDigestVersion")
-        if set_digest_version != SET_DIGEST_VERSION_V1:
-            raise PerEvidenceRequestError(
-                "set_digest_version_unsupported",
-                "manifest.setDigestVersion must be v1")
-    elif "manifest" in body:
+    if "manifest" in body:
         raise PerEvidenceRequestError(
             "manifest_unexpected", "external bundle must not carry manifest")
 
+    manifest_sha = None
+    set_digest = None
+    set_digest_version = None
     return VerifiedRequest(
         request_id=request_id,
         kind=kind,
         raw_object=raw,
         object_sha256=obj["sha256"],
+        object_size_bytes=len(raw),
         media_type=BUNDLE_MEDIA_TYPE,
         statement_sha256=statement_sha,
         predicate_type=predicate_type,
@@ -446,6 +488,228 @@ def build_external_request(
             "repositoryUri": subject.get("repositoryUri"),
             "digest": subject.get("digest"),
         },
+    }
+
+
+MANIFEST_SNAPSHOT_FIELDS = frozenset({"setDigest", "setDigestVersion"})
+
+
+def parse_manifest_snapshot(value: Any) -> dict[str, str]:
+    """Parse the server-frozen manifest execution snapshot.
+
+    The snapshot is written only by the enqueue transaction from the current
+    signed member set.  A declaration carried in ``verificationRequest`` is
+    never a snapshot: a missing or malformed snapshot fails closed.
+    """
+    if not isinstance(value, Mapping) or set(value) != MANIFEST_SNAPSHOT_FIELDS:
+        raise PerEvidenceRequestError(
+            "manifest_snapshot_invalid", "manifest snapshot is invalid")
+    set_digest = normalize_sha256(value.get("setDigest"))
+    if value.get("setDigestVersion") != SET_DIGEST_VERSION_V1:
+        raise PerEvidenceRequestError(
+            "manifest_snapshot_invalid", "manifest snapshot is invalid")
+    return {
+        "setDigest": set_digest,
+        "setDigestVersion": SET_DIGEST_VERSION_V1,
+    }
+
+
+def derive_manifest_snapshot(
+    conn: sqlite3.Connection, artifact_id: str,
+) -> dict[str, str]:
+    """Freeze the server-side signed set with the signer-path member filter."""
+    members = crl_observation_members(conn, artifact_id)
+    if not members:
+        raise PerEvidenceRequestError(
+            "manifest_snapshot_unavailable",
+            "the current signed manifest member set is empty")
+    return {
+        "setDigest": compute_set_digest_v1(members),
+        "setDigestVersion": SET_DIGEST_VERSION_V1,
+    }
+
+
+def manifest_request_metadata(request: VerifiedRequest) -> dict[str, Any]:
+    """Return the non-secret metadata persisted for a manifest request.
+
+    The manifest request never carries object bytes; the Worker reads the
+    existing signed manifest object row and rebuilds the full request.
+    """
+    return {
+        "kind": MANIFEST_KIND,
+        "object": {
+            "mediaType": request.media_type,
+            "sha256": request.object_sha256,
+            "sizeBytes": request.object_size_bytes,
+        },
+        "statement": {"predicateType": request.predicate_type},
+        "subject": {
+            "repositoryUri": request.repository_uri,
+            "digest": "sha256:" + request.subject_digest_hex,
+        },
+        "manifest": {
+            "sha256": request.manifest_sha256,
+            "setDigest": request.set_digest,
+            "setDigestVersion": request.set_digest_version,
+        },
+    }
+
+
+def parse_manifest_request_metadata(metadata: Mapping[str, Any]) -> dict[str, Any]:
+    if not isinstance(metadata, Mapping) \
+            or set(metadata) != {"kind", "object", "statement", "subject", "manifest"}:
+        raise PerEvidenceRequestError(
+            "verify_evidence_invalid_request_payload",
+            "manifest request metadata is invalid")
+    if metadata.get("kind") != MANIFEST_KIND:
+        raise PerEvidenceRequestError(
+            "verify_evidence_invalid_request_payload",
+            "manifest request metadata is invalid")
+    obj = metadata.get("object")
+    statement = metadata.get("statement")
+    subject = metadata.get("subject")
+    manifest = metadata.get("manifest")
+    if not isinstance(obj, Mapping) \
+            or set(obj) != {"mediaType", "sha256", "sizeBytes"} \
+            or not isinstance(statement, Mapping) \
+            or set(statement) != {"predicateType"} \
+            or not isinstance(subject, Mapping) \
+            or set(subject) != {"repositoryUri", "digest"} \
+            or not isinstance(manifest, Mapping) \
+            or set(manifest) != {"sha256", "setDigest", "setDigestVersion"}:
+        raise PerEvidenceRequestError(
+            "verify_evidence_invalid_request_payload",
+            "manifest request metadata is invalid")
+    if obj.get("mediaType") != BUNDLE_MEDIA_TYPE:
+        raise PerEvidenceRequestError(
+            "media_type_invalid", "object.mediaType is not bundle v0.3")
+    object_sha = normalize_sha256(obj.get("sha256"))
+    size = obj.get("sizeBytes")
+    if not isinstance(size, int) or isinstance(size, bool) or size < 0 \
+            or size > MAX_OBJECT_BYTES:
+        raise PerEvidenceRequestError(
+            "object_size_invalid", "object.sizeBytes is invalid")
+    predicate_type = normalize_predicate_uri(statement.get("predicateType"))
+    repository_uri = normalize_oci_repository_uri(subject.get("repositoryUri"))
+    subject_digest_hex = normalize_oci_digest(subject.get("digest"))
+    manifest_sha = normalize_sha256(manifest.get("sha256"))
+    set_digest = normalize_sha256(manifest.get("setDigest"))
+    set_digest_version = manifest.get("setDigestVersion")
+    if set_digest_version != SET_DIGEST_VERSION_V1:
+        raise PerEvidenceRequestError(
+            "set_digest_version_unsupported",
+            "manifest.setDigestVersion must be v1")
+    return {
+        "objectSha256": object_sha,
+        "objectSizeBytes": size,
+        "mediaType": BUNDLE_MEDIA_TYPE,
+        "predicateType": predicate_type,
+        "repositoryUri": repository_uri,
+        "subjectDigestHex": subject_digest_hex,
+        "manifestSha256": manifest_sha,
+        "setDigest": set_digest,
+        "setDigestVersion": set_digest_version,
+    }
+
+
+def build_manifest_request(
+    metadata: Mapping[str, Any], raw_object: bytes, *,
+    request_id: str, statement_sha256: str,
+    snapshot: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    binding = parse_manifest_request_metadata(metadata)
+    if binding["objectSha256"] != sha256_hex(raw_object) \
+            or binding["objectSizeBytes"] != len(raw_object):
+        raise PerEvidenceRequestError(
+            "object_mismatch", "object metadata does not match the object")
+    if snapshot is not None:
+        frozen = parse_manifest_snapshot(snapshot)
+        if frozen["setDigest"] != binding["setDigest"] \
+                or frozen["setDigestVersion"] != binding["setDigestVersion"]:
+            raise PerEvidenceRequestError(
+                "manifest_snapshot_mismatch",
+                "manifest snapshot does not match the request declaration")
+        binding = dict(binding)
+        binding["setDigest"] = frozen["setDigest"]
+        binding["setDigestVersion"] = frozen["setDigestVersion"]
+    return {
+        "protocolVersion": "1",
+        "requestId": request_id,
+        "kind": MANIFEST_KIND,
+        "object": {
+            "mediaType": BUNDLE_MEDIA_TYPE,
+            "encoding": "base64",
+            "bytes": base64.b64encode(raw_object).decode("ascii"),
+            "sha256": binding["objectSha256"],
+            "sizeBytes": binding["objectSizeBytes"],
+        },
+        "statement": {
+            "sha256": normalize_sha256(statement_sha256),
+            "predicateType": binding["predicateType"],
+        },
+        "subject": {
+            "repositoryUri": binding["repositoryUri"],
+            "digest": "sha256:" + binding["subjectDigestHex"],
+        },
+        "manifest": {
+            "sha256": binding["manifestSha256"],
+            "setDigest": binding["setDigest"],
+            "setDigestVersion": binding["setDigestVersion"],
+        },
+    }
+
+
+def derive_manifest_bundle(raw: bytes) -> dict[str, Any]:
+    """Derive the authoritative manifest triple from the signed statement."""
+    try:
+        bundle = json.loads(raw.decode("utf-8"))
+        if not isinstance(bundle, dict) \
+                or bundle.get("mediaType") != BUNDLE_MEDIA_TYPE:
+            raise ValueError
+        envelope = bundle.get("dsseEnvelope")
+        if not isinstance(envelope, dict):
+            raise ValueError
+        payload_encoded = envelope.get("payload")
+        if not isinstance(payload_encoded, str):
+            raise ValueError
+        payload = base64.b64decode(payload_encoded.encode("ascii"), validate=True)
+        statement = json.loads(payload.decode("utf-8"))
+    except (ValueError, TypeError, KeyError, UnicodeDecodeError, binascii.Error):
+        raise PerEvidenceRequestError(
+            "manifest_object_invalid", "signed manifest object is invalid") from None
+    if not isinstance(statement, dict):
+        raise PerEvidenceRequestError(
+            "manifest_object_invalid", "signed manifest object is invalid")
+    predicate = statement.get("predicate")
+    if not isinstance(predicate, dict):
+        raise PerEvidenceRequestError(
+            "manifest_object_invalid", "signed manifest statement is invalid")
+    subjects = statement.get("subject")
+    if not isinstance(subjects, list) or len(subjects) != 1 \
+            or not isinstance(subjects[0], dict):
+        raise PerEvidenceRequestError(
+            "manifest_object_invalid", "signed manifest subject is invalid")
+    digest = subjects[0].get("digest")
+    if not isinstance(digest, dict) or not is_hex64(digest.get("sha256")):
+        raise PerEvidenceRequestError(
+            "manifest_object_invalid", "signed manifest subject is invalid")
+    name = subjects[0].get("name")
+    if not isinstance(name, str) or not name:
+        raise PerEvidenceRequestError(
+            "manifest_object_invalid", "signed manifest subject is invalid")
+    try:
+        members = extract_manifest_members(predicate)
+    except PerEvidenceRequestError:
+        raise
+    return {
+        "statementSha256": sha256_hex(payload),
+        "predicateType": statement.get("predicateType"),
+        "manifestSha256": compute_manifest_sha256(predicate),
+        "setDigest": compute_set_digest_v1(members),
+        "setDigestVersion": SET_DIGEST_VERSION_V1,
+        "subjectName": name,
+        "subjectDigestHex": digest["sha256"],
+        "members": members,
     }
 
 
@@ -596,6 +860,9 @@ def load_external_attempts(
             continue
         target = payload.get("target")
         if not isinstance(target, dict):
+            continue
+        request = payload.get("verificationRequest")
+        if isinstance(request, dict) and request.get("kind") == MANIFEST_KIND:
             continue
         evidence_id = target.get("evidenceId")
         if not isinstance(evidence_id, str) or not evidence_id:
@@ -1092,6 +1359,194 @@ def latest_signed_manifest_object(
     ).fetchone()
 
 
+def select_signed_manifest_object(
+    conn: sqlite3.Connection, artifact_id: str, *,
+    subject_uri: str,
+    subject_digest_hex: str,
+    manifest_sha256: str,
+    set_digest: str,
+    set_digest_version: str = SET_DIGEST_VERSION_V1,
+) -> sqlite3.Row | None:
+    return conn.execute(
+        """
+        SELECT * FROM signed_manifest_objects
+        WHERE artifact_id = ? AND subject_uri = ?
+          AND subject_digest_hex = ? AND manifest_sha256 = ?
+          AND set_digest = ? AND set_digest_version = ?
+        ORDER BY created_at DESC, id DESC LIMIT 1
+        """,
+        (artifact_id, subject_uri, subject_digest_hex, manifest_sha256,
+         set_digest, set_digest_version),
+    ).fetchone()
+
+
+MANIFEST_PENDING = "pending"
+
+
+@dataclass(frozen=True)
+class ManifestAttempt:
+    operation_id: str
+    created_at: str
+    artifact_id: str
+    evidence_id: str
+    identity: tuple[str, str, str, str]
+    basis: tuple[str, ...] | None
+    set_digest: str | None
+    set_digest_version: str | None
+    status: str
+    error_code: str | None
+    manifest_status: str | None
+    record: Mapping[str, Any] | None
+
+
+def _manifest_result_status(row: Mapping[str, Any]) -> str | None:
+    raw = row["result_json"] if "result_json" in row.keys() else None
+    if not isinstance(raw, str) or not raw:
+        return None
+    try:
+        payload = json.loads(raw)
+    except (ValueError, TypeError):
+        return None
+    if not isinstance(payload, dict):
+        return None
+    value = payload.get("manifestStatus")
+    return value if isinstance(value, str) else None
+
+
+def load_manifest_attempts(
+    conn: sqlite3.Connection, artifact_id: str,
+) -> list[ManifestAttempt]:
+    operations = conn.execute(
+        """
+        SELECT id, created_at, status, error_code, result_json, request_json
+        FROM operations
+        WHERE operation_type = 'verify-evidence'
+          AND target_kind = 'evidence' AND target_id = ?
+        ORDER BY created_at ASC, id ASC
+        """,
+        (artifact_id,),
+    ).fetchall()
+    records: dict[str, list[Any]] = {}
+    for row in conn.execute(
+            """
+            SELECT r.* FROM evidence_verification_records r
+            JOIN operations o ON o.id = r.operation_id
+            WHERE r.artifact_id = ? AND r.attempt_scope = 'single'
+              AND r.kind = 'crl-observation-manifest'
+            ORDER BY o.created_at ASC, o.id ASC,
+                     r.created_at ASC, r.id ASC
+            """,
+            (artifact_id,),
+    ).fetchall():
+        records.setdefault(row["operation_id"], []).append(row)
+    attempts: list[ManifestAttempt] = []
+    for operation in operations:
+        try:
+            payload = json.loads(operation["request_json"] or "{}")
+        except (ValueError, TypeError):
+            continue
+        if not isinstance(payload, dict):
+            continue
+        target = payload.get("target")
+        request = payload.get("verificationRequest")
+        if not isinstance(target, dict) or not isinstance(request, dict) \
+                or request.get("kind") != MANIFEST_KIND:
+            continue
+        evidence_id = target.get("evidenceId")
+        if not isinstance(evidence_id, str) or not evidence_id:
+            continue
+        evidence_row = conn.execute(
+            "SELECT * FROM evidence_records WHERE id = ?", (evidence_id,),
+        ).fetchone()
+        if evidence_row is None:
+            continue
+        try:
+            parse_manifest_request_metadata(request)
+        except PerEvidenceRequestError:
+            continue
+        snapshot_value = payload.get("manifestVerificationSnapshot")
+        try:
+            snapshot = parse_manifest_snapshot(snapshot_value)
+        except PerEvidenceRequestError:
+            snapshot = None
+        op_records = records.get(operation["id"], [])
+        attempts.append(ManifestAttempt(
+            operation_id=operation["id"],
+            created_at=operation["created_at"],
+            artifact_id=artifact_id,
+            evidence_id=evidence_id,
+            identity=evidence_identity(evidence_row),
+            basis=_stored_basis(payload),
+            set_digest=snapshot["setDigest"] if snapshot else None,
+            set_digest_version=(
+                snapshot["setDigestVersion"] if snapshot else None),
+            status=operation["status"],
+            error_code=operation["error_code"],
+            manifest_status=_manifest_result_status(operation),
+            record=op_records[-1] if op_records else None,
+        ))
+    return attempts
+
+
+def manifest_outcome(attempt: ManifestAttempt) -> str:
+    if attempt.status in ("queued", "running"):
+        return MANIFEST_PENDING
+    if attempt.status == "succeeded":
+        return (MANIFEST_VERIFIED if attempt.manifest_status == MANIFEST_VERIFIED
+                else MANIFEST_UNKNOWN)
+    if attempt.status in ("failed", "blocked", "cancelled"):
+        if attempt.manifest_status == MANIFEST_REJECTED \
+                and attempt.error_code == "verifier_rejected":
+            return MANIFEST_REJECTED
+        return MANIFEST_EXECUTION_ERROR
+    return MANIFEST_UNKNOWN
+
+
+def _manifest_candidate(
+    attempt: ManifestAttempt, set_digest: str | None,
+    basis: tuple[str, ...] | None,
+) -> bool:
+    return basis is not None and attempt.basis == basis \
+        and attempt.set_digest == set_digest \
+        and attempt.set_digest_version == SET_DIGEST_VERSION_V1
+
+
+def _latest_by_target(
+    attempts: Iterable[ManifestAttempt],
+) -> dict[str, ManifestAttempt]:
+    latest: dict[str, ManifestAttempt] = {}
+    for attempt in attempts:
+        current = latest.get(attempt.evidence_id)
+        if current is None or (
+                attempt.created_at, attempt.operation_id) > (
+                current.created_at, current.operation_id):
+            latest[attempt.evidence_id] = attempt
+    return latest
+
+
+def manifest_target_status(
+    attempt: ManifestAttempt, *, in_set: bool,
+) -> str:
+    outcome = manifest_outcome(attempt)
+    if outcome == MANIFEST_VERIFIED:
+        if not in_set:
+            return MANIFEST_NOT_COVERED
+        record = attempt.record
+        if record is None or record["status"] != STATUS_VERIFIED:
+            return MANIFEST_UNKNOWN
+        return MANIFEST_VERIFIED
+    if outcome == MANIFEST_REJECTED:
+        return MANIFEST_NOT_COVERED
+    return MANIFEST_UNKNOWN
+
+
+def manifest_default_target_status(slot_status: str) -> str:
+    if slot_status in (MANIFEST_VERIFIED, MANIFEST_UNKNOWN,
+                       MANIFEST_EXECUTION_ERROR, MANIFEST_MISSING):
+        return MANIFEST_UNKNOWN
+    return MANIFEST_NOT_COVERED
+
+
 def current_attempt_object(
     conn: sqlite3.Connection, artifact_id: str, set_digest: str | None,
     basis: Sequence[str | None],
@@ -1364,6 +1819,7 @@ def _readable(object_store: Any, storage_uri: str | None) -> bool:
 def _latest_member_record(
     conn: sqlite3.Connection, artifact_id: str, member_identity_value: str,
     *, signature_object_sha256: str | None = None,
+    attempt_scope: str | None = None,
 ) -> sqlite3.Row | None:
     sql = (
         "SELECT r.* FROM evidence_verification_records r "
@@ -1374,6 +1830,9 @@ def _latest_member_record(
     if signature_object_sha256 is not None:
         sql += " AND r.signature_object_sha256 = ?"
         params.append(signature_object_sha256)
+    if attempt_scope is not None:
+        sql += " AND r.attempt_scope = ?"
+        params.append(attempt_scope)
     sql += (" ORDER BY o.created_at DESC, o.id DESC, r.created_at DESC, "
             "r.id DESC LIMIT 1")
     return conn.execute(sql, tuple(params)).fetchone()
@@ -1454,65 +1913,107 @@ def compute_per_evidence_gap(
     The denominator is fixed by the current evidence candidates and the
     current manifest object; pagination only slices the returned member rows.
     """
-    current_basis = tuple(basis) if basis is not None else (
-        None, None, None, None)
+    current_basis = complete_basis(basis)
     members = crl_observation_members(conn, artifact_id)
     set_digest = compute_set_digest_v1(members) if members else None
+    member_keys = {
+        (member.predicate_type, member.producer_id, member.statement_sha256)
+        for member in members}
+    artifact = conn.execute(
+        "SELECT repository_uri, digest_hex FROM artifacts WHERE id = ?",
+        (artifact_id,),
+    ).fetchone()
+    artifact_subject = (
+        f"{artifact['repository_uri']}@sha256:{artifact['digest_hex']}"
+        if artifact is not None else None)
 
-    attempts = load_batch_attempts(conn, artifact_id)
-    current_attempt = latest_attempt(attempts, set_digest, current_basis)
-
+    single_attempts = load_manifest_attempts(conn, artifact_id)
+    all_target_attempts = _latest_by_target(single_attempts)
+    target_attempts: dict[str, ManifestAttempt] = {}
+    target_status: dict[str, str] = {}
+    candidates = [
+        attempt for attempt in single_attempts
+        if _manifest_candidate(attempt, set_digest, current_basis)]
+    single_driven = bool(candidates)
     object_row = latest_signed_manifest_object(conn, artifact_id, set_digest)
     any_object = object_row is not None
-
     manifest_status: str
     member_default: str
     current_object_sha: str | None = None
-    if current_attempt is not None:
-        object_sha = current_attempt.signature_object_sha256
-        object_readable = False
-        if object_sha:
-            row = conn.execute(
-                "SELECT storage_uri FROM signed_manifest_objects "
-                "WHERE artifact_id = ? AND signature_object_sha256 = ? "
-                "ORDER BY created_at DESC, id DESC LIMIT 1",
-                (artifact_id, object_sha),
-            ).fetchone()
-            object_readable = _readable(
-                object_store, row["storage_uri"] if row else None)
-            if object_readable:
-                current_object_sha = object_sha
-        mapped_status = current_attempt.manifest_status or {
-            "queued": "pending", "running": "pending",
-            "succeeded": "verified", "failed": "failed",
-            "blocked": "failed", "cancelled": "failed",
-        }.get(current_attempt.status, "pending")
-        manifest_status, member_default = batch_slot(
-            mapped_status, object_readable=object_readable)
-    elif any_object:
-        manifest_status = MANIFEST_NOT_COVERED
-        member_default = MANIFEST_NOT_COVERED
-    elif members:
-        manifest_status = MANIFEST_MISSING
-        member_default = MANIFEST_UNKNOWN
-    else:
-        manifest_status = MANIFEST_MISSING
-        member_default = MANIFEST_MISSING
+    current_attempt_id: str | None = None
+    current_attempt_status: str | None = None
+    batch_attempt_count = 0
+    member_history_allowed = True
 
-    current_operation_id = (
-        current_attempt.operation_id if current_attempt else None)
-    member_rows: list[dict[str, Any]] = []
-    member_status_by_evidence: dict[str, str] = {}
-    for member in members:
-        record = None
-        if current_object_sha is not None:
-            record = _latest_member_record(
-                conn, artifact_id, member.identity,
-                signature_object_sha256=current_object_sha)
-        if record is not None:
-            status = record["status"]
+    if single_driven:
+        latest = max(
+            candidates,
+            key=lambda value: (value.created_at, value.operation_id))
+        current_attempt_id = latest.operation_id
+        current_attempt_status = latest.status
+        outcome = manifest_outcome(latest)
+        manifest_status = {
+            MANIFEST_VERIFIED: MANIFEST_VERIFIED,
+            MANIFEST_REJECTED: MANIFEST_REJECTED,
+            MANIFEST_EXECUTION_ERROR: MANIFEST_EXECUTION_ERROR,
+        }.get(outcome, MANIFEST_UNKNOWN)
+        if latest.record is not None:
+            current_object_sha = latest.record["signature_object_sha256"]
+        elif any_object:
+            current_object_sha = object_row["signature_object_sha256"]
+        member_default = manifest_default_target_status(manifest_status)
+        target_attempts = _latest_by_target(candidates)
+        for evidence_id, attempt in target_attempts.items():
+            in_set = attempt.identity[1:] in member_keys
+            target_status[evidence_id] = manifest_target_status(
+                attempt, in_set=in_set)
+    elif single_attempts and current_basis is None:
+        manifest_status = MANIFEST_UNKNOWN
+        member_default = MANIFEST_UNKNOWN
+        member_history_allowed = False
+        if any_object:
+            current_object_sha = object_row["signature_object_sha256"]
+    else:
+        attempts = load_batch_attempts(conn, artifact_id)
+        batch_attempt_count = len(attempts)
+        current_attempt = latest_attempt(
+            attempts, set_digest, current_basis or (None, None, None, None))
+        if current_attempt is not None:
+            current_attempt_id = current_attempt.operation_id
+            current_attempt_status = current_attempt.status
+            object_sha = current_attempt.signature_object_sha256
+            object_readable = False
+            if object_sha:
+                row = conn.execute(
+                    "SELECT storage_uri FROM signed_manifest_objects "
+                    "WHERE artifact_id = ? AND signature_object_sha256 = ? "
+                    "ORDER BY created_at DESC, id DESC LIMIT 1",
+                    (artifact_id, object_sha),
+                ).fetchone()
+                object_readable = _readable(
+                    object_store, row["storage_uri"] if row else None)
+                if object_readable:
+                    current_object_sha = object_sha
+            mapped_status = current_attempt.manifest_status or {
+                "queued": "pending", "running": "pending",
+                "succeeded": "verified", "failed": "failed",
+                "blocked": "failed", "cancelled": "failed",
+            }.get(current_attempt.status, "pending")
+            manifest_status, member_default = batch_slot(
+                mapped_status, object_readable=object_readable)
+        elif any_object:
+            manifest_status = MANIFEST_NOT_COVERED
+            member_default = MANIFEST_NOT_COVERED
+        elif members:
+            manifest_status = MANIFEST_MISSING
+            member_default = MANIFEST_UNKNOWN
         else:
-            status = member_default
+            manifest_status = MANIFEST_MISSING
+            member_default = MANIFEST_MISSING
+
+    member_rows: list[dict[str, Any]] = []
+    verified_member_count = 0
+    for member in members:
         evidence = conn.execute(
             "SELECT id, observed_at FROM evidence_records "
             "WHERE artifact_id = ? AND producer_id = ? "
@@ -1521,14 +2022,35 @@ def compute_per_evidence_gap(
             (artifact_id, member.producer_id, member.predicate_type,
              member.statement_sha256),
         ).fetchone()
-        if evidence is not None:
-            member_status_by_evidence[evidence["id"]] = status
+        evidence_id = evidence["id"] if evidence else None
+        record = None
+        if single_driven:
+            attempt = target_attempts.get(evidence_id) if evidence_id else None
+            if attempt is not None:
+                status = target_status.get(evidence_id, member_default)
+                record = attempt.record
+            else:
+                status = member_default
+        else:
+            if current_object_sha is not None and member_history_allowed:
+                record = _latest_member_record(
+                    conn, artifact_id, member.identity,
+                    signature_object_sha256=current_object_sha,
+                    attempt_scope=ATTEMPT_BATCH)
+            if record is not None:
+                status = record["status"]
+            elif single_attempts and evidence_id in all_target_attempts:
+                status = MANIFEST_UNKNOWN
+            else:
+                status = member_default
+        if status == MANIFEST_VERIFIED:
+            verified_member_count += 1
         member_rows.append({
             "memberIdentity": member.identity,
             "producerId": member.producer_id,
             "predicateType": member.predicate_type,
             "statementSha256": member.statement_sha256,
-            "evidenceId": evidence["id"] if evidence else None,
+            "evidenceId": evidence_id,
             "status": status,
             "observedAt": evidence["observed_at"] if evidence else None,
             "setDigest": record["set_digest"] if record else set_digest,
@@ -1542,6 +2064,21 @@ def compute_per_evidence_gap(
     external = compute_external_currentness(
         conn, artifact_id, basis=basis, object_store=object_store)
     evidence_slots = external["items"]
+    verified_identities = {
+        tuple(slot["identity"]) for slot in evidence_slots
+        if slot["status"] == STATUS_VERIFIED}
+    latest_verified = external["latestVerifiedObservedAt"]
+    if single_driven:
+        for row in member_rows:
+            if row["status"] != MANIFEST_VERIFIED or artifact_subject is None:
+                continue
+            verified_identities.add((
+                artifact_subject, row["predicateType"], row["producerId"],
+                row["statementSha256"]))
+            observed = row["observedAt"]
+            if isinstance(observed, str) and observed and (
+                    latest_verified is None or observed > latest_verified):
+                latest_verified = observed
 
     origin_candidates = [
         OriginCandidate(
@@ -1565,12 +2102,17 @@ def compute_per_evidence_gap(
             "setDigest": set_digest,
             "setDigestVersion": SET_DIGEST_VERSION_V1 if set_digest else None,
             "signatureObjectSha256": current_object_sha,
-            "currentAttemptId": (
-                current_attempt.operation_id if current_attempt else None),
-            "currentAttemptStatus": (
-                current_attempt.status if current_attempt else None),
+            "currentAttemptId": current_attempt_id,
+            "currentAttemptStatus": current_attempt_status,
             "memberCount": len(members),
-            "denominator": 1 if (any_object or attempts) else 0,
+            "memberVerifiedCount": (
+                verified_member_count
+                if single_attempts else (
+                    1 if manifest_status == MANIFEST_VERIFIED else 0)),
+            "denominator": (
+                (1 if (any_object or candidates) else 0)
+                if single_driven
+                else (1 if (any_object or batch_attempt_count) else 0)),
         },
         "members": {
             "items": paginated,
@@ -1583,15 +2125,18 @@ def compute_per_evidence_gap(
             "items": evidence_slots,
             "basisAvailable": external["basisAvailable"],
             "candidateCount": external["candidateCount"],
-            "verifiedEvidenceCount": external["verifiedEvidenceCount"],
-            "verifiedEvidenceSetDigest": (
-                external["verifiedEvidenceSetDigest"]),
+            "verifiedEvidenceCount": len(verified_identities),
+            "verifiedEvidenceSetDigest": identity_set_digest(
+                verified_identities),
             "verifiedEvidenceSetDigestVersion": (
                 external["verifiedEvidenceSetDigestVersion"]),
             "manifestVerifiedCount": (
                 1 if manifest_status == MANIFEST_VERIFIED else 0),
+            "manifestMemberVerifiedCount": (
+                verified_member_count if single_attempts else None),
+            "manifestMemberCount": len(members),
         },
-        "latestVerifiedObservedAt": external["latestVerifiedObservedAt"],
+        "latestVerifiedObservedAt": latest_verified,
         "latestObservedAt": external["latestObservedAt"],
     }
 
