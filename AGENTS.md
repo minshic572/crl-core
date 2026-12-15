@@ -69,6 +69,8 @@ crl-core 是 CyberResilienceLaboratory（CRL）的**最小核心**实现：多�
 
 ## 测试
 
+测试证据与先失败后修复规则见 `docs/TEST-EVIDENCE-STANDARD.md`；逐证据读模型字段归属与 golden 基线变更规则见 `docs/PER-EVIDENCE-READ-MODEL-PROVENANCE.md`。
+
 ```bash
 python3.11 -m unittest discover -s tests -v
 python3.13 -m unittest discover -s tests -v
