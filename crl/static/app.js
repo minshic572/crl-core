@@ -70,6 +70,7 @@
   var artifactEvidenceIdentity = document.getElementById("artifact-evidence-identity");
   var artifactEvidenceScope = document.getElementById("artifact-evidence-scope");
   var artifactEvidenceGaps = document.getElementById("artifact-evidence-gaps");
+  var artifactEvidencePerEvidence = document.getElementById("artifact-evidence-per-evidence");
   var artifactEvidenceOperations = document.getElementById("artifact-evidence-operations");
   var artifactEvidenceStatus = document.getElementById("artifact-evidence-status");
 
@@ -2019,6 +2020,7 @@
         "can be submitted.</p></div>";
     }
     if (artifactEvidenceGaps) artifactEvidenceGaps.innerHTML = "";
+    if (artifactEvidencePerEvidence) artifactEvidencePerEvidence.innerHTML = "";
     if (artifactEvidenceOperations) artifactEvidenceOperations.innerHTML = "";
     if (artifactEvidenceStatus) artifactEvidenceStatus.innerHTML = "";
   }
@@ -2042,6 +2044,10 @@
       artifactEvidenceScope.innerHTML = '<div class="empty-state"><p>Loading&hellip;</p></div>';
     }
     if (artifactEvidenceGaps) artifactEvidenceGaps.innerHTML = "";
+    if (artifactEvidencePerEvidence) {
+      artifactEvidencePerEvidence.innerHTML =
+        '<div class="empty-state"><p>Loading&hellip;</p></div>';
+    }
     if (artifactEvidenceOperations) artifactEvidenceOperations.innerHTML = "";
     if (artifactEvidenceStatus) artifactEvidenceStatus.innerHTML = "";
     pushEvidenceView(artifactId);
@@ -2321,6 +2327,7 @@
     renderEvidenceIdentity(art);
     renderEvidenceScope(data.scope);
     renderEvidenceGaps(data.gaps);
+    renderPerEvidenceVerification(data.perEvidenceGap);
     renderEvidenceOperations(data);
   }
 
@@ -2376,6 +2383,298 @@
     });
     html += "</dl>";
     artifactEvidenceGaps.innerHTML = html;
+  }
+
+  var PEV_STATUS_VALUES = [
+    "verified", "rejected", "execution_error", "unverified", "unknown",
+    "missing", "not_covered", "pending",
+  ];
+  var PEV_HEX64_RE = /^[0-9a-f]{64}$/;
+
+  function validatePerEvidenceGap(gap) {
+    if (!gap || typeof gap !== "object" || Array.isArray(gap)) {
+      return "Per-evidence verification data is unavailable or invalid.";
+    }
+    if (!gap.manifest || typeof gap.manifest !== "object" ||
+        Array.isArray(gap.manifest)) {
+      return "Per-evidence verification data is unavailable or invalid.";
+    }
+    if (!gap.members || typeof gap.members !== "object" ||
+        Array.isArray(gap.members) || !Array.isArray(gap.members.items)) {
+      return "Per-evidence verification data is unavailable or invalid.";
+    }
+    if (!gap.evidence || typeof gap.evidence !== "object" ||
+        Array.isArray(gap.evidence) || !Array.isArray(gap.evidence.items)) {
+      return "Per-evidence verification data is unavailable or invalid.";
+    }
+    return null;
+  }
+
+  function pevText(value, nullText) {
+    if (value === null || value === undefined || value === "") {
+      return '<span class="pev-null">' + escHtml(nullText || "未提供") + "</span>";
+    }
+    if (typeof value === "number") return escHtml(String(value));
+    if (typeof value === "boolean") return value ? "true" : "false";
+    if (typeof value === "string") return escHtml(value);
+    return '<span class="pev-invalid-value">invalid</span>';
+  }
+
+  function pevStatusClass(status) {
+    if (status === "verified") return "success";
+    if (status === "rejected") return "danger";
+    if (status === "execution_error" || status === "unverified" ||
+        status === "missing") return "warning";
+    if (status === "pending") return "info";
+    return "default";
+  }
+
+  function pevStatusHtml(value) {
+    if (value === null || value === undefined) return pevText(value);
+    if (typeof value !== "string") {
+      return '<span class="pev-invalid-value">invalid</span>';
+    }
+    var recognized = PEV_STATUS_VALUES.indexOf(value) !== -1;
+    var label = value === "missing" ? "Missing" : value;
+    var html = '<span class="pev-status" data-pev-status="' +
+      escHtml(value) + '">' + badge(label, pevStatusClass(value));
+    if (!recognized) {
+      html += ' <span class="pev-unrecognized" data-pev-unrecognized="1">' +
+        "unrecognized / unknown</span>";
+    }
+    html += "</span>";
+    return html;
+  }
+
+  function pevDigestHtml(value, kind, nullText) {
+    if (value === null || value === undefined) return pevText(value, nullText);
+    if (typeof value !== "string") return pevText(value, nullText);
+    if (!PEV_HEX64_RE.test(value)) return escHtml(value);
+    var html = '<code class="break-all pev-digest" data-pev-digest="' +
+      escHtml(value) + '">' + escHtml(value) + "</code>";
+    html += ' <span class="pev-copy" role="button" tabindex="0" ' +
+      'data-pev-copy-ref="' + escHtml(kind) + '" data-pev-copy="' +
+      escHtml(value) + '" aria-label="Copy ' + escHtml(kind) + '">Copy</span>';
+    return html;
+  }
+
+  function pevField(label, field, valueHtml) {
+    return "<dt>" + escHtml(label) + '</dt><dd data-pev-field="' +
+      escHtml(field) + '">' + valueHtml + "</dd>";
+  }
+
+  function pevBasisHtml(value) {
+    if (value === true) return "true (可用)";
+    if (value === false) {
+      return 'false <span class="pev-basis-unavailable" ' +
+        'data-pev-basis-unavailable="1">当前 basis 不可用</span>';
+    }
+    return pevText(value);
+  }
+
+  function renderPerEvidenceVerification(gap) {
+    if (!artifactEvidencePerEvidence) return;
+    var shapeError = validatePerEvidenceGap(gap);
+    if (shapeError) {
+      artifactEvidencePerEvidence.innerHTML =
+        '<div class="error-state pev-unavailable" data-pev-state="unavailable">' +
+        "<p>" + escHtml(shapeError) + "</p></div>";
+      return;
+    }
+    var manifest = gap.manifest;
+    var members = gap.members;
+    var evidence = gap.evidence;
+    var html = '<div class="pev-block" data-pev-block="1">';
+    html += '<p class="obs-note">Read-only per-evidence verification projection.</p>';
+
+    html += '<h5>Manifest slot</h5><dl data-pev-group="manifest">';
+    html += pevField("status", "manifest.status",
+      pevStatusHtml(manifest.status));
+    html += pevField("currentAttemptId", "manifest.currentAttemptId",
+      pevText(manifest.currentAttemptId));
+    html += pevField("currentAttemptStatus", "manifest.currentAttemptStatus",
+      pevText(manifest.currentAttemptStatus));
+    html += pevField("signatureObjectSha256",
+      "manifest.signatureObjectSha256",
+      pevDigestHtml(manifest.signatureObjectSha256,
+        "manifest.signatureObjectSha256"));
+    html += pevField("setDigest", "manifest.setDigest",
+      pevDigestHtml(manifest.setDigest, "manifest.setDigest"));
+    html += pevField("setDigestVersion", "manifest.setDigestVersion",
+      pevText(manifest.setDigestVersion));
+    html += pevField("memberCount", "manifest.memberCount",
+      pevText(manifest.memberCount));
+    html += pevField("memberVerifiedCount", "manifest.memberVerifiedCount",
+      pevText(manifest.memberVerifiedCount));
+    html += pevField("denominator", "manifest.denominator",
+      pevText(manifest.denominator));
+    html += "</dl>";
+
+    html += '<h5>Members</h5><dl data-pev-group="members-summary">';
+    html += pevField("total", "members.total", pevText(members.total));
+    html += pevField("denominator", "members.denominator",
+      pevText(members.denominator));
+    html += "</dl>";
+    var memberItems = members.items;
+    if (memberItems.length === 0) {
+      html += '<p class="pev-empty" data-pev-empty="members">空集合：' +
+        "members.items 为空（共 " + pevText(members.total) + " 个成员）</p>";
+    } else {
+      if (typeof members.total === "number" &&
+          memberItems.length < members.total) {
+        html += '<p class="pev-paging" data-pev-paging="members">已显示 ' +
+          pevText(memberItems.length) + " / 共 " +
+          pevText(members.total) + "</p>";
+      }
+      memberItems.forEach(function (rawItem, index) {
+        var item = (rawItem && typeof rawItem === "object" &&
+          !Array.isArray(rawItem)) ? rawItem : {};
+        var prefix = "members.items[" + index + "].";
+        html += '<details class="pev-row" open data-pev-row="member" ' +
+          'data-pev-row-index="' + index + '"><summary>Member ' +
+          (index + 1) + "</summary><dl>";
+        html += pevField("status", prefix + "status",
+          pevStatusHtml(item.status));
+        html += pevField("predicateType", prefix + "predicateType",
+          pevText(item.predicateType));
+        html += pevField("producerId", prefix + "producerId",
+          pevText(item.producerId));
+        html += pevField("statementSha256", prefix + "statementSha256",
+          pevDigestHtml(item.statementSha256, prefix + "statementSha256"));
+        html += pevField("verifiedAt", prefix + "verifiedAt",
+          pevText(item.verifiedAt));
+        html += pevField("observedAt", prefix + "observedAt",
+          pevText(item.observedAt));
+        html += pevField("evidenceId", prefix + "evidenceId",
+          pevText(item.evidenceId, "未关联"));
+        html += pevField("errorCode", prefix + "errorCode",
+          pevText(item.errorCode));
+        html += "</dl></details>";
+      });
+    }
+
+    html += "<h5>External evidence</h5>";
+    var evidenceItems = evidence.items;
+    if (evidenceItems.length === 0) {
+      html += '<p class="pev-empty" data-pev-empty="evidence">空集合：' +
+        "evidence.items 为空（共 " + pevText(evidence.candidateCount) +
+        " 个候选）</p>";
+    } else {
+      evidenceItems.forEach(function (rawItem, index) {
+        var item = (rawItem && typeof rawItem === "object" &&
+          !Array.isArray(rawItem)) ? rawItem : {};
+        var prefix = "evidence.items[" + index + "].";
+        html += '<details class="pev-row" open data-pev-row="evidence" ' +
+          'data-pev-row-index="' + index + '"><summary>Evidence ' +
+          (index + 1) + "</summary><dl>";
+        html += pevField("status", prefix + "status",
+          pevStatusHtml(item.status));
+        html += pevField("predicateType", prefix + "predicateType",
+          pevText(item.predicateType));
+        html += pevField("producer", prefix + "producer",
+          pevText(item.producer));
+        html += pevField("statementSha256", prefix + "statementSha256",
+          pevDigestHtml(item.statementSha256, prefix + "statementSha256"));
+        html += pevField("attemptScope", prefix + "attemptScope",
+          pevText(item.attemptScope));
+        html += pevField("kind", prefix + "kind", pevText(item.kind));
+        html += pevField("currentAttemptId", prefix + "currentAttemptId",
+          pevText(item.currentAttemptId));
+        html += pevField("verifiedAt", prefix + "verifiedAt",
+          pevText(item.verifiedAt));
+        html += pevField("observedAt", prefix + "observedAt",
+          pevText(item.observedAt));
+        html += pevField("evidenceId", prefix + "evidenceId",
+          pevText(item.evidenceId, "未关联"));
+        html += pevField("errorCode", prefix + "errorCode",
+          pevText(item.errorCode));
+        html += pevField("setDigest", prefix + "setDigest",
+          pevDigestHtml(item.setDigest, prefix + "setDigest"));
+        html += "</dl></details>";
+      });
+    }
+
+    html += "<h5>Summary</h5>";
+    if (evidence.basisAvailable === false) {
+      html += '<p class="pev-basis-note" data-pev-basis-note="unavailable">' +
+        "当前 basis 不可用 (basisAvailable=false)</p>";
+    }
+    html += '<dl data-pev-group="summary">';
+    html += pevField("basisAvailable", "evidence.basisAvailable",
+      pevBasisHtml(evidence.basisAvailable));
+    html += pevField("candidateCount", "evidence.candidateCount",
+      pevText(evidence.candidateCount));
+    html += pevField("verifiedEvidenceCount",
+      "evidence.verifiedEvidenceCount",
+      pevText(evidence.verifiedEvidenceCount));
+    html += pevField("verifiedEvidenceSetDigest",
+      "evidence.verifiedEvidenceSetDigest",
+      pevDigestHtml(evidence.verifiedEvidenceSetDigest,
+        "evidence.verifiedEvidenceSetDigest"));
+    html += pevField("verifiedEvidenceSetDigestVersion",
+      "evidence.verifiedEvidenceSetDigestVersion",
+      pevText(evidence.verifiedEvidenceSetDigestVersion));
+    html += pevField("manifestVerifiedCount",
+      "evidence.manifestVerifiedCount",
+      pevText(evidence.manifestVerifiedCount));
+    html += pevField("manifestMemberVerifiedCount",
+      "evidence.manifestMemberVerifiedCount",
+      pevText(evidence.manifestMemberVerifiedCount, "不适用"));
+    html += pevField("manifestMemberCount",
+      "evidence.manifestMemberCount",
+      pevText(evidence.manifestMemberCount));
+    html += pevField("latestVerifiedObservedAt", "latestVerifiedObservedAt",
+      pevText(gap.latestVerifiedObservedAt));
+    html += pevField("latestObservedAt", "latestObservedAt",
+      pevText(gap.latestObservedAt));
+    html += "</dl></div>";
+    artifactEvidencePerEvidence.innerHTML = html;
+  }
+
+  function pevMarkCopied(el) {
+    if (el && typeof el.setAttribute === "function") {
+      try {
+        el.setAttribute("data-pev-copied", "1");
+      } catch (e) { /* non-fatal */ }
+    }
+  }
+
+  function copyPerEvidenceValue(value, el) {
+    if (typeof navigator === "undefined" || !navigator.clipboard ||
+        typeof navigator.clipboard.writeText !== "function") {
+      return;
+    }
+    try {
+      var result = navigator.clipboard.writeText(value);
+      if (result && typeof result.then === "function") {
+        result.then(function () { pevMarkCopied(el); }, function () {});
+      } else {
+        pevMarkCopied(el);
+      }
+    } catch (e) { /* clipboard unavailable */ }
+  }
+
+  function handlePerEvidenceCopyClick(e) {
+    if (!artifactEvidencePerEvidence) return;
+    var btn = drillDownClosest(
+      e && e.target, artifactEvidencePerEvidence, "data-pev-copy");
+    if (!btn) return;
+    var value = btn.getAttribute("data-pev-copy");
+    if (typeof value !== "string" || !value) return;
+    if (e && e.preventDefault) e.preventDefault();
+    copyPerEvidenceValue(value, btn);
+  }
+
+  function handlePerEvidenceCopyKeydown(e) {
+    if (!e || !artifactEvidencePerEvidence) return;
+    if (e.key !== "Enter" && e.key !== " " && e.key !== "Spacebar") return;
+    var btn = drillDownClosest(
+      e.target, artifactEvidencePerEvidence, "data-pev-copy");
+    if (!btn) return;
+    var value = btn.getAttribute("data-pev-copy");
+    if (typeof value !== "string" || !value) return;
+    if (e.preventDefault) e.preventDefault();
+    copyPerEvidenceValue(value, btn);
   }
 
   function renderEvidenceOperations(data) {
@@ -3623,6 +3922,10 @@
     artifactEvidenceOperations.addEventListener("change", onVerifyUpstreamPathInput);
     artifactEvidenceOperations.addEventListener("input", onVerifyUpstreamPathInput);
   }
+  if (artifactEvidencePerEvidence && artifactEvidencePerEvidence.addEventListener) {
+    artifactEvidencePerEvidence.addEventListener("click", handlePerEvidenceCopyClick);
+    artifactEvidencePerEvidence.addEventListener("keydown", handlePerEvidenceCopyKeydown);
+  }
 
   // ---- sync status page -------------------------------------------------
 
@@ -4782,6 +5085,7 @@
       renderEvidenceIdentity: renderEvidenceIdentity,
       renderEvidenceScope: renderEvidenceScope,
       renderEvidenceGaps: renderEvidenceGaps,
+      renderPerEvidenceVerification: renderPerEvidenceVerification,
       renderEvidenceOperations: renderEvidenceOperations,
       renderEvidenceOperationAction: renderEvidenceOperationAction,
       renderSyncEvidenceAction: renderSyncEvidenceAction,
