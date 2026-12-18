@@ -1837,8 +1837,16 @@
 
   var G5_GAP_STATUSES = [
     "missing", "available", "verified", "rejected", "execution_error",
-    "not_applicable", "invalid", "stale",
+    "not_applicable", "invalid", "stale", "mixed", "unverified",
+    "not_covered", "unknown",
   ];
+
+  var G5_STATUS_COUNT_KEYS = [
+    "verified", "rejected", "execution_error", "unknown", "not_covered",
+    "unverified",
+  ];
+  var G5_STATUS_COUNT_UNIT =
+    "状态条目计数：external 槽、manifest 槽、当前成员行各计 1（非已验证证据身份数）";
 
   function g5GapStatusLabel(status) {
     var copy = {
@@ -1850,6 +1858,10 @@
       not_applicable: "Not applicable",
       invalid: "Invalid",
       stale: "Stale",
+      mixed: "Mixed",
+      unverified: "Unverified",
+      not_covered: "Not covered",
+      unknown: "Unknown",
     };
     return copy[status] || "Unknown";
   }
@@ -1858,8 +1870,44 @@
     if (status === "verified" || status === "available") return "success";
     if (status === "rejected") return "danger";
     if (status === "execution_error" || status === "invalid" ||
-        status === "stale") return "warning";
+        status === "stale" || status === "unverified" ||
+        status === "mixed") return "warning";
     return "default";
+  }
+
+  function g5ValidStatusCounts(value) {
+    if (!value || typeof value !== "object" || Array.isArray(value)) {
+      return null;
+    }
+    var keys = Object.keys(value);
+    if (keys.length !== G5_STATUS_COUNT_KEYS.length) return null;
+    var counts = {};
+    var total = 0;
+    for (var i = 0; i < G5_STATUS_COUNT_KEYS.length; i++) {
+      var key = G5_STATUS_COUNT_KEYS[i];
+      if (!Object.prototype.hasOwnProperty.call(value, key)) return null;
+      var count = value[key];
+      if (typeof count !== "number" || !isFinite(count) ||
+          Math.floor(count) !== count || count < 0) {
+        return null;
+      }
+      counts[key] = count;
+      total += count;
+    }
+    return { counts: counts, empty: total === 0 };
+  }
+
+  function g5StatusCountsHtml(counts) {
+    var parts = [];
+    for (var i = 0; i < G5_STATUS_COUNT_KEYS.length; i++) {
+      var key = G5_STATUS_COUNT_KEYS[i];
+      if (counts[key] > 0) parts.push(String(counts[key]) + " " + key);
+    }
+    return '<span class="g5-status-counts" data-g5-status-counts="1">' +
+      escHtml(parts.join(" / ")) + "</span>" +
+      ' <span class="g5-status-counts-unit" ' +
+      'data-g5-status-counts-unit="1">' +
+      escHtml(G5_STATUS_COUNT_UNIT) + "</span>";
   }
 
   // Minimal strict production shape/identity validation of the eligibility
@@ -2370,14 +2418,32 @@
     var html = "<dl>";
     Object.keys(G5_GAP_LABELS).forEach(function (key) {
       var gap = gaps[key];
-      var status = (gap && typeof gap.status === "string") ? gap.status : "unknown";
-      if (G5_GAP_STATUSES.indexOf(status) === -1) status = "unknown";
-      html += "<dt>" + escHtml(G5_GAP_LABELS[key]) + "</dt><dd>";
+      var rawStatus = (gap && typeof gap.status === "string")
+        ? gap.status : "unknown";
+      var recognized = G5_GAP_STATUSES.indexOf(rawStatus) !== -1;
+      var status = recognized ? rawStatus : "unknown";
+      html += "<dt>" + escHtml(G5_GAP_LABELS[key]) +
+        '</dt><dd data-g5-gap-key="' + escHtml(key) + '">';
       html += badge(g5GapStatusLabel(status), g5GapStatusBadgeClass(status));
+      if (!recognized) {
+        html += ' <span class="g5-gap-unrecognized" ' +
+          'data-g5-gap-unrecognized="1">' + escHtml(rawStatus) + "</span>";
+      }
+      if (status === "mixed") {
+        html += ' <span class="g5-gap-warning" data-g5-gap-warning="1">' +
+          "Verified and non-verified evidence coexist.</span>";
+      }
       if (key === "crlObservationAttestation" && gap &&
           gap.observationsComplete === false) {
         html += ' <span class="obs-note">Observations incomplete — ' +
           "run the SBOM and vulnerability operations first</span>";
+      }
+      if (key === "artifactVerification" && gap &&
+          typeof gap === "object") {
+        var parsedCounts = g5ValidStatusCounts(gap.statusCounts);
+        if (parsedCounts && !parsedCounts.empty) {
+          html += " " + g5StatusCountsHtml(parsedCounts.counts);
+        }
       }
       html += "</dd>";
     });
@@ -2575,6 +2641,10 @@
           pevText(item.producer));
         html += pevField("statementSha256", prefix + "statementSha256",
           pevDigestHtml(item.statementSha256, prefix + "statementSha256"));
+        html += pevField("signatureObjectSha256",
+          prefix + "signatureObjectSha256",
+          pevDigestHtml(
+            item.signatureObjectSha256, prefix + "signatureObjectSha256"));
         html += pevField("attemptScope", prefix + "attemptScope",
           pevText(item.attemptScope));
         html += pevField("kind", prefix + "kind", pevText(item.kind));

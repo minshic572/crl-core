@@ -1736,6 +1736,110 @@ def evidence_status_priority(statuses: Sequence[str]) -> str:
     return "missing"
 
 
+ARTIFACT_VERIFICATION_STATUS_KEYS = (
+    "verified", "rejected", "execution_error", "unknown", "not_covered",
+    "unverified",
+)
+ARTIFACT_VERIFICATION_STATUS_VALUES = frozenset(
+    ARTIFACT_VERIFICATION_STATUS_KEYS) | {"missing"}
+
+
+def normalize_verification_status(value: Any) -> str:
+    if isinstance(value, str) and value in ARTIFACT_VERIFICATION_STATUS_VALUES:
+        return value
+    return "unknown"
+
+
+def verification_status_counts(statuses: Sequence[Any]) -> dict[str, int]:
+    counts = {key: 0 for key in ARTIFACT_VERIFICATION_STATUS_KEYS}
+    for value in statuses:
+        normalized = normalize_verification_status(value)
+        if normalized in counts:
+            counts[normalized] += 1
+    return counts
+
+
+def project_verification_projection(
+    *,
+    manifest_status: Any,
+    manifest_denominator: int,
+    external_items: Sequence[Mapping[str, Any]],
+    member_rows: Sequence[Mapping[str, Any]],
+    limit: int = 200,
+    offset: int = 0,
+    include_verification_summary: bool = False,
+) -> dict[str, Any]:
+    external = list(external_items)
+    members = list(member_rows)
+    member_count = len(members)
+    candidate_count = len(external)
+    projection: dict[str, Any] = {
+        "manifest": {
+            "status": manifest_status,
+            "memberCount": member_count,
+            "denominator": manifest_denominator,
+        },
+        "members": {
+            "items": members[offset:offset + limit],
+            "limit": limit,
+            "offset": offset,
+            "total": member_count,
+            "denominator": member_count,
+        },
+        "evidence": {
+            "items": external,
+            "candidateCount": candidate_count,
+            "manifestMemberCount": member_count,
+        },
+    }
+    if include_verification_summary:
+        normalized = [
+            normalize_verification_status(slot["status"])
+            for slot in external
+        ]
+        normalized.append(normalize_verification_status(manifest_status))
+        normalized.extend(
+            normalize_verification_status(row["status"])
+            for row in members)
+        projection["verification"] = {
+            "status": evidence_status_priority(normalized),
+            "statusCounts": verification_status_counts(normalized),
+        }
+    return projection
+
+
+def summarize_verification_status(
+    manifest_status: Any,
+    external_statuses: Sequence[Any],
+    member_statuses: Sequence[Any],
+    *,
+    limit: int = 200,
+    offset: int = 0,
+) -> dict[str, Any]:
+    external = list(external_statuses)
+    members = list(member_statuses)
+    normalized = [
+        normalize_verification_status(value)
+        for value in [*external, manifest_status, *members]
+    ]
+    return {
+        "status": evidence_status_priority(normalized),
+        "statusCounts": verification_status_counts(normalized),
+        "memberCount": len(members),
+        "candidateCount": len(external),
+        "publicMembers": {
+            "items": [
+                normalize_verification_status(value)
+                for value in members[offset:offset + limit]
+            ],
+            "limit": limit,
+            "offset": offset,
+            "total": len(members),
+            "denominator": len(members),
+        },
+    }
+
+
 def origin_status(statuses: Sequence[str]) -> str:
     values = set(statuses)
     if not values:
@@ -1899,7 +2003,7 @@ def _independent_origin_candidates(
     return candidates
 
 
-def compute_per_evidence_gap(
+def _project_per_evidence_gap(
     conn: sqlite3.Connection,
     artifact_id: str,
     *,
@@ -1907,7 +2011,8 @@ def compute_per_evidence_gap(
     object_store: Any = None,
     limit: int = 200,
     offset: int = 0,
-) -> dict[str, Any]:
+    include_verification_summary: bool = False,
+) -> tuple[dict[str, Any], dict[str, Any] | None]:
     """Project the per-evidence verification slots and manifest slot.
 
     The denominator is fixed by the current evidence candidates and the
@@ -2093,8 +2198,20 @@ def compute_per_evidence_gap(
     origins = aggregate_origins(origin_candidates)
     origin_aggregate = origin_aggregate_status(
         [candidate.status for candidate in origin_candidates])
-    paginated = member_rows[offset:offset + limit]
-    return {
+    manifest_denominator = (
+        (1 if (any_object or candidates) else 0)
+        if single_driven
+        else (1 if (any_object or batch_attempt_count) else 0))
+    projection = project_verification_projection(
+        manifest_status=manifest_status,
+        manifest_denominator=manifest_denominator,
+        external_items=evidence_slots,
+        member_rows=member_rows,
+        limit=limit,
+        offset=offset,
+        include_verification_summary=include_verification_summary,
+    )
+    result = {
         "origins": origins,
         "originAggregate": origin_aggregate,
         "manifest": {
@@ -2104,27 +2221,18 @@ def compute_per_evidence_gap(
             "signatureObjectSha256": current_object_sha,
             "currentAttemptId": current_attempt_id,
             "currentAttemptStatus": current_attempt_status,
-            "memberCount": len(members),
+            "memberCount": projection["manifest"]["memberCount"],
             "memberVerifiedCount": (
                 verified_member_count
                 if single_attempts else (
                     1 if manifest_status == MANIFEST_VERIFIED else 0)),
-            "denominator": (
-                (1 if (any_object or candidates) else 0)
-                if single_driven
-                else (1 if (any_object or batch_attempt_count) else 0)),
+            "denominator": projection["manifest"]["denominator"],
         },
-        "members": {
-            "items": paginated,
-            "limit": limit,
-            "offset": offset,
-            "total": len(member_rows),
-            "denominator": len(member_rows),
-        },
+        "members": projection["members"],
         "evidence": {
-            "items": evidence_slots,
+            "items": projection["evidence"]["items"],
             "basisAvailable": external["basisAvailable"],
-            "candidateCount": external["candidateCount"],
+            "candidateCount": projection["evidence"]["candidateCount"],
             "verifiedEvidenceCount": len(verified_identities),
             "verifiedEvidenceSetDigest": identity_set_digest(
                 verified_identities),
@@ -2134,11 +2242,46 @@ def compute_per_evidence_gap(
                 1 if manifest_status == MANIFEST_VERIFIED else 0),
             "manifestMemberVerifiedCount": (
                 verified_member_count if single_attempts else None),
-            "manifestMemberCount": len(members),
+            "manifestMemberCount": (
+                projection["evidence"]["manifestMemberCount"]),
         },
         "latestVerifiedObservedAt": latest_verified,
         "latestObservedAt": external["latestObservedAt"],
     }
+    summary = projection.get("verification")
+    return result, summary
+
+
+def compute_per_evidence_gap(
+    conn: sqlite3.Connection,
+    artifact_id: str,
+    *,
+    basis: Sequence[str | None] | None = None,
+    object_store: Any = None,
+    limit: int = 200,
+    offset: int = 0,
+) -> dict[str, Any]:
+    result, _summary = _project_per_evidence_gap(
+        conn, artifact_id, basis=basis, object_store=object_store,
+        limit=limit, offset=offset)
+    return result
+
+
+def compute_per_evidence_gap_with_verification(
+    conn: sqlite3.Connection,
+    artifact_id: str,
+    *,
+    basis: Sequence[str | None] | None = None,
+    object_store: Any = None,
+    limit: int = 200,
+    offset: int = 0,
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    result, summary = _project_per_evidence_gap(
+        conn, artifact_id, basis=basis, object_store=object_store,
+        limit=limit, offset=offset, include_verification_summary=True)
+    if summary is None:
+        raise RuntimeError("verification summary was not computed")
+    return result, summary
 
 
 # ---------------------------------------------------------------------------

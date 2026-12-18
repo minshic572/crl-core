@@ -1,0 +1,995 @@
+{
+  "artifact_id": "art-215b40cffd26c1c7bfd249f80f08b676c38b931f139abb8ab9e41740eefa9e07",
+  "base_commit": "714e44a49ed44e81eb9263bccf80040b02ec07cb",
+  "canonical_artifact_id": "art-215b40cffd26c1c7bfd249f80f08b676c38b931f139abb8ab9e41740eefa9e07",
+  "captured_from": "baseline 714e44a real HTTP handler",
+  "pipe_artifact_id_rejected": "art-cefb17ab5c38583ef83dce9bb97db0c40e04e523cdcf8be27a3052dc90c46438",
+  "scenarios": {
+    "BR-P": {
+      "detail": {
+        "body": {
+          "accessories": [],
+          "artifact": {
+            "application": {
+              "displayName": "app",
+              "slug": "app"
+            },
+            "artifactId": "art-215b40cffd26c1c7bfd249f80f08b676c38b931f139abb8ab9e41740eefa9e07",
+            "artifactKind": "image",
+            "digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "id": "art-215b40cffd26c1c7bfd249f80f08b676c38b931f139abb8ab9e41740eefa9e07",
+            "mediaType": null,
+            "platformArch": null,
+            "platformOs": null,
+            "registryPresence": "unknown",
+            "repositoryUri": "oci://h/team/r",
+            "sizeBytes": null,
+            "sourceProvider": "harbor",
+            "tags": []
+          },
+          "crlObservationAttestation": null,
+          "evidenceLevel": "L1",
+          "latestObservedAt": "2026-01-01T00:00:00+00:00",
+          "latestVerifiedObservedAt": null,
+          "origin": null,
+          "perEvidenceGap": {
+            "evidence": {
+              "basisAvailable": true,
+              "candidateCount": 1,
+              "items": [
+                {
+                  "attemptScope": null,
+                  "currentAttemptId": null,
+                  "errorCode": null,
+                  "evidenceId": "ev-x",
+                  "identity": [
+                    "oci://h/team/r@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                    "https://cyclonedx.org/bom",
+                    "crl-observation",
+                    "8f00a38b603e7e284274e2cbe2e99f3cc848f1416c7a8ad7a06774cce04fbb11"
+                  ],
+                  "kind": null,
+                  "observedAt": "2026-01-01T00:00:00+00:00",
+                  "precisePolicyDigest": null,
+                  "predicateType": "https://cyclonedx.org/bom",
+                  "producer": "crl-observation",
+                  "publicKeySha256": null,
+                  "setDigest": null,
+                  "signatureObjectSha256": null,
+                  "signerId": null,
+                  "statementSha256": "8f00a38b603e7e284274e2cbe2e99f3cc848f1416c7a8ad7a06774cce04fbb11",
+                  "status": "unverified",
+                  "subject": "oci://h/team/r@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                  "trustAnchorDigest": null,
+                  "verifiedAt": null
+                }
+              ],
+              "manifestMemberCount": 1,
+              "manifestMemberVerifiedCount": null,
+              "manifestVerifiedCount": 0,
+              "verifiedEvidenceCount": 0,
+              "verifiedEvidenceSetDigest": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
+              "verifiedEvidenceSetDigestVersion": "v1"
+            },
+            "latestObservedAt": "2026-01-01T00:00:00+00:00",
+            "latestVerifiedObservedAt": null,
+            "manifest": {
+              "currentAttemptId": "op-batch-rejected",
+              "currentAttemptStatus": "failed",
+              "denominator": 1,
+              "memberCount": 1,
+              "memberVerifiedCount": 0,
+              "setDigest": "30122e56f4563650cd6db48ad107fe880a19f6c8a4ee3e4cd35416f0a5296604",
+              "setDigestVersion": "v1",
+              "signatureObjectSha256": "de1b1ae89264a74a119dac9b95e3c4cd4c87a25f7f48052756b5648a40f7e138",
+              "status": "rejected"
+            },
+            "members": {
+              "denominator": 1,
+              "items": [
+                {
+                  "errorCode": null,
+                  "evidenceId": "ev-x",
+                  "memberIdentity": "{\"predicateType\":\"https://cyclonedx.org/bom\",\"producerId\":\"crl-observation\",\"statementSha256\":\"8f00a38b603e7e284274e2cbe2e99f3cc848f1416c7a8ad7a06774cce04fbb11\"}",
+                  "observedAt": "2026-01-01T00:00:00+00:00",
+                  "predicateType": "https://cyclonedx.org/bom",
+                  "producerId": "crl-observation",
+                  "setDigest": "30122e56f4563650cd6db48ad107fe880a19f6c8a4ee3e4cd35416f0a5296604",
+                  "signatureObjectSha256": "de1b1ae89264a74a119dac9b95e3c4cd4c87a25f7f48052756b5648a40f7e138",
+                  "statementSha256": "8f00a38b603e7e284274e2cbe2e99f3cc848f1416c7a8ad7a06774cce04fbb11",
+                  "status": "not_covered",
+                  "verifiedAt": null
+                }
+              ],
+              "limit": 200,
+              "offset": 0,
+              "total": 1
+            },
+            "originAggregate": "origin_unverified",
+            "origins": [
+              {
+                "candidateId": "ev-x",
+                "observedAt": "2026-01-01T00:00:00+00:00",
+                "originKey": "crl-observation",
+                "status": "origin_unverified"
+              }
+            ]
+          },
+          "promotionAllowed": false,
+          "upstreamDeclaration": null,
+          "upstreamDeclarationHistoryCount": 0,
+          "vendorSignerState": null,
+          "verifiedEvidenceCount": 0,
+          "verifiedEvidenceSetDigest": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
+          "verifiedEvidenceSetDigestVersion": "v1",
+          "verifiedOriginPaths": [],
+          "verifiedPathCount": 0,
+          "verifiedPathsTruncated": false,
+          "vulnerability": null
+        },
+        "status": 200
+      },
+      "eligibility": {
+        "body": {
+          "artifact": {
+            "digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "id": "art-215b40cffd26c1c7bfd249f80f08b676c38b931f139abb8ab9e41740eefa9e07",
+            "repositoryUri": "oci://h/team/r"
+          },
+          "gaps": {
+            "artifactVerification": {
+              "basisAvailable": true,
+              "candidateCount": 1,
+              "latestObservedAt": "2026-01-01T00:00:00+00:00",
+              "latestVerifiedObservedAt": null,
+              "status": "unverified",
+              "verifiedEvidenceCount": 0,
+              "verifiedEvidenceSetDigest": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
+              "verifiedEvidenceSetDigestVersion": "v1"
+            },
+            "crlObservationAttestation": {
+              "observationFailures": [
+                {
+                  "predicateType": "https://cosign.sigstore.dev/attestation/vuln/v1",
+                  "status": "missing"
+                }
+              ],
+              "observationsComplete": false,
+              "status": "invalid"
+            },
+            "crlSbomObservation": {
+              "status": "available"
+            },
+            "crlVulnerabilityObservation": {
+              "status": "missing"
+            },
+            "upstreamOriginVerification": {
+              "originClass": null,
+              "reason": "upstream_not_configured",
+              "status": "not_applicable"
+            },
+            "vendorOriginVerification": {
+              "originClass": null,
+              "status": "not_applicable"
+            }
+          },
+          "operations": [
+            {
+              "activeOperation": null,
+              "eligible": false,
+              "operationType": "generate-artifact-sbom",
+              "reasonCode": "tool_operations_disabled",
+              "recommended": false
+            },
+            {
+              "activeOperation": null,
+              "eligible": false,
+              "operationType": "scan-artifact-vulnerabilities",
+              "reasonCode": "tool_operations_disabled",
+              "recommended": false
+            },
+            {
+              "activeOperation": null,
+              "eligible": false,
+              "operationType": "attest-crl-observation",
+              "reasonCode": "signing_disabled",
+              "recommended": false
+            },
+            {
+              "activeOperation": null,
+              "eligible": true,
+              "operationType": "verify-artifact",
+              "reasonCode": "evidence_missing",
+              "recommended": true
+            },
+            {
+              "activeOperation": null,
+              "defaultRepositoryPath": null,
+              "eligible": false,
+              "operationType": "verify-upstream",
+              "reasonCode": "upstream_not_configured",
+              "recommended": false,
+              "repositoryInference": {
+                "method": "strip-harbor-project",
+                "reasonCode": "repository_inference_unavailable",
+                "status": "unavailable"
+              }
+            }
+          ],
+          "perEvidenceGap": {
+            "evidence": {
+              "basisAvailable": true,
+              "candidateCount": 1,
+              "items": [
+                {
+                  "attemptScope": null,
+                  "currentAttemptId": null,
+                  "errorCode": null,
+                  "evidenceId": "ev-x",
+                  "identity": [
+                    "oci://h/team/r@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                    "https://cyclonedx.org/bom",
+                    "crl-observation",
+                    "8f00a38b603e7e284274e2cbe2e99f3cc848f1416c7a8ad7a06774cce04fbb11"
+                  ],
+                  "kind": null,
+                  "observedAt": "2026-01-01T00:00:00+00:00",
+                  "precisePolicyDigest": null,
+                  "predicateType": "https://cyclonedx.org/bom",
+                  "producer": "crl-observation",
+                  "publicKeySha256": null,
+                  "setDigest": null,
+                  "signatureObjectSha256": null,
+                  "signerId": null,
+                  "statementSha256": "8f00a38b603e7e284274e2cbe2e99f3cc848f1416c7a8ad7a06774cce04fbb11",
+                  "status": "unverified",
+                  "subject": "oci://h/team/r@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                  "trustAnchorDigest": null,
+                  "verifiedAt": null
+                }
+              ],
+              "manifestMemberCount": 1,
+              "manifestMemberVerifiedCount": null,
+              "manifestVerifiedCount": 0,
+              "verifiedEvidenceCount": 0,
+              "verifiedEvidenceSetDigest": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
+              "verifiedEvidenceSetDigestVersion": "v1"
+            },
+            "latestObservedAt": "2026-01-01T00:00:00+00:00",
+            "latestVerifiedObservedAt": null,
+            "manifest": {
+              "currentAttemptId": "op-batch-rejected",
+              "currentAttemptStatus": "failed",
+              "denominator": 1,
+              "memberCount": 1,
+              "memberVerifiedCount": 0,
+              "setDigest": "30122e56f4563650cd6db48ad107fe880a19f6c8a4ee3e4cd35416f0a5296604",
+              "setDigestVersion": "v1",
+              "signatureObjectSha256": "de1b1ae89264a74a119dac9b95e3c4cd4c87a25f7f48052756b5648a40f7e138",
+              "status": "rejected"
+            },
+            "members": {
+              "denominator": 1,
+              "items": [
+                {
+                  "errorCode": null,
+                  "evidenceId": "ev-x",
+                  "memberIdentity": "{\"predicateType\":\"https://cyclonedx.org/bom\",\"producerId\":\"crl-observation\",\"statementSha256\":\"8f00a38b603e7e284274e2cbe2e99f3cc848f1416c7a8ad7a06774cce04fbb11\"}",
+                  "observedAt": "2026-01-01T00:00:00+00:00",
+                  "predicateType": "https://cyclonedx.org/bom",
+                  "producerId": "crl-observation",
+                  "setDigest": "30122e56f4563650cd6db48ad107fe880a19f6c8a4ee3e4cd35416f0a5296604",
+                  "signatureObjectSha256": "de1b1ae89264a74a119dac9b95e3c4cd4c87a25f7f48052756b5648a40f7e138",
+                  "statementSha256": "8f00a38b603e7e284274e2cbe2e99f3cc848f1416c7a8ad7a06774cce04fbb11",
+                  "status": "not_covered",
+                  "verifiedAt": null
+                }
+              ],
+              "limit": 200,
+              "offset": 0,
+              "total": 1
+            },
+            "originAggregate": "origin_unverified",
+            "origins": [
+              {
+                "candidateId": "ev-x",
+                "observedAt": "2026-01-01T00:00:00+00:00",
+                "originKey": "crl-observation",
+                "status": "origin_unverified"
+              }
+            ]
+          },
+          "scope": {
+            "effective": true,
+            "projectId": null,
+            "projectName": "team",
+            "projectPrefix": null,
+            "reasonCode": null,
+            "repositoryId": null,
+            "source": "scope_repositories"
+          }
+        },
+        "status": 200
+      }
+    },
+    "G1-P": {
+      "detail": {
+        "body": {
+          "accessories": [],
+          "artifact": {
+            "application": {
+              "displayName": "app",
+              "slug": "app"
+            },
+            "artifactId": "art-215b40cffd26c1c7bfd249f80f08b676c38b931f139abb8ab9e41740eefa9e07",
+            "artifactKind": "image",
+            "digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "id": "art-215b40cffd26c1c7bfd249f80f08b676c38b931f139abb8ab9e41740eefa9e07",
+            "mediaType": null,
+            "platformArch": null,
+            "platformOs": null,
+            "registryPresence": "unknown",
+            "repositoryUri": "oci://h/team/r",
+            "sizeBytes": null,
+            "sourceProvider": "harbor",
+            "tags": []
+          },
+          "crlObservationAttestation": null,
+          "evidenceLevel": "L1",
+          "latestObservedAt": "2026-01-02T00:00:00+00:00",
+          "latestVerifiedObservedAt": "2026-01-02T00:00:00+00:00",
+          "origin": null,
+          "perEvidenceGap": {
+            "evidence": {
+              "basisAvailable": true,
+              "candidateCount": 2,
+              "items": [
+                {
+                  "attemptScope": "single",
+                  "currentAttemptId": "op-ext-ev-ext",
+                  "errorCode": null,
+                  "evidenceId": "ev-ext",
+                  "identity": [
+                    "oci://h/team/r@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                    "https://cosign.sigstore.dev/attestation/vuln/v1",
+                    "vendor-ext",
+                    "9f32f7a672f22bf5aee6a4ff8d963e91f8fb25f3243134413d2fe2334ecbda0d"
+                  ],
+                  "kind": "external-bundle",
+                  "observedAt": "2026-01-02T00:00:00+00:00",
+                  "precisePolicyDigest": "p",
+                  "predicateType": "https://cosign.sigstore.dev/attestation/vuln/v1",
+                  "producer": "vendor-ext",
+                  "publicKeySha256": "k",
+                  "setDigest": null,
+                  "signatureObjectSha256": "70d1e5047826ce4d10ee0310e82575eca29e64b180c7697d2e1f45b24379f1d6",
+                  "signerId": "s",
+                  "statementSha256": "9f32f7a672f22bf5aee6a4ff8d963e91f8fb25f3243134413d2fe2334ecbda0d",
+                  "status": "verified",
+                  "subject": "oci://h/team/r@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                  "trustAnchorDigest": "a",
+                  "verifiedAt": "2026-01-01T00:00:03+00:00"
+                },
+                {
+                  "attemptScope": null,
+                  "currentAttemptId": null,
+                  "errorCode": null,
+                  "evidenceId": "ev-x",
+                  "identity": [
+                    "oci://h/team/r@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                    "https://cyclonedx.org/bom",
+                    "crl-observation",
+                    "8f00a38b603e7e284274e2cbe2e99f3cc848f1416c7a8ad7a06774cce04fbb11"
+                  ],
+                  "kind": null,
+                  "observedAt": "2026-01-01T00:00:00+00:00",
+                  "precisePolicyDigest": null,
+                  "predicateType": "https://cyclonedx.org/bom",
+                  "producer": "crl-observation",
+                  "publicKeySha256": null,
+                  "setDigest": null,
+                  "signatureObjectSha256": null,
+                  "signerId": null,
+                  "statementSha256": "8f00a38b603e7e284274e2cbe2e99f3cc848f1416c7a8ad7a06774cce04fbb11",
+                  "status": "unverified",
+                  "subject": "oci://h/team/r@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                  "trustAnchorDigest": null,
+                  "verifiedAt": null
+                }
+              ],
+              "manifestMemberCount": 1,
+              "manifestMemberVerifiedCount": null,
+              "manifestVerifiedCount": 1,
+              "verifiedEvidenceCount": 1,
+              "verifiedEvidenceSetDigest": "c8a10c1b741765ec89f6aeefc0c1079ac69fb7a92bc6fe87ae96a74ea7b948f4",
+              "verifiedEvidenceSetDigestVersion": "v1"
+            },
+            "latestObservedAt": "2026-01-02T00:00:00+00:00",
+            "latestVerifiedObservedAt": "2026-01-02T00:00:00+00:00",
+            "manifest": {
+              "currentAttemptId": "op-batch-verified",
+              "currentAttemptStatus": "succeeded",
+              "denominator": 1,
+              "memberCount": 1,
+              "memberVerifiedCount": 1,
+              "setDigest": "30122e56f4563650cd6db48ad107fe880a19f6c8a4ee3e4cd35416f0a5296604",
+              "setDigestVersion": "v1",
+              "signatureObjectSha256": "de1b1ae89264a74a119dac9b95e3c4cd4c87a25f7f48052756b5648a40f7e138",
+              "status": "verified"
+            },
+            "members": {
+              "denominator": 1,
+              "items": [
+                {
+                  "errorCode": null,
+                  "evidenceId": "ev-x",
+                  "memberIdentity": "{\"predicateType\":\"https://cyclonedx.org/bom\",\"producerId\":\"crl-observation\",\"statementSha256\":\"8f00a38b603e7e284274e2cbe2e99f3cc848f1416c7a8ad7a06774cce04fbb11\"}",
+                  "observedAt": "2026-01-01T00:00:00+00:00",
+                  "predicateType": "https://cyclonedx.org/bom",
+                  "producerId": "crl-observation",
+                  "setDigest": "30122e56f4563650cd6db48ad107fe880a19f6c8a4ee3e4cd35416f0a5296604",
+                  "signatureObjectSha256": "de1b1ae89264a74a119dac9b95e3c4cd4c87a25f7f48052756b5648a40f7e138",
+                  "statementSha256": "8f00a38b603e7e284274e2cbe2e99f3cc848f1416c7a8ad7a06774cce04fbb11",
+                  "status": "verified",
+                  "verifiedAt": "2026-01-01T00:00:02+00:00"
+                }
+              ],
+              "limit": 200,
+              "offset": 0,
+              "total": 1
+            },
+            "originAggregate": "origin_verified",
+            "origins": [
+              {
+                "candidateId": "ev-x",
+                "observedAt": "2026-01-01T00:00:00+00:00",
+                "originKey": "crl-observation",
+                "status": "origin_unverified"
+              },
+              {
+                "candidateId": "ev-ext",
+                "observedAt": "2026-01-02T00:00:00+00:00",
+                "originKey": "vendor-ext",
+                "status": "origin_verified"
+              }
+            ]
+          },
+          "promotionAllowed": false,
+          "upstreamDeclaration": null,
+          "upstreamDeclarationHistoryCount": 0,
+          "vendorSignerState": null,
+          "verifiedEvidenceCount": 1,
+          "verifiedEvidenceSetDigest": "c8a10c1b741765ec89f6aeefc0c1079ac69fb7a92bc6fe87ae96a74ea7b948f4",
+          "verifiedEvidenceSetDigestVersion": "v1",
+          "verifiedOriginPaths": [],
+          "verifiedPathCount": 0,
+          "verifiedPathsTruncated": false,
+          "vulnerability": null
+        },
+        "status": 200
+      },
+      "eligibility": {
+        "body": {
+          "artifact": {
+            "digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "id": "art-215b40cffd26c1c7bfd249f80f08b676c38b931f139abb8ab9e41740eefa9e07",
+            "repositoryUri": "oci://h/team/r"
+          },
+          "gaps": {
+            "artifactVerification": {
+              "basisAvailable": true,
+              "candidateCount": 2,
+              "latestObservedAt": "2026-01-02T00:00:00+00:00",
+              "latestVerifiedObservedAt": "2026-01-02T00:00:00+00:00",
+              "status": "verified",
+              "verifiedEvidenceCount": 1,
+              "verifiedEvidenceSetDigest": "c8a10c1b741765ec89f6aeefc0c1079ac69fb7a92bc6fe87ae96a74ea7b948f4",
+              "verifiedEvidenceSetDigestVersion": "v1"
+            },
+            "crlObservationAttestation": {
+              "observationFailures": [
+                {
+                  "predicateType": "https://cosign.sigstore.dev/attestation/vuln/v1",
+                  "status": "missing"
+                }
+              ],
+              "observationsComplete": false,
+              "status": "invalid"
+            },
+            "crlSbomObservation": {
+              "status": "available"
+            },
+            "crlVulnerabilityObservation": {
+              "status": "missing"
+            },
+            "upstreamOriginVerification": {
+              "originClass": null,
+              "reason": "upstream_not_configured",
+              "status": "not_applicable"
+            },
+            "vendorOriginVerification": {
+              "originClass": null,
+              "status": "not_applicable"
+            }
+          },
+          "operations": [
+            {
+              "activeOperation": null,
+              "eligible": false,
+              "operationType": "generate-artifact-sbom",
+              "reasonCode": "tool_operations_disabled",
+              "recommended": false
+            },
+            {
+              "activeOperation": null,
+              "eligible": false,
+              "operationType": "scan-artifact-vulnerabilities",
+              "reasonCode": "tool_operations_disabled",
+              "recommended": false
+            },
+            {
+              "activeOperation": null,
+              "eligible": false,
+              "operationType": "attest-crl-observation",
+              "reasonCode": "signing_disabled",
+              "recommended": false
+            },
+            {
+              "activeOperation": null,
+              "eligible": true,
+              "operationType": "verify-artifact",
+              "reasonCode": "evidence_missing",
+              "recommended": true
+            },
+            {
+              "activeOperation": null,
+              "defaultRepositoryPath": null,
+              "eligible": false,
+              "operationType": "verify-upstream",
+              "reasonCode": "upstream_not_configured",
+              "recommended": false,
+              "repositoryInference": {
+                "method": "strip-harbor-project",
+                "reasonCode": "repository_inference_unavailable",
+                "status": "unavailable"
+              }
+            }
+          ],
+          "perEvidenceGap": {
+            "evidence": {
+              "basisAvailable": true,
+              "candidateCount": 2,
+              "items": [
+                {
+                  "attemptScope": "single",
+                  "currentAttemptId": "op-ext-ev-ext",
+                  "errorCode": null,
+                  "evidenceId": "ev-ext",
+                  "identity": [
+                    "oci://h/team/r@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                    "https://cosign.sigstore.dev/attestation/vuln/v1",
+                    "vendor-ext",
+                    "9f32f7a672f22bf5aee6a4ff8d963e91f8fb25f3243134413d2fe2334ecbda0d"
+                  ],
+                  "kind": "external-bundle",
+                  "observedAt": "2026-01-02T00:00:00+00:00",
+                  "precisePolicyDigest": "p",
+                  "predicateType": "https://cosign.sigstore.dev/attestation/vuln/v1",
+                  "producer": "vendor-ext",
+                  "publicKeySha256": "k",
+                  "setDigest": null,
+                  "signatureObjectSha256": "70d1e5047826ce4d10ee0310e82575eca29e64b180c7697d2e1f45b24379f1d6",
+                  "signerId": "s",
+                  "statementSha256": "9f32f7a672f22bf5aee6a4ff8d963e91f8fb25f3243134413d2fe2334ecbda0d",
+                  "status": "verified",
+                  "subject": "oci://h/team/r@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                  "trustAnchorDigest": "a",
+                  "verifiedAt": "2026-01-01T00:00:03+00:00"
+                },
+                {
+                  "attemptScope": null,
+                  "currentAttemptId": null,
+                  "errorCode": null,
+                  "evidenceId": "ev-x",
+                  "identity": [
+                    "oci://h/team/r@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                    "https://cyclonedx.org/bom",
+                    "crl-observation",
+                    "8f00a38b603e7e284274e2cbe2e99f3cc848f1416c7a8ad7a06774cce04fbb11"
+                  ],
+                  "kind": null,
+                  "observedAt": "2026-01-01T00:00:00+00:00",
+                  "precisePolicyDigest": null,
+                  "predicateType": "https://cyclonedx.org/bom",
+                  "producer": "crl-observation",
+                  "publicKeySha256": null,
+                  "setDigest": null,
+                  "signatureObjectSha256": null,
+                  "signerId": null,
+                  "statementSha256": "8f00a38b603e7e284274e2cbe2e99f3cc848f1416c7a8ad7a06774cce04fbb11",
+                  "status": "unverified",
+                  "subject": "oci://h/team/r@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                  "trustAnchorDigest": null,
+                  "verifiedAt": null
+                }
+              ],
+              "manifestMemberCount": 1,
+              "manifestMemberVerifiedCount": null,
+              "manifestVerifiedCount": 1,
+              "verifiedEvidenceCount": 1,
+              "verifiedEvidenceSetDigest": "c8a10c1b741765ec89f6aeefc0c1079ac69fb7a92bc6fe87ae96a74ea7b948f4",
+              "verifiedEvidenceSetDigestVersion": "v1"
+            },
+            "latestObservedAt": "2026-01-02T00:00:00+00:00",
+            "latestVerifiedObservedAt": "2026-01-02T00:00:00+00:00",
+            "manifest": {
+              "currentAttemptId": "op-batch-verified",
+              "currentAttemptStatus": "succeeded",
+              "denominator": 1,
+              "memberCount": 1,
+              "memberVerifiedCount": 1,
+              "setDigest": "30122e56f4563650cd6db48ad107fe880a19f6c8a4ee3e4cd35416f0a5296604",
+              "setDigestVersion": "v1",
+              "signatureObjectSha256": "de1b1ae89264a74a119dac9b95e3c4cd4c87a25f7f48052756b5648a40f7e138",
+              "status": "verified"
+            },
+            "members": {
+              "denominator": 1,
+              "items": [
+                {
+                  "errorCode": null,
+                  "evidenceId": "ev-x",
+                  "memberIdentity": "{\"predicateType\":\"https://cyclonedx.org/bom\",\"producerId\":\"crl-observation\",\"statementSha256\":\"8f00a38b603e7e284274e2cbe2e99f3cc848f1416c7a8ad7a06774cce04fbb11\"}",
+                  "observedAt": "2026-01-01T00:00:00+00:00",
+                  "predicateType": "https://cyclonedx.org/bom",
+                  "producerId": "crl-observation",
+                  "setDigest": "30122e56f4563650cd6db48ad107fe880a19f6c8a4ee3e4cd35416f0a5296604",
+                  "signatureObjectSha256": "de1b1ae89264a74a119dac9b95e3c4cd4c87a25f7f48052756b5648a40f7e138",
+                  "statementSha256": "8f00a38b603e7e284274e2cbe2e99f3cc848f1416c7a8ad7a06774cce04fbb11",
+                  "status": "verified",
+                  "verifiedAt": "2026-01-01T00:00:02+00:00"
+                }
+              ],
+              "limit": 200,
+              "offset": 0,
+              "total": 1
+            },
+            "originAggregate": "origin_verified",
+            "origins": [
+              {
+                "candidateId": "ev-x",
+                "observedAt": "2026-01-01T00:00:00+00:00",
+                "originKey": "crl-observation",
+                "status": "origin_unverified"
+              },
+              {
+                "candidateId": "ev-ext",
+                "observedAt": "2026-01-02T00:00:00+00:00",
+                "originKey": "vendor-ext",
+                "status": "origin_verified"
+              }
+            ]
+          },
+          "scope": {
+            "effective": true,
+            "projectId": null,
+            "projectName": "team",
+            "projectPrefix": null,
+            "reasonCode": null,
+            "repositoryId": null,
+            "source": "scope_repositories"
+          }
+        },
+        "status": 200
+      }
+    },
+    "G2-P": {
+      "detail": {
+        "body": {
+          "accessories": [],
+          "artifact": {
+            "application": {
+              "displayName": "app",
+              "slug": "app"
+            },
+            "artifactId": "art-215b40cffd26c1c7bfd249f80f08b676c38b931f139abb8ab9e41740eefa9e07",
+            "artifactKind": "image",
+            "digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "id": "art-215b40cffd26c1c7bfd249f80f08b676c38b931f139abb8ab9e41740eefa9e07",
+            "mediaType": null,
+            "platformArch": null,
+            "platformOs": null,
+            "registryPresence": "unknown",
+            "repositoryUri": "oci://h/team/r",
+            "sizeBytes": null,
+            "sourceProvider": "harbor",
+            "tags": []
+          },
+          "crlObservationAttestation": null,
+          "evidenceLevel": "L1",
+          "latestObservedAt": "2026-01-01T00:00:00+00:00",
+          "latestVerifiedObservedAt": null,
+          "origin": null,
+          "perEvidenceGap": {
+            "evidence": {
+              "basisAvailable": true,
+              "candidateCount": 1,
+              "items": [
+                {
+                  "attemptScope": null,
+                  "currentAttemptId": null,
+                  "errorCode": null,
+                  "evidenceId": "ev-x",
+                  "identity": [
+                    "oci://h/team/r@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                    "https://cyclonedx.org/bom",
+                    "crl-observation",
+                    "8f00a38b603e7e284274e2cbe2e99f3cc848f1416c7a8ad7a06774cce04fbb11"
+                  ],
+                  "kind": null,
+                  "observedAt": "2026-01-01T00:00:00+00:00",
+                  "precisePolicyDigest": null,
+                  "predicateType": "https://cyclonedx.org/bom",
+                  "producer": "crl-observation",
+                  "publicKeySha256": null,
+                  "setDigest": null,
+                  "signatureObjectSha256": null,
+                  "signerId": null,
+                  "statementSha256": "8f00a38b603e7e284274e2cbe2e99f3cc848f1416c7a8ad7a06774cce04fbb11",
+                  "status": "unverified",
+                  "subject": "oci://h/team/r@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                  "trustAnchorDigest": null,
+                  "verifiedAt": null
+                }
+              ],
+              "manifestMemberCount": 1,
+              "manifestMemberVerifiedCount": null,
+              "manifestVerifiedCount": 1,
+              "verifiedEvidenceCount": 0,
+              "verifiedEvidenceSetDigest": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
+              "verifiedEvidenceSetDigestVersion": "v1"
+            },
+            "latestObservedAt": "2026-01-01T00:00:00+00:00",
+            "latestVerifiedObservedAt": null,
+            "manifest": {
+              "currentAttemptId": "op-batch-verified",
+              "currentAttemptStatus": "succeeded",
+              "denominator": 1,
+              "memberCount": 1,
+              "memberVerifiedCount": 1,
+              "setDigest": "30122e56f4563650cd6db48ad107fe880a19f6c8a4ee3e4cd35416f0a5296604",
+              "setDigestVersion": "v1",
+              "signatureObjectSha256": "de1b1ae89264a74a119dac9b95e3c4cd4c87a25f7f48052756b5648a40f7e138",
+              "status": "verified"
+            },
+            "members": {
+              "denominator": 1,
+              "items": [
+                {
+                  "errorCode": null,
+                  "evidenceId": "ev-x",
+                  "memberIdentity": "{\"predicateType\":\"https://cyclonedx.org/bom\",\"producerId\":\"crl-observation\",\"statementSha256\":\"8f00a38b603e7e284274e2cbe2e99f3cc848f1416c7a8ad7a06774cce04fbb11\"}",
+                  "observedAt": "2026-01-01T00:00:00+00:00",
+                  "predicateType": "https://cyclonedx.org/bom",
+                  "producerId": "crl-observation",
+                  "setDigest": "30122e56f4563650cd6db48ad107fe880a19f6c8a4ee3e4cd35416f0a5296604",
+                  "signatureObjectSha256": "de1b1ae89264a74a119dac9b95e3c4cd4c87a25f7f48052756b5648a40f7e138",
+                  "statementSha256": "8f00a38b603e7e284274e2cbe2e99f3cc848f1416c7a8ad7a06774cce04fbb11",
+                  "status": "verified",
+                  "verifiedAt": "2026-01-01T00:00:02+00:00"
+                }
+              ],
+              "limit": 200,
+              "offset": 0,
+              "total": 1
+            },
+            "originAggregate": "origin_unverified",
+            "origins": [
+              {
+                "candidateId": "ev-x",
+                "observedAt": "2026-01-01T00:00:00+00:00",
+                "originKey": "crl-observation",
+                "status": "origin_unverified"
+              }
+            ]
+          },
+          "promotionAllowed": false,
+          "upstreamDeclaration": null,
+          "upstreamDeclarationHistoryCount": 0,
+          "vendorSignerState": null,
+          "verifiedEvidenceCount": 0,
+          "verifiedEvidenceSetDigest": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
+          "verifiedEvidenceSetDigestVersion": "v1",
+          "verifiedOriginPaths": [],
+          "verifiedPathCount": 0,
+          "verifiedPathsTruncated": false,
+          "vulnerability": null
+        },
+        "status": 200
+      },
+      "eligibility": {
+        "body": {
+          "artifact": {
+            "digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "id": "art-215b40cffd26c1c7bfd249f80f08b676c38b931f139abb8ab9e41740eefa9e07",
+            "repositoryUri": "oci://h/team/r"
+          },
+          "gaps": {
+            "artifactVerification": {
+              "basisAvailable": true,
+              "candidateCount": 1,
+              "latestObservedAt": "2026-01-01T00:00:00+00:00",
+              "latestVerifiedObservedAt": null,
+              "status": "unverified",
+              "verifiedEvidenceCount": 0,
+              "verifiedEvidenceSetDigest": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
+              "verifiedEvidenceSetDigestVersion": "v1"
+            },
+            "crlObservationAttestation": {
+              "observationFailures": [
+                {
+                  "predicateType": "https://cosign.sigstore.dev/attestation/vuln/v1",
+                  "status": "missing"
+                }
+              ],
+              "observationsComplete": false,
+              "status": "invalid"
+            },
+            "crlSbomObservation": {
+              "status": "available"
+            },
+            "crlVulnerabilityObservation": {
+              "status": "missing"
+            },
+            "upstreamOriginVerification": {
+              "originClass": null,
+              "reason": "upstream_not_configured",
+              "status": "not_applicable"
+            },
+            "vendorOriginVerification": {
+              "originClass": null,
+              "status": "not_applicable"
+            }
+          },
+          "operations": [
+            {
+              "activeOperation": null,
+              "eligible": false,
+              "operationType": "generate-artifact-sbom",
+              "reasonCode": "tool_operations_disabled",
+              "recommended": false
+            },
+            {
+              "activeOperation": null,
+              "eligible": false,
+              "operationType": "scan-artifact-vulnerabilities",
+              "reasonCode": "tool_operations_disabled",
+              "recommended": false
+            },
+            {
+              "activeOperation": null,
+              "eligible": false,
+              "operationType": "attest-crl-observation",
+              "reasonCode": "signing_disabled",
+              "recommended": false
+            },
+            {
+              "activeOperation": null,
+              "eligible": true,
+              "operationType": "verify-artifact",
+              "reasonCode": "evidence_missing",
+              "recommended": true
+            },
+            {
+              "activeOperation": null,
+              "defaultRepositoryPath": null,
+              "eligible": false,
+              "operationType": "verify-upstream",
+              "reasonCode": "upstream_not_configured",
+              "recommended": false,
+              "repositoryInference": {
+                "method": "strip-harbor-project",
+                "reasonCode": "repository_inference_unavailable",
+                "status": "unavailable"
+              }
+            }
+          ],
+          "perEvidenceGap": {
+            "evidence": {
+              "basisAvailable": true,
+              "candidateCount": 1,
+              "items": [
+                {
+                  "attemptScope": null,
+                  "currentAttemptId": null,
+                  "errorCode": null,
+                  "evidenceId": "ev-x",
+                  "identity": [
+                    "oci://h/team/r@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                    "https://cyclonedx.org/bom",
+                    "crl-observation",
+                    "8f00a38b603e7e284274e2cbe2e99f3cc848f1416c7a8ad7a06774cce04fbb11"
+                  ],
+                  "kind": null,
+                  "observedAt": "2026-01-01T00:00:00+00:00",
+                  "precisePolicyDigest": null,
+                  "predicateType": "https://cyclonedx.org/bom",
+                  "producer": "crl-observation",
+                  "publicKeySha256": null,
+                  "setDigest": null,
+                  "signatureObjectSha256": null,
+                  "signerId": null,
+                  "statementSha256": "8f00a38b603e7e284274e2cbe2e99f3cc848f1416c7a8ad7a06774cce04fbb11",
+                  "status": "unverified",
+                  "subject": "oci://h/team/r@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                  "trustAnchorDigest": null,
+                  "verifiedAt": null
+                }
+              ],
+              "manifestMemberCount": 1,
+              "manifestMemberVerifiedCount": null,
+              "manifestVerifiedCount": 1,
+              "verifiedEvidenceCount": 0,
+              "verifiedEvidenceSetDigest": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
+              "verifiedEvidenceSetDigestVersion": "v1"
+            },
+            "latestObservedAt": "2026-01-01T00:00:00+00:00",
+            "latestVerifiedObservedAt": null,
+            "manifest": {
+              "currentAttemptId": "op-batch-verified",
+              "currentAttemptStatus": "succeeded",
+              "denominator": 1,
+              "memberCount": 1,
+              "memberVerifiedCount": 1,
+              "setDigest": "30122e56f4563650cd6db48ad107fe880a19f6c8a4ee3e4cd35416f0a5296604",
+              "setDigestVersion": "v1",
+              "signatureObjectSha256": "de1b1ae89264a74a119dac9b95e3c4cd4c87a25f7f48052756b5648a40f7e138",
+              "status": "verified"
+            },
+            "members": {
+              "denominator": 1,
+              "items": [
+                {
+                  "errorCode": null,
+                  "evidenceId": "ev-x",
+                  "memberIdentity": "{\"predicateType\":\"https://cyclonedx.org/bom\",\"producerId\":\"crl-observation\",\"statementSha256\":\"8f00a38b603e7e284274e2cbe2e99f3cc848f1416c7a8ad7a06774cce04fbb11\"}",
+                  "observedAt": "2026-01-01T00:00:00+00:00",
+                  "predicateType": "https://cyclonedx.org/bom",
+                  "producerId": "crl-observation",
+                  "setDigest": "30122e56f4563650cd6db48ad107fe880a19f6c8a4ee3e4cd35416f0a5296604",
+                  "signatureObjectSha256": "de1b1ae89264a74a119dac9b95e3c4cd4c87a25f7f48052756b5648a40f7e138",
+                  "statementSha256": "8f00a38b603e7e284274e2cbe2e99f3cc848f1416c7a8ad7a06774cce04fbb11",
+                  "status": "verified",
+                  "verifiedAt": "2026-01-01T00:00:02+00:00"
+                }
+              ],
+              "limit": 200,
+              "offset": 0,
+              "total": 1
+            },
+            "originAggregate": "origin_unverified",
+            "origins": [
+              {
+                "candidateId": "ev-x",
+                "observedAt": "2026-01-01T00:00:00+00:00",
+                "originKey": "crl-observation",
+                "status": "origin_unverified"
+              }
+            ]
+          },
+          "scope": {
+            "effective": true,
+            "projectId": null,
+            "projectName": "team",
+            "projectPrefix": null,
+            "reasonCode": null,
+            "repositoryId": null,
+            "source": "scope_repositories"
+          }
+        },
+        "status": 200
+      }
+    }
+  },
+  "schema_version": 1
+}

@@ -3259,28 +3259,29 @@ class _Handler(ReadDeadlineHandlerMixin, BaseHTTPRequestHandler):
                     conn, self.config, self.objects_dir, artifact_id,
                 )
                 from .per_evidence_verification import (
-                    compute_per_evidence_gap,
-                    evidence_status_priority,
+                    compute_per_evidence_gap_with_verification,
                 )
                 from .object_store import ObjectStore
-                per_evidence_gap = compute_per_evidence_gap(
-                    conn, artifact_id,
-                    basis=(
-                        getattr(self.config, "expected_precise_policy_digest",
-                                None),
-                        getattr(self.config, "expected_signer_id", None),
-                        getattr(self.config, "expected_public_key_sha256",
-                                None),
-                        getattr(self.config, "expected_trust_anchor_digest",
-                                None),
-                    ),
-                    object_store=ObjectStore(self.objects_dir),
-                )
-                slots = per_evidence_gap["evidence"]["items"]
-                verification_status = evidence_status_priority(
-                    [slot["status"] for slot in slots])
+                per_evidence_gap, verification_summary = (
+                    compute_per_evidence_gap_with_verification(
+                        conn, artifact_id,
+                        basis=(
+                            getattr(
+                                self.config,
+                                "expected_precise_policy_digest", None),
+                            getattr(self.config, "expected_signer_id", None),
+                            getattr(
+                                self.config,
+                                "expected_public_key_sha256", None),
+                            getattr(
+                                self.config,
+                                "expected_trust_anchor_digest", None),
+                        ),
+                        object_store=ObjectStore(self.objects_dir),
+                    ))
                 payload["gaps"]["artifactVerification"] = {
-                    "status": verification_status,
+                    "status": verification_summary["status"],
+                    "statusCounts": verification_summary["statusCounts"],
                     "verifiedEvidenceCount": (
                         per_evidence_gap["evidence"]["verifiedEvidenceCount"]),
                     "candidateCount": (

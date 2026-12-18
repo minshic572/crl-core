@@ -1,0 +1,257 @@
+{
+  "artifact_id": "art-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+  "base_commit": "714e44a49ed44e81eb9263bccf80040b02ec07cb",
+  "captured_from": "git archive HEAD isolated copy at /private/tmp/crl-gap-display-r2-baseline-714e44a; real HTTP handler",
+  "fixture_note": "CV/CP contract production shapes with fixed operation identity and time; operation create=2026-01-01T00:00:00+00:00, run=2026-01-01T00:00:31+00:00",
+  "operation_times": {
+    "create": "2026-01-01T00:00:00+00:00",
+    "run": "2026-01-01T00:00:31+00:00"
+  },
+  "scenarios": {
+    "CP": {
+      "detail": {
+        "accessories": [],
+        "artifact": {
+          "application": {
+            "displayName": "app",
+            "slug": "app"
+          },
+          "artifactId": "art-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "artifactKind": "image",
+          "digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "id": "art-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "mediaType": null,
+          "platformArch": null,
+          "platformOs": null,
+          "registryPresence": "unknown",
+          "repositoryUri": "oci://h/team/r",
+          "sizeBytes": null,
+          "sourceProvider": "harbor",
+          "tags": []
+        },
+        "crlObservationAttestation": null,
+        "evidenceLevel": "L1",
+        "latestObservedAt": "2026-01-01T00:00:00+00:00",
+        "latestVerifiedObservedAt": null,
+        "origin": null,
+        "perEvidenceGap": {
+          "evidence": {
+            "basisAvailable": true,
+            "candidateCount": 1,
+            "items": [
+              {
+                "attemptScope": null,
+                "currentAttemptId": "op-70cc9fccccc4786ea870212db12431b473f9ca4cf43f256b5e1c8662b6a1fdc4",
+                "errorCode": null,
+                "evidenceId": "ev",
+                "identity": [
+                  "oci://h/team/r@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                  "https://cyclonedx.org/bom",
+                  "vendor",
+                  "b111c6e1d318f203063e5c16bab43c108326af0aa2f7b65760c95547a43dbe52"
+                ],
+                "kind": null,
+                "observedAt": "2026-01-01T00:00:00+00:00",
+                "precisePolicyDigest": null,
+                "predicateType": "https://cyclonedx.org/bom",
+                "producer": "vendor",
+                "publicKeySha256": null,
+                "setDigest": null,
+                "signatureObjectSha256": null,
+                "signerId": null,
+                "statementSha256": "b111c6e1d318f203063e5c16bab43c108326af0aa2f7b65760c95547a43dbe52",
+                "status": "unknown",
+                "subject": "oci://h/team/r@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                "trustAnchorDigest": null,
+                "verifiedAt": null
+              }
+            ],
+            "manifestMemberCount": 0,
+            "manifestMemberVerifiedCount": null,
+            "manifestVerifiedCount": 0,
+            "verifiedEvidenceCount": 0,
+            "verifiedEvidenceSetDigest": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
+            "verifiedEvidenceSetDigestVersion": "v1"
+          },
+          "latestObservedAt": "2026-01-01T00:00:00+00:00",
+          "latestVerifiedObservedAt": null,
+          "manifest": {
+            "currentAttemptId": null,
+            "currentAttemptStatus": null,
+            "denominator": 0,
+            "memberCount": 0,
+            "memberVerifiedCount": 0,
+            "setDigest": null,
+            "setDigestVersion": null,
+            "signatureObjectSha256": null,
+            "status": "missing"
+          },
+          "members": {
+            "denominator": 0,
+            "items": [],
+            "limit": 200,
+            "offset": 0,
+            "total": 0
+          },
+          "originAggregate": "origin_unknown",
+          "origins": [
+            {
+              "candidateId": "ev",
+              "observedAt": "2026-01-01T00:00:00+00:00",
+              "originKey": "vendor",
+              "status": "origin_unknown"
+            }
+          ]
+        },
+        "promotionAllowed": false,
+        "upstreamDeclaration": null,
+        "upstreamDeclarationHistoryCount": 0,
+        "vendorSignerState": null,
+        "verifiedEvidenceCount": 0,
+        "verifiedEvidenceSetDigest": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
+        "verifiedEvidenceSetDigestVersion": "v1",
+        "verifiedOriginPaths": [],
+        "verifiedPathCount": 0,
+        "verifiedPathsTruncated": false,
+        "vulnerability": null
+      },
+      "detail_status": 200,
+      "eligibility_status": 200
+    },
+    "CV": {
+      "detail": {
+        "accessories": [],
+        "artifact": {
+          "application": {
+            "displayName": "app",
+            "slug": "app"
+          },
+          "artifactId": "art-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "artifactKind": "image",
+          "digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "id": "art-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "mediaType": null,
+          "platformArch": null,
+          "platformOs": null,
+          "registryPresence": "unknown",
+          "repositoryUri": "oci://h/team/r",
+          "sizeBytes": null,
+          "sourceProvider": "harbor",
+          "tags": []
+        },
+        "crlObservationAttestation": null,
+        "evidenceLevel": "L1",
+        "latestObservedAt": "2026-01-01T00:00:30+00:00",
+        "latestVerifiedObservedAt": "2026-01-01T00:00:30+00:00",
+        "origin": null,
+        "perEvidenceGap": {
+          "evidence": {
+            "basisAvailable": true,
+            "candidateCount": 1,
+            "items": [
+              {
+                "attemptScope": "single",
+                "currentAttemptId": "op-70cc9fccccc4786ea870212db12431b473f9ca4cf43f256b5e1c8662b6a1fdc4",
+                "errorCode": null,
+                "evidenceId": "ev",
+                "identity": [
+                  "oci://h/team/r@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                  "https://cyclonedx.org/bom",
+                  "vendor",
+                  "b111c6e1d318f203063e5c16bab43c108326af0aa2f7b65760c95547a43dbe52"
+                ],
+                "kind": "external-bundle",
+                "observedAt": "2026-01-01T00:00:30+00:00",
+                "precisePolicyDigest": "p",
+                "predicateType": "https://cyclonedx.org/bom",
+                "producer": "vendor",
+                "publicKeySha256": "k",
+                "setDigest": null,
+                "signatureObjectSha256": "dcb48b806363a3d394c064a1f6ed3f92f8b67e87bc8bfd7cb08f67625b9e4fe6",
+                "signerId": "s",
+                "statementSha256": "b111c6e1d318f203063e5c16bab43c108326af0aa2f7b65760c95547a43dbe52",
+                "status": "verified",
+                "subject": "oci://h/team/r@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                "trustAnchorDigest": "a",
+                "verifiedAt": "2026-01-01T00:00:31+00:00"
+              }
+            ],
+            "manifestMemberCount": 0,
+            "manifestMemberVerifiedCount": null,
+            "manifestVerifiedCount": 0,
+            "verifiedEvidenceCount": 1,
+            "verifiedEvidenceSetDigest": "16c1c727dc8ee83c727c2a817c75c99bf7b5f3ce9987c980fb4a695949a4f632",
+            "verifiedEvidenceSetDigestVersion": "v1"
+          },
+          "latestObservedAt": "2026-01-01T00:00:30+00:00",
+          "latestVerifiedObservedAt": "2026-01-01T00:00:30+00:00",
+          "manifest": {
+            "currentAttemptId": null,
+            "currentAttemptStatus": null,
+            "denominator": 0,
+            "memberCount": 0,
+            "memberVerifiedCount": 0,
+            "setDigest": null,
+            "setDigestVersion": null,
+            "signatureObjectSha256": null,
+            "status": "missing"
+          },
+          "members": {
+            "denominator": 0,
+            "items": [],
+            "limit": 200,
+            "offset": 0,
+            "total": 0
+          },
+          "originAggregate": "origin_verified",
+          "origins": [
+            {
+              "candidateId": "decl-1",
+              "observedAt": "2026-01-01T00:00:30+00:00",
+              "originKey": "upstream:up",
+              "status": "origin_verified"
+            },
+            {
+              "candidateId": "ev",
+              "observedAt": "2026-01-01T00:00:30+00:00",
+              "originKey": "vendor",
+              "status": "origin_verified"
+            }
+          ]
+        },
+        "promotionAllowed": false,
+        "upstreamDeclaration": {
+          "actor": {
+            "authenticationMethod": "system",
+            "id": "system",
+            "type": "system"
+          },
+          "declarationMethod": "config-fixed",
+          "declaredAt": "2026-01-01T00:00:30+00:00",
+          "id": "decl-1",
+          "inferenceMethod": null,
+          "manifestSha256": null,
+          "sourceDigest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "sourceRegistry": "harbor.example",
+          "sourceRepository": "team/r",
+          "upstreamId": "up",
+          "verificationReason": null,
+          "verificationStatus": "verified",
+          "verifiedAt": null
+        },
+        "upstreamDeclarationHistoryCount": 1,
+        "vendorSignerState": null,
+        "verifiedEvidenceCount": 1,
+        "verifiedEvidenceSetDigest": "16c1c727dc8ee83c727c2a817c75c99bf7b5f3ce9987c980fb4a695949a4f632",
+        "verifiedEvidenceSetDigestVersion": "v1",
+        "verifiedOriginPaths": [],
+        "verifiedPathCount": 0,
+        "verifiedPathsTruncated": false,
+        "vulnerability": null
+      },
+      "detail_status": 200,
+      "eligibility_status": 200
+    }
+  },
+  "schema_version": 1
+}
