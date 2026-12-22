@@ -1,0 +1,119 @@
+{
+  "schema_version": 1,
+  "generated_from": "production 4A material handler and POST /api/v1/operations",
+  "artifact": {
+    "id": "art-1111111111111111111111111111111111111111111111111111111111111111",
+    "repositoryUri": "oci://h/team/r",
+    "digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+  },
+  "manifest": {
+    "evidenceId": "ev-manifest",
+    "member": {
+      "producerId": "crl-observation",
+      "predicateType": "https://cyclonedx.org/bom",
+      "statementSha256": "865216766aca43d080ae30e3677e8a27cb39af15083966b3b3d245e0b903a074"
+    },
+    "manifestRow": {
+      "signatureObjectSha256": "4ee2ef9dbbb5f542fbf1f43b833bc41728f426222e867027de098ea2b3ab6c04",
+      "setDigest": "554ad8ad24dd6db34bf128c8fd35a29339182b5e8443139a4390b27b1cbf2761",
+      "manifestSha256": "7c36f896911c23a6e10a62e114e218f596febc9c80e6da7a0bc5328686cf36b6"
+    },
+    "material": {
+      "available": true,
+      "kind": "crl-observation-manifest",
+      "target": {
+        "kind": "evidence",
+        "artifactId": "art-1111111111111111111111111111111111111111111111111111111111111111",
+        "evidenceId": "ev-manifest",
+        "repositoryUri": "oci://h/team/r",
+        "digest": "sha256:865216766aca43d080ae30e3677e8a27cb39af15083966b3b3d245e0b903a074"
+      },
+      "request": {
+        "protocolVersion": "1",
+        "requestId": "req-7ccd347be30f4d5da657572c660b9029",
+        "kind": "crl-observation-manifest",
+        "object": {
+          "mediaType": "application/vnd.dev.sigstore.bundle.v0.3+json",
+          "sha256": "4ee2ef9dbbb5f542fbf1f43b833bc41728f426222e867027de098ea2b3ab6c04",
+          "sizeBytes": 676
+        },
+        "statement": {
+          "predicateType": "https://cyberresilience.local/attestations/crl-observation-manifest/v1"
+        },
+        "subject": {
+          "repositoryUri": "oci://h/team/r",
+          "digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        },
+        "manifest": {
+          "sha256": "7c36f896911c23a6e10a62e114e218f596febc9c80e6da7a0bc5328686cf36b6",
+          "setDigest": "554ad8ad24dd6db34bf128c8fd35a29339182b5e8443139a4390b27b1cbf2761",
+          "setDigestVersion": "v1"
+        }
+      }
+    },
+    "postOperation": {
+      "id": "op-9e3a9bf86efc0f359dc841f32fcc100cdd8af9cb492baa5bf8b95c4e8a952140",
+      "operationType": "verify-evidence",
+      "targetKind": "evidence",
+      "targetUri": "oci://h/team/r",
+      "targetDigest": "sha256:865216766aca43d080ae30e3677e8a27cb39af15083966b3b3d245e0b903a074",
+      "status": "queued",
+      "createdAt": "2026-12-22T07:22:47.630048+00:00",
+      "updatedAt": "2026-12-22T07:22:47.630048+00:00",
+      "links": {
+        "self": "/api/v1/operations/op-9e3a9bf86efc0f359dc841f32fcc100cdd8af9cb492baa5bf8b95c4e8a952140"
+      }
+    }
+  },
+  "external": {
+    "evidenceId": "ev-ext-real",
+    "predicateType": "https://cosign.sigstore.dev/attestation/vuln/v1",
+    "producer": "vendor-ext",
+    "statementSha256": "294a7d22c550a4e0ca1773ef00c2110238dac510bb8d2d223b2ce89ed71ad2fa",
+    "envelopeSha256": "08689f561f4c9d406e51b7236503e676b083347705b6e4353fb8c3099a7f6eb7",
+    "material": {
+      "available": true,
+      "kind": "external-bundle",
+      "target": {
+        "kind": "evidence",
+        "artifactId": "art-1111111111111111111111111111111111111111111111111111111111111111",
+        "evidenceId": "ev-ext-real",
+        "repositoryUri": "oci://h/team/r",
+        "digest": "sha256:294a7d22c550a4e0ca1773ef00c2110238dac510bb8d2d223b2ce89ed71ad2fa"
+      },
+      "request": {
+        "protocolVersion": "1",
+        "requestId": "req-d196854c9a454363bcef3af1acee3f42",
+        "kind": "external-bundle",
+        "object": {
+          "mediaType": "application/vnd.dev.sigstore.bundle.v0.3+json",
+          "encoding": "base64",
+          "bytes": "eyJkc3NlRW52ZWxvcGUiOnsicGF5bG9hZCI6ImV5SndjbVZrYVdOaGRHVWlPbnNpYVc1MmIyTmhkR2x2YmlJNmV5SnViMjVqWlNJNkltVjJMV1Y0ZEMxeVpXRnNJbjE5TENKd2NtVmthV05oZEdWVWVYQmxJam9pYUhSMGNITTZMeTlqYjNOcFoyNHVjMmxuYzNSdmNtVXVaR1YyTDJGMGRHVnpkR0YwYVc5dUwzWjFiRzR2ZGpFaUxDSnpkV0pxWldOMElqcGJleUprYVdkbGMzUWlPbnNpYzJoaE1qVTJJam9pWVdGaFlXRmhZV0ZoWVdGaFlXRmhZV0ZoWVdGaFlXRmhZV0ZoWVdGaFlXRmhZV0ZoWVdGaFlXRmhZV0ZoWVdGaFlXRmhZV0ZoWVdGaFlXRmhZV0ZoWVNKOUxDSnVZVzFsSWpvaWFDOTBaV0Z0TDNJaWZWMTkiLCJwYXlsb2FkVHlwZSI6ImFwcGxpY2F0aW9uL3ZuZC5pbi10b3RvK2pzb24iLCJzaWduYXR1cmVzIjpbeyJrZXlpZCI6IiIsInNpZyI6ImMybG4ifV19LCJtZWRpYVR5cGUiOiJhcHBsaWNhdGlvbi92bmQuZGV2LnNpZ3N0b3JlLmJ1bmRsZS52MC4zK2pzb24ifQ==",
+          "sha256": "08689f561f4c9d406e51b7236503e676b083347705b6e4353fb8c3099a7f6eb7",
+          "sizeBytes": 493
+        },
+        "statement": {
+          "sha256": "294a7d22c550a4e0ca1773ef00c2110238dac510bb8d2d223b2ce89ed71ad2fa",
+          "predicateType": "https://cosign.sigstore.dev/attestation/vuln/v1"
+        },
+        "subject": {
+          "repositoryUri": "oci://h/team/r",
+          "digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        }
+      }
+    },
+    "postOperation": {
+      "id": "op-3cf6d0d3885f4067277443735ec3e781df9938b34ecfe585a45c3d6a63ad9cb6",
+      "operationType": "verify-evidence",
+      "targetKind": "evidence",
+      "targetUri": "oci://h/team/r",
+      "targetDigest": "sha256:294a7d22c550a4e0ca1773ef00c2110238dac510bb8d2d223b2ce89ed71ad2fa",
+      "status": "queued",
+      "createdAt": "2026-12-22T07:22:47.633326+00:00",
+      "updatedAt": "2026-12-22T07:22:47.633326+00:00",
+      "links": {
+        "self": "/api/v1/operations/op-3cf6d0d3885f4067277443735ec3e781df9938b34ecfe585a45c3d6a63ad9cb6"
+      }
+    }
+  }
+}

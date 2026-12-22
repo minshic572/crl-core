@@ -140,6 +140,11 @@
         }
       } catch (e) { /* storage unavailable — memory only */ }
     }
+    pevTokenEpoch += 1;
+    releasePevMaterial();
+    if (typeof refreshPevActionState === "function") {
+      refreshPevActionState();
+    }
   }
 
   function clearAdminTokenSession() {
@@ -2076,6 +2081,8 @@
   function openArtifactEvidenceCompletion(artifactId) {
     var gen = nextEligibilityGeneration();
     clearEvidenceSubmit();
+    releasePevMaterial();
+    pevNotice = null;
     eligibilityDraft.artifactId = artifactId;
     eligibilityDraft.data = null;
     eligibilityDraft.idempotencyKeys = {};
@@ -2197,6 +2204,8 @@
       return;
     }
     clearEvidenceSubmit();
+    releasePevMaterial();
+    pevNotice = null;
     eligibilityDraft.artifactId = null;
     eligibilityDraft.data = null;
     eligibilityDraft.idempotencyKeys = {};
@@ -2364,7 +2373,7 @@
 
   function renderEvidenceCompletionPanel(data) {
     var shapeError = validateEligibilitySnapshot(data);
-    if (shapeError) {
+    if (shapeError && shapeError !== "scope is invalid") {
       renderEvidencePanelError(shapeError);
       return;
     }
@@ -2393,6 +2402,11 @@
 
   function renderEvidenceScope(scope) {
     if (!artifactEvidenceScope) return;
+    if (!scope || typeof scope !== "object" || Array.isArray(scope)) {
+      artifactEvidenceScope.innerHTML =
+        '<div class="error-state"><p>Scope data is invalid.</p></div>';
+      return;
+    }
     var html = "<h3>Scope</h3><dl>";
     html += "<dt>Source</dt><dd>" + badge(scope.source || "none", "info") + "</dd>";
     html += "<dt>Effective</dt><dd>" +
@@ -2538,6 +2552,1139 @@
     return pevText(value);
   }
 
+  // ---- Phase 4B: single-evidence manual verification controls -----------
+  //
+  // One explicit user click drives one material GET followed by at most one
+  // POST /api/v1/operations.  All network state, the idempotency key and the
+  // exact serialized body live only in page memory.  Nothing is ever written
+  // to storage, the URL, the DOM or the console; the Admin Token stays in the
+  // existing memory/sessionStorage session.
+
+  var PEV_BUNDLE_MEDIA_TYPE =
+    "application/vnd.dev.sigstore.bundle.v0.3+json";
+  var PEV_MANIFEST_PREDICATE =
+    "https://cyberresilience.local/attestations/crl-observation-manifest/v1";
+  var PEV_CRL_MEMBER_PREDICATES = [
+    "https://cyclonedx.org/bom",
+    "https://cosign.sigstore.dev/attestation/vuln/v1",
+  ];
+  var PEV_SUPPORTED_EXTERNAL_PREDICATES = [
+    "https://cyclonedx.org/bom",
+    "https://cosign.sigstore.dev/attestation/vuln/v1",
+    "https://slsa.dev/provenance/v1",
+  ];
+  var PEV_EXECUTABLE_STATUSES = {
+    unverified: true,
+    rejected: true,
+    execution_error: true,
+    unknown: true,
+    not_covered: true,
+  };
+  var PEV_CONFIRMED_STATUSES = {
+    queued: true,
+    running: true,
+    succeeded: true,
+    failed: true,
+    blocked: true,
+    cancelled: true,
+  };
+  var PEV_MANIFEST_ACTIVE_STATUSES = { queued: true, running: true };
+  var PEV_MATERIAL_MAX_BYTES = 25165824;
+  var PEV_OP_ID_RE = /^op-[0-9a-f]{64}$/;
+
+  var PEV_ERROR_COPY = {
+    admin_token_required:
+      "An admin token is required or was rejected.",
+    operations_disabled:
+      "Operations are disabled for this deployment configuration.",
+    operation_type_disabled:
+      "This operation type is not enabled in the server configuration.",
+    repository_inactive:
+      "The repository is inactive; new work is rejected until it is reactivated.",
+    invalid_target:
+      "The target was rejected by the server.",
+    target_not_found:
+      "The target was not found.",
+    not_found:
+      "The requested resource was not found.",
+    target_not_allowed:
+      "The target repository is not in the authoritative scope.",
+    bad_request:
+      "The request was rejected by the server.",
+    invalid_idempotency_key:
+      "An explicit Idempotency-Key is required.",
+    request_too_large:
+      "The request body is too large.",
+    unsupported_media_type:
+      "The request must use Content-Type application/json.",
+    idempotency_conflict:
+      "The same idempotency key was reused with a different request.",
+    operation_already_running:
+      "A matching operation is already running.",
+    database_unavailable:
+      "The platform database is temporarily unavailable.",
+    storage_unavailable:
+      "Object storage is temporarily unavailable.",
+    material_timeout:
+      "Preparing the material timed out.",
+  };
+
+  var PEV_MATERIAL_REASON_COPY = {
+    evidence_not_linked:
+      "The evidence is not linked to this row.",
+    unsupported_evidence:
+      "The evidence type is not supported.",
+    unsupported_route:
+      "No verification route is available for this evidence.",
+    subject_mismatch:
+      "The evidence subject does not match the artifact.",
+    basis_unavailable:
+      "The current verification basis is unavailable.",
+    operation_active:
+      "A matching per-evidence operation is already active.",
+    manifest_member_not_current:
+      "The evidence is not a current CRL observation member.",
+    manifest_object_missing:
+      "The signed manifest object is missing.",
+    manifest_object_too_large:
+      "The signed manifest object is too large.",
+    manifest_object_mismatch:
+      "The signed manifest object does not match its record.",
+    manifest_content_mismatch:
+      "The signed manifest content does not match.",
+    manifest_subject_mismatch:
+      "The signed manifest subject does not match the artifact.",
+    manifest_set_digest_not_current:
+      "The signed manifest member set is no longer current.",
+    evidence_object_missing:
+      "The evidence envelope object is missing.",
+    evidence_object_too_large:
+      "The evidence envelope object is too large.",
+    evidence_object_mismatch:
+      "The evidence envelope object does not match its record.",
+    evidence_object_unreadable:
+      "The evidence envelope object is not readable.",
+    evidence_bundle_invalid:
+      "The evidence envelope is not a valid bundle.",
+    evidence_statement_mismatch:
+      "The evidence statement does not match the envelope.",
+    evidence_payload_predicate_mismatch:
+      "The evidence predicate does not match its record.",
+    evidence_payload_subject_mismatch:
+      "The evidence subject does not match the artifact.",
+    material_response_too_large:
+      "The verification material response is too large.",
+  };
+
+  var PEV_PRE_ENQUEUE_REJECTIONS = {
+    400: {
+      invalid_target: true,
+      bad_request: true,
+      invalid_idempotency_key: true,
+    },
+    401: { admin_token_required: true },
+    403: { admin_token_required: true, target_not_allowed: true },
+    404: { target_not_found: true, not_found: true },
+    409: { repository_inactive: true },
+    413: { request_too_large: true },
+    415: { unsupported_media_type: true },
+    503: {
+      admin_token_required: true,
+      operations_disabled: true,
+      operation_type_disabled: true,
+    },
+  };
+
+  var pevTokenEpoch = 0;
+  var pevSubmission = null;
+  var pevMaterialInflight = null;
+  var pevMaterialSeq = 0;
+  var pevConfirmations = [];
+  var pevNotice = null;
+
+  function pevPlainObject(value) {
+    return !!value && typeof value === "object" && !Array.isArray(value);
+  }
+
+  function pevOwn(object, key) {
+    return !!object && Object.prototype.hasOwnProperty.call(object, key);
+  }
+
+  function pevOwnValue(object, key) {
+    return pevOwn(object, key) ? object[key] : undefined;
+  }
+
+  function pevOwnTrue(object, key) {
+    return pevOwn(object, key) && object[key] === true;
+  }
+
+  function pevHex64(value) {
+    return typeof value === "string" && PEV_HEX64_RE.test(value);
+  }
+
+  function pevNonNegativeInt(value) {
+    return typeof value === "number" && isFinite(value) &&
+      Math.floor(value) === value && value >= 0;
+  }
+
+  function pevGenericErrorText() {
+    return "The request could not be completed. " +
+      "Please retry or check the operation records.";
+  }
+
+  function pevErrorNoticeText(code) {
+    var copy = typeof code === "string"
+      ? pevOwnValue(PEV_ERROR_COPY, code) : undefined;
+    if (typeof copy === "string" && copy) {
+      return copy + " (" + code + ")";
+    }
+    return pevGenericErrorText();
+  }
+
+  function pevMaterialUnavailableText(reasonCode) {
+    var copy = typeof reasonCode === "string"
+      ? pevOwnValue(PEV_MATERIAL_REASON_COPY, reasonCode) : undefined;
+    if (typeof copy === "string" && copy) {
+      return "Material unavailable: " + copy + " (" + reasonCode + ")";
+    }
+    return "Material unavailable: the reason is not available.";
+  }
+
+  function pevActionLabelForStatus(status) {
+    if (status === "verified") {
+      return { kind: "reverify", text: "Re-verify" };
+    }
+    if (status === "rejected" || status === "execution_error" ||
+        status === "unknown") {
+      return { kind: "retry", text: "Retry" };
+    }
+    if (status === "unverified" || status === "not_covered") {
+      return { kind: "verify", text: "Verify" };
+    }
+    return { kind: "verify", text: "Verify" };
+  }
+
+  function pevPageLockReason() {
+    if (pevSubmission) {
+      if (pevSubmission.state === "uncertain") {
+        return "submission unresolved";
+      }
+      return "request in progress";
+    }
+    if (pevMaterialInflight) return "request in progress";
+    return null;
+  }
+
+  function pevEvaluateAction(box, index, item, gap, data) {
+    if (box === "evidence" && item &&
+        item.producer === "crl-observation") {
+      return { omit: true };
+    }
+    var status = (item && typeof item.status === "string")
+      ? item.status : null;
+    var label = pevActionLabelForStatus(status);
+    var evidenceId = item ? item.evidenceId : null;
+    if (typeof evidenceId !== "string" || evidenceId.length === 0) {
+      return {
+        omit: false, hasControl: false, evidenceId: null,
+        labelKind: label.kind, buttonText: label.text,
+        disabled: true, reason: "evidence not linked",
+      };
+    }
+    function disabled(reason) {
+      return {
+        omit: false, hasControl: true, evidenceId: evidenceId,
+        labelKind: label.kind, buttonText: label.text,
+        disabled: true, reason: reason,
+      };
+    }
+    if (box === "member") {
+      if (typeof item.producerId !== "string" ||
+          item.producerId !== "crl-observation" ||
+          typeof item.predicateType !== "string" ||
+          PEV_CRL_MEMBER_PREDICATES.indexOf(item.predicateType) === -1) {
+        return disabled("route unavailable");
+      }
+    } else {
+      if (typeof item.producer !== "string" ||
+          item.producer.length === 0 ||
+          typeof item.predicateType !== "string" ||
+          item.predicateType.length === 0) {
+        return disabled("route unavailable");
+      }
+      if (item.predicateType === PEV_MANIFEST_PREDICATE ||
+          PEV_SUPPORTED_EXTERNAL_PREDICATES.indexOf(
+            item.predicateType) === -1) {
+        return disabled("unsupported route");
+      }
+    }
+    var lock = pevPageLockReason();
+    if (lock) return disabled(lock);
+    if (!adminTokenHas()) return disabled("Admin Token required");
+    var evidence = gap && gap.evidence;
+    if (!pevPlainObject(evidence) || evidence.basisAvailable !== true) {
+      return disabled("current basis unavailable");
+    }
+    var scope = data && data.scope;
+    if (!pevPlainObject(scope) || scope.effective !== true) {
+      return disabled("repository not in scope");
+    }
+    if (status === null) return disabled("status unavailable");
+    if (status === "missing") return disabled("status missing");
+    if (status !== "verified" &&
+        !pevOwnTrue(PEV_EXECUTABLE_STATUSES, status)) {
+      return disabled("unrecognized status");
+    }
+    if (box === "member") {
+      var manifest = (gap && gap.manifest) || {};
+      if (pevOwnTrue(PEV_MANIFEST_ACTIVE_STATUSES,
+                     manifest.currentAttemptStatus)) {
+        return disabled("manifest verification active (artifact-level)");
+      }
+      if (!pevHex64(manifest.signatureObjectSha256) ||
+          !pevHex64(manifest.setDigest)) {
+        return disabled("no usable signed manifest object");
+      }
+    }
+    return {
+      omit: false, hasControl: true, evidenceId: evidenceId,
+      labelKind: label.kind, buttonText: label.text,
+      disabled: false, reason: null,
+    };
+  }
+
+  function pevActionBlockHtml(box, index, item, gap, data) {
+    var evaluation = pevEvaluateAction(box, index, item, gap, data);
+    if (evaluation.omit) return "";
+    var html = '<div class="pev-action" data-pev-action-box="' +
+      escHtml(box) + '" data-pev-action-index="' + index + '">';
+    if (evaluation.hasControl) {
+      html += '<span class="btn pev-action-btn" role="button" ' +
+        'tabindex="0" data-pev-action="' +
+        escHtml(box + ":" + index) + '" ' +
+        'data-pev-action-label="' + escHtml(evaluation.labelKind) + '" ' +
+        'data-pev-action-target="' + escHtml(evaluation.evidenceId) + '" ' +
+        'aria-disabled="' + (evaluation.disabled ? "true" : "false") +
+        '">' + escHtml(evaluation.buttonText) + "</span>";
+    }
+    if (evaluation.reason) {
+      html += '<span class="pev-action-reason" data-pev-action-reason="1">' +
+        escHtml(evaluation.reason) + "</span>";
+    }
+    html += "</div>";
+    return html;
+  }
+
+  function pevLookupRow(gap, box, index) {
+    if (!gap || !pevPlainObject(gap)) return null;
+    var group = box === "member" ? gap.members : gap.evidence;
+    if (!group || !Array.isArray(group.items)) return null;
+    var raw = group.items[index];
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+    return raw;
+  }
+
+  function pevCurrentArtifactId() {
+    var art = eligibilityDraft.data && eligibilityDraft.data.artifact;
+    return art && typeof art.id === "string" ? art.id : null;
+  }
+
+  function pevPendingHtml() {
+    if (!pevSubmission) return "";
+    var current = pevCurrentArtifactId();
+    if (!current || current !== pevSubmission.artifactId) return "";
+    var html = '<div class="pev-pending" data-pev-pending="' +
+      escHtml(pevSubmission.state) + '">';
+    if (pevSubmission.state === "uncertain") {
+      html += "<p>Previous verification request is unconfirmed. " +
+        "Retry reuses exactly the same request; discarding lets you " +
+        "start another attempt.</p>";
+      var retryDisabled = !adminTokenHas();
+      html += '<span class="btn pev-retry-btn" role="button" ' +
+        'tabindex="0" data-pev-action-retry="1" aria-disabled="' +
+        (retryDisabled ? "true" : "false") +
+        '">Retry original request</span>';
+      if (retryDisabled) {
+        html += '<span class="pev-action-reason" ' +
+          'data-pev-action-reason="1">Admin Token required</span>';
+      }
+      html += ' <span class="btn pev-discard-btn" role="button" ' +
+        'tabindex="0" data-pev-action-discard="1">Discard</span>';
+    } else {
+      html += "<p>Verification request in progress…</p>";
+    }
+    html += "</div>";
+    return html;
+  }
+
+  function pevNoticeHtml() {
+    if (!pevNotice || !pevNotice.message) return "";
+    return '<div class="pev-notice" data-pev-notice="' +
+      escHtml(pevNotice.kind || "info") + '">' +
+      escHtml(pevNotice.message) + "</div>";
+  }
+
+  function pevConfirmationsHtml() {
+    var current = pevCurrentArtifactId();
+    var rows = "";
+    pevConfirmations.forEach(function (entry) {
+      if (!current || entry.artifactId !== current) return;
+      rows += '<div class="pev-confirmation" ' +
+        'data-pev-confirmation-evidence="' + escHtml(entry.evidenceId) +
+        '" data-pev-confirmation-id="' + escHtml(entry.id) +
+        '" data-pev-confirmation-status="' + escHtml(entry.status) + '">' +
+        "Operation <code>" + escHtml(entry.id) + "</code> &mdash; " +
+        escHtml(entry.status) + "</div>";
+    });
+    if (!rows) return "";
+    return '<div class="pev-confirmations" data-pev-confirmations="1">' +
+      '<h5>Confirmed verification operations</h5>' + rows + "</div>";
+  }
+
+  function pevStatusAreaHtml() {
+    var html = pevNoticeHtml() + pevPendingHtml() + pevConfirmationsHtml();
+    html += '<p class="obs-note pev-static-hint" data-pev-static-hint="1">' +
+      "未完成验证不会跨刷新恢复，如刚中断请先检查操作记录</p>";
+    return html;
+  }
+
+  function refreshPevActionState() {
+    if (!artifactEvidencePerEvidence) return;
+    if (!eligibilityDraft.artifactId || !eligibilityDraft.data) return;
+    renderPerEvidenceVerification(eligibilityDraft.data.perEvidenceGap);
+  }
+
+  function releasePevMaterial() {
+    pevMaterialInflight = null;
+  }
+
+  function pevCancelResponseBody(res) {
+    try {
+      if (res && res.body && typeof res.body.getReader === "function") {
+        var reader = res.body.getReader();
+        if (reader && typeof reader.cancel === "function") {
+          reader.cancel();
+        }
+      } else if (res && res.body && typeof res.body.cancel === "function") {
+        res.body.cancel();
+      }
+    } catch (e) { /* response may already be closed */ }
+  }
+
+  function pevDecodeUtf8(bytes) {
+    if (typeof TextDecoder !== "undefined") {
+      return new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+    }
+    var out = "";
+    for (var i = 0; i < bytes.length; i += 1) {
+      out += String.fromCharCode(bytes[i]);
+    }
+    return decodeURIComponent(escape(out));
+  }
+
+  function pevUtf8ByteLength(text) {
+    var count = 0;
+    for (var i = 0; i < text.length; i += 1) {
+      var code = text.charCodeAt(i);
+      if (code < 0x80) {
+        count += 1;
+      } else if (code < 0x800) {
+        count += 2;
+      } else if (code >= 0xD800 && code <= 0xDBFF &&
+                 i + 1 < text.length) {
+        var next = text.charCodeAt(i + 1);
+        if (next >= 0xDC00 && next <= 0xDFFF) {
+          count += 4;
+          i += 1;
+        } else {
+          count += 3;
+        }
+      } else {
+        count += 3;
+      }
+    }
+    return count;
+  }
+
+  function pevParseJsonObject(text) {
+    if (typeof text !== "string" || !text) return null;
+    try {
+      var parsed = JSON.parse(text);
+      return pevPlainObject(parsed) ? parsed : null;
+    } catch (e) {
+      return null;
+    }
+  }
+
+  function pevReadBoundedResponse(res) {
+    return new Promise(function (resolve, reject) {
+      var rawLength = null;
+      if (res && res.headers && typeof res.headers.get === "function") {
+        rawLength = res.headers.get("Content-Length");
+      }
+      var declared = null;
+      if (rawLength !== null && rawLength !== undefined) {
+        if (typeof rawLength !== "string" ||
+            !/^(0|[1-9][0-9]*)$/.test(rawLength)) {
+          pevCancelResponseBody(res);
+          reject({ invalidResponse: true });
+          return;
+        }
+        declared = parseInt(rawLength, 10);
+        if (!isFinite(declared) || declared < 0 ||
+            declared > PEV_MATERIAL_MAX_BYTES) {
+          pevCancelResponseBody(res);
+          reject({ invalidResponse: true });
+          return;
+        }
+      }
+      if (!res || !res.body ||
+          typeof res.body.getReader !== "function") {
+        reject({ invalidResponse: true });
+        return;
+      }
+      var reader;
+      try {
+        reader = res.body.getReader();
+      } catch (e) {
+        reject({ invalidResponse: true });
+        return;
+      }
+      var chunks = [];
+      var total = 0;
+      var finished = false;
+      function cancelAndReject() {
+        if (finished) return;
+        finished = true;
+        try {
+          if (reader && typeof reader.cancel === "function") {
+            reader.cancel();
+          }
+        } catch (e) { /* ignore */ }
+        chunks = [];
+        reject({ invalidResponse: true });
+      }
+      function finish() {
+        if (finished) return;
+        if (declared !== null && total !== declared) {
+          cancelAndReject();
+          return;
+        }
+        var bytes = new Uint8Array(total);
+        var offset = 0;
+        for (var i = 0; i < chunks.length; i += 1) {
+          bytes.set(chunks[i], offset);
+          offset += chunks[i].length;
+        }
+        var text;
+        try {
+          text = pevDecodeUtf8(bytes);
+        } catch (e) {
+          cancelAndReject();
+          return;
+        }
+        finished = true;
+        resolve({
+          status: res.status,
+          ok: res.ok,
+          text: text,
+          declared: declared,
+        });
+      }
+      function step() {
+        return reader.read().then(function (part) {
+          if (finished) return;
+          if (!part || part.done) {
+            finish();
+            return;
+          }
+          var value = part.value;
+          var piece;
+          if (typeof value === "string") {
+            piece = new TextEncoder().encode(value);
+          } else if (value instanceof Uint8Array) {
+            piece = value;
+          } else if (value && value.buffer) {
+            piece = new Uint8Array(
+              value.buffer, value.byteOffset || 0, value.byteLength);
+          } else {
+            piece = new Uint8Array(value || []);
+          }
+          total += piece.length;
+          if (total > PEV_MATERIAL_MAX_BYTES ||
+              (declared !== null && total > declared)) {
+            cancelAndReject();
+            return;
+          }
+          chunks.push(piece);
+          step();
+        }).catch(function () {
+          cancelAndReject();
+        });
+      }
+      step();
+    });
+  }
+
+  function pevMaterialIsCurrent(record) {
+    return pevMaterialInflight === record &&
+      record.tokenEpoch === pevTokenEpoch &&
+      eligibilityDraft.generation === record.generation &&
+      eligibilityDraft.artifactId === record.artifactId;
+  }
+
+  function pevFinishMaterialFailure(record, notice) {
+    if (pevMaterialInflight === record) pevMaterialInflight = null;
+    if (!notice) return;
+    if (eligibilityDraft.artifactId === record.artifactId &&
+        eligibilityDraft.generation === record.generation &&
+        pevTokenEpoch === record.tokenEpoch &&
+        eligibilityDraft.data) {
+      pevNotice = notice;
+      refreshPevActionState();
+    }
+  }
+
+  function pevExpectedTarget(artifact, record) {
+    return {
+      kind: "evidence",
+      artifactId: artifact.id,
+      evidenceId: record.evidenceId,
+      repositoryUri: artifact.repositoryUri,
+      digest: "sha256:" + record.statementSha256,
+    };
+  }
+
+  function pevTargetMatches(materialTarget, expectedTarget) {
+    if (!pevPlainObject(materialTarget)) return false;
+    return materialTarget.kind === "evidence" &&
+      materialTarget.artifactId === expectedTarget.artifactId &&
+      materialTarget.evidenceId === expectedTarget.evidenceId &&
+      materialTarget.repositoryUri === expectedTarget.repositoryUri &&
+      materialTarget.digest === expectedTarget.digest;
+  }
+
+  function pevSanitizeRequest(material, record, artifact) {
+    var req = material.request;
+    var kind = material.kind;
+    if (!pevPlainObject(req)) return null;
+    if (req.protocolVersion !== "1") return null;
+    if (typeof req.requestId !== "string" ||
+        req.requestId.length < 1 || req.requestId.length > 128) return null;
+    if (req.kind !== kind) return null;
+    if (!pevPlainObject(req.subject) ||
+        req.subject.repositoryUri !== artifact.repositoryUri ||
+        req.subject.digest !== artifact.digest) return null;
+    if (kind === "external-bundle") {
+      if (!pevPlainObject(req.object) || !pevPlainObject(req.statement)) {
+        return null;
+      }
+      var o = req.object;
+      var s = req.statement;
+      if (o.mediaType !== PEV_BUNDLE_MEDIA_TYPE ||
+          o.encoding !== "base64" ||
+          typeof o.bytes !== "string" ||
+          !pevHex64(o.sha256) ||
+          !pevNonNegativeInt(o.sizeBytes)) return null;
+      if (!pevHex64(s.sha256) ||
+          typeof s.predicateType !== "string" ||
+          s.predicateType.length === 0) return null;
+      if (s.sha256 !== record.statementSha256 ||
+          s.predicateType !== record.predicateType) return null;
+      return {
+        protocolVersion: "1",
+        requestId: req.requestId,
+        kind: "external-bundle",
+        object: {
+          mediaType: o.mediaType,
+          encoding: o.encoding,
+          bytes: o.bytes,
+          sha256: o.sha256,
+          sizeBytes: o.sizeBytes,
+        },
+        statement: {
+          sha256: s.sha256,
+          predicateType: s.predicateType,
+        },
+        subject: {
+          repositoryUri: req.subject.repositoryUri,
+          digest: req.subject.digest,
+        },
+      };
+    }
+    if (kind === "crl-observation-manifest") {
+      if (!pevPlainObject(req.object) ||
+          !pevPlainObject(req.statement) ||
+          !pevPlainObject(req.manifest)) return null;
+      var o2 = req.object;
+      var st2 = req.statement;
+      var mf = req.manifest;
+      if (o2.mediaType !== PEV_BUNDLE_MEDIA_TYPE ||
+          !pevHex64(o2.sha256) ||
+          !pevNonNegativeInt(o2.sizeBytes)) return null;
+      if (st2.predicateType !== PEV_MANIFEST_PREDICATE) return null;
+      if (!pevHex64(mf.sha256) ||
+          !pevHex64(mf.setDigest) ||
+          mf.setDigestVersion !== "v1") return null;
+      return {
+        protocolVersion: "1",
+        requestId: req.requestId,
+        kind: "crl-observation-manifest",
+        object: {
+          mediaType: o2.mediaType,
+          sha256: o2.sha256,
+          sizeBytes: o2.sizeBytes,
+        },
+        statement: {
+          predicateType: st2.predicateType,
+        },
+        subject: {
+          repositoryUri: req.subject.repositoryUri,
+          digest: req.subject.digest,
+        },
+        manifest: {
+          sha256: mf.sha256,
+          setDigest: mf.setDigest,
+          setDigestVersion: mf.setDigestVersion,
+        },
+      };
+    }
+    return null;
+  }
+
+  function pevSerializeOperationBody(body) {
+    var hooks = (typeof window !== "undefined" &&
+      window.__CRL_TEST_HOOKS__) ? window.__CRL_TEST_HOOKS__ : null;
+    if (hooks && typeof hooks.serializeOperationBody === "function") {
+      return hooks.serializeOperationBody(body);
+    }
+    return JSON.stringify(body);
+  }
+
+  function pevConfirmationValid(op, target) {
+    if (!pevPlainObject(op)) return false;
+    if (typeof op.id !== "string" || !PEV_OP_ID_RE.test(op.id)) {
+      return false;
+    }
+    if (op.operationType !== "verify-evidence") return false;
+    if (op.targetKind !== "evidence") return false;
+    if (typeof op.status !== "string" ||
+        !pevOwnTrue(PEV_CONFIRMED_STATUSES, op.status)) return false;
+    if (op.targetUri !== target.repositoryUri) return false;
+    if (op.targetDigest !== target.digest) return false;
+    return true;
+  }
+
+  function pevIsPreEnqueueRejection(status, code) {
+    if (typeof code !== "string") return false;
+    if (!pevOwn(PEV_PRE_ENQUEUE_REJECTIONS, status)) return false;
+    var allowed = pevOwnValue(PEV_PRE_ENQUEUE_REJECTIONS, status);
+    return pevOwnTrue(allowed, code);
+  }
+
+  function pevUpsertConfirmation(artifactId, evidenceId, id, status) {
+    var next = [];
+    pevConfirmations.forEach(function (entry) {
+      if (entry.artifactId === artifactId &&
+          entry.evidenceId === evidenceId) return;
+      next.push(entry);
+    });
+    next.push({
+      artifactId: artifactId,
+      evidenceId: evidenceId,
+      id: id,
+      status: status,
+    });
+    while (next.length > 8) next.shift();
+    pevConfirmations = next;
+  }
+
+  function pevRefreshAfterConfirm(record) {
+    var artifactId = record.artifactId;
+    var generation = record.generation;
+    var tokenEpoch = record.tokenEpoch;
+    fetchJSON("/api/v1/artifacts/" + encodeURIComponent(String(artifactId)) +
+              "/operation-eligibility")
+      .then(function (data) {
+        if (eligibilityDraft.artifactId !== artifactId) return;
+        if (eligibilityDraft.generation !== generation) return;
+        if (pevTokenEpoch !== tokenEpoch) return;
+        if (validateEligibilitySnapshot(data)) return;
+        eligibilityDraft.data = data;
+        renderEvidenceCompletionPanel(data);
+      })
+      .catch(function () {
+        // Keep the confirmation summary; refresh failure is not retried.
+      });
+  }
+
+  function pevOnConfirmed(record, operation) {
+    if (pevSubmission === record) pevSubmission = null;
+    record.key = null;
+    record.body = null;
+    pevUpsertConfirmation(
+      record.artifactId, record.evidenceId, operation.id, operation.status);
+    var samePanel = eligibilityDraft.artifactId === record.artifactId &&
+      eligibilityDraft.generation === record.generation &&
+      pevTokenEpoch === record.tokenEpoch &&
+      !!eligibilityDraft.data;
+    if (!samePanel) return;
+    pevNotice = null;
+    refreshPevActionState();
+    pevRefreshAfterConfirm(record);
+  }
+
+  function pevOnUncertain(record) {
+    record.state = "uncertain";
+    record.hadUncertain = true;
+    record.firstPost = false;
+    var samePanel = eligibilityDraft.artifactId === record.artifactId &&
+      eligibilityDraft.generation === record.generation &&
+      pevTokenEpoch === record.tokenEpoch &&
+      !!eligibilityDraft.data;
+    if (samePanel) refreshPevActionState();
+  }
+
+  function pevOnRejectedPreEnqueue(record, code) {
+    if (pevSubmission === record) pevSubmission = null;
+    record.key = null;
+    record.body = null;
+    var samePanel = eligibilityDraft.artifactId === record.artifactId &&
+      eligibilityDraft.generation === record.generation &&
+      pevTokenEpoch === record.tokenEpoch &&
+      !!eligibilityDraft.data;
+    if (!samePanel) return;
+    pevNotice = { kind: "rejected", message: pevErrorNoticeText(code) };
+    refreshPevActionState();
+  }
+
+  function pevSendPost(record) {
+    if (pevSubmission !== record) return;
+    record.state = "post_inflight";
+    var token = adminTokenStore.token;
+    if (!token) {
+      pevOnUncertain(record);
+      return;
+    }
+    record.tokenEpoch = pevTokenEpoch;
+    fetch("/api/v1/operations", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "X-CRL-Admin-Token": token,
+        "Idempotency-Key": record.key,
+      },
+      credentials: "omit",
+      cache: "no-store",
+      redirect: "error",
+      body: record.body,
+    }).then(function (res) {
+      var status = Number(res && res.status);
+      return pevReadBoundedResponse(res).then(function (read) {
+        return { status: status, text: read.text };
+      });
+    }).then(function (resp) {
+      if (pevSubmission !== record) return;
+      if (resp.status >= 200 && resp.status < 300) {
+        var obj = pevParseJsonObject(resp.text);
+        if (obj && pevConfirmationValid(obj, record.target)) {
+          pevOnConfirmed(record, obj);
+        } else {
+          pevOnUncertain(record);
+        }
+        return;
+      }
+      var errObj = pevParseJsonObject(resp.text);
+      var code = (errObj && pevPlainObject(errObj.error) &&
+        typeof errObj.error.code === "string")
+        ? errObj.error.code : null;
+      if (record.firstPost && !record.hadUncertain &&
+          pevIsPreEnqueueRejection(resp.status, code)) {
+        pevOnRejectedPreEnqueue(record, code);
+      } else {
+        pevOnUncertain(record);
+      }
+    }).catch(function () {
+      if (pevSubmission !== record) return;
+      pevOnUncertain(record);
+    });
+  }
+
+  function startPevAction(box, index) {
+    if (!eligibilityDraft.data || !eligibilityDraft.artifactId) return;
+    if (pevSubmission || pevMaterialInflight) return;
+    var data = eligibilityDraft.data;
+    var gap = data.perEvidenceGap;
+    var artifact = data.artifact;
+    var item = pevLookupRow(gap, box, index);
+    if (!item) return;
+    var evaluation = pevEvaluateAction(box, index, item, gap, data);
+    if (evaluation.omit || !evaluation.hasControl || evaluation.disabled) {
+      return;
+    }
+    if (!artifact || typeof artifact.id !== "string" ||
+        typeof artifact.repositoryUri !== "string" ||
+        typeof artifact.digest !== "string" ||
+        typeof item.evidenceId !== "string" ||
+        typeof item.statementSha256 !== "string" ||
+        typeof item.predicateType !== "string") {
+      pevNotice = { kind: "stale", message: "material incompatible/stale" };
+      refreshPevActionState();
+      return;
+    }
+    pevMaterialSeq += 1;
+    var record = {
+      seq: pevMaterialSeq,
+      tokenEpoch: pevTokenEpoch,
+      generation: eligibilityDraft.generation,
+      artifactId: artifact.id,
+      repositoryUri: artifact.repositoryUri,
+      artifactDigest: artifact.digest,
+      evidenceId: item.evidenceId,
+      statementSha256: item.statementSha256,
+      predicateType: item.predicateType,
+      box: box,
+      index: index,
+    };
+    pevMaterialInflight = record;
+    pevNotice = null;
+    refreshPevActionState();
+    var token = adminTokenStore.token;
+    var url = "/api/v1/evidence/" + encodeURIComponent(record.evidenceId) +
+      "/verification-request";
+    fetch(url, {
+      method: "GET",
+      headers: { "X-CRL-Admin-Token": token },
+      credentials: "omit",
+      cache: "no-store",
+      redirect: "error",
+    }).then(function (res) {
+      if (!pevMaterialIsCurrent(record)) {
+        pevCancelResponseBody(res);
+        throw { stale: true };
+      }
+      var status = Number(res && res.status);
+      return pevReadBoundedResponse(res).then(function (read) {
+        if (!pevMaterialIsCurrent(record)) throw { stale: true };
+        return { status: status, text: read.text };
+      });
+    }).then(function (resp) {
+      if (!pevMaterialIsCurrent(record)) return;
+      if (resp.status !== 200) {
+        var errObj = pevParseJsonObject(resp.text);
+        var code = (errObj && pevPlainObject(errObj.error) &&
+          typeof errObj.error.code === "string")
+          ? errObj.error.code : null;
+        pevFinishMaterialFailure(record, {
+          kind: "error",
+          message: pevErrorNoticeText(code),
+        });
+        return;
+      }
+      var material = pevParseJsonObject(resp.text);
+      if (!material) {
+        pevFinishMaterialFailure(record, {
+          kind: "error", message: pevGenericErrorText(),
+        });
+        return;
+      }
+      if (material.available === false) {
+        pevFinishMaterialFailure(record, {
+          kind: "unavailable",
+          message: pevMaterialUnavailableText(material.reasonCode),
+        });
+        return;
+      }
+      if (material.available !== true) {
+        pevFinishMaterialFailure(record, {
+          kind: "error", message: pevGenericErrorText(),
+        });
+        return;
+      }
+      var currentData = eligibilityDraft.data;
+      var currentArt = currentData && currentData.artifact;
+      var currentGap = currentData && currentData.perEvidenceGap;
+      var currentItem = pevLookupRow(currentGap, record.box, record.index);
+      if (!currentArt ||
+          currentArt.id !== record.artifactId ||
+          currentArt.repositoryUri !== record.repositoryUri ||
+          currentArt.digest !== record.artifactDigest ||
+          !currentItem ||
+          currentItem.evidenceId !== record.evidenceId ||
+          currentItem.statementSha256 !== record.statementSha256 ||
+          currentItem.predicateType !== record.predicateType) {
+        pevFinishMaterialFailure(record, {
+          kind: "stale", message: "material incompatible/stale",
+        });
+        return;
+      }
+      var expectedTarget = pevExpectedTarget(currentArt, record);
+      if (!pevTargetMatches(material.target, expectedTarget)) {
+        pevFinishMaterialFailure(record, {
+          kind: "stale", message: "material incompatible/stale",
+        });
+        return;
+      }
+      var sanitized = pevSanitizeRequest(material, record, currentArt);
+      if (!sanitized) {
+        pevFinishMaterialFailure(record, {
+          kind: "error",
+          message: "Material response was invalid; nothing was submitted.",
+        });
+        return;
+      }
+      var body = {
+        operationType: "verify-evidence",
+        target: expectedTarget,
+        request: sanitized,
+      };
+      var bodyText;
+      try {
+        bodyText = pevSerializeOperationBody(body);
+      } catch (e) {
+        bodyText = null;
+      }
+      if (typeof bodyText !== "string") {
+        pevFinishMaterialFailure(record, {
+          kind: "error", message: pevGenericErrorText(),
+        });
+        return;
+      }
+      var byteLength = pevUtf8ByteLength(bodyText);
+      if (byteLength < 0 || byteLength > PEV_MATERIAL_MAX_BYTES) {
+        pevFinishMaterialFailure(record, {
+          kind: "error",
+          message: "The request is too large to submit.",
+        });
+        return;
+      }
+      pevMaterialInflight = null;
+      var key;
+      try {
+        key = generateIdempotencyKey();
+      } catch (e) {
+        pevNotice = { kind: "error", message: pevGenericErrorText() };
+        refreshPevActionState();
+        return;
+      }
+      var pending = {
+        state: "post_inflight",
+        firstPost: true,
+        hadUncertain: false,
+        key: key,
+        body: bodyText,
+        target: expectedTarget,
+        artifactId: record.artifactId,
+        evidenceId: record.evidenceId,
+        generation: eligibilityDraft.generation,
+        tokenEpoch: pevTokenEpoch,
+        seq: nextSubmitSeq(),
+      };
+      pevSubmission = pending;
+      pevNotice = null;
+      refreshPevActionState();
+      pevSendPost(pending);
+    }).catch(function (err) {
+      if (err && err.stale) {
+        if (pevMaterialInflight === record) pevMaterialInflight = null;
+        return;
+      }
+      if (!pevMaterialIsCurrent(record)) return;
+      pevFinishMaterialFailure(record, {
+        kind: "error", message: pevGenericErrorText(),
+      });
+    });
+  }
+
+  function retryPevUncertain() {
+    if (!pevSubmission || pevSubmission.state !== "uncertain") return;
+    if (!adminTokenHas()) return;
+    if (!eligibilityDraft.data ||
+        eligibilityDraft.artifactId !== pevSubmission.artifactId) return;
+    pevSubmission.generation = eligibilityDraft.generation;
+    pevSubmission.tokenEpoch = pevTokenEpoch;
+    pevSubmission.state = "post_inflight";
+    pevNotice = null;
+    refreshPevActionState();
+    pevSendPost(pevSubmission);
+  }
+
+  function discardPevUncertain() {
+    if (!pevSubmission || pevSubmission.state !== "uncertain") return;
+    pevSubmission.key = null;
+    pevSubmission.body = null;
+    pevSubmission = null;
+    pevNotice = null;
+    refreshPevActionState();
+  }
+
+  function handlePerEvidenceActionClick(e) {
+    if (!artifactEvidencePerEvidence) return;
+    var retry = drillDownClosest(
+      e && e.target, artifactEvidencePerEvidence, "data-pev-action-retry");
+    if (retry) {
+      if (e && e.preventDefault) e.preventDefault();
+      retryPevUncertain();
+      return;
+    }
+    var discard = drillDownClosest(
+      e && e.target, artifactEvidencePerEvidence, "data-pev-action-discard");
+    if (discard) {
+      if (e && e.preventDefault) e.preventDefault();
+      discardPevUncertain();
+      return;
+    }
+    var btn = drillDownClosest(
+      e && e.target, artifactEvidencePerEvidence, "data-pev-action");
+    if (!btn) return;
+    var value = btn.getAttribute("data-pev-action");
+    if (typeof value !== "string") return;
+    var match = /^(member|evidence):(\d+)$/.exec(value);
+    if (!match) return;
+    if (e && e.preventDefault) e.preventDefault();
+    startPevAction(match[1], parseInt(match[2], 10));
+  }
+
+  function handlePerEvidenceActionKeydown(e) {
+    if (!e || !artifactEvidencePerEvidence) return;
+    if (e.key !== "Enter" && e.key !== " " && e.key !== "Spacebar") return;
+    var target = null;
+    var attrs = ["data-pev-action-retry", "data-pev-action-discard",
+                 "data-pev-action"];
+    for (var i = 0; i < attrs.length; i += 1) {
+      var found = drillDownClosest(
+        e.target, artifactEvidencePerEvidence, attrs[i]);
+      if (found) { target = found; break; }
+    }
+    if (!target) return;
+    if (e.preventDefault) e.preventDefault();
+    handlePerEvidenceActionClick({ target: target });
+  }
+
+  function pevDebugState() {
+    return {
+      pendingState: pevSubmission ? pevSubmission.state : null,
+      pendingUncertain: !!(pevSubmission &&
+        pevSubmission.state === "uncertain"),
+      pendingKeyPresent: !!(pevSubmission &&
+        typeof pevSubmission.key === "string" &&
+        pevSubmission.key.length > 0),
+      pendingBodyPresent: !!(pevSubmission &&
+        typeof pevSubmission.body === "string" &&
+        pevSubmission.body.length > 0),
+      materialState: pevMaterialInflight ? "inflight" : "idle",
+      tokenEpoch: pevTokenEpoch,
+      confirmationSummary: pevConfirmations.map(function (entry) {
+        return {
+          artifactId: entry.artifactId,
+          evidenceId: entry.evidenceId,
+          id: entry.id,
+          status: entry.status,
+        };
+      }),
+    };
+  }
+
   function renderPerEvidenceVerification(gap) {
     if (!artifactEvidencePerEvidence) return;
     var shapeError = validatePerEvidenceGap(gap);
@@ -2616,6 +3763,8 @@
         html += pevField("errorCode", prefix + "errorCode",
           pevText(item.errorCode));
         html += "</dl></details>";
+        html += pevActionBlockHtml(
+          "member", index, item, gap, eligibilityDraft.data);
       });
     }
 
@@ -2661,6 +3810,8 @@
         html += pevField("setDigest", prefix + "setDigest",
           pevDigestHtml(item.setDigest, prefix + "setDigest"));
         html += "</dl></details>";
+        html += pevActionBlockHtml(
+          "evidence", index, item, gap, eligibilityDraft.data);
       });
     }
 
@@ -2697,7 +3848,9 @@
       pevText(gap.latestVerifiedObservedAt));
     html += pevField("latestObservedAt", "latestObservedAt",
       pevText(gap.latestObservedAt));
-    html += "</dl></div>";
+    html += "</dl>";
+    html += pevStatusAreaHtml();
+    html += "</div>";
     artifactEvidencePerEvidence.innerHTML = html;
   }
 
@@ -3995,6 +5148,8 @@
   if (artifactEvidencePerEvidence && artifactEvidencePerEvidence.addEventListener) {
     artifactEvidencePerEvidence.addEventListener("click", handlePerEvidenceCopyClick);
     artifactEvidencePerEvidence.addEventListener("keydown", handlePerEvidenceCopyKeydown);
+    artifactEvidencePerEvidence.addEventListener("click", handlePerEvidenceActionClick);
+    artifactEvidencePerEvidence.addEventListener("keydown", handlePerEvidenceActionKeydown);
   }
 
   // ---- sync status page -------------------------------------------------
@@ -5054,6 +6209,28 @@
 
   // ---- init -------------------------------------------------------------
 
+  if (typeof window !== "undefined" && window.addEventListener) {
+    window.addEventListener("beforeunload", function (event) {
+      var pendingActive = !!(pevSubmission &&
+        (pevSubmission.state === "post_inflight" ||
+         pevSubmission.state === "uncertain"));
+      if (!pendingActive && !pevMaterialInflight) return;
+      if (event && typeof event.preventDefault === "function") {
+        event.preventDefault();
+      }
+      if (event) {
+        event.returnValue =
+          "An unconfirmed verification request will not be recovered.";
+      }
+    });
+    window.addEventListener("unload", function () {
+      pevSubmission = null;
+      releasePevMaterial();
+      pevConfirmations = [];
+      pevNotice = null;
+    });
+  }
+
   adminTokenRestore();
   if (adminTokenHas() && adminTokenSetButton) adminTokenSetButton.className = "btn hidden";
   if (adminTokenHas() && adminTokenClearButton) adminTokenClearButton.className = "btn";
@@ -5156,6 +6333,7 @@
       renderEvidenceScope: renderEvidenceScope,
       renderEvidenceGaps: renderEvidenceGaps,
       renderPerEvidenceVerification: renderPerEvidenceVerification,
+      pevDebugState: pevDebugState,
       renderEvidenceOperations: renderEvidenceOperations,
       renderEvidenceOperationAction: renderEvidenceOperationAction,
       renderSyncEvidenceAction: renderSyncEvidenceAction,

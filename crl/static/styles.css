@@ -898,3 +898,61 @@ footer {
   text-align: left;
   padding: 0.75rem;
 }
+
+/* ---- Per-evidence verification actions (Phase 4B) --------------------- */
+
+.pev-action {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.5rem;
+  margin: 0.25rem 0 0.6rem 0;
+}
+
+.pev-action-btn {
+  font-size: 0.8rem;
+  padding: 0.25rem 0.75rem;
+}
+
+.pev-action-btn[aria-disabled="true"] {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+
+.pev-action-reason {
+  font-size: 0.78rem;
+  color: var(--color-muted);
+}
+
+.pev-pending,
+.pev-notice,
+.pev-confirmations {
+  margin: 0.6rem 0;
+  padding: 0.5rem 0.75rem;
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius);
+  background: #f8f9fa;
+  font-size: 0.82rem;
+}
+
+.pev-notice[data-pev-notice="error"],
+.pev-notice[data-pev-notice="stale"],
+.pev-notice[data-pev-notice="unavailable"],
+.pev-pending[data-pev-pending="uncertain"] {
+  border-color: var(--color-warning);
+  background: #fff8e6;
+}
+
+.pev-notice[data-pev-notice="rejected"] {
+  border-color: var(--color-warning);
+  background: #fff4e5;
+}
+
+.pev-confirmation {
+  margin: 0.2rem 0;
+  word-break: break-word;
+}
+
+.pev-static-hint {
+  margin-top: 0.6rem;
+}
