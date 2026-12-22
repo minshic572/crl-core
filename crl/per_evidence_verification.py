@@ -674,7 +674,8 @@ def derive_manifest_bundle(raw: bytes) -> dict[str, Any]:
             raise ValueError
         payload = base64.b64decode(payload_encoded.encode("ascii"), validate=True)
         statement = json.loads(payload.decode("utf-8"))
-    except (ValueError, TypeError, KeyError, UnicodeDecodeError, binascii.Error):
+    except (ValueError, TypeError, KeyError, UnicodeDecodeError,
+            binascii.Error, RecursionError):
         raise PerEvidenceRequestError(
             "manifest_object_invalid", "signed manifest object is invalid") from None
     if not isinstance(statement, dict):
@@ -701,16 +702,20 @@ def derive_manifest_bundle(raw: bytes) -> dict[str, Any]:
         members = extract_manifest_members(predicate)
     except PerEvidenceRequestError:
         raise
-    return {
-        "statementSha256": sha256_hex(payload),
-        "predicateType": statement.get("predicateType"),
-        "manifestSha256": compute_manifest_sha256(predicate),
-        "setDigest": compute_set_digest_v1(members),
-        "setDigestVersion": SET_DIGEST_VERSION_V1,
-        "subjectName": name,
-        "subjectDigestHex": digest["sha256"],
-        "members": members,
-    }
+    try:
+        return {
+            "statementSha256": sha256_hex(payload),
+            "predicateType": statement.get("predicateType"),
+            "manifestSha256": compute_manifest_sha256(predicate),
+            "setDigest": compute_set_digest_v1(members),
+            "setDigestVersion": SET_DIGEST_VERSION_V1,
+            "subjectName": name,
+            "subjectDigestHex": digest["sha256"],
+            "members": members,
+        }
+    except RecursionError:
+        raise PerEvidenceRequestError(
+            "manifest_object_invalid", "signed manifest object is invalid") from None
 
 
 def validate_request_against_target(
@@ -1378,6 +1383,139 @@ def select_signed_manifest_object(
         (artifact_id, subject_uri, subject_digest_hex, manifest_sha256,
          set_digest, set_digest_version),
     ).fetchone()
+
+
+def select_latest_signed_manifest_candidate(
+    conn: sqlite3.Connection, artifact_id: str, *,
+    subject_uri: str,
+    subject_digest_hex: str,
+    set_digest: str,
+    set_digest_version: str = SET_DIGEST_VERSION_V1,
+) -> sqlite3.Row | None:
+    return conn.execute(
+        """
+        SELECT * FROM signed_manifest_objects
+        WHERE artifact_id = ? AND subject_uri = ?
+          AND subject_digest_hex = ?
+          AND set_digest = ? AND set_digest_version = ?
+        ORDER BY created_at DESC, id DESC LIMIT 1
+        """,
+        (artifact_id, subject_uri, subject_digest_hex, set_digest,
+         set_digest_version),
+    ).fetchone()
+
+
+def has_active_verify_evidence_operation(
+    conn: sqlite3.Connection, artifact_id: str, evidence_id: str,
+) -> bool:
+    rows = conn.execute(
+        """
+        SELECT request_json FROM operations
+        WHERE operation_type = 'verify-evidence'
+          AND status IN ('queued', 'running')
+          AND target_kind = 'evidence' AND target_id = ?
+        """,
+        (artifact_id,),
+    ).fetchall()
+    for row in rows:
+        raw = row["request_json"]
+        if not isinstance(raw, str) or not raw:
+            continue
+        try:
+            payload = json.loads(raw)
+        except (ValueError, TypeError, RecursionError):
+            continue
+        if not isinstance(payload, dict):
+            continue
+        target = payload.get("target")
+        if isinstance(target, dict) and target.get("evidenceId") == evidence_id:
+            return True
+    return False
+
+
+def validate_external_bundle_binding(
+    raw: bytes,
+    *,
+    repository_uri: str,
+    artifact_digest_hex: str,
+    predicate_type: str,
+    statement_sha256: str,
+) -> str | None:
+    try:
+        bundle = json.loads(raw.decode("utf-8"))
+    except (ValueError, UnicodeDecodeError, RecursionError):
+        return "evidence_bundle_invalid"
+    if not isinstance(bundle, dict):
+        return "evidence_bundle_invalid"
+    if bundle.get("mediaType") != BUNDLE_MEDIA_TYPE:
+        return "evidence_bundle_invalid"
+    envelope = bundle.get("dsseEnvelope")
+    if not isinstance(envelope, dict):
+        return "evidence_bundle_invalid"
+    if envelope.get("payloadType") != "application/vnd.in-toto+json":
+        return "evidence_bundle_invalid"
+    payload_encoded = envelope.get("payload")
+    if not isinstance(payload_encoded, str) or not payload_encoded:
+        return "evidence_bundle_invalid"
+    try:
+        payload = base64.b64decode(
+            payload_encoded.encode("ascii"), validate=True)
+    except (ValueError, TypeError, UnicodeEncodeError, binascii.Error):
+        return "evidence_bundle_invalid"
+    if not payload:
+        return "evidence_bundle_invalid"
+    signatures = envelope.get("signatures")
+    if not isinstance(signatures, list) or not signatures:
+        return "evidence_bundle_invalid"
+    for item in signatures:
+        if not isinstance(item, dict):
+            return "evidence_bundle_invalid"
+        sig = item.get("sig")
+        if not isinstance(sig, str) or not sig:
+            return "evidence_bundle_invalid"
+        try:
+            decoded_sig = base64.b64decode(
+                sig.encode("ascii"), validate=True)
+        except (ValueError, TypeError, UnicodeEncodeError, binascii.Error):
+            return "evidence_bundle_invalid"
+        if not decoded_sig:
+            return "evidence_bundle_invalid"
+        if "keyid" in item and not isinstance(item.get("keyid"), str):
+            return "evidence_bundle_invalid"
+    if sha256_hex(payload) != statement_sha256:
+        return "evidence_statement_mismatch"
+    try:
+        statement = json.loads(payload.decode("utf-8"))
+    except (ValueError, UnicodeDecodeError, RecursionError):
+        return "evidence_bundle_invalid"
+    if not isinstance(statement, dict):
+        return "evidence_bundle_invalid"
+    if statement.get("predicateType") != predicate_type:
+        return "evidence_payload_predicate_mismatch"
+    subjects = statement.get("subject")
+    if not isinstance(subjects, list) or not subjects:
+        return "evidence_payload_subject_mismatch"
+    expected_name = (
+        repository_uri[len("oci://"):]
+        if repository_uri.startswith("oci://") else repository_uri
+    )
+    digests_by_name: dict[str, set[str]] = {}
+    for subject in subjects:
+        if not isinstance(subject, dict):
+            return "evidence_payload_subject_mismatch"
+        name = subject.get("name")
+        digest = subject.get("digest")
+        if not isinstance(name, str) or not isinstance(digest, dict):
+            return "evidence_payload_subject_mismatch"
+        digest_sha = digest.get("sha256")
+        if not is_hex64(digest_sha):
+            return "evidence_payload_subject_mismatch"
+        digests_by_name.setdefault(name, set()).add(digest_sha)
+    if any(len(values) != 1 for values in digests_by_name.values()):
+        return "evidence_payload_subject_mismatch"
+    if digests_by_name.get(expected_name) != {artifact_digest_hex}:
+        return "evidence_payload_subject_mismatch"
+    return None
 
 
 MANIFEST_PENDING = "pending"

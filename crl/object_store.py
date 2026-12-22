@@ -22,11 +22,25 @@ import os
 import re
 import sqlite3
 import tempfile
+import time
 from datetime import datetime, timezone
 from pathlib import Path
+from typing import Any
 
 # Matches 64 lowercase hex characters — the only valid SHA-256 hex form.
 _DIGEST_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
+
+
+class BoundedObjectReadError(ValueError):
+    """A bounded read stopped with a stable failure code."""
+
+    def __init__(self, code: str):
+        self.code = code
+        super().__init__(code)
+
+
+class ObjectReadTimeout(TimeoutError):
+    """A bounded object read crossed its deadline."""
 
 
 def _validate_digest_hex(digest_hex: str) -> str:
@@ -177,6 +191,86 @@ class ObjectStore:
         if hashlib.sha256(data).hexdigest() != digest_hex:
             raise ValueError("stored object corrupted — digest mismatch on read")
         return data
+
+    def read_bounded(
+        self,
+        digest_hex: str,
+        *,
+        max_bytes: int,
+        declared_size: int | None = None,
+        deadline_at: float | None = None,
+        clock: Any = None,
+        chunk_size: int = 65_536,
+    ) -> bytes:
+        """Bounded, deadline-aware object read with pre-read stat checks."""
+        if not isinstance(max_bytes, int) or isinstance(max_bytes, bool) \
+                or max_bytes < 0:
+            raise ValueError("max_bytes must be a non-negative integer")
+        if declared_size is not None and (
+                not isinstance(declared_size, int)
+                or isinstance(declared_size, bool) or declared_size < 0):
+            raise ValueError("declared_size must be a non-negative integer")
+        if not isinstance(chunk_size, int) or isinstance(chunk_size, bool) \
+                or chunk_size <= 0:
+            raise ValueError("chunk_size must be a positive integer")
+        now = clock if callable(clock) else time.monotonic
+
+        def _check_deadline() -> None:
+            if deadline_at is not None and now() >= deadline_at:
+                raise ObjectReadTimeout()
+
+        _validate_digest_hex(digest_hex)
+        target = self._object_path(digest_hex)
+        _check_deadline()
+        if declared_size is not None and declared_size > max_bytes:
+            raise BoundedObjectReadError("too_large")
+        try:
+            if not target.is_file():
+                raise BoundedObjectReadError("missing")
+            stat_result = target.stat()
+        except FileNotFoundError:
+            raise BoundedObjectReadError("missing") from None
+        _check_deadline()
+        if not target.is_file():
+            raise BoundedObjectReadError("missing")
+        if stat_result.st_size > max_bytes:
+            raise BoundedObjectReadError("too_large")
+        if declared_size is not None \
+                and stat_result.st_size != declared_size:
+            raise BoundedObjectReadError("mismatch")
+        try:
+            fd = os.open(str(target), os.O_RDONLY)
+        except FileNotFoundError:
+            raise BoundedObjectReadError("missing") from None
+        hasher = hashlib.sha256()
+        chunks: list[bytes] = []
+        total = 0
+        try:
+            while True:
+                _check_deadline()
+                chunk = os.read(fd, chunk_size)
+                if not chunk:
+                    break
+                total += len(chunk)
+                if total > max_bytes:
+                    raise BoundedObjectReadError("too_large")
+                if declared_size is not None and total > declared_size:
+                    raise BoundedObjectReadError("mismatch")
+                hasher.update(chunk)
+                chunks.append(chunk)
+            _check_deadline()
+        finally:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        if total > max_bytes:
+            raise BoundedObjectReadError("too_large")
+        if declared_size is not None and total != declared_size:
+            raise BoundedObjectReadError("mismatch")
+        if hasher.hexdigest() != digest_hex:
+            raise BoundedObjectReadError("mismatch")
+        return b"".join(chunks)
 
     def exists(self, digest_hex: str) -> bool:
         """Return ``True`` when the object exists in the store."""

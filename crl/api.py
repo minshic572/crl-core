@@ -50,6 +50,7 @@ import hashlib
 import json
 import os
 import re
+import select
 import socket
 import sys
 import threading
@@ -82,7 +83,11 @@ from .application_identity import (
 )
 from .validation import validate_commit_sha
 from .validation import validate_sha256_digest_hex
-from .object_store import ObjectStore
+from .object_store import (
+    BoundedObjectReadError,
+    ObjectReadTimeout,
+    ObjectStore,
+)
 from . import policy as policy_mod
 from .policy import policy_bundle_digest
 from .policy_validation import (
@@ -262,6 +267,18 @@ _UPSTREAM_ORIGIN_DECLARATIONS_SUFFIX = "/upstream-origin-declarations"
 _ORIGIN_PATHS_SUFFIX = "/origin-paths"
 # v0.1 scope-discovery-sync — Artifact-level external-evidence sync (write).
 _SYNC_EVIDENCE_SUFFIX = "/sync-evidence"
+_MATERIAL_REQUEST_SUFFIX = "/verification-request"
+
+
+def _material_route_segment(path: str) -> str | None:
+    if not path.startswith(_EVIDENCE_SUB_ROUTES_PREFIX) \
+            or not path.endswith(_MATERIAL_REQUEST_SUFFIX):
+        return None
+    segment = path[_EVIDENCE_SUB_ROUTES_PREFIX_LEN:
+                   -len(_MATERIAL_REQUEST_SUFFIX)]
+    if not segment or "/" in segment:
+        return None
+    return segment
 
 # SLSA Provenance read-only API (docs/SLSA-PROVENANCE-READ-API-DESIGN.md).
 _PROVENANCE_PREFIX = "/api/v1/provenance/"
@@ -365,6 +382,14 @@ _LINK_STATUS_VALUES = frozenset(
 _COMMIT_SHA_40_64_RE = re.compile(r"^[0-9a-f]{40}$|^[0-9a-f]{64}$")
 
 ENQUEUE_TOTAL_DEADLINE_SECONDS = 30.0
+MATERIAL_TOTAL_DEADLINE_SECONDS = 10.0
+MATERIAL_WRITE_STALL_SECONDS = 2.0
+MATERIAL_RESPONSE_MAX_BYTES = 24 * 1024 * 1024
+MATERIAL_WRITE_CHUNK_BYTES = 64 * 1024
+
+
+class _MaterialTimeout(Exception):
+    pass
 
 
 def _enqueue_clock() -> float:
@@ -577,7 +602,8 @@ class _Handler(ReadDeadlineHandlerMixin, BaseHTTPRequestHandler):
 
     def _route(self, method: str) -> None:
         body = method in ("GET", "POST")
-        path = self.path.split("?")[0].rstrip("/") or "/"
+        raw_path = self.path.split("?")[0]
+        path = raw_path.rstrip("/") or "/"
 
         # Sub-routes of /api/v1/operations/ allow POST for cancel.
         # Check this before the exact-path lookup so
@@ -647,9 +673,16 @@ class _Handler(ReadDeadlineHandlerMixin, BaseHTTPRequestHandler):
             self._static("app.js", body)
         else:
             # Evidence detail: /api/v1/evidence/{id}
+            # Material request: /api/v1/evidence/{evidenceId}/verification-request
             if (path.startswith(_EVIDENCE_SUB_ROUTES_PREFIX)
                     and len(path) > _EVIDENCE_SUB_ROUTES_PREFIX_LEN):
-                self._evidence_detail(path[_EVIDENCE_SUB_ROUTES_PREFIX_LEN:], body)
+                material_segment = _material_route_segment(raw_path)
+                if material_segment is not None:
+                    self._evidence_verification_request(
+                        material_segment, body)
+                else:
+                    self._evidence_detail(
+                        path[_EVIDENCE_SUB_ROUTES_PREFIX_LEN:], body)
             # Artifact vulnerabilities: /api/v1/artifacts/{artifactId}/vulnerabilities
             elif (path.startswith(_ARTIFACTS_SUB_ROUTES_PREFIX)
                   and path.endswith(_VULNERABILITIES_SUFFIX)
@@ -2168,6 +2201,323 @@ class _Handler(ReadDeadlineHandlerMixin, BaseHTTPRequestHandler):
             "downloadAvailable": False,
         }
         self._json_response(200, detail, body)
+
+    # ---- per-evidence verification material (Phase 4A) ------------------
+
+    def _evidence_verification_request(
+        self, raw_segment: str, body: bool,
+    ) -> None:
+        _require_admin_token(self)
+        evidence_id = unquote(raw_segment)
+        _validate_material_evidence_id(evidence_id)
+        accepted_at = getattr(self, "_request_accepted_at", None)
+        if accepted_at is None:
+            accepted_at = _enqueue_clock()
+        deadline_at = accepted_at + MATERIAL_TOTAL_DEADLINE_SECONDS
+        try:
+            self._check_material_deadline(deadline_at)
+            payload = self._prepare_material(evidence_id, deadline_at)
+            self._check_material_deadline(deadline_at)
+            raw = _json_bytes(payload)
+            self._check_material_deadline(deadline_at)
+            if len(raw) > MATERIAL_RESPONSE_MAX_BYTES:
+                raw = json.dumps(
+                    {
+                        "available": False,
+                        "reasonCode": "material_response_too_large",
+                    },
+                    ensure_ascii=False, indent=2, allow_nan=False,
+                ).encode("utf-8")
+                self._check_material_deadline(deadline_at)
+            self._check_material_deadline(deadline_at)
+            self._send_material_response(200, raw, body, deadline_at)
+        except _MaterialTimeout:
+            self._send_material_timeout(body)
+        except _HttpError as exc:
+            self._send_material_error_if_time(exc, body, deadline_at)
+        except Exception:
+            self._send_material_failure_if_time(body, deadline_at)
+
+    def _check_material_deadline(self, deadline_at: float | None) -> None:
+        if deadline_at is not None and _enqueue_clock() >= deadline_at:
+            raise _MaterialTimeout()
+
+    def _set_material_write_timeout(self, deadline_at: float | None) -> None:
+        if deadline_at is None:
+            timeout = MATERIAL_WRITE_STALL_SECONDS
+        else:
+            remaining = deadline_at - _enqueue_clock()
+            if remaining <= 0:
+                raise _MaterialTimeout()
+            timeout = min(remaining, MATERIAL_WRITE_STALL_SECONDS)
+        if timeout <= 0:
+            raise _MaterialTimeout()
+        self.connection.settimeout(timeout)
+
+    def _write_material_bytes(
+        self, data: bytes, deadline_at: float | None,
+    ) -> None:
+        sock = self.connection
+        try:
+            previous_timeout = sock.gettimeout()
+        except OSError:
+            previous_timeout = None
+        view = memoryview(data)
+        offset = 0
+        stall_deadline: float | None = None
+        try:
+            sock.setblocking(False)
+            while offset < len(view):
+                now = _enqueue_clock()
+                if deadline_at is not None and now >= deadline_at:
+                    raise _MaterialTimeout()
+                if stall_deadline is None:
+                    stall_deadline = now + MATERIAL_WRITE_STALL_SECONDS
+                waits = [stall_deadline - now]
+                if deadline_at is not None:
+                    waits.append(deadline_at - now)
+                wait_for = min(waits)
+                if wait_for <= 0:
+                    raise _MaterialTimeout()
+                _, writable, _ = select.select([], [sock], [], wait_for)
+                if not writable:
+                    now = _enqueue_clock()
+                    if deadline_at is not None and now >= deadline_at:
+                        raise _MaterialTimeout()
+                    if now >= stall_deadline:
+                        raise _MaterialTimeout()
+                    continue
+                try:
+                    sent = sock.send(
+                        view[offset:offset + MATERIAL_WRITE_CHUNK_BYTES])
+                except (BlockingIOError, InterruptedError):
+                    sent = 0
+                if sent == 0:
+                    raise ConnectionResetError("material response closed")
+                offset += sent
+                stall_deadline = _enqueue_clock() + MATERIAL_WRITE_STALL_SECONDS
+        finally:
+            try:
+                sock.settimeout(previous_timeout)
+            except OSError:
+                pass
+
+    def _send_material_response(
+        self, status: int, raw: bytes, body: bool,
+        deadline_at: float | None,
+    ) -> None:
+        if deadline_at is not None:
+            self._check_material_deadline(deadline_at)
+        try:
+            self._set_material_write_timeout(deadline_at)
+        except _MaterialTimeout:
+            raise
+        except OSError:
+            self._abort_connection()
+            return
+        try:
+            self.send_response(status)
+            self.send_header(
+                "Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(raw)))
+            self._security_headers()
+            self._set_material_write_timeout(deadline_at)
+        except _MaterialTimeout:
+            self._headers_buffer = []
+            raise
+        except OSError:
+            self._headers_buffer = []
+            self._abort_connection()
+            return
+        try:
+            self.end_headers()
+        except (OSError, TimeoutError):
+            self._abort_connection()
+            return
+        if body and raw:
+            try:
+                self._write_material_bytes(raw, deadline_at)
+            except (_MaterialTimeout, OSError, TimeoutError):
+                self._abort_connection()
+
+    def _send_material_timeout(self, body: bool) -> None:
+        payload = _error_body(
+            "material_timeout",
+            "verification material preparation timed out")
+        try:
+            self._send_material_response(503, payload, body, None)
+        except Exception:
+            self._abort_connection()
+
+    def _send_material_error_if_time(
+        self, exc: _HttpError, body: bool, deadline_at: float,
+    ) -> None:
+        if _enqueue_clock() >= deadline_at:
+            self._send_material_timeout(body)
+            return
+        payload = _error_body(exc.code, exc.message)
+        try:
+            self._send_material_response(exc.status, payload, body, deadline_at)
+        except _MaterialTimeout:
+            self._send_material_timeout(body)
+        except Exception:
+            self._abort_connection()
+
+    def _send_material_failure_if_time(
+        self, body: bool, deadline_at: float,
+    ) -> None:
+        if _enqueue_clock() >= deadline_at:
+            self._send_material_timeout(body)
+            return
+        payload = _error_body(
+            "storage_unavailable",
+            "verification material storage is unavailable")
+        try:
+            self._send_material_response(503, payload, body, deadline_at)
+        except _MaterialTimeout:
+            self._send_material_timeout(body)
+        except Exception:
+            self._abort_connection()
+
+    def _prepare_material(
+        self, evidence_id: str, deadline_at: float,
+    ) -> dict[str, Any]:
+        from . import per_evidence_verification as pev
+        from .operations.crl_observation_manifest import (
+            CRL_OBSERVATION_PREDICATES,
+        )
+
+        objects_dir = getattr(self, "objects_dir", "") \
+            or getattr(self.config, "objects_dir", "")
+        store = ObjectStore(objects_dir)
+
+        def _db(fn):
+            self._check_material_deadline(deadline_at)
+            try:
+                value = fn()
+            except (_HttpError, _MaterialTimeout):
+                raise
+            except Exception:
+                if _enqueue_clock() >= deadline_at:
+                    raise _MaterialTimeout()
+                raise _HttpError(
+                    503, "database_unavailable",
+                    "could not query verification material")
+            self._check_material_deadline(deadline_at)
+            return value
+
+        def _read_object(
+            digest, declared, max_bytes,
+            missing_code, too_large_code, mismatch_code, unreadable_code,
+        ):
+            if not isinstance(declared, int) or isinstance(declared, bool) \
+                    or declared < 0:
+                return None, mismatch_code
+            try:
+                raw = store.read_bounded(
+                    digest, max_bytes=max_bytes, declared_size=declared,
+                    deadline_at=deadline_at, clock=_enqueue_clock)
+            except ObjectReadTimeout:
+                raise _MaterialTimeout()
+            except BoundedObjectReadError as exc:
+                if exc.code == "missing":
+                    return None, missing_code
+                if exc.code == "too_large":
+                    return None, too_large_code
+                if exc.code == "unreadable":
+                    return None, unreadable_code
+                return None, mismatch_code
+            except ValueError:
+                return None, unreadable_code
+            except OSError:
+                raise _HttpError(
+                    503, "storage_unavailable",
+                    "verification material storage is unavailable")
+            self._check_material_deadline(deadline_at)
+            if raw is None:
+                return None, missing_code
+            if not isinstance(digest, str) or len(raw) != declared \
+                    or pev.sha256_hex(raw) != digest:
+                return None, mismatch_code
+            return raw, None
+
+        def _unavailable(reason: str) -> dict[str, Any]:
+            return {"available": False, "reasonCode": reason}
+
+        basis_available = pev.complete_basis(
+            pev.expected_basis_from_config(self.config)) is not None
+
+        def _row_dict(row):
+            if isinstance(row, dict):
+                return row
+            keys = getattr(row, "keys", None)
+            if callable(keys):
+                return {key: row[key] for key in keys()}
+            return {}
+
+        try:
+            conn_manager = database.open_connection(self.db_path)
+            conn = conn_manager.__enter__()
+        except Exception:
+            raise _HttpError(
+                503, "database_unavailable",
+                "could not query verification material")
+        try:
+            self._check_material_deadline(deadline_at)
+            try:
+                conn.execute("PRAGMA query_only = ON")
+                query_only = conn.execute("PRAGMA query_only").fetchone()
+                if query_only is None or query_only[0] != 1:
+                    raise _HttpError(
+                        503, "database_unavailable",
+                        "could not open read-only material database")
+                remaining = deadline_at - _enqueue_clock()
+                if remaining <= 0:
+                    raise _MaterialTimeout()
+                busy_ms = max(0, min(int(remaining * 1000), 10_000))
+                conn.execute(f"PRAGMA busy_timeout = {busy_ms}")
+                self._check_material_deadline(deadline_at)
+                set_progress = getattr(
+                    conn, "set_progress_handler", None)
+                if callable(set_progress):
+                    set_progress(
+                        lambda: _enqueue_clock() >= deadline_at, 1000)
+            except (_HttpError, _MaterialTimeout):
+                raise
+            except Exception:
+                raise _HttpError(
+                    503, "database_unavailable",
+                    "could not query verification material")
+            try:
+                conn.execute("BEGIN")
+            except Exception:
+                if _enqueue_clock() >= deadline_at:
+                    raise _MaterialTimeout()
+                raise _HttpError(
+                    503, "database_unavailable",
+                    "could not query verification material")
+            try:
+                return _prepare_material_snapshot(
+                    conn, store, evidence_id, deadline_at, pev,
+                    CRL_OBSERVATION_PREDICATES, _db, _read_object,
+                    _unavailable, _row_dict, basis_available)
+            finally:
+                set_progress = getattr(
+                    conn, "set_progress_handler", None)
+                if callable(set_progress):
+                    try:
+                        set_progress(None, 0)
+                    except Exception:
+                        pass
+                try:
+                    conn.rollback()
+                except Exception:
+                    pass
+        finally:
+            try:
+                conn_manager.__exit__(None, None, None)
+            except Exception:
+                pass
 
     # ---- SLSA Provenance read-only API (SLSA-PROVENANCE-READ-API-DESIGN.md) ----
 
@@ -4927,6 +5277,258 @@ def _derive_attestation_snapshot(config, conn, target):
     )
 
 
+_MATERIAL_EVIDENCE_ID_RE = re.compile(r"[A-Za-z0-9._-]+")
+
+
+def _validate_material_evidence_id(value: str) -> None:
+    if not isinstance(value, str) or not value or len(value) > 128:
+        raise _HttpError(400, "bad_request", "invalid evidence ID")
+    if "/" in value or ".." in value:
+        raise _HttpError(400, "bad_request", "invalid evidence ID")
+    if _MATERIAL_EVIDENCE_ID_RE.fullmatch(value) is None:
+        raise _HttpError(400, "bad_request", "invalid evidence ID")
+
+
+def _new_material_request_id() -> str:
+    return "req-" + uuid.uuid4().hex
+
+
+def _prepare_material_snapshot(
+    conn, store, evidence_id: str, deadline_at: float, pev,
+    CRL_OBSERVATION_PREDICATES, _db, _read_object, _unavailable, _row_dict,
+    basis_available: bool,
+) -> dict[str, Any]:
+    def _check():
+        if _enqueue_clock() >= deadline_at:
+            raise _MaterialTimeout()
+
+    _check()
+    evidence_row = _db(lambda: conn.execute(
+        "SELECT * FROM evidence_records WHERE id = ?",
+        (evidence_id,)).fetchone())
+    if evidence_row is None:
+        raise _HttpError(404, "not_found", "evidence record not found")
+    evidence = dict(evidence_row)
+    artifact_id = evidence.get("artifact_id")
+    if not isinstance(artifact_id, str) or not artifact_id:
+        raise _HttpError(
+            503, "database_unavailable",
+            "artifact association is unavailable")
+    artifact_row = _db(lambda: conn.execute(
+        "SELECT id, repository_uri, digest_algorithm, digest_hex "
+        "FROM artifacts WHERE id = ?", (artifact_id,)).fetchone())
+    if artifact_row is None:
+        raise _HttpError(
+            503, "database_unavailable",
+            "artifact association is unavailable")
+    artifact = dict(artifact_row)
+    if not isinstance(artifact.get("id"), str) \
+            or not isinstance(artifact.get("repository_uri"), str) \
+            or not artifact["repository_uri"] \
+            or artifact.get("digest_algorithm") != "sha256" \
+            or not pev.is_hex64(artifact.get("digest_hex")):
+        raise _HttpError(
+            503, "database_unavailable",
+            "artifact association is unavailable")
+    scope_row = _db(lambda: conn.execute(
+        "SELECT status FROM scope_repositories WHERE repository_uri = ?",
+        (artifact["repository_uri"],)).fetchone())
+    if scope_row is None:
+        raise _HttpError(
+            403, "target_not_allowed",
+            "repository is not in the authoritative scope")
+    members = _db(lambda: pev.crl_observation_members(
+        conn, artifact["id"]))
+    predicate = evidence.get("predicate_type")
+    producer = evidence.get("producer_id")
+    discovery = evidence.get("discovery_method")
+    statement_sha = evidence.get("statement_sha256")
+    crl_shape = (
+        producer == "crl-observation"
+        and discovery == "crl_observation"
+        and isinstance(predicate, str)
+        and predicate in CRL_OBSERVATION_PREDICATES)
+    if predicate == pev.MANIFEST_PREDICATE:
+        return _unavailable("unsupported_route")
+    if crl_shape:
+        member_keys = {
+            (m.predicate_type, m.producer_id, m.statement_sha256)
+            for m in members
+        }
+        if not isinstance(statement_sha, str) \
+                or (predicate, producer, statement_sha) not in member_keys:
+            return _unavailable("manifest_member_not_current")
+        route = "manifest"
+    elif producer == "crl-observation" \
+            or predicate not in pev.SUPPORTED_PREDICATES:
+        return _unavailable("unsupported_evidence")
+    else:
+        route = "external"
+    if not basis_available:
+        return _unavailable("basis_unavailable")
+    if evidence.get("subject_uri") != artifact["repository_uri"] \
+            or evidence.get("subject_digest_hex") != artifact["digest_hex"]:
+        return _unavailable("subject_mismatch")
+    _check()
+    if _db(lambda: pev.has_active_verify_evidence_operation(
+            conn, artifact["id"], evidence_id)):
+        return _unavailable("operation_active")
+    if route == "external":
+        if not isinstance(statement_sha, str) \
+                or not pev.is_hex64(statement_sha) \
+                or not isinstance(predicate, str) \
+                or not isinstance(evidence.get("envelope_sha256"), str):
+            return _unavailable("evidence_statement_mismatch")
+        envelope_sha = evidence.get("envelope_sha256")
+        raw, reason = _read_object(
+            envelope_sha, evidence.get("envelope_size_bytes"),
+            pev.MAX_OBJECT_BYTES, "evidence_object_missing",
+            "evidence_object_too_large", "evidence_object_mismatch",
+            "evidence_object_unreadable")
+        if reason is not None:
+            return _unavailable(reason)
+        _check()
+        try:
+            reason = pev.validate_external_bundle_binding(
+                raw,
+                repository_uri=artifact["repository_uri"],
+                artifact_digest_hex=artifact["digest_hex"],
+                predicate_type=predicate,
+                statement_sha256=statement_sha)
+        except RecursionError:
+            return _unavailable("evidence_bundle_invalid")
+        _check()
+        if reason is not None:
+            return _unavailable(reason)
+        metadata = {
+            "object": {
+                "mediaType": pev.BUNDLE_MEDIA_TYPE,
+                "sha256": envelope_sha,
+                "sizeBytes": len(raw),
+            },
+            "statement": {
+                "sha256": statement_sha,
+                "predicateType": predicate,
+            },
+            "subject": {
+                "repositoryUri": artifact["repository_uri"],
+                "digest": "sha256:" + artifact["digest_hex"],
+            },
+        }
+        _check()
+        request = pev.build_external_request(
+            metadata, raw, request_id=_new_material_request_id())
+        _check()
+        target = {
+            "kind": "evidence",
+            "artifactId": artifact["id"],
+            "evidenceId": evidence_id,
+            "repositoryUri": artifact["repository_uri"],
+            "digest": "sha256:" + statement_sha,
+        }
+        return {
+            "available": True,
+            "kind": pev.EXTERNAL_BUNDLE_KIND,
+            "target": target,
+            "request": request,
+        }
+    _check()
+    current_set_digest = (
+        pev.compute_set_digest_v1(members) if members else None)
+    _check()
+    if current_set_digest is None:
+        return _unavailable("manifest_member_not_current")
+    candidate = _db(lambda: pev.select_latest_signed_manifest_candidate(
+        conn, artifact["id"],
+        subject_uri=artifact["repository_uri"],
+        subject_digest_hex=artifact["digest_hex"],
+        set_digest=current_set_digest))
+    if candidate is None:
+        return _unavailable("manifest_object_missing")
+    row = _row_dict(candidate)
+    row_object_sha = row.get("signature_object_sha256")
+    raw, reason = _read_object(
+        row_object_sha, row.get("size_bytes"), pev.MAX_SIGNED_MANIFEST_BYTES,
+        "manifest_object_missing", "manifest_object_too_large",
+        "manifest_object_mismatch", "manifest_object_mismatch")
+    if reason is not None:
+        return _unavailable(reason)
+    _check()
+    try:
+        derived = pev.derive_manifest_bundle(raw)
+    except (pev.PerEvidenceRequestError, RecursionError):
+        return _unavailable("manifest_content_mismatch")
+    _check()
+    if derived["predicateType"] != pev.MANIFEST_PREDICATE \
+            or derived["manifestSha256"] != row.get("manifest_sha256"):
+        return _unavailable("manifest_content_mismatch")
+    if derived["setDigest"] != current_set_digest \
+            or row.get("set_digest") != current_set_digest:
+        return _unavailable("manifest_set_digest_not_current")
+    expected_name = (
+        artifact["repository_uri"][len("oci://"):]
+        if artifact["repository_uri"].startswith("oci://")
+        else artifact["repository_uri"])
+    if derived["subjectName"] != expected_name \
+            or derived["subjectDigestHex"] != artifact["digest_hex"]:
+        return _unavailable("manifest_subject_mismatch")
+    _check()
+    oracle = _db(lambda: pev.select_signed_manifest_object(
+        conn, artifact["id"],
+        subject_uri=artifact["repository_uri"],
+        subject_digest_hex=artifact["digest_hex"],
+        manifest_sha256=derived["manifestSha256"],
+        set_digest=current_set_digest,
+        set_digest_version=pev.SET_DIGEST_VERSION_V1))
+    if oracle is None:
+        return _unavailable("manifest_object_mismatch")
+    oracle_row = _row_dict(oracle)
+    for field in (
+            "id", "signature_object_sha256", "size_bytes",
+            "manifest_sha256", "set_digest", "set_digest_version",
+            "artifact_id", "subject_uri", "subject_digest_hex",
+            "subject_digest_algorithm"):
+        if oracle_row.get(field) != row.get(field):
+            return _unavailable("manifest_object_mismatch")
+    if not isinstance(statement_sha, str) or not pev.is_hex64(statement_sha):
+        return _unavailable("manifest_member_not_current")
+    _check()
+    request = {
+        "protocolVersion": "1",
+        "requestId": _new_material_request_id(),
+        "kind": pev.MANIFEST_KIND,
+        "object": {
+            "mediaType": pev.BUNDLE_MEDIA_TYPE,
+            "sha256": row_object_sha,
+            "sizeBytes": row.get("size_bytes"),
+        },
+        "statement": {"predicateType": pev.MANIFEST_PREDICATE},
+        "subject": {
+            "repositoryUri": artifact["repository_uri"],
+            "digest": "sha256:" + artifact["digest_hex"],
+        },
+        "manifest": {
+            "sha256": derived["manifestSha256"],
+            "setDigest": current_set_digest,
+            "setDigestVersion": pev.SET_DIGEST_VERSION_V1,
+        },
+    }
+    target = {
+        "kind": "evidence",
+        "artifactId": artifact["id"],
+        "evidenceId": evidence_id,
+        "repositoryUri": artifact["repository_uri"],
+        "digest": "sha256:" + statement_sha,
+    }
+    _check()
+    return {
+        "available": True,
+        "kind": pev.MANIFEST_KIND,
+        "target": target,
+        "request": request,
+    }
+
+
 def _ops_check_admin_token(handler) -> None:
     """Validate the X-CRL-Admin-Token header."""
     token = handler.headers.get("X-CRL-Admin-Token")
@@ -4942,6 +5544,9 @@ def _ops_check_admin_token(handler) -> None:
     if not hmac.compare_digest(token, admin_token):
         raise _HttpError(403, ERR_ADMIN_TOKEN_REQUIRED,
                         "invalid admin token")
+
+
+_require_admin_token = _ops_check_admin_token
 
 
 def _try_parse_json(body_bytes: bytes):    # type: ignore[return]
