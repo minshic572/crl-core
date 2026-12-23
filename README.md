@@ -69,6 +69,11 @@ HTTP 仅允许字面 loopback（`127.0.0.1` / `::1`），固定服务 path 前�
 示例：`config.v2.developer-alpha.example.json` 给出 `operations` 的**关闭态**，
 `config.v2.operations.example.json` 给出**开启态**（工具/端点/verifier）。
 
+`verify-artifact` 属 legacy 固定策略路径：API/Worker/planner 仍保留兼容与历史
+`verification_records`（`fixed-policy`）读取，但 Evidence completion UI 已不展示该入口，
+Trust 页面仅把 `fixed-policy` 记录标注为 legacy 历史；当前证据可信判断使用逐证据
+`verify-evidence`（见 `docs/PER-EVIDENCE-READ-MODEL-PROVENANCE.md` 与 Artifacts 面板）。
+
 #### `applications`（Application 逻辑分组）
 
 application 是分组标签，不是信任主键或授权条件；授权仍只由 `scope_repositories` 的精确
@@ -77,8 +82,11 @@ Repository URI 决定。新 Application 只用简单逻辑名（`[A-Za-z0-9][A-Z
 旧 O2 形态（`authority/path`，含 `/`）作为 legacy 可读、可分配、可删除，但不能新建。
 
 配置中的 `applications[]` 已废弃：仍被接受以兼容旧文档，但不解释、不种入、重启后不复活，
-并产生有界告警。`targets[].application` 只能写 `default` 或运行中已存在的 slug；目标缺失
-application 时 fail-closed，不隐式建行。
+并产生有界告警。配置文档 `targets[].application` 只能写 `default` 或运行中已存在的 slug；
+目标缺失 application 时 fail-closed，不隐式建行。选择请求（`sync-repository-selection`）
+的 `targets[].application` 接受简单名与 O2 兼容引用；Worker 在成功事务中写入
+`scope_repositories.application`，缺失的 `applications` 行在同一事务内按需创建。`/scope`
+选择台自身仍固定提交 `default`，不接收 application 输入。
 
 创建/删除 Application、修改 Repository 归属与 active/inactive 都只能通过四类管理
 Operation（`create-application`、`delete-application`、
@@ -122,4 +130,24 @@ scope 内**的 Artifact 可选，但上游配置**不是**授权条件——授�
 ## 文档
 
 - `PRODUCT-SCOPE.md` / `CORE-DOMAIN-MODEL.md`：产品与领域合同。
+- `docs/ARCHITECTURE.md`：公开架构概览与核心不变量。
+- `docs/TERMINOLOGY.md`：公开术语表与读面口径说明。
+- `docs/LEGACY-COMPATIBILITY.md`：当前主路径与 legacy 兼容面的边界。
+- `PER-EVIDENCE-READ-MODEL-PROVENANCE.md`：逐证据读模型字段归属与 golden 基线。
+- `docs/TIER2-COMPLETION-LOCAL-RUNBOOK.md`：本地 Tier 2 补全运行手册。
 - `AGENTS.md`：工程边界、编码规范、测试与交付规则。
+
+## 贡献、安全与许可证
+
+- 许可证：Apache License 2.0，见 `LICENSE`。
+- 贡献流程与 DCO 署名要求：见 `CONTRIBUTING.md`。
+- 漏洞报告：请通过 GitHub Security Advisories 私密报告，见 `SECURITY.md`。
+
+## 当前能力边界（简述）
+
+- 已具备：Scope 纳管与 `/scope` 选择台、Gitea/GitHub 源码与构建同步、Harbor/通用 OCI
+  发现与解析、原始 Evidence 内容寻址保存、逐证据验证、CRL 观测补全（SBOM/漏洞扫描）、
+  CRL 观测清单精确签名/验证、缺口与只读 API/UI。
+- 尚未实现或不属于核心：VEX 与漏洞适用性、SBOM 组件/PURL 反向影响分析、自动重新
+  评估、单一可信评分、Admission/Promotion/部署放行、多实例规模化。详见
+  `PRODUCT-SCOPE.md` 与 `docs/ARCHITECTURE.md`。
