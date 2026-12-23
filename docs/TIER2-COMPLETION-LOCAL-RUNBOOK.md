@@ -167,3 +167,7 @@ trivy/syft 子进程会被错误地送入代理。
   （404/摘要不符），二者语义不同，不可混同。
 - 未配置上游、或上游不可达时，`verify-upstream` 不是"失效"，而是
   稳定的 `upstream_not_configured` / `execution_error`。
+- Signer 的 `ALLOWED_IMAGE_PREFIX` 与 Verifier Trust Policy 的
+  `allowedImagePrefixes` 必须由服务端固定配置覆盖目标 Registry Origin（例如
+  `harbor.crl:5080/` 或通用 OCI 的 `127.0.0.1:5001/`）；未覆盖时 `attest-crl-observation`
+  以稳定的 Signer 拒绝失败，不会把未签名对象记作完成。

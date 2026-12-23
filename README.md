@@ -133,6 +133,8 @@ scope 内**的 Artifact 可选，但上游配置**不是**授权条件——授�
 - `docs/ARCHITECTURE.md`：公开架构概览与核心不变量。
 - `docs/TERMINOLOGY.md`：公开术语表与读面口径说明。
 - `docs/LEGACY-COMPATIBILITY.md`：当前主路径与 legacy 兼容面的边界。
+- `docs/COMPATIBILITY.md`：Schema、API、配置、Capability 与错误码的版本兼容规则。
+- `docs/RELEASE.md`：发布制品 SBOM、Provenance、签名与可复核 Digest 流程。
 - `PER-EVIDENCE-READ-MODEL-PROVENANCE.md`：逐证据读模型字段归属与 golden 基线。
 - `docs/TIER2-COMPLETION-LOCAL-RUNBOOK.md`：本地 Tier 2 补全运行手册。
 - `AGENTS.md`：工程边界、编码规范、测试与交付规则。
