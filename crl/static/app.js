@@ -142,6 +142,7 @@
     }
     pevTokenEpoch += 1;
     releasePevMaterial();
+    stopPevPolling();
     if (typeof refreshPevActionState === "function") {
       refreshPevActionState();
     }
@@ -2081,6 +2082,7 @@
     var gen = nextEligibilityGeneration();
     clearEvidenceSubmit();
     releasePevMaterial();
+    stopPevPolling();
     pevNotice = null;
     eligibilityDraft.artifactId = artifactId;
     eligibilityDraft.data = null;
@@ -2204,6 +2206,7 @@
     }
     clearEvidenceSubmit();
     releasePevMaterial();
+    stopPevPolling();
     pevNotice = null;
     eligibilityDraft.artifactId = null;
     eligibilityDraft.data = null;
@@ -2701,6 +2704,11 @@
   var pevMaterialSeq = 0;
   var pevConfirmations = [];
   var pevNotice = null;
+  var pevPollTimer = null;
+  var pevPollRecord = null;
+  var pevPollAttempt = 0;
+  var PEV_POLL_INTERVAL_MS = 1000;
+  var PEV_POLL_MAX_ATTEMPTS = 20;
 
   function pevPlainObject(value) {
     return !!value && typeof value === "object" && !Array.isArray(value);
@@ -2754,12 +2762,8 @@
     if (status === "verified") {
       return { kind: "reverify", text: "Re-verify" };
     }
-    if (status === "rejected" || status === "execution_error" ||
-        status === "unknown") {
+    if (status === "rejected" || status === "execution_error") {
       return { kind: "retry", text: "Retry" };
-    }
-    if (status === "unverified" || status === "not_covered") {
-      return { kind: "verify", text: "Verify" };
     }
     return { kind: "verify", text: "Verify" };
   }
@@ -2956,6 +2960,15 @@
 
   function releasePevMaterial() {
     pevMaterialInflight = null;
+  }
+
+  function stopPevPolling() {
+    if (pevPollTimer) {
+      clearTimeout(pevPollTimer);
+      pevPollTimer = null;
+    }
+    pevPollRecord = null;
+    pevPollAttempt = 0;
   }
 
   function pevCancelResponseBody(res) {
@@ -3299,7 +3312,8 @@
     pevConfirmations = next;
   }
 
-  function pevRefreshAfterConfirm(record) {
+  function pevRefreshAfterConfirm(record, pollAttempt) {
+    var attempt = typeof pollAttempt === "number" ? pollAttempt : 0;
     var artifactId = record.artifactId;
     var generation = record.generation;
     var tokenEpoch = record.tokenEpoch;
@@ -3312,9 +3326,43 @@
         if (validateEligibilitySnapshot(data)) return;
         eligibilityDraft.data = data;
         renderEvidenceCompletionPanel(data);
+        var manifest = (data.perEvidenceGap &&
+          data.perEvidenceGap.manifest) || {};
+        if (pevOwnTrue(PEV_MANIFEST_ACTIVE_STATUSES,
+                       manifest.currentAttemptStatus)) {
+          if (attempt < PEV_POLL_MAX_ATTEMPTS) {
+            stopPevPolling();
+            pevPollRecord = record;
+            pevPollAttempt = attempt + 1;
+            pevPollTimer = setTimeout(function () {
+              pevPollTimer = null;
+              if (pevPollRecord !== record) return;
+              pevRefreshAfterConfirm(record, pevPollAttempt);
+            }, PEV_POLL_INTERVAL_MS);
+          } else {
+            stopPevPolling();
+            pevNotice = {
+              kind: "info",
+              message: "Verification is still running. Refresh or reopen " +
+                "this panel to see the result.",
+            };
+            refreshPevActionState();
+          }
+        } else {
+          stopPevPolling();
+        }
       })
       .catch(function () {
-        // Keep the confirmation summary; refresh failure is not retried.
+        if (eligibilityDraft.artifactId !== artifactId) return;
+        if (eligibilityDraft.generation !== generation) return;
+        if (pevTokenEpoch !== tokenEpoch) return;
+        stopPevPolling();
+        pevNotice = {
+          kind: "info",
+          message: "Could not refresh verification status. Reopen this " +
+            "panel to check the result.",
+        };
+        refreshPevActionState();
       });
   }
 
@@ -3413,6 +3461,7 @@
   function startPevAction(box, index) {
     if (!eligibilityDraft.data || !eligibilityDraft.artifactId) return;
     if (pevSubmission || pevMaterialInflight) return;
+    stopPevPolling();
     var data = eligibilityDraft.data;
     var gap = data.perEvidenceGap;
     var artifact = data.artifact;
@@ -3703,25 +3752,34 @@
     html += '<h5>Manifest slot</h5><dl data-pev-group="manifest">';
     html += pevField("status", "manifest.status",
       pevStatusHtml(manifest.status));
-    html += pevField("currentAttemptId", "manifest.currentAttemptId",
+    html += '<dt>Members verified</dt><dd data-pev-members-verified="1">' +
+      pevText(manifest.memberVerifiedCount) + " / " +
+      pevText(manifest.memberCount) + "</dd>";
+    html += "</dl>";
+    var manifestAdvanced = "";
+    manifestAdvanced += pevField("currentAttemptId", "manifest.currentAttemptId",
       pevText(manifest.currentAttemptId));
-    html += pevField("currentAttemptStatus", "manifest.currentAttemptStatus",
+    manifestAdvanced += pevField("currentAttemptStatus",
+      "manifest.currentAttemptStatus",
       pevText(manifest.currentAttemptStatus));
-    html += pevField("signatureObjectSha256",
+    manifestAdvanced += pevField("signatureObjectSha256",
       "manifest.signatureObjectSha256",
       pevDigestHtml(manifest.signatureObjectSha256,
         "manifest.signatureObjectSha256"));
-    html += pevField("setDigest", "manifest.setDigest",
+    manifestAdvanced += pevField("setDigest", "manifest.setDigest",
       pevDigestHtml(manifest.setDigest, "manifest.setDigest"));
-    html += pevField("setDigestVersion", "manifest.setDigestVersion",
+    manifestAdvanced += pevField("setDigestVersion", "manifest.setDigestVersion",
       pevText(manifest.setDigestVersion));
-    html += pevField("memberCount", "manifest.memberCount",
+    manifestAdvanced += pevField("memberCount", "manifest.memberCount",
       pevText(manifest.memberCount));
-    html += pevField("memberVerifiedCount", "manifest.memberVerifiedCount",
+    manifestAdvanced += pevField("memberVerifiedCount",
+      "manifest.memberVerifiedCount",
       pevText(manifest.memberVerifiedCount));
-    html += pevField("denominator", "manifest.denominator",
+    manifestAdvanced += pevField("denominator", "manifest.denominator",
       pevText(manifest.denominator));
-    html += "</dl>";
+    html += '<details class="pev-advanced" data-pev-advanced="manifest">' +
+      '<summary>Advanced details</summary><dl data-pev-group="manifest-advanced">' +
+      manifestAdvanced + "</dl></details>";
 
     html += '<h5>Members</h5><dl data-pev-group="members-summary">';
     html += pevField("total", "members.total", pevText(members.total));
@@ -3750,38 +3808,54 @@
           pevStatusHtml(item.status));
         html += pevField("predicateType", prefix + "predicateType",
           pevText(item.predicateType));
-        html += pevField("producerId", prefix + "producerId",
-          pevText(item.producerId));
-        html += pevField("statementSha256", prefix + "statementSha256",
-          pevDigestHtml(item.statementSha256, prefix + "statementSha256"));
         html += pevField("verifiedAt", prefix + "verifiedAt",
           pevText(item.verifiedAt));
         html += pevField("observedAt", prefix + "observedAt",
           pevText(item.observedAt));
-        html += pevField("evidenceId", prefix + "evidenceId",
-          pevText(item.evidenceId, "未关联"));
         html += pevField("errorCode", prefix + "errorCode",
           pevText(item.errorCode));
         html += "</dl></details>";
+        var memberAdvanced = "";
+        memberAdvanced += pevField("producerId", prefix + "producerId",
+          pevText(item.producerId));
+        memberAdvanced += pevField("statementSha256", prefix + "statementSha256",
+          pevDigestHtml(item.statementSha256, prefix + "statementSha256"));
+        memberAdvanced += pevField("evidenceId", prefix + "evidenceId",
+          pevText(item.evidenceId, "未关联"));
+        html += '<details class="pev-advanced" data-pev-advanced="member:' +
+          index + '"><summary>Advanced details</summary><dl>' +
+          memberAdvanced + "</dl></details>";
         html += pevActionBlockHtml(
           "member", index, item, gap, eligibilityDraft.data);
       });
     }
 
     html += "<h5>External evidence</h5>";
-    var evidenceItems = evidence.items;
+    var evidenceItems = [];
+    evidence.items.forEach(function (rawItem, index) {
+      if (rawItem && typeof rawItem === "object" &&
+          !Array.isArray(rawItem) && rawItem.producer === "crl-observation") {
+        return;
+      }
+      evidenceItems.push({ item: rawItem, index: index });
+    });
     if (evidenceItems.length === 0) {
-      html += '<p class="pev-empty" data-pev-empty="evidence">空集合：' +
-        "evidence.items 为空（共 " + pevText(evidence.candidateCount) +
-        " 个候选）</p>";
+      var emptyEvidenceText = evidence.items.length === 0
+        ? "空集合：evidence.items 为空（共 " +
+          pevText(evidence.candidateCount) + " 个候选）"
+        : "当前没有非 CRL 外部证据。";
+      html += '<p class="pev-empty" data-pev-empty="evidence">' +
+        emptyEvidenceText + "</p>";
     } else {
-      evidenceItems.forEach(function (rawItem, index) {
+      evidenceItems.forEach(function (entry, position) {
+        var rawItem = entry.item;
+        var index = entry.index;
         var item = (rawItem && typeof rawItem === "object" &&
           !Array.isArray(rawItem)) ? rawItem : {};
         var prefix = "evidence.items[" + index + "].";
         html += '<details class="pev-row" open data-pev-row="evidence" ' +
           'data-pev-row-index="' + index + '"><summary>Evidence ' +
-          (index + 1) + "</summary><dl>";
+          (position + 1) + "</summary><dl>";
         html += pevField("status", prefix + "status",
           pevStatusHtml(item.status));
         html += pevField("predicateType", prefix + "predicateType",
@@ -3815,12 +3889,12 @@
       });
     }
 
-    html += "<h5>Summary</h5>";
     if (evidence.basisAvailable === false) {
       html += '<p class="pev-basis-note" data-pev-basis-note="unavailable">' +
         "当前 basis 不可用 (basisAvailable=false)</p>";
     }
-    html += '<dl data-pev-group="summary">';
+    html += '<details class="pev-advanced" data-pev-advanced="summary">' +
+      '<summary>Summary (advanced)</summary><dl data-pev-group="summary">';
     html += pevField("basisAvailable", "evidence.basisAvailable",
       pevBasisHtml(evidence.basisAvailable));
     html += pevField("candidateCount", "evidence.candidateCount",
@@ -3848,7 +3922,7 @@
       pevText(gap.latestVerifiedObservedAt));
     html += pevField("latestObservedAt", "latestObservedAt",
       pevText(gap.latestObservedAt));
-    html += "</dl>";
+    html += "</dl></details>";
     html += pevStatusAreaHtml();
     html += "</div>";
     artifactEvidencePerEvidence.innerHTML = html;
@@ -3906,36 +3980,47 @@
     var pendingActionKey = eligibilityDraft.submit
       ? eligibilityDraft.submit.actionKey : null;
     var html = "";
+    var legacyHtml = "";
     ops.forEach(function (op) {
-      html += '<div class="evidence-op-row" data-evidence-row="' +
+      var rowHtml = '<div class="evidence-op-row" data-evidence-row="' +
         escHtml(op.operationType) + '">';
-      html += "<h4>" + escHtml(G5_OPERATION_LABELS[op.operationType] ||
-                               op.operationType) + "</h4>";
-      html += "<dl>";
-      html += "<dt>Eligibility</dt><dd>" +
+      rowHtml += "<h4>" + escHtml(G5_OPERATION_LABELS[op.operationType] ||
+                                  op.operationType) + "</h4>";
+      rowHtml += "<dl>";
+      rowHtml += "<dt>Eligibility</dt><dd>" +
         badge(op.eligible ? "Eligible" : "Not eligible",
               op.eligible ? "success" : "warning");
-      if (op.recommended) html += " " + badge("Recommended", "info");
-      html += "</dd>";
+      if (op.recommended) rowHtml += " " + badge("Recommended", "info");
+      rowHtml += "</dd>";
       if (op.reasonCode) {
-        html += "<dt>Status</dt><dd><code>" + escHtml(op.reasonCode) + "</code>";
+        rowHtml += "<dt>Status</dt><dd><code>" + escHtml(op.reasonCode) + "</code>";
         var explanation = g5ReasonCopy(op.reasonCode);
         if (explanation) {
-          html += ' <span class="obs-note">' + escHtml(explanation) + "</span>";
+          rowHtml += ' <span class="obs-note">' + escHtml(explanation) + "</span>";
         }
-        html += "</dd>";
+        rowHtml += "</dd>";
       }
       if (op.activeOperation) {
-        html += "<dt>Active operation</dt><dd>";
-        html += badge(operationStatusLabel(op.activeOperation.status) || "Active",
-                      operationStatusBadgeClass(op.activeOperation.status));
-        html += ' <code>' + escHtml(op.activeOperation.id) + "</code>";
-        html += "</dd>";
+        rowHtml += "<dt>Active operation</dt><dd>";
+        rowHtml += badge(operationStatusLabel(op.activeOperation.status) || "Active",
+                         operationStatusBadgeClass(op.activeOperation.status));
+        rowHtml += ' <code>' + escHtml(op.activeOperation.id) + "</code>";
+        rowHtml += "</dd>";
       }
-      html += "</dl>";
-      html += renderEvidenceOperationAction(op, pendingActionKey);
-      html += "</div>";
+      rowHtml += "</dl>";
+      rowHtml += renderEvidenceOperationAction(op, pendingActionKey);
+      rowHtml += "</div>";
+      if (op.operationType === "verify-artifact") {
+        legacyHtml += rowHtml;
+      } else {
+        html += rowHtml;
+      }
     });
+    if (legacyHtml) {
+      html += '<details class="evidence-op-legacy" data-evidence-legacy="1">' +
+        "<summary>Legacy audit operations</summary>" + legacyHtml +
+        "</details>";
+    }
     html += renderSyncEvidenceAction(data, pendingActionKey);
     artifactEvidenceOperations.innerHTML = html;
   }
@@ -6269,6 +6354,7 @@
       }
     });
     window.addEventListener("unload", function () {
+      stopPevPolling();
       pevSubmission = null;
       releasePevMaterial();
       pevConfirmations = [];

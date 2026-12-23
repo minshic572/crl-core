@@ -659,7 +659,7 @@ class PerEvidencePhase3UiTests(unittest.TestCase):
         self.assertEqual(
             html_fragment.count('data-pev-row="member"'), 1)
         self.assertEqual(
-            html_fragment.count('data-pev-row="evidence"'), 2)
+            html_fragment.count('data-pev-row="evidence"'), 1)
         self._assert_field_text(
             html_fragment, "members.items[0].status", "verified")
         self._assert_field_text(
@@ -714,22 +714,8 @@ class PerEvidencePhase3UiTests(unittest.TestCase):
             html_fragment, "evidence.items[0].setDigest", "未提供")
         self._assert_field_text(
             html_fragment, "evidence.items[0].errorCode", "未提供")
-
-        self._assert_field_text(
-            html_fragment, "evidence.items[1].status", "unverified")
-        self._assert_field_text(
-            html_fragment, "evidence.items[1].producer", "crl-observation")
-        self._assert_field_text(
-            html_fragment, "evidence.items[1].attemptScope", "未提供")
-        self._assert_field_text(
-            html_fragment, "evidence.items[1].kind", "未提供")
-        self._assert_field_text(
-            html_fragment, "evidence.items[1].currentAttemptId", "未提供")
-        self._assert_field_text(
-            html_fragment, "evidence.items[1].verifiedAt", "未提供")
-        self._assert_field_text(
-            html_fragment, "evidence.items[1].observedAt",
-            "2026-01-01T00:00:00+00:00")
+        self.assertNotIn('data-pev-field="evidence.items[1].producer"',
+                         html_fragment)
 
         self._assert_field_text(
             html_fragment, "evidence.basisAvailable", "true (可用)")
@@ -825,11 +811,8 @@ class PerEvidencePhase3UiTests(unittest.TestCase):
             html_fragment, "latestObservedAt",
             "2026-01-01T00:00:00+00:00")
         self.assertEqual(
-            html_fragment.count('data-pev-row="evidence"'), 1)
-        self._assert_field_text(
-            html_fragment, "evidence.items[0].status", "unverified")
-        self._assert_field_text(
-            html_fragment, "evidence.items[0].evidenceId", "ev-x")
+            html_fragment.count('data-pev-row="evidence"'), 0)
+        self.assertNotIn('data-pev-field="evidence.items[0]', html_fragment)
         self._assert_g5_rendered(result)
 
     def test_acceptance_04_ui_gp_pagination(self) -> None:
@@ -887,16 +870,10 @@ class PerEvidencePhase3UiTests(unittest.TestCase):
         self.assertIn("basisAvailable=false", html_fragment)
         self._assert_field_text(
             html_fragment, "manifest.status", "not_covered")
-        self._assert_field_text(
-            html_fragment, "evidence.items[0].status", "unknown")
+        self.assertNotIn('data-pev-field="evidence.items[0]', html_fragment)
         self.assertNotEqual(
             self._field_text(html_fragment, "manifest.status"), "Missing")
-        self.assertNotEqual(
-            self._field_text(html_fragment, "evidence.items[0].status"),
-            "Missing")
-        self.assertNotEqual(
-            self._field_text(html_fragment, "evidence.items[0].status"),
-            "Verified")
+        self.assertNotIn("Missing", _visible_text(html_fragment))
         self._assert_g5_rendered(result)
 
     def test_acceptance_08_ui_e_basis_false(self) -> None:
@@ -928,8 +905,7 @@ class PerEvidencePhase3UiTests(unittest.TestCase):
         self._assert_field_text(html_fragment, "manifest.status", "unknown")
         self._assert_field_text(
             html_fragment, "members.items[0].status", "unknown")
-        self._assert_field_text(
-            html_fragment, "evidence.items[0].status", "unverified")
+        self.assertNotIn('data-pev-field="evidence.items[0]', html_fragment)
         self._assert_field_text(
             html_fragment, "members.items[0].verifiedAt", "未提供")
         self.assertNotIn("artifactVerification", html_fragment)
@@ -1076,7 +1052,7 @@ class PerEvidencePhase3UiTests(unittest.TestCase):
         self._assert_g5_rendered(result)
 
     def test_acceptance_17_ui_cleared_attempt_id(self) -> None:
-        envelope = self._g2()
+        envelope = self._g1()
         item = envelope["perEvidenceGap"]["evidence"]["items"][0]
         item["currentAttemptId"] = "op-ext-ev-ext"
         item["attemptScope"] = None
@@ -1098,7 +1074,7 @@ class PerEvidencePhase3UiTests(unittest.TestCase):
             self._assert_field_text(
                 html_fragment, f"evidence.items[0].{field}", "未提供")
         self._assert_field_text(
-            html_fragment, "evidence.items[0].evidenceId", "ev-x")
+            html_fragment, "evidence.items[0].evidenceId", "ev-ext")
         self._assert_g5_rendered(result)
 
     def test_acceptance_18_ui_write_path(self) -> None:
@@ -1177,8 +1153,7 @@ class PerEvidencePhase3UiTests(unittest.TestCase):
         self.assertIn("当前 basis 不可用", _visible_text(bu_html))
         self._assert_field_text(
             bu_html, "manifest.status", "not_covered")
-        self._assert_field_text(
-            bu_html, "evidence.items[0].status", "unknown")
+        self.assertNotIn('data-pev-field="evidence.items[0]', bu_html)
         basis_false = self._scenario_envelope("empty")
         basis_false["perEvidenceGap"]["evidence"]["basisAvailable"] = False
         bf = self._run_ui(basis_false)
@@ -1266,8 +1241,7 @@ class PerEvidencePhase3UiTests(unittest.TestCase):
         self._assert_field_text(html_fragment, "manifest.status", "unknown")
         self._assert_field_text(
             html_fragment, "members.items[0].status", "unknown")
-        self._assert_field_text(
-            html_fragment, "evidence.items[0].status", "unverified")
+        self.assertNotIn('data-pev-field="evidence.items[0]', html_fragment)
         gaps_html = result["finalSnapshot"]["gapsHtml"]
         gaps_text = _visible_text(gaps_html)
         self.assertEqual(
@@ -1386,8 +1360,7 @@ class PerEvidencePhase3UiTests(unittest.TestCase):
         self.assertIn("当前 basis 不可用", _visible_text(unknown_html))
         self._assert_field_text(
             unknown_html, "manifest.status", "not_covered")
-        self._assert_field_text(
-            unknown_html, "evidence.items[0].status", "unknown")
+        self.assertNotIn('data-pev-field="evidence.items[0]', unknown_html)
         self.assertNotIn("Missing", _visible_text(unknown_html))
         missing_result2 = self._run_ui(self._scenario_envelope("empty"))
         self._assert_field_text(

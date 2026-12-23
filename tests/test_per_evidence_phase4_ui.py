@@ -143,6 +143,8 @@ function runJob() {
   let keyCounter = 0;
   let cryptoCalls = 0;
   let pendingDeferred = [];
+  let timeoutQueue = [];
+  let timeoutSeq = 0;
   const materialUrlMap = Object.create(null);
 
   function recordRequest(entry) {
@@ -378,6 +380,14 @@ function runJob() {
       }
       materialUrlMap["elig_" + artifactId] += 1;
       if (materialUrlMap["elig_" + artifactId] > 1 &&
+          Array.isArray(job.eligibilityRefreshSpecs) &&
+          job.eligibilityRefreshSpecs.length > 0) {
+        const idx = materialUrlMap["elig_" + artifactId] - 2;
+        const specs = job.eligibilityRefreshSpecs;
+        const spec = specs[Math.min(idx, specs.length - 1)];
+        return handleSpec(spec, u);
+      }
+      if (materialUrlMap["elig_" + artifactId] > 1 &&
           job.eligibilityRefreshSpec) {
         return handleSpec(job.eligibilityRefreshSpec, u);
       }
@@ -528,9 +538,15 @@ function runJob() {
   }
   function fakeSetTimeout(fn, ms) {
     timerCounts.setTimeoutCalls += 1;
-    return timerCounts.setTimeoutCalls;
+    timeoutSeq += 1;
+    timeoutQueue.push({ id: timeoutSeq, fn: fn, ms: ms });
+    return timeoutSeq;
   }
-  function fakeClearTimeout() {}
+  function fakeClearTimeout(id) {
+    timeoutQueue = timeoutQueue.filter(function (item) {
+      return item.id !== Number(id);
+    });
+  }
   function fakeClearInterval() {}
 
   const window = {
@@ -734,6 +750,14 @@ function runJob() {
             ? null : String(ev.returnValue),
         });
         await flush(4);
+      } else if (step.type === "advanceTimers") {
+        const count = step.count || 1;
+        for (let t = 0; t < count; t += 1) {
+          const item = timeoutQueue.shift();
+          if (!item) break;
+          item.fn();
+          await flush(step.flush || 20);
+        }
       } else if (step.type === "wait") {
         await flush(step.flush || 8);
       } else {
@@ -1147,7 +1171,7 @@ class Phase4UiHarnessTests(unittest.TestCase):
             "unverified": "Verify",
             "rejected": "Retry",
             "execution_error": "Retry",
-            "unknown": "Retry",
+            "unknown": "Verify",
             "not_covered": "Verify",
             "verified": "Re-verify",
         }
@@ -2531,8 +2555,6 @@ class Phase4UiHarnessTests(unittest.TestCase):
                 ("evidence.items[0].status", "verified"),
                 ("evidence.items[0].producer", "vendor-ext"),
                 ("evidence.items[0].evidenceId", "ev-ext"),
-                ("evidence.items[1].producer", "crl-observation"),
-                ("evidence.items[1].evidenceId", "ev-x"),
                 ("evidence.candidateCount", "2"),
                 ("evidence.verifiedEvidenceCount", "1")):
             match = re.search(
@@ -2540,6 +2562,7 @@ class Phase4UiHarnessTests(unittest.TestCase):
                 r'">(.*?)</dd>', html, re.S)
             self.assertIsNotNone(match, field)
             self.assertEqual(_visible_text(match.group(1)), expected, field)
+        self.assertNotIn('data-pev-field="evidence.items[1].producer"', html)
         # G5 rendered.
         self._assert_g5_present(result)
         # Static non-recovery hint present and escaped.
@@ -2837,7 +2860,7 @@ class Phase4UiHarnessTests(unittest.TestCase):
         mat = self._g1_member_material()
         for status, label in (
                 ("unverified", "Verify"), ("rejected", "Retry"),
-                ("execution_error", "Retry"), ("unknown", "Retry"),
+                ("execution_error", "Retry"), ("unknown", "Verify"),
                 ("not_covered", "Verify"), ("verified", "Re-verify")):
             env = self._g1()
             env["perEvidenceGap"]["members"]["items"][0]["status"] = status
@@ -2855,6 +2878,86 @@ class Phase4UiHarnessTests(unittest.TestCase):
             material={"ev-x": [self._mat_spec(mat)]},
             post=[self._post_spec(op, status=201)])
         self.assertIn(op["id"], _visible_text(self._pev_html(r)))
+
+    def test_30_bounded_polling_updates_after_confirm_and_stops_on_token_change(
+            self) -> None:
+        token_steps = [{"type": "setToken", "token": TOKEN},
+                       {"type": "open"}]
+        mat = self._g1_member_material()
+        op = self._op_for_target(
+            self._fixture["manifest"]["postOperation"], mat["target"],
+            op_id=_op_id(300), status="queued")
+        queued_env = self._g1()
+        queued_env["perEvidenceGap"]["manifest"]["status"] = "unknown"
+        queued_env["perEvidenceGap"]["manifest"]["currentAttemptStatus"] = "queued"
+        queued_member = queued_env["perEvidenceGap"]["members"]["items"][0]
+        queued_member["status"] = "unknown"
+        queued_member["verifiedAt"] = None
+        result = self._run_ui(
+            self._g1(),
+            steps=token_steps + [
+                {"type": "click", "scope": "member", "index": 0},
+                {"type": "advanceTimers", "count": 1},
+            ],
+            material={"ev-x": [self._mat_spec(mat)]},
+            post=[self._post_spec(op, status=201)],
+            eligibilityRefreshSpecs=[
+                {"status": 200, "json": queued_env},
+                {"status": 200, "json": self._g1()},
+            ])
+        click_snap = result["snapshots"][2]
+        self.assertIn("manifest verification active (artifact-level)",
+                      click_snap["perEvidenceHtml"])
+        self.assertEqual(len(result["postRequests"]), 1)
+        self.assertEqual(len(result["materialRequests"]), 1)
+        self.assertEqual(len(result["eligibilityRequests"]), 3)
+        final_html = result["finalSnapshot"]["perEvidenceHtml"]
+        self.assertNotIn("manifest verification active (artifact-level)",
+                         final_html)
+        self.assertIn("Re-verify", _visible_text(final_html))
+        self._assert_only_allowed_requests(result)
+
+        stopped = self._run_ui(
+            self._g1(),
+            steps=token_steps + [
+                {"type": "click", "scope": "member", "index": 0},
+                {"type": "clearToken"},
+                {"type": "advanceTimers", "count": 1},
+            ],
+            material={"ev-x": [self._mat_spec(mat)]},
+            post=[self._post_spec(op, status=201)],
+            eligibilityRefreshSpecs=[
+                {"status": 200, "json": queued_env},
+            ])
+        self.assertEqual(len(stopped["eligibilityRequests"]), 2)
+        self.assertEqual(len(stopped["postRequests"]), 1)
+        self._assert_only_allowed_requests(stopped)
+
+    def test_31_ui_simplification_advanced_external_legacy(self) -> None:
+        result = self._run_ui(
+            self._g1(),
+            steps=[{"type": "setToken", "token": TOKEN},
+                   {"type": "open"}])
+        html = self._pev_html(result)
+        self.assertIn(
+            '<details class="pev-advanced" data-pev-advanced="manifest">',
+            html)
+        self.assertIn(
+            '<details class="pev-advanced" data-pev-advanced="member:0">',
+            html)
+        self.assertIn(
+            '<details class="pev-advanced" data-pev-advanced="summary">',
+            html)
+        self.assertIn('data-pev-members-verified="1"', html)
+        self.assertEqual(html.count('data-pev-row="evidence"'), 1)
+        self.assertNotIn('data-pev-field="evidence.items[1]', html)
+        ops_html = result["finalSnapshot"]["operationsHtml"]
+        self.assertIn(
+            '<details class="evidence-op-legacy" data-evidence-legacy="1">',
+            ops_html)
+        self.assertGreater(
+            ops_html.index('data-evidence-row="verify-artifact"'),
+            ops_html.index('<details class="evidence-op-legacy"'))
 
 if __name__ == "__main__":
     unittest.main()

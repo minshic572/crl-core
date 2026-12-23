@@ -2204,14 +2204,9 @@ class UiGapDisplayTests(_UiTestBase):
         self.assertIn('role="button"', field_html)
         self.assertIn('tabindex="0"', field_html)
         self.assertIn("aria-label=", field_html)
-        row1 = self._row_html(fragment, "evidence", 1)
-        field1 = self._field_html(
-            row1, "evidence.items[1].signatureObjectSha256")
-        self.assertEqual(_visible_text(field1), "未提供")
-        self.assertNotIn(
-            'data-pev-copy-ref="evidence.items[1].signatureObjectSha256"',
-            field1)
-        self.assertNotIn("data-pev-copy=", field1)
+        self.assertNotIn('data-pev-field="evidence.items[1]', fragment)
+        self.assertNotIn('data-pev-row="evidence" data-pev-row-index="1"',
+                         fragment)
 
     def test_acceptance_rows_91_92_93_member_hidden_manifest_unchanged(
             self) -> None:
@@ -2264,7 +2259,7 @@ class UiGapDisplayTests(_UiTestBase):
             5)
         fragment = snap["perEvidenceHtml"]
         self.assertEqual(fragment.count('data-pev-row="member"'), 1)
-        self.assertEqual(fragment.count('data-pev-row="evidence"'), 2)
+        self.assertEqual(fragment.count('data-pev-row="evidence"'), 1)
         for token in ("<button", "</button", "<form", "</form",
                       "<input", "<select", "<textarea"):
             self.assertNotIn(token, fragment.lower())
@@ -2276,9 +2271,7 @@ class UiGapDisplayTests(_UiTestBase):
         self.assertEqual(
             self._field_text(fragment, "evidence.items[0].status"),
             "verified")
-        self.assertEqual(
-            self._field_text(fragment, "evidence.items[1].status"),
-            "unverified")
+        self.assertNotIn('data-pev-field="evidence.items[1].status"', fragment)
         self.assertEqual(
             self._field_text(fragment, "evidence.verifiedEvidenceCount"),
             "1")
@@ -2333,11 +2326,7 @@ class UiGapDisplayTests(_UiTestBase):
         self.assertNotIn(
             'data-pev-copy-ref="evidence.items[0].signatureObjectSha256"',
             row0)
-        row1 = self._row_html(fragment, "evidence", 1)
-        self.assertEqual(
-            self._field_text(
-                row1, "evidence.items[1].signatureObjectSha256"),
-            "未提供")
+        self.assertNotIn('data-pev-field="evidence.items[1]', fragment)
         self._assert_no_markers(result)
         control_html = (
             '<div class="x"><img src=x onerror=alert(1)>'
@@ -2721,11 +2710,7 @@ class CounterexampleTests(_UiTestBase):
         self.assertIn(
             'data-pev-copy-ref="evidence.items[0].signatureObjectSha256"',
             field_html)
-        row1 = self._row_html(fragment, "evidence", 1)
-        self.assertEqual(
-            self._field_text(
-                row1, "evidence.items[1].signatureObjectSha256"),
-            "未提供")
+        self.assertNotIn('data-pev-field="evidence.items[1]', fragment)
         member_row = self._row_html(fragment, "member", 0)
         self.assertNotIn("signatureObjectSha256", member_row)
         manifest = self._field_html(
