@@ -667,7 +667,7 @@ class ApplicationRef:
     def __post_init__(self) -> None:
         from ..application_identity import (
             ApplicationIdentityError,
-            is_legacy_application_key,
+            is_simple_application_slug,
             normalize_application_key,
         )
 
@@ -675,7 +675,7 @@ class ApplicationRef:
         try:
             normalize_application_key(self.slug)
         except ApplicationIdentityError:
-            if not is_legacy_application_key(self.slug):
+            if not is_simple_application_slug(self.slug):
                 raise AdapterContractError(
                     "ApplicationRef.slug is not a valid application key"
                 ) from None

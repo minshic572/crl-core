@@ -32,7 +32,6 @@ from ..shared import (
 )
 from ..application_identity import (
     ApplicationIdentityError,
-    is_legacy_application_key,
     normalize_application_key,
     normalize_application_reference,
     normalize_display_name,

@@ -1683,26 +1683,40 @@ class SupportedReconfirmTests(unittest.TestCase):
         self.assertEqual(links[0]["link_status"], "not_verified")
         self.assertIsNone(links[0]["build_run_id"])
 
-    def test_legacy_application_selection_writes_no_attribution(self):
+    def test_simple_application_selection_writes_attribution(self):
         from tests.test_selection_sync_worker import _manifest_body
 
-        body = _manifest_body("build-integrity-legacy")
+        body = _manifest_body("build-integrity-simple")
         digest = self.registry.put_manifest(
             REPOSITORY, body, MEDIA_MANIFEST)
         self._add_slsa_referrer(digest[7:])
         self._seed_source()
         self._seed_scope()
 
-        operation_id = self._enqueue(digest, "build-integrity-legacy", "target")
-        self.assertEqual(self._run(operation_id), 1)
+        operation_id = self._enqueue(digest, "build-integrity-simple", "target")
+        self.assertEqual(self._run(operation_id), 0)
 
         with open_connection(self.db_path) as conn:
-            self.assertEqual(
-                conn.execute("SELECT COUNT(*) AS n FROM build_runs").fetchone()["n"], 0)
-            self.assertEqual(
-                conn.execute("SELECT COUNT(*) AS n FROM source_artifact_links").fetchone()["n"], 0)
-            self.assertEqual(
-                conn.execute("SELECT COUNT(*) AS n FROM build_artifacts").fetchone()["n"], 0)
+            builds = conn.execute(
+                "SELECT id FROM build_runs").fetchall()
+            links = conn.execute(
+                "SELECT link_status, build_run_id FROM source_artifact_links"
+            ).fetchall()
+            markers = conn.execute(
+                "SELECT build_run_id FROM build_artifacts").fetchall()
+            scope = conn.execute(
+                "SELECT application FROM scope_repositories").fetchone()
+            application = conn.execute(
+                "SELECT slug FROM applications WHERE slug = 'target'"
+            ).fetchone()
+        self.assertEqual(len(builds), 1)
+        self.assertEqual(len(links), 1)
+        self.assertEqual(len(markers), 1)
+        self.assertEqual(links[0]["link_status"], "verified")
+        self.assertEqual(links[0]["build_run_id"], builds[0]["id"])
+        self.assertEqual(markers[0]["build_run_id"], builds[0]["id"])
+        self.assertEqual(scope["application"], "target")
+        self.assertEqual(application["slug"], "target")
 
 
 if __name__ == "__main__":

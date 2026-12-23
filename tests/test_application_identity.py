@@ -248,10 +248,11 @@ class ApplicationIdentityTests(unittest.TestCase):
                     id="repo-1", canonical_uri="https://example.invalid/r.git",
                     provider="gitea", provider_external_ref=None,
                     web_url=None),
-                revisions=(), target_key="gitea:r",
+                revisions=(), quality=(), target_key="gitea:r",
             )
             batch = SimpleNamespace(source=source, ci=None)
-            _import_source_tx(conn, batch, [])
+            _import_source_tx(
+                conn, batch, "gitea:r", "gitea", [])
             conn.commit()
         finally:
             conn.close()

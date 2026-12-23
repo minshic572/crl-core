@@ -257,22 +257,19 @@ class ApplicationOperationTests(_Harness):
                     "SELECT slug FROM applications ORDER BY slug")
             }, {"a.b-c_1", "payments"})
 
-    def test_legacy_classification_is_strict(self) -> None:
+    def test_simple_application_classification_is_strict(self) -> None:
         from crl.application_identity import (
             ApplicationIdentityError,
-            is_legacy_application_key,
             is_simple_application_slug,
             is_valid_application_key,
             normalize_application_reference,
         )
         self.assertTrue(is_simple_application_slug("payments"))
-        self.assertTrue(is_legacy_application_key("payments"))
         for invalid in (
                 "payments\n", "payments\r", "payments\t",
                 " payments", "payments ", "pay\x00ments"):
             with self.subTest(value=repr(invalid)):
                 self.assertFalse(is_simple_application_slug(invalid))
-                self.assertFalse(is_legacy_application_key(invalid))
         self.assertTrue(is_valid_application_key("127.0.0.1:5200/team"))
         self.assertFalse(is_simple_application_slug("127.0.0.1:5200/team"))
         self.assertEqual(
@@ -304,7 +301,7 @@ class ApplicationOperationTests(_Harness):
                       inspect.getsource(crl.operations.queue))
         self.assertIn("is_simple_application_slug",
                       inspect.getsource(crl.worker))
-        self.assertIn("is_legacy_application_key",
+        self.assertIn("is_simple_application_slug",
                       inspect.getsource(crl.application_identity))
 
     def test_delete_moves_four_references_and_audits(self) -> None:

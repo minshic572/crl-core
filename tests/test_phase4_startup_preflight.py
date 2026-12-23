@@ -35,10 +35,6 @@ def _base_config(tmp: Path) -> dict:
 
 
 def _write_config(tmp: Path, *, vendors: bool) -> Path:
-    os.environ.update({
-        "CRL_VERIFIER_TOKEN": "t", "GITEA_DISPATCH_TOKEN": "t",
-        "CRL_SIGNER_TOKEN": "t", "HARBOR_USERNAME": "u", "HARBOR_PASSWORD": "p",
-    })
     cfg = _base_config(tmp)
     if vendors:
         subprocess.run(["openssl", "genpkey", "-algorithm", "RSA",
@@ -88,6 +84,13 @@ class WorkerStartupPreflightTests(unittest.TestCase):
         self.tmp = Path(self._tmp.name)
         (self.tmp / "data").mkdir(parents=True, exist_ok=True)
         self.addCleanup(self._tmp.cleanup)
+        self._env = mock.patch.dict(os.environ, {
+            "CRL_VERIFIER_TOKEN": "t", "GITEA_DISPATCH_TOKEN": "t",
+            "CRL_SIGNER_TOKEN": "t", "HARBOR_USERNAME": "u",
+            "HARBOR_PASSWORD": "p",
+        })
+        self._env.start()
+        self.addCleanup(self._env.stop)
 
     def test_no_vendors_skips_preflight(self):
         path = _write_config(self.tmp, vendors=False)

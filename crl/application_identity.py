@@ -1,11 +1,13 @@
 """Application identity helpers.
 
-The stable application key is ``default`` or
-``<canonical registry authority>/<repository path prefix>``.  Authority
-validation deliberately delegates to the existing exact-origin normalisation
-(:func:`crl.adapters.capabilities.exact_origin`) and only adds the canonical
-IPv6 structural check that the standard library already owns.  No second
-registry grammar is implemented here.
+The stable application key for new applications is a simple logical name
+(``default`` or ``[A-Za-z0-9][A-Za-z0-9._-]{0,127}``).  O2
+``<canonical registry authority>/<repository path prefix>`` keys remain
+accepted for compatibility with existing configuration targets and scope rows.
+Authority validation deliberately delegates to the existing exact-origin
+normalisation (:func:`crl.adapters.capabilities.exact_origin`) and only adds the
+canonical IPv6 structural check that the standard library already owns.  No
+second registry grammar is implemented here.
 """
 
 from __future__ import annotations
@@ -153,18 +155,13 @@ def normalize_simple_application_slug(value: Any) -> str:
     return value
 
 
-def is_legacy_application_key(value: Any) -> bool:
-    return is_simple_application_slug(value)
-
-
 def normalize_application_reference(value: Any) -> str:
-    """Validate a user-facing application reference (simple or O2 key).
+    """Validate a user-facing application reference (simple slug or O2 key).
 
-    Runtime-created applications use the simple legacy-compatible slug; O2
-    keys remain readable so configuration targets and scope rows written by an
-    earlier lineage keep working.
+    New applications use simple logical names; O2 keys remain accepted for
+    compatibility with existing configuration targets and scope rows.
     """
-    if is_legacy_application_key(value):
+    if is_simple_application_slug(value):
         return value
     return normalize_application_key(value)
 

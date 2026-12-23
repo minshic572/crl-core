@@ -106,6 +106,8 @@ EXPECTED_TOTAL_SOURCES = (
 )
 
 # --- Retired semantics (operation names, tables, states, user-visible copy) --
+# "application_not_found" is an active management-operation error code and is
+# therefore not part of the retired Phase G vocabulary below.
 
 _FORBIDDEN_TOKENS: tuple[str, ...] = (
     # DSR / Phase G tables.
@@ -145,7 +147,6 @@ _FORBIDDEN_TOKENS: tuple[str, ...] = (
     "policy_override_not_found",
     "managed_project_scope_revoked",
     "project_prefix_mismatch",
-    "application_not_found",
     "harbor_project_not_found",
     "harbor_project_not_visible",
     "harbor_repository_not_found",
