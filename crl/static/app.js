@@ -1800,8 +1800,7 @@
   var G5_GAP_LABELS = {
     crlSbomObservation: "CRL SBOM observation",
     crlVulnerabilityObservation: "CRL vulnerability observation",
-    crlObservationAttestation: "CRL observation attestation",
-    artifactVerification: "Artifact verification",
+    crlObservationAttestation: "CRL observation manifest signature",
     upstreamOriginVerification: "Upstream origin verification",
     vendorOriginVerification: "Vendor origin verification",
   };
@@ -2452,11 +2451,12 @@
         html += ' <span class="obs-note">Observations incomplete — ' +
           "run the SBOM and vulnerability operations first</span>";
       }
-      if (key === "artifactVerification" && gap &&
-          typeof gap === "object") {
-        var parsedCounts = g5ValidStatusCounts(gap.statusCounts);
-        if (parsedCounts && !parsedCounts.empty) {
-          html += " " + g5StatusCountsHtml(parsedCounts.counts);
+      if (key === "crlObservationAttestation" && gap &&
+          typeof gap.reasonCode === "string" && gap.reasonCode) {
+        var reasonCopy = g5AttestationReasonCopy(gap.reasonCode);
+        if (reasonCopy) {
+          html += ' <small class="obs-note" data-g5-gap-reason="' +
+            escHtml(gap.reasonCode) + '">' + escHtml(reasonCopy) + "</small>";
         }
       }
       html += "</dd>";
@@ -5488,26 +5488,28 @@
   }
 
   function crlObservationAttestationLine(att) {
-    // Phase E: read-only audit projection of the latest
-    // attest-crl-observation signature + post-sign verification status.
-    // Deliberately NOT rendered as Policy Allow / Trusted / promoted.
     var statusCopy = crlObservationAttestationCopy(att.latestStatus);
     var cls = "default";
-    if (att.latestStatus === "verified_after_sign" || att.latestStatus === "already_signed") {
+    if (att.latestStatus === "precise_manifest_verified") {
       cls = "info";
-    } else if (att.latestStatus === "rejected" || att.latestStatus === "verification_failed_after_sign") {
+    } else if (att.latestStatus === "signer_rejected" ||
+               att.latestStatus === "precise_manifest_rejected") {
       cls = "danger";
-    } else if (att.latestStatus === "execution_error") {
+    } else if (att.latestStatus === "signer_execution_error" ||
+               att.latestStatus === "precise_manifest_execution_error" ||
+               att.latestStatus === "precise_manifest_invalid" ||
+               att.latestStatus === "stale") {
       cls = "warning";
     }
-    var html = "<dt>CRL Observation Attestation</dt><dd>";
+    var html = "<dt>CRL observation manifest signature</dt><dd>";
     html += badge(statusCopy, cls);
     if (att.signedAt) {
       html += ' <small class="obs-note">signed ' + escHtml(att.signedAt) + "</small>";
     }
-    if (att.evidenceManifestSha256) {
+    if (att.evidenceManifestSha256 || att.manifestSha256) {
       html += '<br><small class="obs-note">manifest ' +
-        escHtml(String(att.evidenceManifestSha256).slice(0, 12)) + "…</small>";
+        escHtml(String(att.manifestSha256 || att.evidenceManifestSha256).slice(0, 12)) +
+        "…</small>";
     }
     html += '<br><small class="obs-note">Audit only — not a policy decision</small>';
     html += "</dd>";
@@ -5516,15 +5518,58 @@
 
   function crlObservationAttestationCopy(status) {
     var copies = {
-      "signing_requested": "Attestation requested",
-      "signed": "Signed by the independent signer",
-      "already_signed": "Already signed; verifier re-confirmed",
-      "rejected": "Rejected by the independent signer",
-      "execution_error": "Signer could not execute",
-      "verified_after_sign": "Signed and verified by the fixed trust policy",
-      "verification_failed_after_sign": "Signed, but not verified by the trust policy"
+      "precise_manifest_verified":
+        "Manifest signed and verified by precise manifest verification",
+      "signer_rejected":
+        "Manifest signing request rejected by the independent signer",
+      "signer_execution_error": "Manifest signing could not execute",
+      "precise_manifest_rejected":
+        "Manifest signature rejected by precise manifest verification",
+      "precise_manifest_execution_error":
+        "Precise manifest verification could not execute",
+      "precise_manifest_invalid": "Manifest signature object is invalid",
+      "stale": "Manifest signature is stale for the current observations",
+      "missing": "No current manifest signature",
+      "pending": "Manifest signing in progress",
+      "rejected": "Manifest signing request rejected by the independent signer",
+      "execution_error":
+        "Manifest signing or precise verification could not execute",
+      "verified_after_sign":
+        "Manifest signed and verified by precise manifest verification",
+      "verification_failed_after_sign":
+        "Manifest signature rejected by precise manifest verification",
+      "already_signed":
+        "Manifest signed and verified by precise manifest verification",
+      "signing_requested": "Manifest signing in progress",
+      "signed": "Manifest signed; precise verification not recorded"
     };
     return copies[status] || status || "Unknown";
+  }
+
+  function g5AttestationReasonCopy(code) {
+    var copies = {
+      "signer_rejected":
+        "Signer rejected the manifest signing request.",
+      "signer_execution_error":
+        "Manifest signing could not execute.",
+      "verifier_rejected":
+        "Precise manifest verification rejected the signature.",
+      "precise_manifest_rejected":
+        "Precise manifest verification rejected the signature.",
+      "verifier_execution_error":
+        "Precise manifest verification could not execute.",
+      "precise_manifest_execution_error":
+        "Precise manifest verification could not execute.",
+      "verifier_basis_unavailable":
+        "Precise verification basis is unavailable.",
+      "attestation_stale":
+        "Manifest signature is stale for the current observations.",
+      "attestation_invalid":
+        "Manifest signature object is invalid.",
+      "manifest_object_mismatch":
+        "Manifest signature object does not match the current record."
+    };
+    return copies[code] || "Manifest signature is not current.";
   }
 
   function crlObservationSummary(crlObservation) {

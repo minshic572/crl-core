@@ -34,8 +34,7 @@ G2_EMPTY_SET_DIGEST = (
 G5_GAP_LABELS = (
     "CRL SBOM observation",
     "CRL vulnerability observation",
-    "CRL observation attestation",
-    "Artifact verification",
+    "CRL observation manifest signature",
     "Upstream origin verification",
     "Vendor origin verification",
 )
@@ -938,9 +937,13 @@ class PerEvidencePhase3UiTests(unittest.TestCase):
         self.assertNotIn(">Verified<", html_fragment)
         self.assertNotIn(
             "artifact verified", _visible_text(html_fragment).lower())
-        gaps_text = _visible_text(result["finalSnapshot"]["gapsHtml"])
-        self.assertIn("Artifact verification", gaps_text)
-        self.assertIn("Verified", gaps_text)
+        gaps_html = result["finalSnapshot"]["gapsHtml"]
+        gaps_text = _visible_text(gaps_html)
+        self.assertEqual(
+            envelope["gaps"]["artifactVerification"]["status"], "verified")
+        self.assertNotIn("Artifact verification", gaps_text)
+        self.assertNotIn(
+            'data-g5-gap-key="artifactVerification"', gaps_html)
         self._assert_g5_rendered(result)
 
     def test_acceptance_10_ui_x2_slot_as_member(self) -> None:
@@ -1265,9 +1268,13 @@ class PerEvidencePhase3UiTests(unittest.TestCase):
             html_fragment, "members.items[0].status", "unknown")
         self._assert_field_text(
             html_fragment, "evidence.items[0].status", "unverified")
-        gaps_text = _visible_text(result["finalSnapshot"]["gapsHtml"])
-        self.assertIn("Artifact verification", gaps_text)
-        self.assertIn("Verified", gaps_text)
+        gaps_html = result["finalSnapshot"]["gapsHtml"]
+        gaps_text = _visible_text(gaps_html)
+        self.assertEqual(
+            envelope["gaps"]["artifactVerification"]["status"], "verified")
+        self.assertNotIn("Artifact verification", gaps_text)
+        self.assertNotIn(
+            'data-g5-gap-key="artifactVerification"', gaps_html)
 
     def test_counterexample_p3ui_slot_as_member(self) -> None:
         envelope = self._g2()

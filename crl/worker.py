@@ -1396,7 +1396,7 @@ class Worker:
         with open_connection(self._db_path) as conn:
             conn.execute("BEGIN IMMEDIATE")
             try:
-                if op_type == "verify-evidence" \
+                if op_type in ("verify-evidence", "attest-crl-observation") \
                         and not self._lease_still_owned(conn, claimed):
                     raise _LeaseLostRollback()
                 event_count = get_event_count(conn, claimed["id"])
@@ -1442,6 +1442,15 @@ class Worker:
                         ),
                         "event_details_json": "{}",
                     }
+                if op_type == "attest-crl-observation" \
+                        and isinstance(result.get("precise_attestation"), dict):
+                    recheck_code = self._attest_precise_terminal_recheck(
+                        conn, claimed, result,
+                        current_basis=self._precise_expected_basis(),
+                        objects_dir=self._config.objects_dir)
+                    if recheck_code is not None:
+                        result = self._attest_precise_failure_result(
+                            claimed, result, recheck_code)
                 if op_type in ("verify-evidence", "attest-crl-observation") \
                         and ("per_evidence_records" in result
                              or "manifest_result" in result):
@@ -5223,44 +5232,28 @@ class Worker:
     def _handle_attest_crl_observation(
         self, claimed: dict[str, Any]
     ) -> dict[str, Any]:
-        """Attest the CRL Observation Evidence Manifest for an artifact.
-
-        Phase E flow (docs/design/third-party-image-evidence.md §5.3):
-
-        1. Preflight (Transaction A): select the Phase D CRL observation
-           evidence, build the CRL Observation Evidence Manifest.
-        2. If the required observations are missing, the operation is
-           ``blocked`` and the Signer is never called.
-        3. Reuse the Slice 6 signing pattern: write ``signing_requested``,
-           call the independent Signer, then the independent Verifier.
-        4. The terminal transaction (in ``_execute``) writes the signature
-           audit, verification record and operation terminal state atomically.
-
-        Phase D observations are unsigned/unverified by design, so preflight
-        does NOT require a verified status — it requires the raw observation
-        objects to exist and match their recorded SHA-256.
-        """
         from .operations.crl_observation_manifest import (
             select_crl_observation_evidence,
-            compute_crl_observation_evidence_set_sha256,
             build_crl_observation_manifest,
-            build_crl_observation_signer_request,
             ERR_INCOMPLETE_CRL_OBSERVATION_EVIDENCE,
             ERR_CRL_OBSERVATION_OBJECT_MISSING,
         )
-        from .operations.signer_client import (
-            SignerClient, SIGNER_SIGNED, ALREADY_SIGNED,
+        from .per_evidence_verification import (
+            ManifestMember,
+            compute_manifest_sha256,
+            compute_set_digest_v1,
+            normalize_members,
         )
-        from .verifier_client import VerifierClient
         from .object_store import ObjectStore
-        from crl.shared import stable_id as _stable_id, utcnow as _utcnow
+        from crl.shared import utcnow as _utcnow
         import json as _json
 
         target_uri = claimed["target_uri"]
-        target_digest = claimed["target_digest"]  # sha256:<64-hex>
+        target_digest = claimed["target_digest"]
         artifact_id = claimed.get("target_id", "")
-
-        if not target_digest or not target_digest.startswith("sha256:"):
+        if not target_digest or not target_digest.startswith("sha256:") \
+                or len(target_digest) != 71 \
+                or not re.fullmatch(r"[0-9a-f]{64}", target_digest[7:]):
             return {
                 "status": "failed",
                 "error_code": "invalid_target",
@@ -5269,21 +5262,59 @@ class Worker:
                 ),
             }
         digest_hex = target_digest[7:]
-
-        current_members = []
-
         now = _utcnow()
-
-        # Build image_ref from target.
         if target_uri.startswith("oci://"):
-            rest = target_uri[6:]
-            image_ref = f"{rest}@{target_digest}"
+            image_ref = f"{target_uri[6:]}@{target_digest}"
         else:
             image_ref = f"{target_uri}@{target_digest}"
 
-        # ---- 1. Preflight (Transaction A) ----
+        def failure_result(
+            code: str,
+            *,
+            status: str = "failed",
+            set_digest: str | None = None,
+            failure_stage: str = "preflight",
+            manifest_status: str = "execution_error",
+        ) -> dict[str, Any]:
+            payload: dict[str, Any] = {
+                "preciseAttestation": True,
+                "manifestStatus": manifest_status,
+                "failureStage": failure_stage,
+                "reason": code,
+            }
+            if set_digest:
+                payload["setDigest"] = set_digest
+                payload["setDigestVersion"] = "v1"
+            return {
+                "status": status,
+                "error_code": code,
+                "error_message": _runtime_blocked_message(code),
+                "result_json": _json.dumps(
+                    payload, ensure_ascii=False, sort_keys=True),
+                "event_message": (
+                    f"CRL observation manifest attestation failed: {code}"),
+                "event_details_json": _json.dumps(
+                    {"errorCode": code, "failureStage": failure_stage},
+                    ensure_ascii=False),
+            }
+
         with open_connection(self._db_path) as conn:
             store = ObjectStore(self._config.objects_dir)
+            artifact = conn.execute(
+                "SELECT repository_uri, digest_hex FROM artifacts WHERE id = ?",
+                (artifact_id,),
+            ).fetchone()
+            scope_row = conn.execute(
+                "SELECT 1 FROM scope_repositories WHERE repository_uri = ?",
+                (target_uri,),
+            ).fetchone()
+            if artifact is None or artifact["repository_uri"] != target_uri \
+                    or artifact["digest_hex"] != digest_hex:
+                return failure_result(
+                    "verify_evidence_target_not_found"
+                    if artifact is None else "subject_mismatch")
+            if scope_row is None:
+                return failure_result("repository_not_in_scope")
             items, err_code, failures = select_crl_observation_evidence(
                 conn,
                 store,
@@ -5291,15 +5322,12 @@ class Worker:
                 repository_uri=target_uri,
                 digest_hex=digest_hex,
             )
-
             if items is None:
                 error_code = err_code or ERR_INCOMPLETE_CRL_OBSERVATION_EVIDENCE
                 error_message = "; ".join(
                     f.get("message", f.get("error", ""))
                     for f in failures[:3]
                 ) or "CRL observation evidence is incomplete or missing"
-
-                # Write preflight event.
                 max_seq = conn.execute(
                     "SELECT COALESCE(MAX(sequence), 0) as mx "
                     "FROM operation_events WHERE operation_id = ?",
@@ -5312,9 +5340,11 @@ class Worker:
                        VALUES (?, ?, 'signer_preflight', ?, ?, ?, ?)""",
                     (
                         claimed["id"], max_seq + 1,
-                        "blocked" if error_code == ERR_INCOMPLETE_CRL_OBSERVATION_EVIDENCE
+                        "blocked"
+                        if error_code == ERR_INCOMPLETE_CRL_OBSERVATION_EVIDENCE
                         else "failed",
-                        f"CRL observation evidence preflight failed: {error_code}",
+                        f"CRL observation evidence preflight failed: "
+                        f"{error_code}",
                         _json.dumps({
                             "errorCode": error_code,
                             "failures": [
@@ -5327,30 +5357,35 @@ class Worker:
                     ),
                 )
                 conn.commit()
-
-                return {
-                    "status": "blocked"
+                status = (
+                    "blocked"
                     if error_code == ERR_INCOMPLETE_CRL_OBSERVATION_EVIDENCE
-                    else "failed",
-                    "error_code": error_code,
-                    "error_message": error_message[:1024],
-                    "status_reason": (
-                        "CRL observation evidence is required before attestation"
-                        if error_code == ERR_INCOMPLETE_CRL_OBSERVATION_EVIDENCE
-                        else None
-                    ),
-                    "event_message": (
-                        f"CRL observation evidence preflight failed: {error_code}"
-                    ),
-                    "event_details_json": _json.dumps(
-                        {"errorCode": error_code}, ensure_ascii=False,
-                    ),
-                }
+                    else "failed")
+                result = failure_result(
+                    error_code, status=status, failure_stage="preflight")
+                result["error_message"] = error_message[:1024]
+                result["status_reason"] = (
+                    "CRL observation evidence is required before attestation"
+                    if status == "blocked" else None)
+                return result
 
-        # Build the manifest, evidence set digest, and signer request.
-        evidence_set_sha256 = compute_crl_observation_evidence_set_sha256(
-            artifact_id, target_uri, digest_hex, items,
-        )
+        members = normalize_members([
+            ManifestMember(
+                producer_id="crl-observation",
+                predicate_type=item.predicate_type,
+                statement_sha256=item.statement_sha256,
+            )
+            for item in items
+        ])
+        if not members:
+            return failure_result(
+                ERR_INCOMPLETE_CRL_OBSERVATION_EVIDENCE,
+                status="blocked", failure_stage="preflight")
+        set_digest = compute_set_digest_v1(members)
+        if self._precise_expected_basis() is None:
+            return failure_result(
+                "verifier_basis_unavailable",
+                set_digest=set_digest, failure_stage="preflight")
         config_digest = self._config.ops_observation_config_digest()
         manifest = build_crl_observation_manifest(
             artifact_id=artifact_id,
@@ -5359,160 +5394,15 @@ class Worker:
             items=items,
             config_digest=config_digest,
         )
-        request_body, request_sha256, evidence_manifest_sha256 = (
-            build_crl_observation_signer_request(
-                repository_uri=target_uri,
-                digest_hex=digest_hex,
-                manifest=manifest,
-            )
-        )
-
+        evidence_manifest_sha256 = compute_manifest_sha256(manifest)
         if not evidence_manifest_sha256:
-            return {
-                "status": "failed",
-                "error_code": ERR_CRL_OBSERVATION_OBJECT_MISSING,
-                "error_message": "Cannot compute CRL observation manifest SHA-256",
-            }
-
-        # ---- 2. Check for existing successful signature ----
-        # Phase E fix (P1): reuse must match BOTH the evidence set AND the
-        # exact manifest digest.  Even though the manifest is now fully
-        # deterministic for a given evidence set, requiring
-        # evidence_manifest_sha256 here guarantees a manifest that was never
-        # actually signed can never be reported as already_signed.
-        with open_connection(self._db_path) as check_conn:
-            existing = check_conn.execute(
-                """SELECT id, status, verifier_record_id
-                   FROM operation_signature_records
-                   WHERE artifact_id = ?
-                     AND signer_id = ?
-                     AND evidence_set_sha256 = ?
-                     AND evidence_manifest_sha256 = ?
-                     AND status IN ('verified_after_sign', 'already_signed')
-                   ORDER BY updated_at DESC LIMIT 1""",
-                (
-                    artifact_id,
-                    self._config.ops_signing_signer_id,
-                    evidence_set_sha256,
-                    evidence_manifest_sha256,
-                ),
-            ).fetchone()
-
-        # ---- 3. Write signer_request event + signing_requested record (Transaction B) ----
-        signer_url_origin = self._config.signer_url
-        sign_record_id = _stable_id(
-            "sr",
-            f"{claimed['id']}|{artifact_id}|{evidence_set_sha256}|{request_sha256}",
+            return failure_result(
+                ERR_CRL_OBSERVATION_OBJECT_MISSING,
+                set_digest=set_digest, failure_stage="preflight")
+        return self._attest_precise_terminal(
+            claimed, artifact_id, target_uri, digest_hex, image_ref,
+            manifest, evidence_manifest_sha256, items,
         )
-
-        with open_connection(self._db_path) as conn:
-            conn.execute("BEGIN IMMEDIATE")
-            try:
-                max_seq = conn.execute(
-                    "SELECT COALESCE(MAX(sequence), 0) as mx "
-                    "FROM operation_events WHERE operation_id = ?",
-                    (claimed["id"],),
-                ).fetchone()["mx"]
-                conn.execute(
-                    """INSERT INTO operation_events
-                       (operation_id, sequence, event_type, status, message,
-                        details_json, created_at)
-                       VALUES (?, ?, 'signer_request', 'running',
-                               'CRL observation attestation request prepared', ?, ?)""",
-                    (
-                        claimed["id"], max_seq + 1,
-                        _json.dumps({
-                            "evidenceSetSha256": evidence_set_sha256,
-                            "requestSha256": request_sha256,
-                            "signerId": self._config.ops_signing_signer_id,
-                            "manifestPredicateType":
-                                "https://cyberresilience.local/attestations/"
-                                "crl-observation-manifest/v1",
-                        }, ensure_ascii=False),
-                        now,
-                    ),
-                )
-                conn.execute(
-                    """INSERT OR REPLACE INTO operation_signature_records
-                       (id, operation_id, artifact_id, repository_uri,
-                        digest_hex, signer_id, signer_url_origin,
-                        evidence_set_sha256, evidence_manifest_sha256,
-                        request_sha256, status, signed_at,
-                        verifier_record_id, error_code, error_message,
-                        response_summary_json, created_at, updated_at)
-                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-                    (
-                        sign_record_id, claimed["id"], artifact_id,
-                        target_uri, digest_hex,
-                        self._config.ops_signing_signer_id,
-                        signer_url_origin,
-                        evidence_set_sha256, evidence_manifest_sha256,
-                        request_sha256, "signing_requested",
-                        None, None, None, None,
-                        "{}", now, now,
-                    ),
-                )
-                conn.commit()
-            except Exception:
-                conn.rollback()
-                raise
-
-        # ---- 4. Reuse existing successful signature if present ----
-        if existing is not None:
-            verifier_client = VerifierClient(
-                verifier_url=self._config.verifier_url,
-                verifier_token=self._config.verifier_token,
-                timeout_seconds=self._config.evidence_verifier_timeout_seconds,
-            )
-            verifier_result = verifier_client.verify(image_ref)
-            return self._build_sign_evidence_terminal(
-                claimed, artifact_id, target_uri, digest_hex,
-                sign_record_id, signer_url_origin,
-                evidence_set_sha256, evidence_manifest_sha256,
-                request_sha256,
-                {"status": "already_signed",
-                 "error_code": None, "error_message": None,
-                 "response_summary": {
-                     "status": "already_signed", "imageRef": image_ref}},
-                verifier_result,
-                is_already_signed=True,
-            )
-
-        # ---- 5. Call Signer (external side-effect, no rollback) ----
-        signer_client = SignerClient(
-            signer_url=self._config.signer_url,
-            signer_token=self._config.signer_token,
-            timeout_seconds=self._config.ops_signing_timeout_seconds,
-            max_request_bytes=self._config.ops_signing_max_request_bytes,
-            max_response_bytes=self._config.ops_signing_max_response_bytes,
-        )
-        sign_result = signer_client.sign(
-            image_ref=image_ref,
-            request_body=request_body,
-            request_sha256=request_sha256,
-        )
-
-        # ---- 6. Call Verifier after signer success ----
-        verifier_result: dict[str, Any] | None = None
-        if sign_result["status"] in (SIGNER_SIGNED, ALREADY_SIGNED):
-            verifier_client = VerifierClient(
-                verifier_url=self._config.verifier_url,
-                verifier_token=self._config.verifier_token,
-                timeout_seconds=self._config.evidence_verifier_timeout_seconds,
-            )
-            verifier_result = verifier_client.verify(image_ref)
-
-        # ---- 7. Build terminal result (Transaction C happens in _execute) ----
-        terminal = self._build_sign_evidence_terminal(
-            claimed, artifact_id, target_uri, digest_hex,
-            sign_record_id, signer_url_origin,
-            evidence_set_sha256, evidence_manifest_sha256,
-            request_sha256,
-            sign_result,
-            verifier_result,
-            is_already_signed=(existing is not None),
-        )
-        return terminal
 
     def _attest_precise_terminal(
         self,
@@ -5531,41 +5421,93 @@ class Worker:
             image_ref, manifest, evidence_manifest_sha256, items,
         )
         if precise is None:
-            return self._attest_snapshot_terminal(
-                claimed, None, "verifier_basis_unavailable")
-        snapshot = precise.get("manifestSnapshot")
+            payload = {
+                "preciseAttestation": True,
+                "manifestStatus": "execution_error",
+                "failureStage": "preflight",
+                "reason": "verifier_basis_unavailable",
+            }
+            return {
+                "status": "failed",
+                "error_code": "verifier_basis_unavailable",
+                "error_message": _runtime_blocked_message(
+                    "verifier_basis_unavailable"),
+                "result_json": _json.dumps(
+                    payload, ensure_ascii=False, sort_keys=True),
+                "event_message": (
+                    "CRL observation manifest attestation failed: "
+                    "verifier_basis_unavailable"),
+                "event_details_json": _json.dumps(
+                    {"errorCode": "verifier_basis_unavailable"},
+                    ensure_ascii=False),
+            }
         manifest_status = precise.get("manifestStatus")
-        payload: dict[str, Any] = {
-            "manifestStatus": manifest_status,
-            "manifestSnapshot": snapshot,
-        }
         if manifest_status == "verified":
-            terminal: dict[str, Any] = {
+            payload: dict[str, Any] = {
+                "preciseAttestation": True,
+                "manifestStatus": "verified",
+                "manifestSha256": precise["manifestSha256"],
+                "setDigest": precise["setDigest"],
+                "setDigestVersion": "v1",
+                "signatureObjectSha256": precise["signatureObjectSha256"],
+                "signerId": precise["signerId"],
+                "publicKeySha256": precise["publicKeySha256"],
+                "precisePolicyDigest": precise["precisePolicyDigest"],
+                "trustAnchorDigest": precise["trustAnchorDigest"],
+                "signatureObjectSizeBytes":
+                    precise["signatureObjectSizeBytes"],
+                "signedManifestUri": precise["signedManifestUri"],
+            }
+            return {
                 "status": "succeeded",
                 "error_code": None,
                 "error_message": None,
+                "result_json": _json.dumps(
+                    payload, ensure_ascii=False, sort_keys=True),
+                "signed_manifest_object": precise["signed_manifest_object"],
+                "precise_attestation": precise["precise_attestation"],
+                "event_message": (
+                    "CRL observation manifest signed and precisely verified"),
+                "event_details_json": _json.dumps({
+                    "manifestStatus": "verified",
+                    "setDigest": precise["setDigest"],
+                    "setDigestVersion": "v1",
+                    "signatureObjectSha256":
+                        precise["signatureObjectSha256"],
+                }, ensure_ascii=False),
             }
-        else:
-            error_code = (
-                precise.get("preciseErrorCode")
-                or (
-                    "precise_attestation_rejected"
-                    if manifest_status == "rejected"
-                    else "precise_attestation_failed"
-                )
-            )
-            terminal = {
-                "status": "failed",
-                "error_code": error_code,
-                "error_message": _runtime_blocked_message(error_code),
-            }
-        terminal.update({
-            key: value for key, value in precise.items()
-            if key not in ("manifestSnapshot", "manifestStatus",
-                           "preciseErrorCode")
-        })
-        terminal["result_json"] = _json.dumps(payload, ensure_ascii=False)
-        return terminal
+        reason = precise.get("reason") or "precise_attestation_failed"
+        status_value = (
+            "rejected" if manifest_status == "rejected" else "execution_error")
+        payload = {
+            "preciseAttestation": True,
+            "manifestStatus": status_value,
+            "failureStage": precise.get("failureStage") or "execution",
+            "reason": reason,
+        }
+        for key in (
+                "setDigest", "manifestSha256", "signerId",
+                "publicKeySha256", "precisePolicyDigest",
+                "trustAnchorDigest"):
+            value = precise.get(key)
+            if isinstance(value, str) and value:
+                payload[key] = value
+        if isinstance(payload.get("setDigest"), str):
+            payload["setDigestVersion"] = "v1"
+        return {
+            "status": "failed",
+            "error_code": reason,
+            "error_message": _runtime_blocked_message(reason),
+            "result_json": _json.dumps(
+                payload, ensure_ascii=False, sort_keys=True),
+            "event_message": (
+                f"CRL observation manifest attestation failed: {reason}"),
+            "event_details_json": _json.dumps({
+                "errorCode": reason,
+                "manifestStatus": status_value,
+                "failureStage": payload["failureStage"],
+            }, ensure_ascii=False),
+        }
 
     def _attest_precise_manifest(
         self,
@@ -5581,15 +5523,20 @@ class Worker:
         from .object_store import ObjectStore
         from .operations.signer_client import SignerClient
         from .per_evidence_verification import (
-            ManifestMember, BatchSnapshot, compute_set_digest_v1,
+            BUNDLE_MEDIA_TYPE,
+            MANIFEST_KIND,
+            MANIFEST_PREDICATE,
+            ManifestMember,
+            compute_set_digest_v1,
+            derive_manifest_bundle,
             normalize_members,
         )
         from .shared import stable_id
         from .verifier_client import VerifierClient
+        import base64
+        import json as _json
 
         basis = self._precise_expected_basis()
-        if basis is None:
-            return None
         members = normalize_members([
             ManifestMember(
                 producer_id="crl-observation",
@@ -5599,117 +5546,214 @@ class Worker:
             for item in items
         ])
         set_digest = compute_set_digest_v1(members)
-        snapshot = BatchSnapshot(
-            set_digest=set_digest,
-            set_digest_version="v1",
-            precise_policy_digest=basis["precisePolicyDigest"],
-            signer_id=basis["signerId"],
-            public_key_sha256=basis["publicKeySha256"],
-            trust_anchor_digest=basis["trustAnchorDigest"],
-        )
-        predicate_types = sorted({m.predicate_type for m in members})
-        signing_request_id = stable_id(
-            "sreq",
-            f"{claimed['id']}\x1f{evidence_manifest_sha256}\x1f{set_digest}",
-        )
-        digest_input = {
-            "imageRef": image_ref,
-            "manifestSha256": evidence_manifest_sha256,
-            "setDigest": set_digest,
-            "setDigestVersion": "v1",
-            "signerId": basis["signerId"],
-            "publicKeySha256": basis["publicKeySha256"],
-            "predicateTypes": predicate_types,
-        }
-        request_digest = hashlib.sha256(
-            json.dumps(
-                digest_input, sort_keys=True, separators=(",", ":"),
-                ensure_ascii=False,
-            ).encode("utf-8")
-        ).hexdigest()
-        owner_token = claimed.get("lease_token") or claimed["id"]
-        signing_request_id, request_digest, takeover = (
-            self._persist_signing_request(
-                claimed, signing_request_id, request_digest, owner_token))
+        if basis is None:
+            return None
 
-        signer_client = SignerClient(
-            signer_url=self._config.signer_url,
-            signer_token=self._config.signer_token,
-            timeout_seconds=self._config.ops_signing_timeout_seconds,
-            max_request_bytes=self._config.ops_signing_max_request_bytes,
-            max_response_bytes=self._config.ops_signing_max_response_bytes,
-        )
-        sign_result = signer_client.sign_manifest({
-            "signingRequestId": signing_request_id,
-            "requestDigest": request_digest,
-            "ownerToken": owner_token,
-            "takeover": takeover,
-            "imageRef": image_ref,
-            "manifestSha256": evidence_manifest_sha256,
-            "setDigest": set_digest,
-            "setDigestVersion": "v1",
-            "manifest": manifest,
-            "signerId": basis["signerId"],
-            "publicKeySha256": basis["publicKeySha256"],
-            "predicateTypes": predicate_types,
-        })
-        result: dict[str, Any] = {
-            "manifestSnapshot": snapshot.to_json(),
-            "manifestStatus": "execution_error",
-            "preciseErrorCode": (
-                sign_result.get("error_code") or "precise_signing_failed"),
-        }
-        if sign_result["status"] not in (
-                "completed", "object_persisted", "prepared",
-                "attach_in_progress", "attached"):
-            return result
-        response = sign_result.get("response") or {}
-        object_sha = response.get("signatureObjectSha256")
-        raw = signer_client.fetch_signed_manifest(
-            response.get("signedManifestUri") or "")
-        if not isinstance(object_sha, str) or raw is None \
-                or len(raw) > 8 * 1024 * 1024 \
-                or hashlib.sha256(raw).hexdigest() != object_sha:
-            return result
-        if not self._lease_still_held(claimed, owner_token):
-            result["preciseErrorCode"] = "worker_lease_lost"
-            return result
-        try:
-            store = ObjectStore(self._config.objects_dir)
-            store.put(raw, object_sha)
-            storage_uri = "objects://sha256/" + object_sha
-        except ValueError:
-            return result
-        result["result_object_sha256"] = object_sha
-        result["result_object_uri"] = storage_uri
-        result["signed_manifest_object"] = {
-            "artifact_id": artifact_id,
-            "subject_uri": target_uri,
-            "subject_digest_hex": digest_hex,
-            "signature_object_sha256": object_sha,
-            "storage_uri": storage_uri,
-            "size_bytes": len(raw),
-            "manifest_sha256": evidence_manifest_sha256,
-            "set_digest": set_digest,
-            "signer_id": basis["signerId"],
-            "public_key_sha256": basis["publicKeySha256"],
-        }
-        import base64
+        def failed(stage: str, manifest_status: str,
+                   reason: str) -> dict[str, Any]:
+            return {
+                "manifestStatus": manifest_status,
+                "failureStage": stage,
+                "reason": reason,
+                "manifestSha256": evidence_manifest_sha256,
+                "setDigest": set_digest,
+                "setDigestVersion": "v1",
+                "signerId": basis["signerId"],
+                "publicKeySha256": basis["publicKeySha256"],
+                "precisePolicyDigest": basis["precisePolicyDigest"],
+                "trustAnchorDigest": basis["trustAnchorDigest"],
+            }
+
+        expected_name = target_uri[len("oci://"):] \
+            if target_uri.startswith("oci://") else target_uri
+        store = ObjectStore(self._config.objects_dir)
+        owner_token = claimed.get("lease_token") or claimed["id"]
+        candidate_raw: bytes | None = None
+        candidate_derived: dict[str, Any] | None = None
+        candidate_row: Any = None
+        reused = False
+
+        with open_connection(self._db_path) as conn:
+            existing_row = conn.execute(
+                """
+                SELECT * FROM signed_manifest_objects
+                WHERE artifact_id = ? AND subject_uri = ?
+                  AND subject_digest_hex = ? AND manifest_sha256 = ?
+                  AND set_digest = ? AND set_digest_version = 'v1'
+                  AND signer_id = ? AND public_key_sha256 = ?
+                ORDER BY created_at DESC, id DESC LIMIT 1
+                """,
+                (artifact_id, target_uri, digest_hex,
+                 evidence_manifest_sha256, set_digest, basis["signerId"],
+                 basis["publicKeySha256"]),
+            ).fetchone()
+        if existing_row is not None:
+            try:
+                raw_candidate = store.get(existing_row["signature_object_sha256"])
+            except (ValueError, OSError):
+                raw_candidate = None
+            if raw_candidate is not None \
+                    and isinstance(existing_row["size_bytes"], int) \
+                    and not isinstance(existing_row["size_bytes"], bool) \
+                    and 0 < existing_row["size_bytes"] <= 8 * 1024 * 1024 \
+                    and existing_row["storage_uri"] == (
+                        "objects://sha256/"
+                        + existing_row["signature_object_sha256"]) \
+                    and len(raw_candidate) == existing_row["size_bytes"] \
+                    and hashlib.sha256(raw_candidate).hexdigest() == (
+                        existing_row["signature_object_sha256"]):
+                try:
+                    derived_candidate = derive_manifest_bundle(raw_candidate)
+                except Exception:
+                    derived_candidate = None
+                if derived_candidate is not None \
+                        and derived_candidate["predicateType"] == MANIFEST_PREDICATE \
+                        and derived_candidate["manifestSha256"] == (
+                            evidence_manifest_sha256) \
+                        and derived_candidate["setDigest"] == set_digest \
+                        and derived_candidate["setDigestVersion"] == "v1" \
+                        and derived_candidate["subjectName"] == expected_name \
+                        and derived_candidate["subjectDigestHex"] == digest_hex:
+                    candidate_raw = raw_candidate
+                    candidate_derived = derived_candidate
+                    candidate_row = existing_row
+                    reused = True
+
+        if not reused:
+            predicate_types = sorted({m.predicate_type for m in members})
+            signing_request_id = stable_id(
+                "sreq",
+                f"{claimed['id']}\x1f{evidence_manifest_sha256}\x1f{set_digest}",
+            )
+            digest_input = {
+                "imageRef": image_ref,
+                "manifestSha256": evidence_manifest_sha256,
+                "setDigest": set_digest,
+                "setDigestVersion": "v1",
+                "signerId": basis["signerId"],
+                "publicKeySha256": basis["publicKeySha256"],
+                "predicateTypes": predicate_types,
+            }
+            request_digest = hashlib.sha256(
+                _json.dumps(
+                    digest_input, sort_keys=True, separators=(",", ":"),
+                    ensure_ascii=False,
+                ).encode("utf-8")
+            ).hexdigest()
+            signing_request_id, request_digest, takeover = (
+                self._persist_signing_request(
+                    claimed, signing_request_id, request_digest, owner_token))
+            signer_client = SignerClient(
+                signer_url=self._config.signer_url,
+                signer_token=self._config.signer_token,
+                timeout_seconds=self._config.ops_signing_timeout_seconds,
+                max_request_bytes=self._config.ops_signing_max_request_bytes,
+                max_response_bytes=self._config.ops_signing_max_response_bytes,
+            )
+            sign_result = signer_client.sign_manifest({
+                "signingRequestId": signing_request_id,
+                "requestDigest": request_digest,
+                "ownerToken": owner_token,
+                "takeover": takeover,
+                "imageRef": image_ref,
+                "manifestSha256": evidence_manifest_sha256,
+                "setDigest": set_digest,
+                "setDigestVersion": "v1",
+                "manifest": manifest,
+                "signerId": basis["signerId"],
+                "publicKeySha256": basis["publicKeySha256"],
+                "predicateTypes": predicate_types,
+            })
+            signer_status = sign_result.get("status")
+            if signer_status == "rejected" or (
+                    signer_status == "failed"
+                    and sign_result.get("error_code") == "signer_rejected"):
+                code = sign_result.get("error_code") or "signer_rejected"
+                return failed("signer", "rejected", code)
+            if signer_status in (
+                    "attached", "completed", "prepared",
+                    "attach_in_progress"):
+                return failed(
+                    "signer", "execution_error",
+                    "precise_signer_response_invalid")
+            if signer_status != "object_persisted":
+                code = sign_result.get("error_code") or "precise_signing_failed"
+                return failed("signer", "execution_error", code)
+            response = sign_result.get("response") or {}
+            object_sha = response.get("signatureObjectSha256")
+            uri = response.get("signedManifestUri")
+            size = response.get("signedManifestSizeBytes")
+            echo_ok = (
+                response.get("signingRequestId") == signing_request_id
+                and response.get("manifestSha256") == evidence_manifest_sha256
+                and response.get("setDigest") == set_digest
+                and response.get("setDigestVersion") == "v1"
+                and response.get("signerId") == basis["signerId"]
+                and response.get("publicKeySha256") == basis["publicKeySha256"]
+                and response.get("legacyAttachStatus") == "not_requested"
+                and isinstance(object_sha, str)
+                and re.fullmatch(r"[0-9a-f]{64}", object_sha) is not None
+                and uri == "/v1/signed-manifests/" + object_sha
+                and isinstance(size, int) and not isinstance(size, bool)
+                and 0 < size <= 8 * 1024 * 1024
+            )
+            if not echo_ok:
+                return failed(
+                    "signer", "execution_error",
+                    "precise_signer_response_invalid")
+            raw = signer_client.fetch_signed_manifest(uri)
+            if raw is None:
+                return failed(
+                    "signer", "execution_error",
+                    "signed_manifest_fetch_failed")
+            if len(raw) != size or len(raw) > 8 * 1024 * 1024 \
+                    or hashlib.sha256(raw).hexdigest() != object_sha:
+                return failed(
+                    "signer", "execution_error",
+                    "signed_manifest_object_mismatch")
+            try:
+                derived = derive_manifest_bundle(raw)
+            except Exception:
+                return failed(
+                    "signer", "execution_error", "manifest_bundle_mismatch")
+            if derived["predicateType"] != MANIFEST_PREDICATE \
+                    or derived["manifestSha256"] != evidence_manifest_sha256 \
+                    or derived["setDigest"] != set_digest \
+                    or derived["setDigestVersion"] != "v1" \
+                    or derived["subjectName"] != expected_name \
+                    or derived["subjectDigestHex"] != digest_hex:
+                return failed(
+                    "signer", "execution_error", "manifest_bundle_mismatch")
+            if not self._lease_still_held(claimed, owner_token):
+                return failed(
+                    "execution", "execution_error", "worker_lease_lost")
+            try:
+                store.put(raw, object_sha)
+            except (ValueError, OSError):
+                return failed(
+                    "execution", "execution_error",
+                    "signed_manifest_object_mismatch")
+            candidate_raw = raw
+            candidate_derived = derived
+            candidate_row = None
+        raw = candidate_raw
+        derived = candidate_derived
+        assert raw is not None and derived is not None
+        object_sha = hashlib.sha256(raw).hexdigest()
         request = {
             "protocolVersion": "1",
             "requestId": claimed["id"],
-            "kind": "crl-observation-manifest",
+            "kind": MANIFEST_KIND,
             "object": {
-                "mediaType": "application/vnd.dev.sigstore.bundle.v0.3+json",
+                "mediaType": BUNDLE_MEDIA_TYPE,
                 "encoding": "base64",
                 "bytes": base64.b64encode(raw).decode("ascii"),
                 "sha256": object_sha,
                 "sizeBytes": len(raw),
             },
             "statement": {
-                "predicateType": (
-                    "https://cyberresilience.local/attestations/"
-                    "crl-observation-manifest/v1"),
+                "sha256": derived["statementSha256"],
+                "predicateType": MANIFEST_PREDICATE,
             },
             "subject": {
                 "repositoryUri": target_uri,
@@ -5721,11 +5765,6 @@ class Worker:
                 "setDigestVersion": "v1",
             },
         }
-        from .per_evidence_verification import derive_statement_sha256
-        try:
-            expected_statement = derive_statement_sha256(raw)
-        except ValueError:
-            expected_statement = None
         verifier = VerifierClient(
             verifier_url=self._config.verifier_url,
             verifier_token=self._config.verifier_token,
@@ -5734,29 +5773,269 @@ class Worker:
         )
         receipt = verifier.verify_evidence(
             request, expected_basis=basis,
-            expected_statement_sha256=expected_statement,
+            expected_statement_sha256=derived["statementSha256"],
         )
-        trust = receipt.get("trust", {})
-        if receipt["status"] == "verified":
-            result["manifestStatus"] = "verified"
-            result["per_evidence_records"] = [
-                self._batch_member_record(
-                    claimed, artifact_id, item, "verified",
-                    set_digest=set_digest, basis=basis,
-                    signature_object_sha256=object_sha,
-                    manifest_sha256=evidence_manifest_sha256,
-                    trust=trust,
-                )
-                for item in items
-            ]
-        elif receipt["status"] == "rejected":
-            result["manifestStatus"] = "rejected"
-            result["preciseErrorCode"] = "precise_attestation_rejected"
-        else:
-            result["manifestStatus"] = "execution_error"
-            result["preciseErrorCode"] = (
-                receipt.get("error_code") or "precise_verification_failed")
-        return result
+        trust = receipt.get("trust")
+        if receipt.get("status") == "verified" and trust == basis:
+            if not self._lease_still_held(claimed, owner_token):
+                return failed(
+                    "execution", "execution_error", "worker_lease_lost")
+            storage_uri = "objects://sha256/" + object_sha
+            signed_object = {
+                "artifact_id": artifact_id,
+                "subject_uri": target_uri,
+                "subject_digest_hex": digest_hex,
+                "signature_object_sha256": object_sha,
+                "storage_uri": storage_uri,
+                "size_bytes": len(raw),
+                "manifest_sha256": evidence_manifest_sha256,
+                "set_digest": set_digest,
+                "signer_id": basis["signerId"],
+                "public_key_sha256": basis["publicKeySha256"],
+            }
+            info = {
+                "artifactId": artifact_id,
+                "targetUri": target_uri,
+                "digestHex": digest_hex,
+                "manifestSha256": evidence_manifest_sha256,
+                "setDigest": set_digest,
+                "setDigestVersion": "v1",
+                "signatureObjectSha256": object_sha,
+                "sizeBytes": len(raw),
+                "basis": dict(basis),
+                "verifierStatus": "verified",
+                "verifierTrust": dict(trust),
+                "reusedExistingObject": reused,
+            }
+            return {
+                "manifestStatus": "verified",
+                "failureStage": None,
+                "reason": None,
+                "manifestSha256": evidence_manifest_sha256,
+                "setDigest": set_digest,
+                "setDigestVersion": "v1",
+                "signatureObjectSha256": object_sha,
+                "signatureObjectSizeBytes": len(raw),
+                "signedManifestUri": "/v1/signed-manifests/" + object_sha,
+                "signerId": basis["signerId"],
+                "publicKeySha256": basis["publicKeySha256"],
+                "precisePolicyDigest": basis["precisePolicyDigest"],
+                "trustAnchorDigest": basis["trustAnchorDigest"],
+                "signed_manifest_object": signed_object,
+                "precise_attestation": info,
+            }
+        if receipt.get("status") == "rejected":
+            return failed("verifier", "rejected", "verifier_rejected")
+        if receipt.get("status") == "verified":
+            return failed(
+                "verifier", "execution_error", "verifier_identity_mismatch")
+        code = receipt.get("error_code") or "verifier_execution_error"
+        return failed("verifier", "execution_error", code)
+
+    def _attest_precise_failure_result(
+        self, claimed: dict[str, Any], result: dict[str, Any], code: str,
+    ) -> dict[str, Any]:
+        import json as _json
+
+        info = result.get("precise_attestation")
+        payload: dict[str, Any] = {
+            "preciseAttestation": True,
+            "manifestStatus": "execution_error",
+            "failureStage": "terminal_recheck",
+            "reason": code,
+        }
+        if isinstance(info, dict):
+            set_digest = info.get("setDigest")
+            if isinstance(set_digest, str) and set_digest:
+                payload["setDigest"] = set_digest
+                payload["setDigestVersion"] = "v1"
+            basis = info.get("basis")
+            if isinstance(basis, dict):
+                for key in ("precisePolicyDigest", "signerId",
+                            "publicKeySha256", "trustAnchorDigest"):
+                    value = basis.get(key)
+                    if isinstance(value, str) and value:
+                        payload[key] = value
+        return {
+            "status": "failed",
+            "error_code": code,
+            "error_message": _runtime_blocked_message(code),
+            "result_json": _json.dumps(
+                payload, ensure_ascii=False, sort_keys=True),
+            "event_message": (
+                f"CRL observation manifest attestation failed: {code}"),
+            "event_details_json": _json.dumps(
+                {"errorCode": code, "failureStage": "terminal_recheck"},
+                ensure_ascii=False),
+        }
+
+    def _attest_precise_terminal_recheck(
+        self,
+        conn: Any,
+        claimed: dict[str, Any],
+        result: dict[str, Any],
+        *,
+        current_basis: dict[str, str] | None,
+        objects_dir: str,
+    ) -> str | None:
+        import hashlib as _hashlib
+        from .object_store import ObjectStore
+        from .operations.crl_observation_manifest import (
+            ERR_INCOMPLETE_CRL_OBSERVATION_EVIDENCE,
+            select_crl_observation_evidence,
+        )
+        from .per_evidence_verification import (
+            MANIFEST_PREDICATE,
+            SET_DIGEST_VERSION_V1,
+            compute_set_digest_v1,
+            crl_observation_members,
+            derive_manifest_bundle,
+        )
+        from .shared import stable_id
+
+        info = result.get("precise_attestation")
+        signed_object = result.get("signed_manifest_object")
+        if not isinstance(info, dict) or not isinstance(signed_object, dict):
+            return "signed_manifest_object_conflict"
+        operation = conn.execute(
+            "SELECT operation_type, target_kind, target_id, target_uri, "
+            "target_digest, status, lease_token FROM operations WHERE id = ?",
+            (claimed["id"],),
+        ).fetchone()
+        artifact_id = info.get("artifactId")
+        target_uri = info.get("targetUri")
+        digest_hex = info.get("digestHex")
+        manifest_sha = info.get("manifestSha256")
+        set_digest = info.get("setDigest")
+        signature_object_sha = info.get("signatureObjectSha256")
+        size_bytes = info.get("sizeBytes")
+        basis = info.get("basis")
+        if operation is None \
+                or operation["operation_type"] != "attest-crl-observation" \
+                or operation["target_kind"] != "ociArtifact" \
+                or operation["status"] != "running" \
+                or operation["lease_token"] != claimed.get("lease_token") \
+                or operation["target_id"] != artifact_id \
+                or operation["target_uri"] != target_uri \
+                or operation["target_digest"] != f"sha256:{digest_hex}":
+            return "attestation_target_changed_in_flight"
+        if not isinstance(basis, dict) or current_basis is None \
+                or basis != current_basis:
+            return "verifier_basis_changed_in_flight"
+        if info.get("verifierStatus") != "verified" \
+                or info.get("verifierTrust") != current_basis:
+            return "verifier_receipt_changed_in_flight"
+        if not all(isinstance(value, str) and value for value in (
+                artifact_id, target_uri, digest_hex, manifest_sha,
+                set_digest, signature_object_sha)) \
+                or not isinstance(size_bytes, int) \
+                or isinstance(size_bytes, bool) or size_bytes <= 0 \
+                or size_bytes > 8 * 1024 * 1024:
+            return "attestation_projection_invalid"
+        artifact = conn.execute(
+            "SELECT repository_uri, digest_hex FROM artifacts WHERE id = ?",
+            (artifact_id,),
+        ).fetchone()
+        scope = conn.execute(
+            "SELECT 1 FROM scope_repositories WHERE repository_uri = ?",
+            (target_uri,),
+        ).fetchone()
+        if artifact is None or scope is None \
+                or artifact["repository_uri"] != target_uri \
+                or artifact["digest_hex"] != digest_hex:
+            return "attestation_target_changed_in_flight"
+        members = crl_observation_members(conn, artifact_id)
+        if not members or compute_set_digest_v1(members) != set_digest:
+            return "manifest_set_digest_changed_in_flight"
+        store = ObjectStore(objects_dir)
+        try:
+            observation_items, observation_error, _failures = (
+                select_crl_observation_evidence(
+                    conn, store, artifact_id=artifact_id,
+                    repository_uri=target_uri, digest_hex=digest_hex))
+        except (OSError, ValueError):
+            observation_items = None
+            observation_error = "crl_observation_object_missing"
+        if observation_items is None:
+            return observation_error or ERR_INCOMPLETE_CRL_OBSERVATION_EVIDENCE
+        for item in observation_items:
+            size_row = conn.execute(
+                "SELECT statement_size_bytes FROM evidence_records "
+                "WHERE id = ?",
+                (item.evidence_id,),
+            ).fetchone()
+            if size_row is None \
+                    or not isinstance(size_row["statement_size_bytes"], int) \
+                    or isinstance(size_row["statement_size_bytes"], bool) \
+                    or size_row["statement_size_bytes"] < 0:
+                return "crl_observation_object_mismatch"
+            try:
+                raw_item = store.get(item.statement_sha256)
+            except (ValueError, OSError):
+                return "crl_observation_digest_mismatch"
+            if raw_item is None:
+                return "crl_observation_object_missing"
+            if len(raw_item) != size_row["statement_size_bytes"] \
+                    or _hashlib.sha256(raw_item).hexdigest() \
+                    != item.statement_sha256:
+                return "crl_observation_digest_mismatch"
+        if signed_object.get("artifact_id") != artifact_id \
+                or signed_object.get("subject_uri") != target_uri \
+                or signed_object.get("subject_digest_hex") != digest_hex \
+                or signed_object.get("signature_object_sha256") != signature_object_sha \
+                or signed_object.get("storage_uri") != (
+                    "objects://sha256/" + signature_object_sha) \
+                or signed_object.get("size_bytes") != size_bytes \
+                or signed_object.get("manifest_sha256") != manifest_sha \
+                or signed_object.get("set_digest") != set_digest \
+                or signed_object.get("signer_id") != basis.get("signerId") \
+                or signed_object.get("public_key_sha256") != basis.get(
+                    "publicKeySha256"):
+            return "signed_manifest_object_conflict"
+        try:
+            raw = store.get(signature_object_sha)
+        except (ValueError, OSError):
+            raw = None
+        if raw is None or len(raw) != size_bytes \
+                or _hashlib.sha256(raw).hexdigest() != signature_object_sha:
+            return "manifest_object_changed_in_flight"
+        try:
+            derived = derive_manifest_bundle(raw)
+        except Exception:
+            return "manifest_content_changed_in_flight"
+        expected_name = target_uri[len("oci://"):] \
+            if target_uri.startswith("oci://") else target_uri
+        if derived["predicateType"] != MANIFEST_PREDICATE \
+                or derived["manifestSha256"] != manifest_sha \
+                or derived["setDigest"] != set_digest \
+                or derived["setDigestVersion"] != SET_DIGEST_VERSION_V1 \
+                or derived["subjectName"] != expected_name \
+                or derived["subjectDigestHex"] != digest_hex:
+            return "manifest_content_changed_in_flight"
+        object_id = stable_id(
+            "smo", f"{artifact_id}\x1f{signature_object_sha}")
+        existing = conn.execute(
+            "SELECT * FROM signed_manifest_objects WHERE id = ?",
+            (object_id,),
+        ).fetchone()
+        if existing is not None:
+            expected = {
+                "artifact_id": artifact_id,
+                "subject_uri": target_uri,
+                "subject_digest_algorithm": "sha256",
+                "subject_digest_hex": digest_hex,
+                "signature_object_sha256": signature_object_sha,
+                "storage_uri": "objects://sha256/" + signature_object_sha,
+                "size_bytes": size_bytes,
+                "manifest_sha256": manifest_sha,
+                "set_digest": set_digest,
+                "set_digest_version": SET_DIGEST_VERSION_V1,
+                "signer_id": basis.get("signerId"),
+                "public_key_sha256": basis.get("publicKeySha256"),
+            }
+            if any(existing[key] != value for key, value in expected.items()):
+                return "signed_manifest_object_conflict"
+        return None
 
     def _batch_member_record(
         self,

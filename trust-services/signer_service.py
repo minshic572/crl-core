@@ -434,13 +434,9 @@ def request_digest(request: MappingLike) -> str:
 
 
 class PreciseRunner:
-    """Capability boundary for a real precise bundle + independent attach.
+    """Capability boundary for a real precise bundle + independent attach."""
 
-    A runner must persist the exact signed bundle bytes and confirm/execute
-    the Registry attachment with the same object identity.  The default
-    deployment has no runner; signing therefore fails closed instead of
-    fabricating a signature or reporting ``attached``/``completed``.
-    """
+    object_only = False
 
     def sign(self, request: MappingLike) -> bytes:
         raise NotImplementedError
@@ -453,8 +449,183 @@ class PreciseRunner:
         raise NotImplementedError
 
 
+def _pem_public_key_from_key(private_key_path: Path) -> bytes:
+    env = dict(os.environ)
+    try:
+        result = subprocess.run(
+            ["cosign", "public-key", "--key", str(private_key_path)],
+            check=True, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE, text=True, timeout=60, env=env)
+    except (OSError, subprocess.SubprocessError):
+        raise SignerStateError(
+            503, "signer_key_unavailable", "signer key is unavailable") from None
+    match = re.search(
+        r"-----BEGIN PUBLIC KEY-----.*?-----END PUBLIC KEY-----",
+        result.stdout or "", re.S)
+    if match is None:
+        raise SignerStateError(
+            503, "signer_key_unavailable", "signer key is unavailable")
+    return match.group(0).encode("ascii")
+
+
+def actual_public_key_sha256(private_key_path: Path) -> str:
+    pem = _pem_public_key_from_key(private_key_path)
+    try:
+        result = subprocess.run(
+            ["openssl", "pkey", "-pubin", "-inform", "PEM",
+             "-outform", "DER"],
+            check=True, input=pem, stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE, timeout=30)
+    except (OSError, subprocess.SubprocessError):
+        raise SignerStateError(
+            503, "signer_key_unavailable", "signer key is unavailable") from None
+    return hashlib.sha256(result.stdout).hexdigest()
+
+
+def _manifest_members_for_request(manifest: MappingLike) -> list[dict[str, str]]:
+    evidence = manifest.get("evidence")
+    if not isinstance(evidence, list) or not evidence:
+        raise ValueError("manifest evidence is missing")
+    members: dict[tuple[str, str], dict[str, str]] = {}
+    for entry in evidence:
+        if not isinstance(entry, dict):
+            raise ValueError("manifest evidence member is invalid")
+        producer = entry.get("producerId")
+        predicate_type = entry.get("predicateType")
+        statement = entry.get("statementSha256")
+        if isinstance(statement, str) and statement.startswith("sha256:"):
+            statement = statement[len("sha256:"):]
+        if not isinstance(producer, str) or not producer \
+                or not isinstance(predicate_type, str) or not predicate_type \
+                or not isinstance(statement, str) \
+                or not _HEX64.fullmatch(statement):
+            raise ValueError("manifest evidence member is invalid")
+        members.setdefault((predicate_type, statement), {
+            "producerId": producer,
+            "predicateType": predicate_type,
+            "statementSha256": statement,
+        })
+    if len(members) > 256:
+        raise ValueError("manifest has too many members")
+    return sorted(
+        members.values(),
+        key=lambda item: (
+            item["producerId"], item["predicateType"],
+            item["statementSha256"]))
+
+
+def _validate_manifest_binding(request: MappingLike, image_ref: str) -> bytes:
+    manifest = request.get("manifest")
+    if not isinstance(manifest, dict):
+        raise ValueError("manifest is missing")
+    image_name, image_digest = image_ref.rsplit("@sha256:", 1)
+    subjects = manifest.get("subject")
+    if not isinstance(subjects, list) or len(subjects) != 1 \
+            or not isinstance(subjects[0], dict):
+        raise ValueError("manifest subject is invalid")
+    subject_digest = subjects[0].get("digest")
+    if subjects[0].get("name") != image_name \
+            or not isinstance(subject_digest, dict) \
+            or subject_digest.get("sha256") != image_digest:
+        raise ValueError("manifest subject does not match imageRef")
+    actual_manifest_sha = hashlib.sha256(json_bytes(manifest)).hexdigest()
+    if actual_manifest_sha != request.get("manifestSha256"):
+        raise ValueError("manifest SHA-256 does not match the request")
+    members = _manifest_members_for_request(manifest)
+    actual_set_digest = hashlib.sha256(json_bytes(members)).hexdigest()
+    if actual_set_digest != request.get("setDigest"):
+        raise ValueError("manifest setDigest does not match the request")
+    predicate_types = sorted({item["predicateType"] for item in members})
+    if request.get("predicateTypes") is not None \
+            and request.get("predicateTypes") != predicate_types:
+        raise ValueError("manifest predicateTypes do not match the request")
+    statement = {
+        "_type": "https://in-toto.io/Statement/v1",
+        "subject": [{
+            "name": image_name,
+            "digest": {"sha256": image_digest},
+        }],
+        "predicateType": CRL_OBSERVATION_MANIFEST_PREDICATE_TYPE,
+        "predicate": manifest,
+    }
+    return json_bytes(statement)
+
+
+class CosignObjectOnlyRunner(PreciseRunner):
+    object_only = True
+
+    def __init__(self, private_key_path: Path | None = None) -> None:
+        self._private_key_path = private_key_path or PRIVATE_KEY_PATH
+
+    def sign(self, request: MappingLike) -> bytes:
+        image_ref = validate_image_ref(request.get("imageRef"))
+        statement_bytes = _validate_manifest_binding(request, image_ref)
+        with tempfile.TemporaryDirectory(prefix="crl-signer-precise-") as tmp:
+            root = Path(tmp)
+            statement_path = root / "statement.json"
+            statement_path.write_bytes(statement_bytes)
+            signing_config_path = root / "signing-config.json"
+            signing_config_path.write_text(json.dumps({
+                "mediaType":
+                    "application/vnd.dev.sigstore.signingconfig.v0.2+json",
+                "rekorTlogConfig": {},
+                "tsaConfig": {},
+            }, sort_keys=True), encoding="utf-8")
+            bundle_path = root / "bundle.json"
+            env = dict(os.environ)
+            try:
+                subprocess.run(
+                    [
+                        "cosign", "attest-blob",
+                        "--statement", str(statement_path),
+                        "--key", str(self._private_key_path),
+                        "--bundle", str(bundle_path),
+                        "--signing-config", str(signing_config_path),
+                        "--yes",
+                    ],
+                    check=True, stdin=subprocess.DEVNULL,
+                    stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                    text=True, timeout=120, env=env)
+            except (OSError, subprocess.SubprocessError):
+                raise SignerStateError(
+                    409, "precise_sign_failed",
+                    "precise signing failed") from None
+            if not bundle_path.is_file():
+                raise SignerStateError(
+                    409, "precise_sign_failed",
+                    "precise signing failed")
+            raw = bundle_path.read_bytes()
+        if not raw or len(raw) > MAX_SIGNED_MANIFEST_BYTES:
+            raise SignerStateError(
+                413, "signed_manifest_too_large",
+                "signed manifest exceeds the 8 MiB limit")
+        return raw
+
+    def is_attached(self, request: MappingLike, object_sha256: str) -> bool:
+        raise SignerStateError(
+            409, "precise_mode_unsupported",
+            "registry attachment is not supported in object-only mode")
+
+    def attach(self, request: MappingLike, object_sha256: str,
+               bundle: bytes) -> None:
+        raise SignerStateError(
+            409, "precise_mode_unsupported",
+            "registry attachment is not supported in object-only mode")
+
+
+_PRECISE_RUNNER: CosignObjectOnlyRunner | None = None
+_PRECISE_RUNNER_LOCK = threading.Lock()
+
+
 def get_precise_runner() -> PreciseRunner | None:
-    return None
+    global _PRECISE_RUNNER
+    if not PRECISE_MODE_ENABLED:
+        return None
+    if _PRECISE_RUNNER is None:
+        with _PRECISE_RUNNER_LOCK:
+            if _PRECISE_RUNNER is None:
+                _PRECISE_RUNNER = CosignObjectOnlyRunner(PRIVATE_KEY_PATH)
+    return _PRECISE_RUNNER
 
 
 def _lease_expiry(timestamp: str, seconds: int) -> str:
@@ -599,6 +770,10 @@ def process_sign_manifest(
             raise SignerStateError(
                 409, "signing_request_incomplete",
                 "signing request is claimed but has no persisted object")
+        if status == STATUS_OBJECT_PERSISTED and (
+                getattr(runner, "object_only", False)
+                or row["legacy_attach_status"] == "not_requested"):
+            return _state_response(row)
         if status in (STATUS_OBJECT_PERSISTED, STATUS_PREPARED,
                       STATUS_ATTACH_IN_PROGRESS):
             if runner is None:
@@ -615,7 +790,30 @@ def process_sign_manifest(
             409, "precise_mode_unsupported",
             "the configured runner cannot persist a precise bundle")
 
-    raw = runner.sign(request)
+    actual_key_sha = actual_public_key_sha256(private_key_path)
+    if not hmac.compare_digest(actual_key_sha, public_key_sha):
+        state.advance(
+            signing_request_id=signing_request_id, owner_token=owner_token,
+            status=STATUS_FAILED, now=timestamp,
+            error_code="public_key_mismatch")
+        raise SignerStateError(
+            400, "public_key_mismatch",
+            "signer public key does not match the request")
+
+    try:
+        raw = runner.sign(request)
+    except SignerStateError as error:
+        state.advance(
+            signing_request_id=signing_request_id, owner_token=owner_token,
+            status=STATUS_FAILED, now=timestamp, error_code=error.code)
+        raise
+    except Exception:
+        state.advance(
+            signing_request_id=signing_request_id, owner_token=owner_token,
+            status=STATUS_FAILED, now=timestamp,
+            error_code="precise_sign_failed")
+        raise SignerStateError(
+            409, "precise_sign_failed", "precise signing failed") from None
     if not isinstance(raw, bytes) or not raw:
         state.advance(
             signing_request_id=signing_request_id, owner_token=owner_token,
@@ -632,6 +830,7 @@ def process_sign_manifest(
         raise SignerStateError(
             413, "signed_manifest_too_large",
             "signed manifest exceeds the 8 MiB limit")
+    object_only = getattr(runner, "object_only", False)
     state.put_blob(object_sha, raw)
     state.advance(
         signing_request_id=signing_request_id, owner_token=owner_token,
@@ -639,7 +838,9 @@ def process_sign_manifest(
         signature_object_sha256=object_sha,
         signed_manifest_uri=f"/v1/signed-manifests/{object_sha}",
         signed_manifest_size_bytes=len(raw),
-        legacy_attach_status="pending_attach")
+        legacy_attach_status="not_requested" if object_only else "pending_attach")
+    if object_only:
+        return _state_response(state.get(signing_request_id))
     if request.get("simulateAttachFailure") is True:
         state.advance(
             signing_request_id=signing_request_id, owner_token=owner_token,
@@ -691,17 +892,20 @@ class SignerHandler(BaseHTTPRequestHandler):
         return hmac.compare_digest(supplied, expected)
 
     def do_GET(self) -> None:
-        if self.path != "/healthz":
-            self.send_json(HTTPStatus.NOT_FOUND, {"error": "not found"})
+        if self.path == "/healthz":
+            self.send_json(
+                HTTPStatus.OK,
+                {
+                    "status": "ok",
+                    "service": "crl-signer",
+                    "keyStorage": "service-only",
+                },
+            )
             return
-        self.send_json(
-            HTTPStatus.OK,
-            {
-                "status": "ok",
-                "service": "crl-signer",
-                "keyStorage": "service-only",
-            },
-        )
+        if self.path.startswith("/v1/signed-manifests/"):
+            self.handle_signed_manifest()
+            return
+        self.send_json(HTTPStatus.NOT_FOUND, {"error": "not found"})
 
     def handle_signed_manifest(self) -> None:
         if not self.authorized():
@@ -739,13 +943,16 @@ class SignerHandler(BaseHTTPRequestHandler):
             )
         except ValueError as error:
             self.send_json(HTTPStatus.BAD_REQUEST, {"error": str(error)})
-        except json.JSONDecodeError:
+        except Exception:
             self.send_json(
                 HTTPStatus.INTERNAL_SERVER_ERROR,
                 {"error": "signing operation failed"},
             )
 
     def do_POST(self) -> None:
+        if self.path == "/v1/sign-manifest":
+            self.handle_sign_manifest()
+            return
         if self.path != "/v1/sign":
             self.send_json(HTTPStatus.NOT_FOUND, {"error": "not found"})
             return
@@ -824,6 +1031,11 @@ class SignerHandler(BaseHTTPRequestHandler):
             )
         except subprocess.TimeoutExpired:
             print("Signer cosign command timed out", flush=True)
+            self.send_json(
+                HTTPStatus.INTERNAL_SERVER_ERROR,
+                {"error": "signing operation failed"},
+            )
+        except Exception:
             self.send_json(
                 HTTPStatus.INTERNAL_SERVER_ERROR,
                 {"error": "signing operation failed"},

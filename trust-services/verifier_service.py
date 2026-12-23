@@ -149,6 +149,15 @@ class TrustPolicyNotSatisfied(Exception):
     Trust Policy (missing trusted signature or a required attestation)."""
 
 
+def _valid_policy_basis_string(value: Any) -> str | None:
+    if not isinstance(value, str) or not value or len(value) > 256:
+        return None
+    if any(ord(character) < 0x20 or ord(character) == 0x7F
+           for character in value):
+        return None
+    return value
+
+
 def precise_settings() -> dict[str, Any] | None:
     policy_path_raw = os.environ.get("PRECISE_POLICY_PATH", "")
     if not policy_path_raw:
@@ -159,37 +168,53 @@ def precise_settings() -> dict[str, Any] | None:
     try:
         policy_bytes = policy_path.read_bytes()
         policy = json.loads(policy_bytes)
-    except (OSError, json.JSONDecodeError):
+    except (OSError, json.JSONDecodeError, UnicodeDecodeError):
         return None
     if not isinstance(policy, dict):
         return None
     key_path_raw = policy.get("publicKeyPath")
-    key_path = Path(key_path_raw) if isinstance(key_path_raw, str) else PUBLIC_KEY_PATH
-    signer_id = policy.get("signerId")
-    public_key_sha = policy.get("publicKeySha256")
-    if not isinstance(public_key_sha, str):
-        public_key_sha = spki_sha256(key_path)
-    trust_anchor = policy.get("trustAnchorDigest")
-    precise_digest = "sha256:" + hashlib.sha256(policy_bytes).hexdigest()
-    if not isinstance(trust_anchor, str):
-        trust_anchor = precise_digest
-    if not isinstance(signer_id, str) or not signer_id or not public_key_sha:
+    if not isinstance(key_path_raw, str) or not key_path_raw:
         return None
+    key_path = Path(key_path_raw)
+    if not key_path.is_file():
+        return None
+    try:
+        key_bytes = key_path.read_bytes()
+    except OSError:
+        return None
+    if not key_bytes:
+        return None
+    signer_id = _valid_policy_basis_string(policy.get("signerId"))
+    public_key_sha = _valid_policy_basis_string(policy.get("publicKeySha256"))
+    trust_anchor = _valid_policy_basis_string(policy.get("trustAnchorDigest"))
+    if signer_id is None or public_key_sha is None or trust_anchor is None:
+        return None
+    actual_sha = spki_sha256_bytes(key_bytes)
+    if actual_sha is None:
+        return None
+    declared = public_key_sha
+    if declared.startswith("sha256:"):
+        declared = declared[len("sha256:"):]
+    if not hmac.compare_digest(declared, actual_sha):
+        return None
+    precise_digest = "sha256:" + hashlib.sha256(policy_bytes).hexdigest()
     return {
         "precisePolicyDigest": precise_digest,
         "signerId": signer_id,
         "publicKeySha256": public_key_sha,
         "trustAnchorDigest": trust_anchor,
         "publicKeyPath": key_path,
+        "publicKeyBytes": key_bytes,
     }
 
 
-def spki_sha256(key_path: Path) -> str | None:
+def spki_sha256_bytes(key_bytes: bytes) -> str | None:
     try:
         result = subprocess.run(
-            ["openssl", "pkey", "-pubin", "-in", str(key_path), "-outform", "DER"],
+            ["openssl", "pkey", "-pubin", "-inform", "PEM",
+             "-outform", "DER"],
             check=True,
-            stdin=subprocess.DEVNULL,
+            input=key_bytes,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             timeout=30,
@@ -197,6 +222,14 @@ def spki_sha256(key_path: Path) -> str | None:
     except (OSError, subprocess.SubprocessError):
         return None
     return hashlib.sha256(result.stdout).hexdigest()
+
+
+def spki_sha256(key_path: Path) -> str | None:
+    try:
+        key_bytes = key_path.read_bytes()
+    except OSError:
+        return None
+    return spki_sha256_bytes(key_bytes)
 
 
 def canonical_json_bytes(value: Any) -> bytes:
@@ -1171,9 +1204,21 @@ class VerifierHandler(BaseHTTPRequestHandler):
             )
             return
 
+        key_bytes = settings.get("publicKeyBytes")
+        if not isinstance(key_bytes, (bytes, bytearray)) or not key_bytes:
+            try:
+                key_bytes = Path(settings["publicKeyPath"]).read_bytes()
+            except (OSError, KeyError, TypeError):
+                self.send_json(
+                    HTTPStatus.SERVICE_UNAVAILABLE,
+                    {"error": "precise verification is unavailable"},
+                )
+                return
         with tempfile.TemporaryDirectory(prefix="crl-precise-") as temp_dir:
             bundle_path = Path(temp_dir) / "bundle.json"
             bundle_path.write_bytes(prepared["raw_object"])
+            key_copy_path = Path(temp_dir) / "public-key.pem"
+            key_copy_path.write_bytes(bytes(key_bytes))
             accepted = getattr(self, "_crl_accepted_at", None)
             if accepted is None:
                 accepted = time.monotonic()
@@ -1186,7 +1231,7 @@ class VerifierHandler(BaseHTTPRequestHandler):
                     bundle_path,
                     prepared["predicate_type"],
                     prepared["subject_digest_hex"],
-                    settings["publicKeyPath"],
+                    key_copy_path,
                     timeout_seconds=min(30.0, remaining),
                 )
             except subprocess.CalledProcessError as failure:

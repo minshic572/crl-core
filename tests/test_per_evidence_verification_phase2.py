@@ -7,6 +7,7 @@ import importlib.util
 import json
 import os
 import sqlite3
+import subprocess
 import tempfile
 import threading
 import unittest
@@ -2173,11 +2174,24 @@ class Phase2PreciseHandlerTests(unittest.TestCase):
         cls.tmp = tempfile.TemporaryDirectory()
         temp = Path(cls.tmp.name)
         example = ROOT_SERVICES / "trust-example"
+        key_env = dict(os.environ)
+        key_env["COSIGN_PASSWORD"] = "phase2-test-key-password"
+        subprocess.run(
+            ["cosign", "generate-key-pair", "--output-key-prefix",
+             str(temp / "cosign")],
+            env=key_env, check=True, capture_output=True, text=True,
+            timeout=60)
+        public_key = temp / "cosign.pub"
+        key_der = subprocess.run(
+            ["openssl", "pkey", "-pubin", "-in", str(public_key),
+             "-outform", "DER"],
+            check=True, capture_output=True, timeout=30)
+        public_key_sha = hashlib.sha256(key_der.stdout).hexdigest()
         policy = json.loads(
             (example / "trust-policy.example.json").read_text(encoding="utf-8"))
-        policy["publicKeyPath"] = str(example / "cosign.pub.example")
+        policy["publicKeyPath"] = str(public_key)
         policy["signerId"] = "test-signer"
-        policy["publicKeySha256"] = "b" * 64
+        policy["publicKeySha256"] = public_key_sha
         policy["trustAnchorDigest"] = "c" * 64
         policy_path = temp / "precise-policy.json"
         policy_path.write_text(json.dumps(policy), encoding="utf-8")
@@ -2186,7 +2200,7 @@ class Phase2PreciseHandlerTests(unittest.TestCase):
             "precisePolicyDigest":
                 "sha256:" + hashlib.sha256(policy_bytes).hexdigest(),
             "signerId": "test-signer",
-            "publicKeySha256": "b" * 64,
+            "publicKeySha256": public_key_sha,
             "trustAnchorDigest": "c" * 64,
         }
         env = mock.patch.dict(os.environ, {

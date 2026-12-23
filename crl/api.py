@@ -1277,28 +1277,18 @@ class _Handler(ReadDeadlineHandlerMixin, BaseHTTPRequestHandler):
                         for drow in latest_decl_rows
                     }
 
-                    # Phase E: latest CRL Observation Attestation signature per
-                    # artifact.  Only attest-crl-observation operations count;
-                    # sign-evidence (trusted-build) is reported separately and
-                    # never mixed in.  This is a read-only audit projection, NOT
-                    # a Policy Allow / Trusted promotion.
-                    crl_att_rows = conn.execute(
-                        f"""SELECT osr.artifact_id, osr.status, osr.signed_at,
-                                   osr.evidence_set_sha256,
-                                   osr.evidence_manifest_sha256,
-                                   osr.verifier_record_id, osr.error_code,
-                                   o.id AS operation_id
-                            FROM operation_signature_records osr
-                            JOIN operations o ON o.id = osr.operation_id
-                            WHERE osr.artifact_id IN ({placeholders})
-                              AND o.operation_type = 'attest-crl-observation'
-                            ORDER BY osr.updated_at DESC, osr.id DESC""",
-                        art_ids,
-                    ).fetchall()
-                    for cr in crl_att_rows:
-                        aid = cr["artifact_id"]
-                        if aid not in crl_obs_att_map:
-                            crl_obs_att_map[aid] = _build_crl_observation_attestation(cr)
+                    from .per_evidence_verification import (
+                        crl_observation_attestation_projection,
+                    )
+                    crl_att_basis = _expected_basis_for_attestation(self.config)
+                    crl_att_store = _get_object_store(self)
+                    for _aid in art_ids:
+                        projection = crl_observation_attestation_projection(
+                            conn, _aid, basis=crl_att_basis,
+                            object_store=crl_att_store)
+                        if projection.get("hasAttempt"):
+                            crl_obs_att_map[_aid] = (
+                                _build_crl_observation_attestation(projection))
 
                     # Fetch the latest verified vuln attestation per artifact.
                     vuln_ev_rows = conn.execute(
@@ -3998,20 +3988,17 @@ class _Handler(ReadDeadlineHandlerMixin, BaseHTTPRequestHandler):
                 } for r in acc_rows]
 
                 crl_att = None
-                cr = conn.execute(
-                    "SELECT osr.artifact_id, osr.status, osr.signed_at, "
-                    "osr.evidence_set_sha256, osr.evidence_manifest_sha256, "
-                    "osr.verifier_record_id, osr.error_code, "
-                    "o.id AS operation_id "
-                    "FROM operation_signature_records osr "
-                    "JOIN operations o ON o.id = osr.operation_id "
-                    "WHERE osr.artifact_id = ? "
-                    "  AND o.operation_type = 'attest-crl-observation' "
-                    "ORDER BY osr.updated_at DESC, osr.id DESC LIMIT 1",
-                    (artifact_id,),
-                ).fetchone()
-                if cr is not None:
-                    crl_att = _build_crl_observation_attestation(cr)
+                from .per_evidence_verification import (
+                    crl_observation_attestation_projection,
+                )
+                from .object_store import ObjectStore as _ObjectStore
+                crl_att_projection = crl_observation_attestation_projection(
+                    conn, artifact_id,
+                    basis=_expected_basis_for_attestation(self.config),
+                    object_store=_ObjectStore(self.objects_dir))
+                if crl_att_projection.get("hasAttempt"):
+                    crl_att = _build_crl_observation_attestation(
+                        crl_att_projection)
 
                 # Registry presence: the authoritative Tier 0 baseline
                 # (baseline-advancing ``repository_observations``) for this
@@ -4622,47 +4609,78 @@ def _registry_presence_from_baseline(last_seen_at: str | None, baseline: Any) ->
     return registry_presence_from_baseline(last_seen_at, baseline)
 
 
-def _build_crl_observation_attestation(row: Any) -> dict[str, Any]:
-    """Build a safe, display-ready CRL Observation Attestation summary.
-
-    This is a read-only audit projection from ``operation_signature_records``
-    for an ``attest-crl-observation`` operation.  It reports the signature and
-    post-sign verification status only — it must never be labelled as a Policy
-    Allow, Trusted promotion, or Candidate/Trusted/Quarantine transition.
-    """
+def _build_crl_observation_attestation(projection: Any) -> dict[str, Any]:
+    """Build the safe current precise CRL observation manifest projection."""
+    latest_status = projection.get("latestStatus")
+    reason = projection.get("reasonCode")
     error_obj = None
-    if row["status"] in ("rejected", "execution_error",
-                         "verification_failed_after_sign"):
+    if projection.get("status") in (
+            "rejected", "execution_error", "invalid", "stale") \
+            and isinstance(reason, str) and reason:
         error_obj = {
-            "code": row["error_code"] or "signature_status",
-            "message": _crl_observation_attestation_status_copy(row["status"]),
+            "code": reason,
+            "message": _crl_observation_attestation_status_copy(latest_status),
         }
     return {
-        "latestStatus": row["status"],
-        "latestOperationId": row["operation_id"],
-        "evidenceSetSha256": row["evidence_set_sha256"],
-        "evidenceManifestSha256": row["evidence_manifest_sha256"],
-        "signedAt": row["signed_at"],
-        "verifierRecordId": row["verifier_record_id"],
+        "latestStatus": latest_status,
+        "latestOperationId": projection.get("latestOperationId"),
+        "latestOperationStatus": projection.get("latestOperationStatus"),
+        "evidenceSetSha256": None,
+        "evidenceManifestSha256": projection.get("manifestSha256"),
+        "signedAt": projection.get("signedAt"),
+        "verifierRecordId": None,
         "error": error_obj,
+        "status": projection.get("status"),
+        "preciseAttestation": True,
+        "manifestSha256": projection.get("manifestSha256"),
+        "setDigest": projection.get("setDigest"),
+        "setDigestVersion": projection.get("setDigestVersion"),
+        "signatureObjectSha256": projection.get("signatureObjectSha256"),
+        "signerId": projection.get("signerId"),
+        "publicKeySha256": projection.get("publicKeySha256"),
+        "precisePolicyDigest": projection.get("precisePolicyDigest"),
+        "trustAnchorDigest": projection.get("trustAnchorDigest"),
+        "reasonCode": reason,
     }
 
 
 def _crl_observation_attestation_status_copy(status: str) -> str:
-    """Fixed, safe copy for a CRL observation attestation status.
-
-    None of these strings imply Policy Allow, Trusted, or Candidate promotion.
-    """
+    """Fixed, safe copy for a CRL observation manifest signature status."""
     _copy = {
-        "signing_requested": "Signing requested",
-        "signed": "Signed by the independent signer",
-        "already_signed": "Already signed; verifier re-confirmed",
-        "rejected": "Rejected by the independent signer",
-        "execution_error": "Signer could not execute; no trust decision",
-        "verified_after_sign": "Signed and verified by the fixed trust policy",
-        "verification_failed_after_sign": (
-            "Signed, but rejected or errored by the fixed trust policy"
+        "precise_manifest_verified": (
+            "Manifest signed and verified by precise manifest verification"
         ),
+        "signer_rejected": (
+            "Manifest signing request rejected by the independent signer"
+        ),
+        "signer_execution_error": "Manifest signing could not execute",
+        "precise_manifest_rejected": (
+            "Manifest signature rejected by precise manifest verification"
+        ),
+        "precise_manifest_execution_error": (
+            "Precise manifest verification could not execute"
+        ),
+        "precise_manifest_invalid": "Manifest signature object is invalid",
+        "stale": "Manifest signature is stale for the current observations",
+        "missing": "No current manifest signature",
+        "pending": "Manifest signing in progress",
+        "rejected": (
+            "Manifest signing request rejected by the independent signer"
+        ),
+        "execution_error": (
+            "Manifest signing or precise verification could not execute"
+        ),
+        "verified_after_sign": (
+            "Manifest signed and verified by precise manifest verification"
+        ),
+        "verification_failed_after_sign": (
+            "Manifest signature rejected by precise manifest verification"
+        ),
+        "already_signed": (
+            "Manifest signed and verified by precise manifest verification"
+        ),
+        "signing_requested": "Manifest signing in progress",
+        "signed": "Manifest signed; precise verification not recorded",
     }
     return _copy.get(status, status or "Unknown")
 

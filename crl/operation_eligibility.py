@@ -271,27 +271,21 @@ def _attestation_gap(
     conn: sqlite3.Connection,
     artifact: Any,
     selected: dict[str, dict[str, Any]],
+    *,
+    basis: Any = None,
+    object_store: Any = None,
 ) -> dict[str, Any]:
-    """Gap status for the CRL Observation Attestation.
+    """Gap status for the CRL Observation manifest signature.
 
-    ``available`` is reported ONLY when the latest ``attest-crl-observation``
-    signature row binds to the CURRENT evidence set AND its associated
-    Operation's own target EXACTLY equals the current Artifact identity: the
-    Artifact ID, the exact Repository URI, the complete ``sha256`` digest, the
-    Operation type/target (``target_kind == ociArtifact``, ``target_id ==
-    artifact.id``, ``target_uri == artifact.repository_uri``, ``target_digest
-    == 'sha256:' + digest_hex``), a successful terminal Operation, a confirmed
-    signature status and the exact ``evidence_set_sha256`` computed from the
-    current SBOM + Vulnerability observations must all match.
-
-    A tampered / damaged Operation target is a broken projection and fails
-    closed as ``invalid`` (never ``available``, never confused with a
-    legitimate historical set).  A signature whose subject / evidence set is a
-    legitimate historical value that no longer matches the current set is
-    ``stale`` (the ``attest-crl-observation`` operation becomes eligible and
-    recommended — never ``up_to_date``).  ``sign-evidence`` (trusted-build) and
-    Harbor Accessories never count.
+    The current projection is bound to the current Artifact subject, the
+    current setDigest v1, the current precise basis and the readable
+    signed_manifest_objects row.  Legacy operation_signature_records history
+    is never used to derive the current status.
     """
+    from .per_evidence_verification import (
+        crl_observation_attestation_projection,
+    )
+
     observations_complete, observation_failures = _observations_complete(
         selected)
     if not observations_complete:
@@ -309,80 +303,36 @@ def _attestation_gap(
         artifact["id"], artifact["repository_uri"], artifact["digest_hex"],
         observation_items,
     )
-
-    row = conn.execute(
-        """
-        SELECT osr.status AS signature_status, osr.signed_at,
-               osr.repository_uri, osr.digest_hex,
-               osr.evidence_set_sha256, osr.evidence_manifest_sha256,
-               osr.verifier_record_id, osr.error_code,
-               o.id AS operation_id, o.status AS operation_status,
-               o.operation_type AS operation_type,
-               o.target_kind AS target_kind,
-               o.target_id AS target_id,
-               o.target_uri AS target_uri,
-               o.target_digest AS target_digest
-        FROM operation_signature_records osr
-        JOIN operations o ON o.id = osr.operation_id
-        WHERE osr.artifact_id = ?
-          AND o.operation_type = 'attest-crl-observation'
-        ORDER BY osr.updated_at DESC, osr.id DESC
-        LIMIT 1
-        """,
-        (artifact["id"],),
-    ).fetchone()
-
-    base: dict[str, Any] = {
+    projection = crl_observation_attestation_projection(
+        conn, artifact["id"], basis=basis, object_store=object_store)
+    status_map = {
+        "available": GAP_AVAILABLE,
+        "missing": GAP_MISSING,
+        "stale": GAP_STALE,
+        "rejected": GAP_REJECTED,
+        "execution_error": GAP_EXECUTION_ERROR,
+        "invalid": GAP_INVALID,
+    }
+    has_attempt = bool(projection.get("hasAttempt"))
+    return {
+        "status": status_map.get(projection.get("status"), GAP_MISSING),
         "observationsComplete": True,
         "currentEvidenceSetSha256": current_set_sha256,
-        "latestOperationId": row["operation_id"] if row else None,
-        "latestStatus": row["signature_status"] if row else None,
-        "signedAt": row["signed_at"] if row else None,
-        "evidenceManifestSha256": row["evidence_manifest_sha256"] if row else None,
-        "storedEvidenceSetSha256": row["evidence_set_sha256"] if row else None,
+        "latestOperationId": projection.get("latestOperationId"),
+        "latestStatus": (
+            projection.get("latestStatus") if has_attempt else None),
+        "signedAt": projection.get("signedAt"),
+        "evidenceManifestSha256": projection.get("manifestSha256"),
+        "storedEvidenceSetSha256": None,
+        "setDigest": projection.get("setDigest"),
+        "setDigestVersion": projection.get("setDigestVersion"),
+        "signatureObjectSha256": projection.get("signatureObjectSha256"),
+        "signerId": projection.get("signerId"),
+        "publicKeySha256": projection.get("publicKeySha256"),
+        "precisePolicyDigest": projection.get("precisePolicyDigest"),
+        "trustAnchorDigest": projection.get("trustAnchorDigest"),
+        "reasonCode": projection.get("reasonCode"),
     }
-    if row is None:
-        return {**base, "status": GAP_MISSING}
-
-    # Operation target binding (G5-R1-R2): the attestation is only as healthy
-    # as the Operation it was produced by.  The associated Operation's own
-    # target must EXACTLY equal the current Artifact identity — target_kind,
-    # target_id, target_uri and target_digest — before this can ever be
-    # ``available``.  A tampered/damaged Operation target is a broken
-    # projection and fails closed as ``invalid`` (never a healthy ``available``
-    # and never confused with a legitimate historical set).
-    operation_target_ok = (
-        row["target_kind"] == "ociArtifact"
-        and row["target_id"] == artifact["id"]
-        and row["target_uri"] == artifact["repository_uri"]
-        and row["target_digest"] == f"sha256:{artifact['digest_hex']}"
-    )
-    if not operation_target_ok:
-        return {**base, "status": GAP_INVALID}
-
-    # Subject + evidence-set freshness: a signature for a different Repository
-    # / digest / observation set is a legitimate historical value and is
-    # ``stale``, never ``available``.
-    if (row["repository_uri"] != artifact["repository_uri"]
-            or row["digest_hex"] != artifact["digest_hex"]
-            or row["evidence_set_sha256"] != current_set_sha256):
-        return {**base, "status": GAP_STALE}
-
-    signature_status = row["signature_status"]
-    operation_status = row["operation_status"]
-    if operation_status == "succeeded" and signature_status in (
-            "verified_after_sign", "already_signed"):
-        return {**base, "status": GAP_AVAILABLE}
-    if operation_status != "succeeded":
-        if signature_status in ("rejected", "verification_failed_after_sign"):
-            return {**base, "status": GAP_REJECTED}
-        if signature_status == "execution_error":
-            return {**base, "status": GAP_EXECUTION_ERROR}
-        # signing_requested / signed — the attestation is not yet confirmed.
-        return {**base, "status": GAP_MISSING}
-    # The Operation claims success but the signature is not confirmed — a
-    # broken stored projection; fail closed, never a healthy available.
-    return {**base, "status": GAP_INVALID}
 
 
 def _verification_gap(conn: sqlite3.Connection, artifact_id: str) -> dict[str, Any]:
@@ -862,6 +812,8 @@ def compute_artifact_eligibility(
     artifact = _load_artifact(conn, artifact_id)
     scope = _scope_for_artifact(conn, config, artifact)
 
+    from .per_evidence_verification import expected_basis_from_config
+
     store = ObjectStore(objects_dir)
     # Select and validate the current SBOM + Vulnerability observation objects
     # exactly once per request (G5-R1).
@@ -872,7 +824,9 @@ def compute_artifact_eligibility(
         "crlVulnerabilityObservation": _crl_observation_gap(
             observation_selected, VULNERABILITY_PREDICATE),
         "crlObservationAttestation": _attestation_gap(
-            conn, artifact, observation_selected),
+            conn, artifact, observation_selected,
+            basis=expected_basis_from_config(config),
+            object_store=store),
         "artifactVerification": _verification_gap(conn, artifact["id"]),
         "upstreamOriginVerification": _upstream_origin_gap(
             conn, config, artifact),

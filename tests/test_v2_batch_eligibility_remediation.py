@@ -581,6 +581,9 @@ EXPECTED_CROSS_MODULE_CONFIG_PASSES_BY_MODULE: dict[str, tuple[str, ...]] = {
     "evidence_discovery.py": (
         "_full_discovery->run_vendor_verification",
     ),
+    "operation_eligibility.py": (
+        "compute_artifact_eligibility->expected_basis_from_config",
+    ),
     "sync.py": (
         "_build_gitea_sync_registry->build_compat_registry",
         "_build_gitea_sync_registry->build_gitea_descriptor",

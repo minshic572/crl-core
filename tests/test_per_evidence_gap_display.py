@@ -66,8 +66,7 @@ G5_OPERATION_TYPES = (
 G5_GAP_LABELS = (
     "CRL SBOM observation",
     "CRL vulnerability observation",
-    "CRL observation attestation",
-    "Artifact verification",
+    "CRL observation manifest signature",
     "Upstream origin verification",
     "Vendor origin verification",
 )
@@ -2005,12 +2004,13 @@ class UiGapDisplayTests(_UiTestBase):
         for status, label, badge_cls in cases:
             with self.subTest(status=status):
                 envelope = self._g1_envelope()
-                envelope["gaps"]["artifactVerification"]["status"] = status
+                envelope["gaps"]["crlObservationAttestation"] = {
+                    "status": status, "observationsComplete": True}
                 result = self._run_ui(envelope)
                 self._assert_single_get(result)
-                card = self._card_html(
-                    result["finalSnapshot"]["gapsHtml"],
-                    "artifactVerification")
+                gaps_html = result["finalSnapshot"]["gapsHtml"]
+                self.assertNotIn("artifactVerification", gaps_html)
+                card = self._card_html(gaps_html, "crlObservationAttestation")
                 text = _visible_text(card)
                 self.assertIn(label, text)
                 self.assertIn(badge_cls, card)
@@ -2020,53 +2020,72 @@ class UiGapDisplayTests(_UiTestBase):
                     self.assertIn("weird_state", text)
 
     def test_acceptance_rows_70_71_g1_ui_counts_and_unit(self) -> None:
-        result = self._run_ui(self._g1_envelope())
+        envelope = self._g1_envelope()
+        original_counts = dict(
+            envelope["gaps"]["artifactVerification"]["statusCounts"])
+        result = self._run_ui(envelope)
         self._assert_single_get(result)
-        card = self._card_html(
-            result["finalSnapshot"]["gapsHtml"], "artifactVerification")
-        text = _visible_text(card)
-        self.assertIn("3 verified / 1 unverified", text)
-        self.assertIn(UNIT_TEXT, text)
-        self.assertIn("badge-success", card)
-        self.assertIn("Verified", text)
+        gaps_html = result["finalSnapshot"]["gapsHtml"]
+        text = _visible_text(gaps_html)
+        self.assertNotIn("artifactVerification", gaps_html)
+        self.assertNotIn("Artifact verification", text)
+        self.assertNotIn("data-g5-status-counts", gaps_html)
+        self.assertNotIn("3 verified / 1 unverified", text)
+        self.assertNotIn(UNIT_TEXT, text)
+        self.assertEqual(
+            envelope["gaps"]["artifactVerification"]["statusCounts"],
+            original_counts)
+        self.assertEqual(
+            _status_counts_tuple(original_counts), (3, 0, 0, 0, 0, 1))
 
     def test_acceptance_rows_72_73_xm_ui_warning_and_counts(self) -> None:
-        result = self._run_ui(self._xm())
+        envelope = self._xm()
+        original_counts = dict(
+            envelope["gaps"]["artifactVerification"]["statusCounts"])
+        envelope["gaps"]["crlObservationAttestation"] = {
+            "status": "mixed", "observationsComplete": True}
+        result = self._run_ui(envelope)
         self._assert_single_get(result)
-        card = self._card_html(
-            result["finalSnapshot"]["gapsHtml"], "artifactVerification")
+        gaps_html = result["finalSnapshot"]["gapsHtml"]
+        self.assertNotIn("artifactVerification", gaps_html)
+        card = self._card_html(gaps_html, "crlObservationAttestation")
         text = _visible_text(card)
         self.assertIn("Mixed", text)
         self.assertIn("badge-warning", card)
         self.assertIn(
             "Verified and non-verified evidence coexist.", text)
-        self.assertIn("1 verified / 1 rejected", text)
-        self.assertIn(UNIT_TEXT, text)
+        self.assertNotIn("data-g5-status-counts", gaps_html)
+        self.assertNotIn("1 verified / 1 rejected", _visible_text(gaps_html))
+        self.assertNotIn(UNIT_TEXT, _visible_text(gaps_html))
+        self.assertEqual(
+            envelope["gaps"]["artifactVerification"]["statusCounts"],
+            original_counts)
 
     def test_acceptance_row_74_no_frontend_recompute_xt(self) -> None:
         envelope = self._g1_envelope()
         envelope["gaps"]["artifactVerification"]["status"] = "mixed"
-        envelope["gaps"]["artifactVerification"]["statusCounts"] = {
+        injected = {
             "verified": 7, "rejected": 2, "execution_error": 0,
             "unknown": 0, "not_covered": 0, "unverified": 0,
         }
+        envelope["gaps"]["artifactVerification"]["statusCounts"] = dict(
+            injected)
         result = self._run_ui(envelope)
-        card = self._card_html(
-            result["finalSnapshot"]["gapsHtml"], "artifactVerification")
-        text = _visible_text(card)
-        self.assertIn("Mixed", text)
-        self.assertIn("7 verified / 2 rejected", text)
+        gaps_html = result["finalSnapshot"]["gapsHtml"]
+        text = _visible_text(gaps_html)
+        self.assertNotIn("artifactVerification", gaps_html)
+        self.assertNotIn("7 verified / 2 rejected", text)
         self.assertNotIn("3 verified / 1 unverified", text)
-        self.assertIn("badge-warning", card)
-        self.assertIn(
-            "Verified and non-verified evidence coexist.", text)
+        self.assertNotIn("data-g5-status-counts", gaps_html)
+        self.assertEqual(
+            envelope["gaps"]["artifactVerification"]["statusCounts"],
+            injected)
 
     def test_acceptance_rows_75_to_84_xbad_malformed_matrix(self) -> None:
         control = self._run_ui(self._g1_envelope())
-        control_card = self._card_html(
-            control["finalSnapshot"]["gapsHtml"], "artifactVerification")
-        self.assertIn("3 verified / 1 unverified", _visible_text(control_card))
-        self.assertIn(UNIT_TEXT, _visible_text(control_card))
+        control_html = control["finalSnapshot"]["gapsHtml"]
+        self.assertNotIn("artifactVerification", control_html)
+        self.assertNotIn("data-g5-status-counts", control_html)
         base = {
             "verified": 3, "rejected": 0, "execution_error": 0,
             "unknown": 0, "not_covered": 0, "unverified": 1,
@@ -2095,35 +2114,36 @@ class UiGapDisplayTests(_UiTestBase):
                     bad)
                 result = self._run_ui(envelope)
                 self._assert_single_get(result)
-                card = self._card_html(
-                    result["finalSnapshot"]["gapsHtml"],
-                    "artifactVerification")
-                self.assertIn("Verified", _visible_text(card))
-                self._assert_no_count_summary(card)
+                gaps_html = result["finalSnapshot"]["gapsHtml"]
+                self.assertNotIn("artifactVerification", gaps_html)
+                self._assert_no_count_summary(gaps_html)
+                self.assertEqual(
+                    envelope["gaps"]["artifactVerification"]["statusCounts"],
+                    bad)
 
     def test_acceptance_row_85_xbad_zero(self) -> None:
         control = self._run_ui(self._g1_envelope())
-        control_card = self._card_html(
-            control["finalSnapshot"]["gapsHtml"], "artifactVerification")
-        self.assertIn("3 verified / 1 unverified", _visible_text(control_card))
+        self._assert_no_count_summary(control["finalSnapshot"]["gapsHtml"])
         envelope = self._g1_envelope()
-        envelope["gaps"]["artifactVerification"]["statusCounts"] = {
-            key: 0 for key in STATUS_COUNT_KEYS}
+        zero = {key: 0 for key in STATUS_COUNT_KEYS}
+        envelope["gaps"]["artifactVerification"]["statusCounts"] = dict(zero)
         result = self._run_ui(envelope)
-        card = self._card_html(
-            result["finalSnapshot"]["gapsHtml"], "artifactVerification")
-        self.assertIn("Verified", _visible_text(card))
-        self._assert_no_count_summary(card)
+        gaps_html = result["finalSnapshot"]["gapsHtml"]
+        self.assertNotIn("artifactVerification", gaps_html)
+        self._assert_no_count_summary(gaps_html)
+        self.assertEqual(
+            envelope["gaps"]["artifactVerification"]["statusCounts"], zero)
 
     def test_acceptance_row_86_old_response_missing_status_counts(self) -> None:
         envelope = self._g1_envelope()
         envelope["gaps"]["artifactVerification"].pop("statusCounts", None)
         result = self._run_ui(envelope)
         self._assert_single_get(result)
-        card = self._card_html(
-            result["finalSnapshot"]["gapsHtml"], "artifactVerification")
-        self.assertIn("Verified", _visible_text(card))
-        self._assert_no_count_summary(card)
+        gaps_html = result["finalSnapshot"]["gapsHtml"]
+        self.assertNotIn("artifactVerification", gaps_html)
+        self.assertNotIn("statusCounts",
+                         envelope["gaps"]["artifactVerification"])
+        self._assert_no_count_summary(gaps_html)
 
     def test_acceptance_row_87_xm_malformed_keeps_warning(self) -> None:
         envelope = self._xm()
@@ -2132,15 +2152,18 @@ class UiGapDisplayTests(_UiTestBase):
             "verified": None, "rejected": 1, "execution_error": 0,
             "unknown": 0, "not_covered": 0, "unverified": 0,
         }
+        envelope["gaps"]["crlObservationAttestation"] = {
+            "status": "mixed", "observationsComplete": True}
         result = self._run_ui(envelope)
-        card = self._card_html(
-            result["finalSnapshot"]["gapsHtml"], "artifactVerification")
+        gaps_html = result["finalSnapshot"]["gapsHtml"]
+        self.assertNotIn("artifactVerification", gaps_html)
+        card = self._card_html(gaps_html, "crlObservationAttestation")
         text = _visible_text(card)
         self.assertIn("Mixed", text)
         self.assertIn("badge-warning", card)
         self.assertIn(
             "Verified and non-verified evidence coexist.", text)
-        self._assert_no_count_summary(card)
+        self._assert_no_count_summary(gaps_html)
 
     def test_acceptance_row_88_xother_other_cards_isolation(self) -> None:
         envelope = self._g1_envelope()
@@ -2152,12 +2175,12 @@ class UiGapDisplayTests(_UiTestBase):
         result = self._run_ui(envelope)
         gaps_html = result["finalSnapshot"]["gapsHtml"]
         self._assert_no_count_summary(gaps_html)
+        self.assertNotIn("artifactVerification", gaps_html)
         for key in G5_GAP_KEYS:
+            if key == "artifactVerification":
+                continue
             card = self._card_html(gaps_html, key)
             self.assertNotIn("data-g5-status-counts", card)
-        self.assertIn(
-            "Verified",
-            _visible_text(self._card_html(gaps_html, "artifactVerification")))
         self.assertIn(
             "Available",
             _visible_text(self._card_html(gaps_html, "crlSbomObservation")))
@@ -2285,19 +2308,16 @@ class UiGapDisplayTests(_UiTestBase):
         result = self._run_ui(envelope)
         self._assert_single_get(result)
         gaps_html = result["finalSnapshot"]["gapsHtml"]
-        card = self._card_html(gaps_html, "artifactVerification")
-        card_text = _visible_text(card)
-        self.assertIn("Unknown", card_text)
-        self.assertIn(payload, card_text)
-        self.assertIn("&lt;img", card)
-        self.assertIn("&gt;", card)
-        card_dom = _parse_html(card)
-        self.assertNotIn("img", card_dom.tags)
-        self.assertNotIn("script", card_dom.tags)
-        for _tag, attrs in card_dom.attrs:
+        self.assertNotIn("artifactVerification", gaps_html)
+        self.assertNotIn("Artifact verification", _visible_text(gaps_html))
+        self.assertNotIn(payload, gaps_html)
+        gaps_dom = _parse_html(gaps_html)
+        self.assertNotIn("img", gaps_dom.tags)
+        self.assertNotIn("script", gaps_dom.tags)
+        for _tag, attrs in gaps_dom.attrs:
             self.assertNotIn("onerror", attrs)
-        self.assertNotIn(">Missing<", card)
-        self.assertNotIn(">Verified<", card)
+        self.assertNotIn("__CRL_MARKER__", gaps_html)
+        self.assertNotIn("__MARKER__", gaps_html)
         fragment = result["finalSnapshot"]["perEvidenceHtml"]
         row0 = self._row_html(fragment, "evidence", 0)
         field_html = self._field_html(
@@ -2566,11 +2586,12 @@ class CounterexampleTests(_UiTestBase):
             "unknown": 0, "not_covered": 0, "unverified": 0,
         }
         result = self._run_ui(envelope)
-        card = self._card_html(
-            result["finalSnapshot"]["gapsHtml"], "artifactVerification")
-        text = _visible_text(card)
-        self.assertIn("7 verified / 2 rejected", text)
+        gaps_html = result["finalSnapshot"]["gapsHtml"]
+        text = _visible_text(gaps_html)
+        self.assertNotIn("artifactVerification", gaps_html)
+        self.assertNotIn("7 verified / 2 rejected", text)
         self.assertNotIn("3 verified / 1 unverified", text)
+        self.assertNotIn("data-g5-status-counts", gaps_html)
 
     def test_counterexample_gap_no_regression(self) -> None:
         with BASELINE_PATH.open("r", encoding="utf-8") as handle:
@@ -2718,13 +2739,14 @@ class CounterexampleTests(_UiTestBase):
         envelope["perEvidenceGap"]["evidence"]["items"][0][
             "signatureObjectSha256"] = payload
         result = self._run_ui(envelope)
-        card = self._card_html(
-            result["finalSnapshot"]["gapsHtml"], "artifactVerification")
+        gaps_html = result["finalSnapshot"]["gapsHtml"]
+        self.assertNotIn("artifactVerification", gaps_html)
+        self.assertNotIn(payload, gaps_html)
         row0 = self._row_html(
             result["finalSnapshot"]["perEvidenceHtml"], "evidence", 0)
         field_html = self._field_html(
             row0, "evidence.items[0].signatureObjectSha256")
-        for fragment in (card, field_html):
+        for fragment in (gaps_html, field_html):
             parsed = _parse_html(fragment)
             self.assertNotIn("img", parsed.tags)
             self.assertNotIn("script", parsed.tags)

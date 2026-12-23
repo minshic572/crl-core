@@ -1535,6 +1535,8 @@ class ManifestAttempt:
     error_code: str | None
     manifest_status: str | None
     record: Mapping[str, Any] | None
+    object_sha256: str | None = None
+    manifest_sha256: str | None = None
 
 
 def _manifest_result_status(row: Mapping[str, Any]) -> str | None:
@@ -1599,7 +1601,7 @@ def load_manifest_attempts(
         if evidence_row is None:
             continue
         try:
-            parse_manifest_request_metadata(request)
+            metadata = parse_manifest_request_metadata(request)
         except PerEvidenceRequestError:
             continue
         snapshot_value = payload.get("manifestVerificationSnapshot")
@@ -1622,6 +1624,8 @@ def load_manifest_attempts(
             error_code=operation["error_code"],
             manifest_status=_manifest_result_status(operation),
             record=op_records[-1] if op_records else None,
+            object_sha256=metadata.get("objectSha256"),
+            manifest_sha256=metadata.get("manifestSha256"),
         ))
     return attempts
 
@@ -2141,6 +2145,512 @@ def _independent_origin_candidates(
     return candidates
 
 
+def _manifest_object_status(
+    object_store: Any,
+    *,
+    object_sha256: Any,
+    size_bytes: Any,
+    storage_uri: Any,
+    manifest_sha256: Any,
+    set_digest: Any,
+    repository_uri: str,
+    artifact_digest_hex: str,
+) -> str:
+    if not is_hex64(object_sha256) or not is_hex64(manifest_sha256) \
+            or not is_hex64(set_digest):
+        return "mismatch"
+    if not isinstance(size_bytes, int) or isinstance(size_bytes, bool) \
+            or size_bytes <= 0 or size_bytes > MAX_SIGNED_MANIFEST_BYTES:
+        return "mismatch"
+    if storage_uri != "objects://sha256/" + object_sha256:
+        return "mismatch"
+    if object_store is None:
+        return "ok"
+    try:
+        raw = object_store.get(object_sha256)
+    except (ValueError, OSError):
+        return "mismatch"
+    if raw is None:
+        return "missing"
+    if len(raw) != size_bytes or sha256_hex(raw) != object_sha256:
+        return "mismatch"
+    try:
+        derived = derive_manifest_bundle(raw)
+    except PerEvidenceRequestError:
+        return "mismatch"
+    expected_name = repository_uri[len("oci://"):] \
+        if repository_uri.startswith("oci://") else repository_uri
+    if derived["predicateType"] != MANIFEST_PREDICATE \
+            or derived["manifestSha256"] != manifest_sha256 \
+            or derived["setDigest"] != set_digest \
+            or derived["setDigestVersion"] != SET_DIGEST_VERSION_V1 \
+            or derived["subjectName"] != expected_name \
+            or derived["subjectDigestHex"] != artifact_digest_hex:
+        return "mismatch"
+    return "ok"
+
+
+def _signed_manifest_row_exact(
+    conn: sqlite3.Connection, *, artifact_id: str, subject_uri: str,
+    subject_digest_hex: str, manifest_sha256: str, set_digest: str,
+    object_sha256: str,
+) -> sqlite3.Row | None:
+    return conn.execute(
+        """
+        SELECT * FROM signed_manifest_objects
+        WHERE artifact_id = ? AND subject_uri = ?
+          AND subject_digest_hex = ? AND manifest_sha256 = ?
+          AND set_digest = ? AND set_digest_version = 'v1'
+          AND signature_object_sha256 = ?
+        ORDER BY created_at DESC, id DESC LIMIT 1
+        """,
+        (artifact_id, subject_uri, subject_digest_hex, manifest_sha256,
+         set_digest, object_sha256),
+    ).fetchone()
+
+
+def _signed_manifest_row_any_for_tuple(
+    conn: sqlite3.Connection, *, artifact_id: str, subject_uri: str,
+    subject_digest_hex: str, manifest_sha256: str, set_digest: str,
+) -> sqlite3.Row | None:
+    return conn.execute(
+        """
+        SELECT * FROM signed_manifest_objects
+        WHERE artifact_id = ? AND subject_uri = ?
+          AND subject_digest_hex = ? AND manifest_sha256 = ?
+          AND set_digest = ? AND set_digest_version = 'v1'
+        ORDER BY created_at DESC, id DESC LIMIT 1
+        """,
+        (artifact_id, subject_uri, subject_digest_hex, manifest_sha256,
+         set_digest),
+    ).fetchone()
+
+
+def _signed_manifest_row_by_object(
+    conn: sqlite3.Connection, *, artifact_id: str, object_sha256: str,
+) -> sqlite3.Row | None:
+    return conn.execute(
+        """
+        SELECT * FROM signed_manifest_objects
+        WHERE artifact_id = ? AND signature_object_sha256 = ?
+        ORDER BY created_at DESC, id DESC LIMIT 1
+        """,
+        (artifact_id, object_sha256),
+    ).fetchone()
+
+
+def _member_record_binding_current(
+    conn: sqlite3.Connection,
+    artifact_id: str,
+    artifact: Any,
+    *,
+    attempt: ManifestAttempt,
+    record: Mapping[str, Any] | None,
+    set_digest: str | None,
+    current_basis: tuple[str, ...] | None,
+    object_store: Any,
+) -> bool:
+    if record is None or artifact is None or set_digest is None \
+            or current_basis is None:
+        return False
+    if record["status"] != STATUS_VERIFIED:
+        return False
+    if record["set_digest"] != set_digest \
+            or record["set_digest_version"] != SET_DIGEST_VERSION_V1:
+        return False
+    if _record_basis(record) != tuple(current_basis):
+        return False
+    if attempt.basis != tuple(current_basis) \
+            or attempt.set_digest != set_digest \
+            or attempt.set_digest_version != SET_DIGEST_VERSION_V1:
+        return False
+    meta_obj = attempt.object_sha256
+    meta_manifest = attempt.manifest_sha256
+    rec_obj = record["signature_object_sha256"]
+    rec_manifest = record["manifest_sha256"]
+    if meta_obj and rec_obj and meta_obj != rec_obj:
+        return False
+    if meta_manifest and rec_manifest and meta_manifest != rec_manifest:
+        return False
+    expected_obj = meta_obj or rec_obj
+    expected_manifest = meta_manifest or rec_manifest
+    if not is_hex64(expected_obj) or not is_hex64(expected_manifest):
+        return False
+    row = _signed_manifest_row_exact(
+        conn, artifact_id=artifact_id,
+        subject_uri=artifact["repository_uri"],
+        subject_digest_hex=artifact["digest_hex"],
+        manifest_sha256=expected_manifest,
+        set_digest=set_digest,
+        object_sha256=expected_obj)
+    if row is None:
+        return False
+    if row["signer_id"] != current_basis[1] \
+            or row["public_key_sha256"] != current_basis[2] \
+            or row["subject_uri"] != artifact["repository_uri"] \
+            or row["subject_digest_hex"] != artifact["digest_hex"] \
+            or row["manifest_sha256"] != expected_manifest \
+            or row["set_digest"] != set_digest \
+            or row["set_digest_version"] != SET_DIGEST_VERSION_V1:
+        return False
+    return _manifest_object_status(
+        object_store,
+        object_sha256=row["signature_object_sha256"],
+        size_bytes=row["size_bytes"],
+        storage_uri=row["storage_uri"],
+        manifest_sha256=row["manifest_sha256"],
+        set_digest=row["set_digest"],
+        repository_uri=artifact["repository_uri"],
+        artifact_digest_hex=artifact["digest_hex"],
+    ) == "ok"
+
+
+def _precise_attempt_basis(payload: Mapping[str, Any]) -> tuple[str, ...] | None:
+    values = (
+        payload.get("precisePolicyDigest"), payload.get("signerId"),
+        payload.get("publicKeySha256"), payload.get("trustAnchorDigest"),
+    )
+    if not all(isinstance(value, str) and value for value in values):
+        return None
+    return values
+
+
+def load_precise_attest_attempts(
+    conn: sqlite3.Connection, artifact_id: str,
+) -> list[dict[str, Any]]:
+    rows = conn.execute(
+        """
+        SELECT id, created_at, updated_at, finished_at, status, error_code,
+               error_message, target_kind, target_id, target_uri,
+               target_digest, request_json, result_json
+        FROM operations
+        WHERE operation_type = 'attest-crl-observation' AND target_id = ?
+        ORDER BY created_at ASC, id ASC
+        """,
+        (artifact_id,),
+    ).fetchall()
+    attempts: list[dict[str, Any]] = []
+    for row in rows:
+        raw_result = row["result_json"]
+        request_is_legacy = False
+        raw_request = row["request_json"]
+        if isinstance(raw_request, str) and raw_request:
+            try:
+                request_payload = json.loads(raw_request)
+            except (ValueError, TypeError):
+                request_payload = None
+            if isinstance(request_payload, dict):
+                target = request_payload.get("target")
+                request_is_legacy = (
+                    "manifestSnapshot" in request_payload
+                    or (isinstance(target, dict)
+                        and "manifestSnapshot" in target))
+        if not isinstance(raw_result, str) or not raw_result:
+            continue
+        try:
+            payload = json.loads(raw_result)
+        except (ValueError, TypeError, RecursionError):
+            if request_is_legacy:
+                continue
+            attempts.append({
+                "operation_id": row["id"],
+                "created_at": row["created_at"],
+                "updated_at": row["updated_at"],
+                "finished_at": row["finished_at"],
+                "status": row["status"],
+                "error_code": row["error_code"],
+                "target_kind": row["target_kind"],
+                "target_id": row["target_id"],
+                "target_uri": row["target_uri"],
+                "target_digest": row["target_digest"],
+                "damaged": True,
+                "payload": {},
+                "basis": None,
+                "manifest_status": None,
+                "failure_stage": None,
+                "reason": row["error_code"] or "attestation_projection_invalid",
+                "manifest_sha256": None,
+                "set_digest": None,
+                "set_digest_version": None,
+                "signature_object_sha256": None,
+                "signer_id": None,
+                "public_key_sha256": None,
+                "precise_policy_digest": None,
+                "trust_anchor_digest": None,
+            })
+            continue
+        if not isinstance(payload, dict) \
+                or payload.get("preciseAttestation") is not True:
+            continue
+        basis = _precise_attempt_basis(payload)
+        attempts.append({
+            "operation_id": row["id"],
+            "created_at": row["created_at"],
+            "updated_at": row["updated_at"],
+            "finished_at": row["finished_at"],
+            "status": row["status"],
+            "error_code": row["error_code"],
+            "target_kind": row["target_kind"],
+            "target_id": row["target_id"],
+            "target_uri": row["target_uri"],
+            "target_digest": row["target_digest"],
+            "damaged": False,
+            "payload": payload,
+            "basis": basis,
+            "manifest_status": payload.get("manifestStatus")
+            if isinstance(payload.get("manifestStatus"), str) else None,
+            "failure_stage": payload.get("failureStage")
+            if isinstance(payload.get("failureStage"), str) else None,
+            "reason": (
+                payload.get("reason")
+                if isinstance(payload.get("reason"), str)
+                else row["error_code"]),
+            "manifest_sha256": payload.get("manifestSha256")
+            if isinstance(payload.get("manifestSha256"), str) else None,
+            "set_digest": payload.get("setDigest")
+            if isinstance(payload.get("setDigest"), str) else None,
+            "set_digest_version": payload.get("setDigestVersion")
+            if isinstance(payload.get("setDigestVersion"), str) else None,
+            "signature_object_sha256": payload.get("signatureObjectSha256")
+            if isinstance(payload.get("signatureObjectSha256"), str)
+            else None,
+            "signer_id": payload.get("signerId")
+            if isinstance(payload.get("signerId"), str) else None,
+            "public_key_sha256": payload.get("publicKeySha256")
+            if isinstance(payload.get("publicKeySha256"), str) else None,
+            "precise_policy_digest": payload.get("precisePolicyDigest")
+            if isinstance(payload.get("precisePolicyDigest"), str) else None,
+            "trust_anchor_digest": payload.get("trustAnchorDigest")
+            if isinstance(payload.get("trustAnchorDigest"), str) else None,
+        })
+    return attempts
+
+
+def crl_observation_attestation_projection(
+    conn: sqlite3.Connection,
+    artifact_id: str,
+    *,
+    basis: Mapping[str, Any] | Sequence[str | None] | None = None,
+    object_store: Any = None,
+) -> dict[str, Any]:
+    result: dict[str, Any] = {
+        "status": "missing",
+        "latestStatus": "missing",
+        "hasAttempt": False,
+        "hasCurrentAttempt": False,
+        "hasCurrentObject": False,
+        "latestOperationId": None,
+        "latestOperationStatus": None,
+        "currentOperationId": None,
+        "currentOperationStatus": None,
+        "manifestSha256": None,
+        "setDigest": None,
+        "setDigestVersion": None,
+        "signatureObjectSha256": None,
+        "signatureObjectSizeBytes": None,
+        "signerId": None,
+        "publicKeySha256": None,
+        "precisePolicyDigest": None,
+        "trustAnchorDigest": None,
+        "signedAt": None,
+        "reasonCode": None,
+    }
+    artifact = conn.execute(
+        "SELECT repository_uri, digest_hex FROM artifacts WHERE id = ?",
+        (artifact_id,),
+    ).fetchone()
+    if artifact is None:
+        return result
+    members = crl_observation_members(conn, artifact_id)
+    current_set = compute_set_digest_v1(members) if members else None
+    result["setDigest"] = current_set
+    result["setDigestVersion"] = (
+        SET_DIGEST_VERSION_V1 if current_set is not None else None)
+    attempts = load_precise_attest_attempts(conn, artifact_id)
+    if not attempts:
+        return result
+    result["hasAttempt"] = True
+    current_basis = complete_basis(basis)
+    expected_digest_uri = "sha256:" + artifact["digest_hex"]
+    for attempt in attempts:
+        attempt["target_ok"] = (
+            attempt["target_kind"] == "ociArtifact"
+            and attempt["target_id"] == artifact_id
+            and attempt["target_uri"] == artifact["repository_uri"]
+            and attempt["target_digest"] == expected_digest_uri)
+    latest_any = max(
+        attempts, key=lambda item: (item["created_at"], item["operation_id"]))
+    result["latestOperationId"] = latest_any["operation_id"]
+    result["latestOperationStatus"] = latest_any["status"]
+    matching = []
+    for attempt in attempts:
+        if not attempt["target_ok"]:
+            continue
+        if current_set is None \
+                or attempt["set_digest"] != current_set \
+                or attempt["set_digest_version"] != SET_DIGEST_VERSION_V1:
+            continue
+        attempt_basis = attempt["basis"]
+        basis_unavailable = (
+            attempt["status"] != "succeeded"
+            and attempt["reason"] == "verifier_basis_unavailable")
+        if attempt_basis is None:
+            if basis_unavailable:
+                matching.append(attempt)
+        elif current_basis is not None and attempt_basis == current_basis:
+            matching.append(attempt)
+    if not matching:
+        if latest_any["damaged"] or not latest_any["target_ok"]:
+            result["status"] = "invalid"
+            result["latestStatus"] = "precise_manifest_invalid"
+            result["reasonCode"] = (
+                latest_any["reason"] or "attestation_invalid")
+        else:
+            result["status"] = "stale"
+            result["latestStatus"] = "stale"
+            result["reasonCode"] = "attestation_stale"
+        return result
+    latest = max(
+        matching, key=lambda item: (item["created_at"], item["operation_id"]))
+    result["latestOperationId"] = latest["operation_id"]
+    result["latestOperationStatus"] = latest["status"]
+    result["currentOperationId"] = latest["operation_id"]
+    result["currentOperationStatus"] = latest["status"]
+    result["hasCurrentAttempt"] = True
+    basis_values = latest["basis"] or current_basis
+    if basis_values is not None:
+        result["precisePolicyDigest"] = basis_values[0]
+        result["signerId"] = basis_values[1]
+        result["publicKeySha256"] = basis_values[2]
+        result["trustAnchorDigest"] = basis_values[3]
+    if latest["status"] in ("queued", "running"):
+        result["status"] = "missing"
+        result["latestStatus"] = "pending"
+        return result
+    if latest["status"] == "succeeded":
+        valid = (
+            not latest["damaged"]
+            and latest["manifest_status"] == "verified"
+            and latest["basis"] is not None
+            and (current_basis is None or latest["basis"] == current_basis)
+            and is_hex64(latest["manifest_sha256"])
+            and is_hex64(latest["signature_object_sha256"])
+            and latest["set_digest"] == current_set
+            and latest["set_digest_version"] == SET_DIGEST_VERSION_V1
+            and latest["signer_id"] == latest["basis"][1]
+            and latest["public_key_sha256"] == latest["basis"][2]
+        )
+        signed_uri = latest["payload"].get("signedManifestUri")
+        if signed_uri is not None and signed_uri != (
+                "/v1/signed-manifests/" + str(
+                    latest["signature_object_sha256"])):
+            valid = False
+        declared_size = latest["payload"].get("signatureObjectSizeBytes")
+        if declared_size is not None and (
+                not isinstance(declared_size, int)
+                or isinstance(declared_size, bool)
+                or declared_size <= 0
+                or declared_size > MAX_SIGNED_MANIFEST_BYTES):
+            valid = False
+        if not valid:
+            result["status"] = "invalid"
+            result["latestStatus"] = "precise_manifest_invalid"
+            result["reasonCode"] = "attestation_projection_invalid"
+            return result
+        manifest_sha = latest["manifest_sha256"]
+        object_sha = latest["signature_object_sha256"]
+        row = _signed_manifest_row_exact(
+            conn, artifact_id=artifact_id,
+            subject_uri=artifact["repository_uri"],
+            subject_digest_hex=artifact["digest_hex"],
+            manifest_sha256=manifest_sha, set_digest=current_set,
+            object_sha256=object_sha)
+        if row is None:
+            any_row = _signed_manifest_row_any_for_tuple(
+                conn, artifact_id=artifact_id,
+                subject_uri=artifact["repository_uri"],
+                subject_digest_hex=artifact["digest_hex"],
+                manifest_sha256=manifest_sha, set_digest=current_set)
+            by_object = _signed_manifest_row_by_object(
+                conn, artifact_id=artifact_id, object_sha256=object_sha)
+            if any_row is not None or by_object is not None:
+                result["status"] = "invalid"
+                result["latestStatus"] = "precise_manifest_invalid"
+                result["reasonCode"] = "manifest_object_mismatch"
+            else:
+                result["status"] = "missing"
+                result["latestStatus"] = "missing"
+            return result
+        if row["signer_id"] != latest["basis"][1] \
+                or row["public_key_sha256"] != latest["basis"][2] \
+                or row["subject_uri"] != artifact["repository_uri"] \
+                or row["subject_digest_hex"] != artifact["digest_hex"]:
+            result["status"] = "invalid"
+            result["latestStatus"] = "precise_manifest_invalid"
+            result["reasonCode"] = "manifest_object_mismatch"
+            return result
+        object_status = _manifest_object_status(
+            object_store,
+            object_sha256=row["signature_object_sha256"],
+            size_bytes=row["size_bytes"],
+            storage_uri=row["storage_uri"],
+            manifest_sha256=row["manifest_sha256"],
+            set_digest=row["set_digest"],
+            repository_uri=artifact["repository_uri"],
+            artifact_digest_hex=artifact["digest_hex"])
+        if object_status == "missing":
+            result["status"] = "missing"
+            result["latestStatus"] = "missing"
+            return result
+        if object_status != "ok":
+            result["status"] = "invalid"
+            result["latestStatus"] = "precise_manifest_invalid"
+            result["reasonCode"] = "manifest_object_mismatch"
+            return result
+        result.update({
+            "status": "available",
+            "latestStatus": "precise_manifest_verified",
+            "hasCurrentObject": True,
+            "manifestSha256": row["manifest_sha256"],
+            "setDigest": row["set_digest"],
+            "setDigestVersion": row["set_digest_version"],
+            "signatureObjectSha256": row["signature_object_sha256"],
+            "signatureObjectSizeBytes": row["size_bytes"],
+            "signedAt": latest["finished_at"] or latest["updated_at"],
+            "reasonCode": None,
+        })
+        return result
+    if latest["status"] in ("failed", "blocked", "cancelled"):
+        reason = latest["reason"] or "precise_attestation_failed"
+        stage = latest["failure_stage"] or ""
+        manifest_status = latest["manifest_status"] or ""
+        if stage == "signer":
+            if manifest_status == "rejected" or "rejected" in reason:
+                status, latest_status = "rejected", "signer_rejected"
+            else:
+                status, latest_status = "execution_error", "signer_execution_error"
+        elif stage == "verifier":
+            if manifest_status == "rejected" or reason in (
+                    "verifier_rejected", "precise_manifest_rejected"):
+                status, latest_status = "rejected", "precise_manifest_rejected"
+            else:
+                status = "execution_error"
+                latest_status = "precise_manifest_execution_error"
+        else:
+            status = "execution_error"
+            latest_status = "precise_manifest_execution_error"
+        result.update({
+            "status": status,
+            "latestStatus": latest_status,
+            "reasonCode": reason,
+        })
+        return result
+    result["status"] = "invalid"
+    result["latestStatus"] = "precise_manifest_invalid"
+    result["reasonCode"] = "attestation_projection_invalid"
+    return result
+
+
 def _project_per_evidence_gap(
     conn: sqlite3.Connection,
     artifact_id: str,
@@ -2178,6 +2688,10 @@ def _project_per_evidence_gap(
         attempt for attempt in single_attempts
         if _manifest_candidate(attempt, set_digest, current_basis)]
     single_driven = bool(candidates)
+    precise_attempts = load_precise_attest_attempts(conn, artifact_id)
+    precise_driven = False
+    manifest_denominator_override: int | None = None
+    single_object_valid = True
     object_row = latest_signed_manifest_object(conn, artifact_id, set_digest)
     any_object = object_row is not None
     manifest_status: str
@@ -2210,12 +2724,104 @@ def _project_per_evidence_gap(
             in_set = attempt.identity[1:] in member_keys
             target_status[evidence_id] = manifest_target_status(
                 attempt, in_set=in_set)
+        if manifest_status == MANIFEST_VERIFIED:
+            record = latest.record
+            meta_obj = latest.object_sha256
+            meta_manifest = latest.manifest_sha256
+            rec_obj = (
+                record["signature_object_sha256"]
+                if record is not None else None)
+            rec_manifest = (
+                record["manifest_sha256"] if record is not None else None)
+            expected_obj = meta_obj or rec_obj
+            expected_manifest = meta_manifest or rec_manifest
+            degraded_status: str | None = None
+            if artifact is None or not is_hex64(expected_obj) \
+                    or not is_hex64(expected_manifest) \
+                    or (meta_obj and rec_obj and meta_obj != rec_obj) \
+                    or (meta_manifest and rec_manifest
+                        and meta_manifest != rec_manifest):
+                degraded_status = MANIFEST_EXECUTION_ERROR
+            else:
+                row = _signed_manifest_row_exact(
+                    conn, artifact_id=artifact_id,
+                    subject_uri=artifact["repository_uri"],
+                    subject_digest_hex=artifact["digest_hex"],
+                    manifest_sha256=expected_manifest,
+                    set_digest=set_digest,
+                    object_sha256=expected_obj)
+                if row is None:
+                    any_tuple_row = _signed_manifest_row_any_for_tuple(
+                        conn, artifact_id=artifact_id,
+                        subject_uri=artifact["repository_uri"],
+                        subject_digest_hex=artifact["digest_hex"],
+                        manifest_sha256=expected_manifest,
+                        set_digest=set_digest)
+                    by_object_row = _signed_manifest_row_by_object(
+                        conn, artifact_id=artifact_id,
+                        object_sha256=expected_obj)
+                    degraded_status = (
+                        MANIFEST_EXECUTION_ERROR
+                        if any_tuple_row is not None or by_object_row is not None
+                        else MANIFEST_MISSING)
+                else:
+                    basis_values = latest.basis or ()
+                    if len(basis_values) < 4 \
+                            or row["signer_id"] != basis_values[1] \
+                            or row["public_key_sha256"] != basis_values[2] \
+                            or row["subject_uri"] != artifact["repository_uri"] \
+                            or row["subject_digest_hex"] != artifact["digest_hex"] \
+                            or row["manifest_sha256"] != expected_manifest:
+                        degraded_status = MANIFEST_EXECUTION_ERROR
+                    else:
+                        object_status = _manifest_object_status(
+                            object_store,
+                            object_sha256=row["signature_object_sha256"],
+                            size_bytes=row["size_bytes"],
+                            storage_uri=row["storage_uri"],
+                            manifest_sha256=row["manifest_sha256"],
+                            set_digest=row["set_digest"],
+                            repository_uri=artifact["repository_uri"],
+                            artifact_digest_hex=artifact["digest_hex"])
+                        if object_status == "missing":
+                            degraded_status = MANIFEST_MISSING
+                        elif object_status != "ok":
+                            degraded_status = MANIFEST_EXECUTION_ERROR
+            if degraded_status is not None:
+                manifest_status = degraded_status
+                member_default = manifest_default_target_status(manifest_status)
+                current_object_sha = None
+                single_object_valid = False
     elif single_attempts and current_basis is None:
         manifest_status = MANIFEST_UNKNOWN
         member_default = MANIFEST_UNKNOWN
         member_history_allowed = False
         if any_object:
             current_object_sha = object_row["signature_object_sha256"]
+    elif precise_attempts:
+        precise_driven = True
+        projection_state = crl_observation_attestation_projection(
+            conn, artifact_id, basis=current_basis,
+            object_store=object_store)
+        manifest_status = {
+            "available": MANIFEST_VERIFIED,
+            "missing": MANIFEST_MISSING,
+            "stale": MANIFEST_MISSING,
+            "rejected": MANIFEST_REJECTED,
+            "execution_error": MANIFEST_EXECUTION_ERROR,
+            "invalid": MANIFEST_EXECUTION_ERROR,
+        }.get(projection_state["status"], MANIFEST_MISSING)
+        member_default = manifest_default_target_status(manifest_status)
+        member_history_allowed = False
+        if projection_state.get("currentOperationId"):
+            current_attempt_id = projection_state["currentOperationId"]
+            current_attempt_status = projection_state[
+                "currentOperationStatus"]
+        if projection_state["status"] == "available":
+            current_object_sha = projection_state.get("signatureObjectSha256")
+        manifest_denominator_override = (
+            1 if (projection_state.get("hasCurrentAttempt")
+                  or projection_state.get("hasCurrentObject")) else 0)
     else:
         attempts = load_batch_attempts(conn, artifact_id)
         batch_attempt_count = len(attempts)
@@ -2274,6 +2880,19 @@ def _project_per_evidence_gap(
                 record = attempt.record
             else:
                 status = member_default
+            if status == MANIFEST_VERIFIED:
+                if not single_object_valid:
+                    status = member_default
+                    record = None
+                elif attempt is None or not _member_record_binding_current(
+                        conn, artifact_id, artifact,
+                        attempt=attempt, record=record,
+                        set_digest=set_digest, current_basis=current_basis,
+                        object_store=object_store):
+                    status = MANIFEST_UNKNOWN
+                    record = None
+        elif precise_driven:
+            status = member_default
         else:
             if current_object_sha is not None and member_history_allowed:
                 record = _latest_member_record(
@@ -2336,10 +2955,12 @@ def _project_per_evidence_gap(
     origins = aggregate_origins(origin_candidates)
     origin_aggregate = origin_aggregate_status(
         [candidate.status for candidate in origin_candidates])
-    manifest_denominator = (
-        (1 if (any_object or candidates) else 0)
-        if single_driven
-        else (1 if (any_object or batch_attempt_count) else 0))
+    if precise_driven:
+        manifest_denominator = manifest_denominator_override or 0
+    elif single_driven:
+        manifest_denominator = 1 if (any_object or candidates) else 0
+    else:
+        manifest_denominator = 1 if (any_object or batch_attempt_count) else 0
     projection = project_verification_projection(
         manifest_status=manifest_status,
         manifest_denominator=manifest_denominator,
@@ -2362,7 +2983,7 @@ def _project_per_evidence_gap(
             "memberCount": projection["manifest"]["memberCount"],
             "memberVerifiedCount": (
                 verified_member_count
-                if single_attempts else (
+                if (single_attempts or precise_driven) else (
                     1 if manifest_status == MANIFEST_VERIFIED else 0)),
             "denominator": projection["manifest"]["denominator"],
         },
@@ -2379,7 +3000,8 @@ def _project_per_evidence_gap(
             "manifestVerifiedCount": (
                 1 if manifest_status == MANIFEST_VERIFIED else 0),
             "manifestMemberVerifiedCount": (
-                verified_member_count if single_attempts else None),
+                verified_member_count
+                if (single_attempts or precise_driven) else None),
             "manifestMemberCount": (
                 projection["evidence"]["manifestMemberCount"]),
         },
@@ -2444,6 +3066,28 @@ def insert_signed_manifest_object(
 ) -> str:
     object_id = stable_id(
         "smo", f"{artifact_id}\x1f{signature_object_sha256}")
+    existing = conn.execute(
+        "SELECT * FROM signed_manifest_objects WHERE id = ?",
+        (object_id,),
+    ).fetchone()
+    if existing is not None:
+        expected = {
+            "artifact_id": artifact_id,
+            "subject_uri": subject_uri,
+            "subject_digest_algorithm": "sha256",
+            "subject_digest_hex": subject_digest_hex,
+            "signature_object_sha256": signature_object_sha256,
+            "storage_uri": storage_uri,
+            "size_bytes": size_bytes,
+            "manifest_sha256": manifest_sha256,
+            "set_digest": set_digest,
+            "set_digest_version": SET_DIGEST_VERSION_V1,
+            "signer_id": signer_id,
+            "public_key_sha256": public_key_sha256,
+        }
+        if any(existing[key] != value for key, value in expected.items()):
+            raise ValueError("signed_manifest_object_conflict")
+        return object_id
     conn.execute(
         """
         INSERT INTO signed_manifest_objects (

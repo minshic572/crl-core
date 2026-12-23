@@ -91,16 +91,28 @@ class Phase2ExposureTests(unittest.TestCase):
         self.addCleanup(server.shutdown)
         return server, thread
 
-    def test_signer_phase2_manifest_routes_are_not_exposed(self) -> None:
+    def test_signer_precise_routes_fail_closed_without_valid_request(
+            self) -> None:
         server, _thread = self._serve(self.signer.SignerHandler)
         base = f"http://127.0.0.1:{server.server_port}"
         status, body = _request(
             base + "/v1/sign-manifest", method="POST",
             data=json.dumps({"imageRef": "harbor.crl:5080/team/app@sha256:"
+                             + "a" * 64}).encode())
+        self.assertEqual(status, 401)
+        self.assertEqual(body, {"error": "unauthorized"})
+        status, body = _request(
+            base + "/v1/sign-manifest", method="POST",
+            data=json.dumps({"imageRef": "harbor.crl:5080/team/app@sha256:"
                              + "a" * 64}).encode(),
             token="test-signer-token")
-        self.assertEqual(status, 404)
-        self.assertEqual(body, {"error": "not found"})
+        self.assertEqual(status, 400)
+        self.assertEqual(body.get("status"), "error")
+        self.assertEqual(body.get("error"), "signing_request_id_invalid")
+        status, body = _request(
+            base + "/v1/signed-manifests/" + "b" * 64)
+        self.assertEqual(status, 401)
+        self.assertEqual(body, {"error": "unauthorized"})
         status, body = _request(
             base + "/v1/signed-manifests/" + "b" * 64,
             token="test-signer-token")
