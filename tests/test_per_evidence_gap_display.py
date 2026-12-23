@@ -987,6 +987,11 @@ function runJob() {
     };
   }
   return (async function () {
+    const corePath = appPath.replace(/app\.js$/, "app-core.js");
+    if (corePath !== appPath && fs.existsSync(corePath)) {
+      vm.runInContext(
+        fs.readFileSync(corePath, "utf8"), sandbox, { filename: corePath });
+    }
     const code = fs.readFileSync(appPath, "utf8");
     vm.runInContext(code, sandbox, { filename: appPath });
     await flush(); await flush(); await flush();

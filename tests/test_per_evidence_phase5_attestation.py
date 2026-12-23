@@ -2344,6 +2344,10 @@ const sandbox = {
   validateProfileClient: function() { return null; },
 };
 vm.createContext(sandbox);
+const corePath = appPath.replace(/app\.js$/, "app-core.js");
+if (corePath !== appPath && fs.existsSync(corePath)) {
+  vm.runInContext(fs.readFileSync(corePath, "utf8"), sandbox, {filename: corePath});
+}
 vm.runInContext(fs.readFileSync(appPath, "utf8"), sandbox, {filename: appPath});
 const i = window.__crlInternals;
 const line = i.crlObservationAttestationLine({latestStatus: "precise_manifest_verified", signedAt: null, manifestSha256: "a".repeat(64)});

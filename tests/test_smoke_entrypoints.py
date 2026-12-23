@@ -118,7 +118,7 @@ class ReadOnlyRouteSmokeTests(unittest.TestCase):
         self.assertEqual(json.loads(data)["count"], 0)
 
     def test_static_ui_answers(self) -> None:
-        for path in ("/", "/styles.css", "/app.js"):
+        for path in ("/", "/styles.css", "/app-core.js", "/app.js"):
             with self.subTest(path=path):
                 status, data = self._get(path)
                 self.assertEqual(status, 200)

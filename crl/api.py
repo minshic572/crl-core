@@ -147,7 +147,8 @@ _STATIC_FILES: dict[str, tuple[str, bytes]] = {}
 # tests/test_semantic_residue.py compares this declaration, the request-handler
 # route table, and the actually loaded runtime set against the frozen expected
 # static set; dropping an entry here (or from the routes) must fail the gate.
-_STATIC_PRELOAD: tuple[str, ...] = ("index.html", "styles.css", "app.js")
+_STATIC_PRELOAD: tuple[str, ...] = (
+    "index.html", "styles.css", "app-core.js", "app.js")
 
 
 def _load_static_files() -> None:
@@ -243,6 +244,7 @@ _ALLOWED_METHODS: dict[str, frozenset[str]] = {
     "/api/v1/trusted-vendors": frozenset({"GET", "HEAD"}),
     "/": frozenset({"GET", "HEAD"}),
     "/styles.css": frozenset({"GET", "HEAD"}),
+    "/app-core.js": frozenset({"GET", "HEAD"}),
     "/app.js": frozenset({"GET", "HEAD"}),
 }
 
@@ -669,6 +671,8 @@ class _Handler(ReadDeadlineHandlerMixin, BaseHTTPRequestHandler):
             self._static("index.html", body)
         elif path == "/styles.css":
             self._static("styles.css", body)
+        elif path == "/app-core.js":
+            self._static("app-core.js", body)
         elif path == "/app.js":
             self._static("app.js", body)
         else:

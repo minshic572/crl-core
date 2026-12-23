@@ -68,7 +68,7 @@ Evidence（原始内容对象 + EvidenceRecord 索引）
 | `crl/evidence_importer.py`、`crl/normalized_imports.py` | 证据与源码/构建投影导入、关联写入 |
 | `crl/per_evidence_verification.py` | 逐证据验证读模型（external bundle、manifest、成员、gap 投影） |
 | `crl/scope_repositories.py` | `scope_repositories` 唯一写入器（仅 Worker 成功事务内调用） |
-| `crl/static/` | 静态单页 UI（`index.html`、`app.js`、`styles.css`） |
+| `crl/static/` | 静态单页 UI（`index.html`、`app-core.js`、`app.js`、`styles.css`） |
 | `migrations/` | 顺序、带校验和的 SQLite 基线 Migration |
 | `trust-services/` | 本地/示例 Signer 与 Verifier 服务（不是核心正确性的隐式依赖） |
 | `tests/` | 脱敏 Fixture、假 HTTP/OCI 服务与回归测试 |

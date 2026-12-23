@@ -195,9 +195,12 @@ class APITestCase(unittest.TestCase):
         self.assertIn("text/css", hdrs.get("Content-Type", ""))
 
     def test_static_js(self):
-        status, _, raw, hdrs = self._request("GET", "/app.js")
-        self.assertEqual(status, 200)
-        self.assertIn("javascript", hdrs.get("Content-Type", ""))
+        for path in ("/app-core.js", "/app.js"):
+            with self.subTest(path=path):
+                status, _, raw, hdrs = self._request("GET", path)
+                self.assertEqual(status, 200)
+                self.assertIn("javascript", hdrs.get("Content-Type", ""))
+                self.assertTrue(raw)
 
     # ---- CE-ARTIFACT-HIDE ------------------------------------------------
 

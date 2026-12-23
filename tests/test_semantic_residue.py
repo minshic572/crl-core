@@ -74,6 +74,7 @@ crl.worker
 """.split())
 
 EXPECTED_STATIC_RELPATHS: tuple[str, ...] = (
+    "crl/static/app-core.js",
     "crl/static/app.js",
     "crl/static/index.html",
     "crl/static/styles.css",
@@ -454,9 +455,10 @@ class SemanticResidueTests(unittest.TestCase):
         """
         original = globals()["_api_source"]
         patched = _read(_API_PY).replace(
-            '_STATIC_PRELOAD: tuple[str, ...] = ("index.html", "styles.css", '
-            '"app.js")',
-            '_STATIC_PRELOAD: tuple[str, ...] = ("index.html", "styles.css")',
+            '_STATIC_PRELOAD: tuple[str, ...] = (\n'
+            '    "index.html", "styles.css", "app-core.js", "app.js")',
+            '_STATIC_PRELOAD: tuple[str, ...] = (\n'
+            '    "index.html", "styles.css", "app-core.js")',
         )
         self.assertNotEqual(patched, _read(_API_PY),
                             "preload patch did not apply")

@@ -20,7 +20,7 @@ python3.11 -m unittest discover -s tests -v
 python3.13 -m unittest discover -s tests -v
 python3.11 -m pytest -q -rs
 python3.11 -m compileall -q crl tests
-node --check crl/static/app.js
+node --check crl/static/app-core.js && node --check crl/static/app.js
 git diff --check
 ```
 
