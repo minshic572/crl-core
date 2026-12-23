@@ -29,9 +29,14 @@ jobs:
         with:
           node-version: "22"
       - name: Install cosign
-        uses: sigstore/cosign-installer@v3
-        with:
-          cosign-release: "v3.1.2"
+        run: |
+          curl -fsSL --retry 3 --retry-delay 2 \
+            -o "$RUNNER_TEMP/cosign" \
+            https://github.com/sigstore/cosign/releases/download/v3.1.2/cosign-linux-amd64
+          echo "f7622ed3cf22e55e1ae6377c080979ff77a22da9981c11df222a2e444991e7cf  $RUNNER_TEMP/cosign" | sha256sum -c -
+          chmod +x "$RUNNER_TEMP/cosign"
+          sudo mv "$RUNNER_TEMP/cosign" /usr/local/bin/cosign
+          cosign version
       - name: Compile Python sources
         run: python -m compileall -q crl tests
       - name: Check static JavaScript syntax
@@ -53,8 +58,13 @@ jobs:
       - name: Install pytest
         run: python -m pip install --upgrade pip pytest
       - name: Install cosign
-        uses: sigstore/cosign-installer@v3
-        with:
-          cosign-release: "v3.1.2"
+        run: |
+          curl -fsSL --retry 3 --retry-delay 2 \
+            -o "$RUNNER_TEMP/cosign" \
+            https://github.com/sigstore/cosign/releases/download/v3.1.2/cosign-linux-amd64
+          echo "f7622ed3cf22e55e1ae6377c080979ff77a22da9981c11df222a2e444991e7cf  $RUNNER_TEMP/cosign" | sha256sum -c -
+          chmod +x "$RUNNER_TEMP/cosign"
+          sudo mv "$RUNNER_TEMP/cosign" /usr/local/bin/cosign
+          cosign version
       - name: Run pytest
         run: python -m pytest -q -rs
