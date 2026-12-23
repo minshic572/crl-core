@@ -61,7 +61,15 @@ Evidence（原始内容对象 + EvidenceRecord 索引）
 | 路径 | 职责 |
 | --- | --- |
 | `crl/api.py` | 只读 API 与静态 UI 服务；v2 下同时挂载 `/scope` 选择台；HTTP 写面只入队 Operation |
+| `crl/api_presentation.py` | API 纯只读展示/投影构造辅助（自 `api.py` 提取，不做授权、写库或读取配置） |
+| `crl/api_validation.py` | API 请求校验、规范查询与错误原语（自 `api.py` 提取） |
+| `crl/api_read_handlers.py` | API 只读 handler（operations、worker status、artifact evidence batches，自 `api.py` 提取） |
+| `crl/api_management.py` | 管理 Operation API 校验与入队辅助（自 `api.py` 提取） |
 | `crl/worker.py` | Operation 认领/租约/执行与终态事务；补全、扫描、签名、验证等写路径 |
+| `crl/worker_management.py` | 管理 Operation 终态事务应用辅助（自 `worker.py` 提取，保持分支、SQL 与错误码） |
+| `crl/worker_results.py` | Worker 纯结果/失败载荷清洗与有界编码辅助（自 `worker.py` 提取） |
+| `crl/worker_runtime.py` | Worker Origin 权威、环境 Secret 解析与文件锁辅助（自 `worker.py` 提取） |
+| `crl/worker_terminal.py` | Worker 终态事务内记录写入辅助（自 `_execute` 提取，保持顺序与 SQL） |
 | `crl/operations/` | 队列、资格/计划、CRL Observation Manifest、Signer/Verifier 客户端等 |
 | `crl/collectors/` | Gitea/Harbor/OCI 的采集、解析与命名解析 |
 | `crl/adapters/` | Adapter/Capability 合同与装配 |

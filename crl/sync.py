@@ -1,6 +1,9 @@
 """
 Sync CLI and orchestrator — Slice 3.
 
+Legacy v1 compatibility path: kept with its existing CLI and output contract;
+new scope/evidence work runs through Worker Operations.
+
 Usage::
 
     cd control-plane

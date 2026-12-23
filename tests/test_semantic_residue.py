@@ -45,6 +45,10 @@ crl.adapters.github_v2_factory crl.adapters.harbor crl.adapters.oci_distribution
 crl.adapters.oci_factory crl.adapters.oci_realm_contract
 crl.adapters.oci_v2_factory crl.adapters.registry
 crl.adapters.repository_inventory crl.adapters.v2_capability_matrix crl.api
+crl.api_management
+crl.api_presentation
+crl.api_read_handlers
+crl.api_validation
 crl.application_identity
 crl.artifact_evidence_batch_coordinator crl.artifact_evidence_batch_planner
 crl.artifact_runtime crl.collectors crl.collectors.gitea
@@ -71,6 +75,10 @@ crl.scope_repositories crl.shared crl.spki crl.sync crl.sync_state
 crl.upstream_config crl.validation crl.vendor_background crl.vendor_verifier
 crl.verifier_client
 crl.worker
+crl.worker_management
+crl.worker_results
+crl.worker_runtime
+crl.worker_terminal
 """.split())
 
 EXPECTED_STATIC_RELPATHS: tuple[str, ...] = (

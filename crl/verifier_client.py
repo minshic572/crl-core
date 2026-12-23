@@ -9,6 +9,10 @@ with a fixed Trust Policy.  Distinguishes:
   malformed response
 
 No private key, no signer token, no Cosign CLI invocation.
+
+The legacy ``/v1/verify`` surface is retained for compatibility; precise
+per-evidence verification uses ``/v1/verify-evidence`` and must not add new
+semantics to the legacy path.
 """
 
 from __future__ import annotations

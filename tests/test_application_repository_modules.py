@@ -283,10 +283,11 @@ class ApplicationOperationTests(_Harness):
         import crl.application_identity
         import crl.operations.queue
         import crl.worker
+        import crl.worker_management
         import inspect
         modules = (
             crl.api, crl.operations.queue, crl.worker,
-            crl.application_identity,
+            crl.worker_management, crl.application_identity,
         )
         for module in modules:
             with self.subTest(module=module.__name__):
@@ -300,7 +301,7 @@ class ApplicationOperationTests(_Harness):
         self.assertIn("normalize_simple_application_slug",
                       inspect.getsource(crl.operations.queue))
         self.assertIn("is_simple_application_slug",
-                      inspect.getsource(crl.worker))
+                      inspect.getsource(crl.worker_management))
         self.assertIn("is_simple_application_slug",
                       inspect.getsource(crl.application_identity))
 

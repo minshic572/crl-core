@@ -1,6 +1,9 @@
 """
 Configuration loading and strict validation.
 
+Legacy v1 compatibility path: retained with its existing semantics; v2
+configuration (``config_version: 2``) is the primary path.
+
 Loads non-sensitive settings from a JSON config file and merges
 sensitive settings from environment variables.  Every field is
 validated — the library raises ``ConfigError``; only ``main()``

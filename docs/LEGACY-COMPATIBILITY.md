@@ -38,3 +38,18 @@
 - **退役路线**：0.1 已完成 UI/文档层标注与入口收口（Evidence completion 不再展示
   legacy 操作；Trust 历史明确标注）；正式退役 planner/API/config 兼容面需单独的语义
   设计与审计，并保持历史数据可读。
+
+## 4. 代码边界（模块级）
+
+以下入口是 legacy 兼容面的显式边界，只修复历史读取兼容问题，不扩展新能力：
+
+| 边界 | 模块/入口 | 约束 |
+| --- | --- | --- |
+| v1 配置加载 | `crl/config.py`、`crl/config_facade.py` | 语义不变；新部署与新增配置只走 `crl/config_v2.py` |
+| v1 同步 CLI | `crl/sync.py` | 保留命令与输出合同；新范围写入只由 Worker Operation 完成 |
+| 历史 022 单源持久化桥接 | `crl/legacy_022_single_source.py` | 仅保留单源兼容入口；不扩展为通用多源持久化 |
+| `verify-artifact` / fixed-policy | `crl/api.py`、`crl/worker.py`、`crl/operations/queue.py`、`crl/artifact_evidence_batch_planner.py` | API/Worker/队列兼容读写保留；UI 不再暴露入口；新流程只使用 `verify-evidence` |
+| legacy Verifier `/v1/verify` | `crl/verifier_client.py`（legacy 方法） | 精确验证只走 `/v1/verify-evidence`；不向 legacy 方法增加新语义 |
+| `/scope` 选择台 | `crl/api.py`（挂载）、`crl/scope_config_operator.py`（兼容桩） | 仅保留 8090 内 `/scope` 模块；独立监听入口已退役 |
+| legacy Policy / fixed-policy 投影 | `crl/policy.py`、`crl/api.py` 中对应只读路由/投影 | 作为历史投影保留；不扩展为下阶段 Assessment API |
+| OCI cosign `.att`/`.sig` fallback | v1/legacy 发现兼容路径 | 通用 OCI v2 不依赖该 fallback；不作为新信任路径的前提 |
