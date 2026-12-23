@@ -61,6 +61,7 @@ class _Handler(http.server.BaseHTTPRequestHandler):
     def do_GET(self):  # noqa: N802
         scenario = self.server.scenario
         path = urlsplit(self.path).path
+        self.server.accept_headers.append((path, self.headers.get("Accept", "")))
         if path.endswith("/tags/list"):
             if scenario == "name_unknown":
                 self._send(404, json.dumps({"errors": [
@@ -77,6 +78,19 @@ class _Handler(http.server.BaseHTTPRequestHandler):
                     {"name": _REPO_PATH, "tags": ["v1"]}).encode())
             return
         if "/manifests/" in path:
+            if scenario == "require_manifest_accept":
+                accept = self.headers.get("Accept", "")
+                required = (
+                    "application/vnd.oci.image.manifest.v1+json",
+                    "application/vnd.oci.image.index.v1+json",
+                    "application/vnd.docker.distribution.manifest.v2+json",
+                    "application/vnd.docker.distribution.manifest.list.v2+json",
+                )
+                if not all(media_type in accept for media_type in required):
+                    self._send(404, json.dumps({"errors": [
+                        {"code": "NAME_UNKNOWN", "message": "n", "detail": {}}]}
+                    ).encode())
+                    return
             if scenario == "bad_media_type":
                 self._send(200, _BODY, content_type="application/x-nope",
                            dcd=f"sha256:{_DIGEST}")
@@ -98,6 +112,7 @@ class _Server:
     def __init__(self, scenario):
         self.httpd = http.server.HTTPServer(("127.0.0.1", 0), _Handler)
         self.httpd.scenario = scenario
+        self.httpd.accept_headers = []
         self.thread = threading.Thread(
             target=self.httpd.serve_forever, daemon=True)
         self.thread.start()
@@ -489,6 +504,48 @@ class RealTransportObservationTests(unittest.TestCase):
         result, state = _observe("tags_partial")
         self.assertFalse(result["baseline_advancing"])
         self.assertEqual(state, (UNKNOWN, UNKNOWN))
+
+    def test_manifest_request_advertises_supported_media_types(self):
+        result, state = _observe("require_manifest_accept")
+        self.assertEqual(result["completeness"], "complete")
+        self.assertTrue(result["baseline_advancing"])
+        self.assertEqual(state, (PRESENT, PRESENT))
+
+    def test_manifest_accept_header_includes_oci_and_docker_types(self):
+        server = _Server("ok")
+        try:
+            adapter = AdapterV2(
+                id="oci-1",
+                implementation="builtin.oci-distribution.v1",
+                kind="oci",
+                api_origin=None,
+                ui_origin=None,
+                registry_origin=f"http://127.0.0.1:{server.port}",
+                allow_http=True,
+                credential=None,
+                registry_credential=None,
+                token_realms=(),
+                attestation_bundle_origins=(),
+            )
+            resolver = OciNamedResolver(
+                adapter=adapter, auth=OperatorScopedAuth(adapter_id="oci-1"))
+            digest, error = resolver.resolve_tag(_REPO_PATH, "v1")
+        finally:
+            server.close()
+        self.assertEqual(digest, f"sha256:{_DIGEST}")
+        self.assertIsNone(error)
+        accepts = [
+            value for path, value in server.httpd.accept_headers
+            if "/manifests/" in path]
+        self.assertEqual(len(accepts), 1)
+        accept = accepts[0]
+        self.assertNotEqual(accept.strip(), "application/json")
+        for media_type in (
+                "application/vnd.oci.image.manifest.v1+json",
+                "application/vnd.oci.image.index.v1+json",
+                "application/vnd.docker.distribution.manifest.v2+json",
+                "application/vnd.docker.distribution.manifest.list.v2+json"):
+            self.assertIn(media_type, accept)
 
 
 if __name__ == "__main__":

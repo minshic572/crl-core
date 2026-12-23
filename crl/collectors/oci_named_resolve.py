@@ -29,7 +29,13 @@ from ..adapters.capabilities import AdapterContractError
 from ..adapters.repository_inventory import InventoryBudget
 from ..config_v2 import AdapterV2
 from ..config_v2_assembly import OperatorScopedAuth
-from ..oci_manifest_resolution import resolve_manifest_response
+from ..oci_manifest_resolution import (
+    MEDIA_TYPE_DOCKER_LIST,
+    MEDIA_TYPE_DOCKER_MANIFEST,
+    MEDIA_TYPE_OCI_INDEX,
+    MEDIA_TYPE_OCI_MANIFEST,
+    resolve_manifest_response,
+)
 from ..oci_transport import OciTransportError
 
 # Frozen codes (canonical strings live beside their primary use).
@@ -47,6 +53,13 @@ OCI_MANIFEST_RESOLUTION_UNSUPPORTED = "oci_manifest_resolution_unsupported"
 TAG_LIST_PAGE_SIZE = 100
 TAG_LIST_PAGES_MAX = 10
 TAGS_PER_REPOSITORY_MAX = 200
+
+_MANIFEST_ACCEPT = ", ".join((
+    MEDIA_TYPE_OCI_MANIFEST,
+    MEDIA_TYPE_OCI_INDEX,
+    MEDIA_TYPE_DOCKER_MANIFEST,
+    MEDIA_TYPE_DOCKER_LIST,
+))
 
 _TRANSPORT_TO_INVENTORY = {
     "http_401": INVENTORY_UNAUTHORIZED,
@@ -363,7 +376,7 @@ class OciNamedResolver:
         origin = (self._adapter.registry_origin or "").rstrip("/")
         url = f"{origin}/v2/{repository}/manifests/{reference}"
         request = urllib.request.Request(url, method="GET")
-        request.add_header("Accept", "application/json")
+        request.add_header("Accept", _MANIFEST_ACCEPT)
         request.add_header("User-Agent", "CRL-ScopeConfig-Operator/1.0")
         auth = self._static_auth_header()
         if auth:
