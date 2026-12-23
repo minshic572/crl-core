@@ -2252,11 +2252,17 @@ class UiGapDisplayTests(_UiTestBase):
             self.assertIn(label, gaps_text)
         ops_html = snap["operationsHtml"]
         for op_type in G5_OPERATION_TYPES:
-            self.assertIn(f'data-evidence-row="{op_type}"', ops_html)
+            marker = f'data-evidence-row="{op_type}"'
+            if op_type == "verify-artifact":
+                self.assertNotIn(marker, ops_html)
+            else:
+                self.assertIn(marker, ops_html)
         self.assertEqual(
             sum(ops_html.count(f'data-evidence-row="{op_type}"')
-                for op_type in G5_OPERATION_TYPES),
-            5)
+                for op_type in G5_OPERATION_TYPES
+                if op_type != "verify-artifact"),
+            4)
+        self.assertNotIn("Legacy audit operations", ops_html)
         fragment = snap["perEvidenceHtml"]
         self.assertEqual(fragment.count('data-pev-row="member"'), 1)
         self.assertEqual(fragment.count('data-pev-row="evidence"'), 1)

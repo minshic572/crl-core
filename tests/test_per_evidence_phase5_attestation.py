@@ -2278,8 +2278,10 @@ class Phase5AttestationTests(unittest.TestCase):
         ops_html = snap["operationsHtml"]
         for op_type in (
                 "generate-artifact-sbom", "scan-artifact-vulnerabilities",
-                "attest-crl-observation", "verify-artifact", "verify-upstream"):
+                "attest-crl-observation", "verify-upstream"):
             self.assertIn(f'data-evidence-row="{op_type}"', ops_html)
+        self.assertNotIn('data-evidence-row="verify-artifact"', ops_html)
+        self.assertNotIn("Legacy audit operations", ops_html)
 
         node_line = r"""
 const fs = require("fs");

@@ -1794,7 +1794,6 @@
     "generate-artifact-sbom": "Generate CRL SBOM observation",
     "scan-artifact-vulnerabilities": "Scan artifact vulnerabilities (CRL observation)",
     "attest-crl-observation": "Attest CRL observations",
-    "verify-artifact": "Verify artifact with the fixed trust policy",
     "verify-upstream": "Verify upstream origin",
   };
 
@@ -3830,7 +3829,6 @@
       });
     }
 
-    html += "<h5>External evidence</h5>";
     var evidenceItems = [];
     evidence.items.forEach(function (rawItem, index) {
       if (rawItem && typeof rawItem === "object" &&
@@ -3839,6 +3837,18 @@
       }
       evidenceItems.push({ item: rawItem, index: index });
     });
+    var hiddenCrlObservationCount =
+      evidence.items.length - evidenceItems.length;
+    html += "<h5>External evidence</h5>";
+    if (hiddenCrlObservationCount > 0) {
+      html += '<p class="obs-note" data-pev-external-hidden="' +
+        pevText(hiddenCrlObservationCount) + '">' +
+        "Showing " + pevText(evidenceItems.length) +
+        " non-CRL external candidate(s); " +
+        pevText(hiddenCrlObservationCount) +
+        " CRL observation candidate(s) are hidden here and listed under " +
+        "Members (candidateCount includes both).</p>";
+    }
     if (evidenceItems.length === 0) {
       var emptyEvidenceText = evidence.items.length === 0
         ? "空集合：evidence.items 为空（共 " +
@@ -3897,8 +3907,8 @@
       '<summary>Summary (advanced)</summary><dl data-pev-group="summary">';
     html += pevField("basisAvailable", "evidence.basisAvailable",
       pevBasisHtml(evidence.basisAvailable));
-    html += pevField("candidateCount", "evidence.candidateCount",
-      pevText(evidence.candidateCount));
+    html += pevField("candidateCount (incl. CRL observations)",
+      "evidence.candidateCount", pevText(evidence.candidateCount));
     html += pevField("verifiedEvidenceCount",
       "evidence.verifiedEvidenceCount",
       pevText(evidence.verifiedEvidenceCount));
@@ -3980,8 +3990,8 @@
     var pendingActionKey = eligibilityDraft.submit
       ? eligibilityDraft.submit.actionKey : null;
     var html = "";
-    var legacyHtml = "";
     ops.forEach(function (op) {
+      if (op.operationType === "verify-artifact") return;
       var rowHtml = '<div class="evidence-op-row" data-evidence-row="' +
         escHtml(op.operationType) + '">';
       rowHtml += "<h4>" + escHtml(G5_OPERATION_LABELS[op.operationType] ||
@@ -4010,17 +4020,8 @@
       rowHtml += "</dl>";
       rowHtml += renderEvidenceOperationAction(op, pendingActionKey);
       rowHtml += "</div>";
-      if (op.operationType === "verify-artifact") {
-        legacyHtml += rowHtml;
-      } else {
-        html += rowHtml;
-      }
+      html += rowHtml;
     });
-    if (legacyHtml) {
-      html += '<details class="evidence-op-legacy" data-evidence-legacy="1">' +
-        "<summary>Legacy audit operations</summary>" + legacyHtml +
-        "</details>";
-    }
     html += renderSyncEvidenceAction(data, pendingActionKey);
     artifactEvidenceOperations.innerHTML = html;
   }
@@ -5722,7 +5723,10 @@
     if (!trustList) return;
     if (!items.length) {
       trustList.innerHTML =
-        '<div class="empty-state"><h3>No Trust Records</h3><p>Run evidence discovery and verification to populate this page.</p></div>';
+        '<div class="empty-state"><h3>No Trust Records</h3>' +
+        "<p>Legacy artifact-level fixed-policy verification history appears " +
+        "here; per-evidence verification is shown in an Artifact&rsquo;s " +
+        "Evidence completion panel.</p></div>";
       return;
     }
 
@@ -5736,13 +5740,16 @@
       html += "<dt>Referrers</dt><dd>" + escHtml(t.referrersCapability) + "</dd>";
       html += "<dt>Legacy Fallback</dt><dd>" + escHtml(t.legacyFallbackState) + "</dd>";
       if (t.latestVerification) {
-        html += "<dt>Verification</dt><dd>" + badge(t.latestVerification.status, statusBadgeClassEvidence(t.latestVerification.status)) + "</dd>";
+        html += "<dt>Legacy verification (fixed-policy)</dt>" +
+          '<dd data-trust-legacy-verification="1">' +
+          badge(t.latestVerification.status, statusBadgeClassEvidence(t.latestVerification.status)) + "</dd>";
         if (t.latestVerification.trustPolicyDigest) {
-          html += "<dt>Trust Policy</dt><dd><code>" + escHtml(t.latestVerification.trustPolicyDigest) + "</code></dd>";
+          html += "<dt>Legacy trust policy</dt><dd><code>" + escHtml(t.latestVerification.trustPolicyDigest) + "</code></dd>";
         }
-        html += "<dt>Verified At</dt><dd>" + escHtml(t.latestVerification.verifiedAt) + "</dd>";
+        html += "<dt>Legacy verified at</dt><dd>" + escHtml(t.latestVerification.verifiedAt) + "</dd>";
       } else {
-        html += "<dt>Verification</dt><dd><span class='obs-note'>Not verified yet</span></dd>";
+        html += "<dt>Legacy verification (fixed-policy)</dt>" +
+          "<dd><span class='obs-note'>No legacy artifact-level verification</span></dd>";
       }
       if (t.predicateCounts && Object.keys(t.predicateCounts).length > 0) {
         html += "<dt>Evidence</dt><dd>";

@@ -595,10 +595,17 @@ class PerEvidencePhase3UiTests(unittest.TestCase):
             self.assertIn(label, gaps_text)
         ops_text = _visible_text(snap["operationsHtml"])
         for label in G5_OPERATION_LABELS:
-            self.assertIn(label, ops_text)
+            if label == "Verify artifact with the fixed trust policy":
+                self.assertNotIn(label, ops_text)
+            else:
+                self.assertIn(label, ops_text)
         for op_type in G5_OPERATION_TYPES:
-            self.assertIn(
-                f'data-evidence-row="{op_type}"', snap["operationsHtml"])
+            marker = f'data-evidence-row="{op_type}"'
+            if op_type == "verify-artifact":
+                self.assertNotIn(marker, snap["operationsHtml"])
+            else:
+                self.assertIn(marker, snap["operationsHtml"])
+        self.assertNotIn("Legacy audit operations", ops_text)
 
     def _assert_pev_no_operational_controls(self, fragment: str) -> None:
         lowered = fragment.lower()

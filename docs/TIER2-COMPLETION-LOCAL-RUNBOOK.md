@@ -22,7 +22,7 @@ Signer、Verifier 服务。配置 v2 的 `operations` 块默认全关；因此�
 | `generate-artifact-sbom` | `syft` CLI（Worker 主机） |
 | `scan-artifact-vulnerabilities` | `trivy` CLI + Trivy Server（`operations.tool.trivy_server_url`） |
 | `attest-crl-observation` | Signer 服务（`operations.signing.signer_url`，需 `signing.enabled=true`） |
-| `verify-artifact` | Verifier 服务（`operations.verifier.verifier_url`） |
+| `verify-artifact` | Verifier 服务（`operations.verifier.verifier_url`）；legacy 固定策略兼容，UI 已不展示，新流程使用 `verify-evidence` |
 | `verify-upstream` | ≥1 条 `operations.trusted_upstreams`（无本地服务） |
 | `complete-artifact-evidence-batch` | `artifact_evidence_batches.enabled=true` + 上述子操作可用 |
 
@@ -147,7 +147,8 @@ trivy/syft 子进程会被错误地送入代理。
    - `generate-artifact-sbom` / `scan-artifact-vulnerabilities` →
      `crlSbomObservation` / `crlVulnerabilityObservation` 变 `available`；
    - `attest-crl-observation` → 签名并推送 CRL 观测清单 attestation；
-   - `verify-artifact` → `artifactVerification` 变 `verified`；
+   - `verify-artifact`（legacy 固定策略）→ `artifactVerification` 变 `verified`；UI 已不再
+     展示该入口，当前流程使用逐证据 `verify-evidence`；
    - `verify-upstream`（POST 必须显式提交非空 `repositoryPath`）→
      `upstreamOriginVerification` 变 `verified`，`originClass` 变 `upstream-mirrored`。
 4. 批量：`POST /api/v1/artifact-evidence-batches/preview` 取 `planDigest`，

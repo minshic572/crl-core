@@ -187,6 +187,7 @@ class APITestCase(unittest.TestCase):
         ct = hdrs.get("Content-Type", "")
         self.assertIn("text/html", ct)
         self.assertIn(b"<html", raw.lower())
+        self.assertIn(b'data-trust-legacy-note="1"', raw)
 
     def test_static_css(self):
         status, _, raw, hdrs = self._request("GET", "/styles.css")

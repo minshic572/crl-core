@@ -631,6 +631,7 @@ function runJob() {
       scopeHtml: getEl("artifact-evidence-scope").innerHTML,
       gapsHtml: getEl("artifact-evidence-gaps").innerHTML,
       operationsHtml: getEl("artifact-evidence-operations").innerHTML,
+      trustHtml: getEl("trust-list").innerHTML,
       titleText: getEl("artifact-evidence-title").textContent,
       statusHtml: getEl("artifact-evidence-status").innerHTML,
       requests: requests.length,
@@ -750,6 +751,9 @@ function runJob() {
             ? null : String(ev.returnValue),
         });
         await flush(4);
+      } else if (step.type === "renderTrust") {
+        internals.renderTrust(step.items || []);
+        await flush(step.flush || 8);
       } else if (step.type === "advanceTimers") {
         const count = step.count || 1;
         for (let t = 0; t < count; t += 1) {
@@ -1085,14 +1089,18 @@ class Phase4UiHarnessTests(unittest.TestCase):
                 "Generate CRL SBOM observation",
                 "Scan artifact vulnerabilities (CRL observation)",
                 "Attest CRL observations",
-                "Verify artifact with the fixed trust policy",
                 "Verify upstream origin"):
             self.assertIn(label, ops_text)
+        self.assertNotIn(
+            "Verify artifact with the fixed trust policy", ops_text)
+        self.assertNotIn("Legacy audit operations", ops_text)
         for op_type in (
                 "generate-artifact-sbom", "scan-artifact-vulnerabilities",
-                "attest-crl-observation", "verify-artifact", "verify-upstream"):
+                "attest-crl-observation", "verify-upstream"):
             self.assertIn(
                 f'data-evidence-row="{op_type}"', snap["operationsHtml"])
+        self.assertNotIn(
+            'data-evidence-row="verify-artifact"', snap["operationsHtml"])
 
     def test_02_no_token_basis_scope_status_and_priority_gates(self) -> None:
         # No token: disabled Admin Token required, zero network before click.
@@ -2476,9 +2484,10 @@ class Phase4UiHarnessTests(unittest.TestCase):
             ops_html = result["finalSnapshot"]["operationsHtml"]
             for op_type in ("generate-artifact-sbom",
                             "scan-artifact-vulnerabilities",
-                            "attest-crl-observation", "verify-artifact",
-                            "verify-upstream"):
+                            "attest-crl-observation", "verify-upstream"):
                 self.assertIn(f'data-evidence-row="{op_type}"', ops_html)
+            self.assertNotIn(
+                'data-evidence-row="verify-artifact"', ops_html)
             self.assertIn('data-evidence-row="sync-evidence"', ops_html)
             lowered = html.lower()
             for token in ("select all", "<form", "<input", "<textarea"):
@@ -2951,13 +2960,52 @@ class Phase4UiHarnessTests(unittest.TestCase):
         self.assertIn('data-pev-members-verified="1"', html)
         self.assertEqual(html.count('data-pev-row="evidence"'), 1)
         self.assertNotIn('data-pev-field="evidence.items[1]', html)
-        ops_html = result["finalSnapshot"]["operationsHtml"]
+        self.assertIn('data-pev-external-hidden="1"', html)
+        per_evidence_text = _visible_text(html)
         self.assertIn(
-            '<details class="evidence-op-legacy" data-evidence-legacy="1">',
-            ops_html)
-        self.assertGreater(
-            ops_html.index('data-evidence-row="verify-artifact"'),
-            ops_html.index('<details class="evidence-op-legacy"'))
+            "Showing 1 non-CRL external candidate(s); 1 CRL observation "
+            "candidate(s) are hidden here and listed under Members "
+            "(candidateCount includes both).", per_evidence_text)
+        self.assertIn(
+            "candidateCount (incl. CRL observations)", per_evidence_text)
+        ops_html = result["finalSnapshot"]["operationsHtml"]
+        self.assertNotIn('data-evidence-row="verify-artifact"', ops_html)
+        self.assertNotIn('<details class="evidence-op-legacy"', ops_html)
+        self.assertNotIn("Legacy audit operations", ops_html)
+        self.assertNotIn(
+            "Verify artifact with the fixed trust policy", ops_html)
+
+    def test_32_trust_view_marks_fixed_policy_verification_legacy(self) -> None:
+        items = [
+            {"digest": "sha256:" + "a" * 64,
+             "repositoryUri": "oci://h/team/r",
+             "evidenceState": "has_evidence",
+             "referrersCapability": "available",
+             "legacyFallbackState": "not_attempted",
+             "latestVerification": {
+                 "status": "verified",
+                 "trustPolicyDigest": "sha256:" + "b" * 64,
+                 "verifiedAt": "2026-01-01T00:00:00+00:00"},
+             "predicateCounts": {}, "activeIssueCount": 0, "origin": None},
+            {"digest": "sha256:" + "c" * 64,
+             "repositoryUri": "oci://h/team/r2",
+             "evidenceState": "no_evidence",
+             "referrersCapability": "unknown",
+             "legacyFallbackState": "not_attempted",
+             "latestVerification": None,
+             "predicateCounts": {}, "activeIssueCount": 0, "origin": None},
+        ]
+        result = self._run_ui(
+            self._g1(),
+            steps=[{"type": "renderTrust", "items": items}])
+        trust_html = result["finalSnapshot"]["trustHtml"]
+        trust_text = _visible_text(trust_html)
+        self.assertIn("Legacy verification (fixed-policy)", trust_text)
+        self.assertIn("Legacy trust policy", trust_text)
+        self.assertIn("Legacy verified at", trust_text)
+        self.assertIn("No legacy artifact-level verification", trust_text)
+        self.assertIn('data-trust-legacy-verification="1"', trust_html)
+        self.assertNotIn("Not verified yet", trust_text)
 
 if __name__ == "__main__":
     unittest.main()
