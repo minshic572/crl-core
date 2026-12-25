@@ -1,0 +1,205 @@
+{
+  "$defs": {
+    "availableItem": {
+      "additionalProperties": false,
+      "properties": {
+        "artifactId": {
+          "$ref": "detail.schema.json#/$defs/artifactId"
+        },
+        "status": {
+          "const": "available"
+        },
+        "summary": {
+          "$ref": "#/$defs/summary"
+        }
+      },
+      "required": [
+        "artifactId",
+        "status",
+        "summary"
+      ],
+      "type": "object"
+    },
+    "error": {
+      "$ref": "detail.schema.json#/$defs/error"
+    },
+    "itemError": {
+      "oneOf": [
+        {
+          "additionalProperties": false,
+          "properties": {
+            "code": {
+              "const": "artifact_not_found"
+            },
+            "message": {
+              "const": "Artifact not found."
+            },
+            "requestId": {
+              "$ref": "detail.schema.json#/$defs/id"
+            }
+          },
+          "required": [
+            "code",
+            "message",
+            "requestId"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "code": {
+              "const": "invalid_assessment_projection"
+            },
+            "message": {
+              "const": "Assessment projection is invalid."
+            },
+            "requestId": {
+              "$ref": "detail.schema.json#/$defs/id"
+            }
+          },
+          "required": [
+            "code",
+            "message",
+            "requestId"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "summary": {
+      "additionalProperties": false,
+      "properties": {
+        "artifactId": {
+          "$ref": "detail.schema.json#/$defs/artifactId"
+        },
+        "digest": {
+          "$ref": "detail.schema.json#/$defs/digest"
+        },
+        "evaluatedAt": {
+          "$ref": "detail.schema.json#/$defs/timestamp"
+        },
+        "evidence": {
+          "$ref": "#/$defs/summaryEvidence"
+        },
+        "legacy": {
+          "$ref": "detail.schema.json#/$defs/legacy"
+        },
+        "manifest": {
+          "$ref": "detail.schema.json#/$defs/manifest"
+        },
+        "members": {
+          "$ref": "#/$defs/summaryMembers"
+        },
+        "repositoryUri": {
+          "$ref": "detail.schema.json#/$defs/repositoryUri"
+        },
+        "scope": {
+          "$ref": "detail.schema.json#/$defs/scope"
+        }
+      },
+      "required": [
+        "artifactId",
+        "repositoryUri",
+        "digest",
+        "evaluatedAt",
+        "scope",
+        "evidence",
+        "manifest",
+        "members",
+        "legacy"
+      ],
+      "type": "object"
+    },
+    "summaryEvidence": {
+      "additionalProperties": false,
+      "properties": {
+        "candidateCount": {
+          "$ref": "detail.schema.json#/$defs/evidence/properties/candidateCount"
+        },
+        "counts": {
+          "$ref": "detail.schema.json#/$defs/statusCounts"
+        },
+        "latestObservedAt": {
+          "$ref": "detail.schema.json#/$defs/evidence/properties/latestObservedAt"
+        },
+        "latestVerifiedObservedAt": {
+          "$ref": "detail.schema.json#/$defs/evidence/properties/latestVerifiedObservedAt"
+        },
+        "verifiedCount": {
+          "$ref": "detail.schema.json#/$defs/evidence/properties/verifiedCount"
+        }
+      },
+      "required": [
+        "verifiedCount",
+        "candidateCount",
+        "counts",
+        "latestObservedAt",
+        "latestVerifiedObservedAt"
+      ],
+      "type": "object"
+    },
+    "summaryMembers": {
+      "additionalProperties": false,
+      "properties": {
+        "memberCount": {
+          "$ref": "detail.schema.json#/$defs/members/properties/memberCount"
+        },
+        "verifiedCount": {
+          "$ref": "detail.schema.json#/$defs/members/properties/verifiedCount"
+        }
+      },
+      "required": [
+        "memberCount",
+        "verifiedCount"
+      ],
+      "type": "object"
+    },
+    "unavailableItem": {
+      "additionalProperties": false,
+      "properties": {
+        "artifactId": {
+          "$ref": "detail.schema.json#/$defs/artifactId"
+        },
+        "error": {
+          "$ref": "#/$defs/itemError"
+        },
+        "status": {
+          "const": "unavailable"
+        }
+      },
+      "required": [
+        "artifactId",
+        "status",
+        "error"
+      ],
+      "type": "object"
+    }
+  },
+  "$id": "https://contracts.example.invalid/artifact-assessment/b2-final-batch.schema.json",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "Closed batch response union with a summary strictly limited to the D leaf-path list.",
+  "properties": {
+    "items": {
+      "items": {
+        "oneOf": [
+          {
+            "$ref": "#/$defs/availableItem"
+          },
+          {
+            "$ref": "#/$defs/unavailableItem"
+          }
+        ]
+      },
+      "maxItems": 20,
+      "minItems": 1,
+      "type": "array"
+    }
+  },
+  "required": [
+    "items"
+  ],
+  "title": "ArtifactAssessment B2 batch summary response",
+  "type": "object"
+}

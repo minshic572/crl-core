@@ -45,6 +45,9 @@ crl.adapters.github_v2_factory crl.adapters.harbor crl.adapters.oci_distribution
 crl.adapters.oci_factory crl.adapters.oci_realm_contract
 crl.adapters.oci_v2_factory crl.adapters.registry
 crl.adapters.repository_inventory crl.adapters.v2_capability_matrix crl.api
+crl.assessment crl.assessment.actions crl.assessment.aggregate crl.assessment.b1
+crl.assessment.batch crl.assessment.facts crl.assessment.http
+crl.assessment.pagination crl.assessment.state
 crl.api_management
 crl.api_presentation
 crl.api_read_handlers

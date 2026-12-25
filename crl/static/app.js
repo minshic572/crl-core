@@ -26,16 +26,6 @@
   var operationStatusBadgeClass = crlCore.operationStatusBadgeClass;
   var operationStatusLabel = crlCore.operationStatusLabel;
   var operationErrorCopy = crlCore.operationErrorCopy;
-  var G5_OPERATION_TYPES = crlCore.G5_OPERATION_TYPES;
-  var G5_OPERATION_LABELS = crlCore.G5_OPERATION_LABELS;
-  var G5_GAP_LABELS = crlCore.G5_GAP_LABELS;
-  var G5_GAP_STATUSES = crlCore.G5_GAP_STATUSES;
-  var g5ReasonCopy = crlCore.g5ReasonCopy;
-  var g5GapStatusLabel = crlCore.g5GapStatusLabel;
-  var g5GapStatusBadgeClass = crlCore.g5GapStatusBadgeClass;
-  var g5ValidStatusCounts = crlCore.g5ValidStatusCounts;
-  var g5StatusCountsHtml = crlCore.g5StatusCountsHtml;
-  var g5AttestationReasonCopy = crlCore.g5AttestationReasonCopy;
   var crlObservationSummary = crlCore.crlObservationSummary;
   var crlObservationAttestationLine = crlCore.crlObservationAttestationLine;
   var crlObservationAttestationCopy = crlCore.crlObservationAttestationCopy;
@@ -60,7 +50,6 @@
   var renderDependencyWarning = crlCore.renderDependencyWarning;
   var isValidArtifactId = crlCore.isValidArtifactId;
   var isValidOperationId = crlCore.isValidOperationId;
-  var validateEligibilitySnapshot = crlCore.validateEligibilitySnapshot;
   var applicationLabel = crlCore.applicationLabel;
   var isSimpleApplicationSlug = crlCore.isSimpleApplicationSlug;
   var managementErrorText = crlCore.managementErrorText;
@@ -126,7 +115,6 @@
   var policyList = document.getElementById("policy-list");
   var trustedVendorsList = document.getElementById("trusted-vendors-list");
 
-  // Phase G5: Artifact Evidence Completion panel.
   var artifactEvidencePanel = document.getElementById("artifact-evidence-panel");
   var artifactEvidenceBack = document.getElementById("artifact-evidence-back");
   var artifactEvidenceTitle = document.getElementById("artifact-evidence-title");
@@ -204,10 +192,8 @@
       } catch (e) { /* storage unavailable — memory only */ }
     }
     pevTokenEpoch += 1;
-    releasePevMaterial();
-    stopPevPolling();
-    if (typeof refreshPevActionState === "function") {
-      refreshPevActionState();
+    if (assessmentReadState && assessmentCurrent(assessmentReadState)) {
+      openArtifactEvidenceCompletion(assessmentReadState.artifactId);
     }
   }
 
@@ -509,6 +495,20 @@
     if (vid === "view-artifacts") {
       aebRestoreActiveBatch();
     } else {
+      if (assessmentReadState) {
+        assessmentReadState = null;
+        assessmentView.artifactId = null;
+        nextAssessmentGeneration();
+        artifactEvidencePanel.className = "hidden";
+        artifactsList.className = "";
+      }
+      clearTimeout(artifactTimer);
+      artifactListGeneration++;
+      if (artifactsListPending) {
+        artifactsListPending = false;
+        artifactsCache = [];
+      }
+      clearAssessmentSummaries();
       aebStopPolling();
       nextAebGeneration();
     }
@@ -1214,27 +1214,130 @@
 
   // ---- artifacts page ---------------------------------------------------
 
-  var artifactsCache = [];
+  var artifactsCache = [], artifactListGeneration = 0, artifactsListPending = false;
+  var assessmentSummaryGeneration = 0, assessmentSummaryEntries = Object.create(null);
+  function clearAssessmentSummaries() {
+    assessmentSummaryGeneration++;
+    assessmentSummaryEntries = Object.create(null);
+  }
 
-  function loadArtifacts(query) {
+  function assessmentSummaryUnavailable(id) { assessmentSummaryEntries[id] = { status: "unavailable" }; }
+  function isSummaryText(value) { return typeof value === "string" && value.trim() !== ""; }
+  function isSummaryCount(value) { return Number.isInteger(value) && value >= 0; }
+  function isSummaryTime(value) { return isSummaryText(value) && Number.isFinite(Date.parse(value)); }
+  function buildArtifactMap(arts) {
+    var map = new Map();
+    for (var art of arts || []) if (art && isValidArtifactId(art.id) && !map.has(art.id)) map.set(art.id, art);
+    return map;
+  }
+
+  function assessmentSummaryFromItem(id, item, artById) {
+    var s = item && item.summary, art = artById.get(id);
+    var counts = s && s.evidence && s.evidence.counts;
+    if (!assessmentObj(item) || item.artifactId !== id || item.status !== "available" || item.error || !art ||
+        !isSummaryText(art.repositoryUri) || !isSummaryText(art.digest) || !assessmentObj(s) || s.artifactId !== id ||
+        s.repositoryUri !== art.repositoryUri || s.digest !== art.digest || !assessmentObj(s.scope) || !isSummaryText(s.scope.status) ||
+        !assessmentObj(s.evidence) || !assessmentObj(counts) || !assessmentCountsOk(counts) || !isSummaryCount(s.evidence.verifiedCount) ||
+        !isSummaryCount(s.evidence.candidateCount) || s.evidence.verifiedCount > s.evidence.candidateCount ||
+        (s.evidence.latestObservedAt !== null && !isSummaryTime(s.evidence.latestObservedAt)) ||
+        (s.evidence.latestVerifiedObservedAt !== null && !isSummaryTime(s.evidence.latestVerifiedObservedAt)) ||
+        !isSummaryTime(s.evaluatedAt) ||
+        !assessmentObj(s.manifest) || !isSummaryText(s.manifest.status) || !isSummaryText(s.manifest.currentness) ||
+        !assessmentObj(s.members) || !isSummaryCount(s.members.verifiedCount) || !isSummaryCount(s.members.memberCount) ||
+        s.members.verifiedCount > s.members.memberCount) return { status: "unavailable" };
+    return { status: "available", summary: s };
+  }
+
+  function assessmentSummaryLine(art) {
+    var entry = assessmentSummaryEntries[art.id];
+    if (!entry) return "<dt>Assessment</dt><dd>Assessment unavailable</dd>";
+    var html = "<dt>Assessment</dt><dd>";
+    if (entry.status === "loading") html += "Loading assessment";
+    else if (entry.status !== "available" || entry.summary.digest !== art.digest ||
+             entry.summary.repositoryUri !== art.repositoryUri) html += "Assessment unavailable";
+    else {
+      var s = entry.summary, e = s.evidence, m = s.manifest, mem = s.members;
+      html += "<div>Scope: " + assessmentText(s.scope.status) + "</div>";
+      html += "<div>Evidence: " + assessmentText(e.verifiedCount) + " / " + assessmentText(e.candidateCount) + " verified</div>";
+      html += "<div>Members: " + assessmentText(mem.verifiedCount) + " / " + assessmentText(mem.memberCount) + " verified</div>";
+      html += "<div>Manifest: " + assessmentText(m.status) + " / " + assessmentText(m.currentness) + "</div>";
+      html += "<div>Latest observed: " + assessmentText(e.latestObservedAt) + "</div>";
+      html += "<div>Latest verified observation: " + assessmentText(e.latestVerifiedObservedAt) + "</div>";
+      html += "<div>Evaluated at: " + assessmentText(s.evaluatedAt) + "</div>";
+      html += '<br><small class="obs-note">Read-only assessment summary</small>';
+    }
+    return html + "</dd>";
+  }
+
+  function applyAssessmentSummaries(batch, data, artById) {
+    var items = data && Array.isArray(data.items) ? data.items : null;
+    if (!items) return batch.forEach(assessmentSummaryUnavailable);
+    var byId = new Map();
+    items.forEach(function (item) {
+      if (assessmentObj(item) && isValidArtifactId(item.artifactId))
+        byId.set(item.artifactId, byId.has(item.artifactId) ? null : item);
+    });
+    batch.forEach(function (id) {
+      var item = byId.get(id);
+      if (item) assessmentSummaryEntries[id] = assessmentSummaryFromItem(id, item, artById);
+      else assessmentSummaryUnavailable(id);
+    });
+  }
+
+  async function runAssessmentSummaryBatch(ids, gen, artById) {
+    if (gen !== assessmentSummaryGeneration) return;
+    for (var start = 0; start < ids.length; start += 20) {
+      var batch = ids.slice(start, start + 20);
+      var query = batch.map(function (id) { return "artifactId=" + encodeURIComponent(id); }).join("&");
+      try {
+        var data = await fetchJSON("/api/v1/artifact-assessment-summaries?" + query);
+        if (gen !== assessmentSummaryGeneration) return;
+        applyAssessmentSummaries(batch, data, artById);
+      } catch (_) {
+        if (gen !== assessmentSummaryGeneration) return;
+        batch.forEach(assessmentSummaryUnavailable);
+      }
+      if (gen !== assessmentSummaryGeneration) return;
+      renderArtifacts(artifactsCache || []);
+    }
+  }
+
+  function startAssessmentSummaries(arts) {
+    clearAssessmentSummaries();
+    if (artifactsListPending) return;
+    if (currentView && currentView.id !== "view-artifacts") return;
+    var gen = assessmentSummaryGeneration;
+    var artById = buildArtifactMap(arts);
+    var ids = Array.from(artById.keys());
+    ids.sort().forEach(function (id) { assessmentSummaryEntries[id] = { status: "loading" }; });
+    renderArtifacts(artifactsCache || []);
+    if (ids.length) runAssessmentSummaryBatch(ids, gen, artById);
+  }
+
+  async function loadArtifacts(query) {
+    clearTimeout(artifactTimer);
+    var seq = ++artifactListGeneration;
+    artifactsListPending = true;
+    clearAssessmentSummaries();
     var url = "/api/v1/artifacts";
     if (query) {
-      if (query.length === 64 && /^[0-9a-f]{64}$/.test(query)) {
-        url += "?digest=" + encodeURIComponent(query);
-      } else {
-        url += "?repository=" + encodeURIComponent(query);
-      }
+      url += query.length === 64 && /^[0-9a-f]{64}$/.test(query)
+        ? "?digest=" + encodeURIComponent(query) : "?repository=" + encodeURIComponent(query);
     }
     artifactsList.innerHTML = '<div class="empty-state"><p>Loading&hellip;</p></div>';
-    fetchJSON(url)
-      .then(function (data) {
-        artifactsCache = data.artifacts || [];
-        renderArtifacts(artifactsCache);
-      })
-      .catch(function (err) {
-        artifactsList.innerHTML =
-          '<div class="error-state"><p>Failed to load: ' + escHtml(err.message) + "</p></div>";
-      });
+    try {
+      var data = await fetchJSON(url);
+      if (seq !== artifactListGeneration) return;
+      artifactsListPending = false;
+      artifactsCache = data.artifacts || [];
+      startAssessmentSummaries(artifactsCache);
+    } catch (_) {
+      if (seq !== artifactListGeneration) return;
+      artifactsListPending = false;
+      artifactsCache = [];
+      clearAssessmentSummaries();
+      artifactsList.innerHTML = '<div class="error-state"><p>Failed to load artifacts.</p></div>';
+    }
   }
 
   function registryPresenceBadge(presence) {
@@ -1249,6 +1352,7 @@
   }
 
   function renderArtifacts(arts) {
+    if (artifactsListPending) return;
     if (!arts.length) {
       artifactsList.innerHTML =
         '<div class="empty-state"><h3>No Artifacts</h3><p>Sync Harbor to see artifacts here.</p></div>';
@@ -1342,13 +1446,7 @@
       }
       html += vendorSignerStateLine(art);
 
-      // CRL Observation Attestation (Phase E).  Read-only audit projection —
-      // shows the signature + post-sign verification status of the latest
-      // attest-crl-observation operation.  NEVER rendered as Policy Allow,
-      // Trusted, or a Candidate/Trusted/Quarantine promotion.
-      if (art.crlObservationAttestation) {
-        html += crlObservationAttestationLine(art.crlObservationAttestation);
-      }
+      html += assessmentSummaryLine(art);
 
       html += "<dt>Platform ID</dt><dd><code>" + escHtml(art.id) + "</code></dd>";
       html += "</dl>";
@@ -1385,106 +1483,622 @@
     return "<dt>Vendor signer</dt><dd>" + badge(text, cls) + "</dd>";
   }
 
-  // ---- Phase G5: Artifact Evidence Completion ---------------------------
-  //
-  // A single Artifact card opens a detail panel that fetches the
-  // server-authoritative eligibility snapshot on demand (never one request
-  // per card).  The eligibility algorithm, payload shapes and gap judgements
-  // are never copied in the browser — the API response is rendered as-is and
-  // the submit target identity comes straight from the eligibility response.
-
-  // Minimal strict production shape/identity validation of the eligibility
-  // snapshot (G5-R7).  This is validation of the server response shape — the
-  // eligibility logic itself is never copied in the browser.
-
-  var eligibilityDraft = {
+  var assessmentView = {
     artifactId: null,
     generation: 0,
-    data: null,
-    polling: null,
-    // The single in-flight submit (v1: one Operation tracked per panel at a
-    // time).  Every async callback re-checks it so a stale Artifact's response
-    // can never mutate the current panel (G5-R3).
-    submit: null,
-    idempotencyKeys: {},
-    // Phase 2: the verify-upstream form draft.  Kept across re-renders so the
-    // registry selector and the repository path survive a token re-render or
-    // a field-error re-render.  ``selectedId`` is a stable upstream option id;
-    // ``repositoryPath`` is the current path input value (client-side draft,
-    // server remains authoritative); ``fieldError`` is a sanitized server or
-    // local hint shown under the path input (design §10).
-    upstream: null,
   };
 
-  function nextEligibilityGeneration() {
-    eligibilityDraft.generation += 1;
-    return eligibilityDraft.generation;
+  function nextAssessmentGeneration() {
+    assessmentView.generation += 1;
+    return assessmentView.generation;
   }
 
-  function isEligibilityCurrent(gen) {
-    return eligibilityDraft.generation === gen && !!eligibilityDraft.artifactId;
+  var assessmentReadState = null;
+  var assessmentSubmissions = new Set();
+
+  function assessmentText(v) { return v === null || v === undefined ? "" : escHtml(String(v)); }
+  function assessmentObj(v) { return !!v && typeof v === "object" && !Array.isArray(v); }
+  function assessmentNullableText(v) { return v === null || v === undefined || typeof v === "string"; }
+  function assessmentCanon(v) {
+    if (v === null || typeof v !== "object") return JSON.stringify(v);
+    if (Array.isArray(v)) return "[" + v.map(assessmentCanon).join(",") + "]";
+    return "{" + Object.keys(v).sort().map(function (k) {
+      return JSON.stringify(k) + ":" + assessmentCanon(v[k]);
+    }).join(",") + "}";
   }
 
-  function stopEligibilityPolling() {
-    if (eligibilityDraft.polling) {
-      eligibilityDraft.polling.stop();
-      eligibilityDraft.polling = null;
+  function assessmentCountsOk(c) {
+    return assessmentObj(c) && ["verified", "rejected", "execution_error",
+      "unknown", "not_covered", "unverified"].every(function (k) {
+      return Number.isInteger(c[k]) && c[k] >= 0;
+    });
+  }
+
+  function assessmentItemOk(it, withSource) {
+    return assessmentObj(it) && typeof it.evidenceId === "string" && it.evidenceId &&
+      (it.attemptId === null || typeof it.attemptId === "string") && typeof it.predicate === "string" &&
+      typeof it.status === "string" && (!withSource || it.source === null || typeof it.source === "string") &&
+      assessmentNullableText(it.observedAt) && assessmentNullableText(it.verifiedAt);
+  }
+
+  function assessmentMembersOk(m) {
+    return assessmentObj(m) && Array.isArray(m.items) && m.items.length === m.memberCount &&
+      typeof m.verifiedCount === "number" &&
+      m.items.every(function (it) { return assessmentItemOk(it, false); });
+  }
+
+  function assessmentGapsOk(gaps) {
+    if (!assessmentObj(gaps) || !gaps.manifest || !gaps.vendor || !gaps.upstream ||
+        !gaps.evidence || !gaps.evidence.sbom || !gaps.evidence.vuln) return false;
+    return Object.keys(gaps).every(function (k) {
+      var g = gaps[k];
+      if (k !== "evidence") return assessmentObj(g) && typeof g.status === "string";
+      return assessmentObj(g) && Object.keys(g).every(function (p) {
+        var x = g[p];
+        return assessmentObj(x) && typeof x.status === "string" && assessmentCountsOk(x.counts) &&
+          (x.nonVerifiedRefs === undefined || Array.isArray(x.nonVerifiedRefs)) &&
+          (x.nonVerifiedTruncated === undefined || typeof x.nonVerifiedTruncated === "boolean");
+      });
+    });
+  }
+
+  function assessmentActionsOk(a) {
+    return assessmentObj(a) && Array.isArray(a.items) && a.items.length === 4 &&
+      a.items.every(function (it, index) {
+        return assessmentObj(it) && it.actionType === [
+          "generate-artifact-sbom", "scan-artifact-vulnerabilities",
+          "attest-crl-observation", "verify-upstream"
+        ][index] &&
+          typeof it.qualified === "boolean" && typeof it.suggested === "boolean" &&
+          typeof it.fillable === "boolean" && assessmentNullableText(it.cause) &&
+          (it.inFlight === null || (assessmentObj(it.inFlight) &&
+           typeof it.inFlight.id === "string" && typeof it.inFlight.status === "string"));
+      });
+  }
+
+  function assessmentDetailOk(d, artifactId) {
+    if (!assessmentObj(d) || d.artifactId !== String(artifactId) ||
+        typeof d.repositoryUri !== "string" || !d.repositoryUri ||
+        typeof d.digest !== "string" || !d.digest ||
+        !assessmentObj(d.scope) || ["active", "inactive", "not_in_scope"].indexOf(d.scope.status) < 0 ||
+        !d.evaluatedAt || !assessmentNullableText(d.evaluatedAt) || !assessmentGapsOk(d.gaps)) return false;
+    var ev = d.evidence, mf = d.manifest;
+    return assessmentObj(ev) && Array.isArray(ev.items) &&
+      ev.items.every(function (it) { return assessmentItemOk(it, true); }) &&
+      assessmentCountsOk(ev.counts) && typeof ev.candidateCount === "number" &&
+      typeof ev.verifiedCount === "number" && ev.truncated === false &&
+      ev.items.length <= 100 && ev.candidateCount <= 4096 &&
+      assessmentNullableText(ev.latestObservedAt) && assessmentNullableText(ev.latestVerifiedObservedAt) &&
+      assessmentMembersOk(d.members) && assessmentActionsOk(d.actions) && assessmentObj(mf) &&
+      typeof mf.status === "string" && typeof mf.currentness === "string" &&
+      typeof mf.source === "string" && assessmentNullableText(mf.verifiedAt) && assessmentNullableText(mf.reason) &&
+      (mf.attemptId === undefined || mf.attemptId === null || typeof mf.attemptId === "string");
+  }
+
+  function assessmentStableKey(d) {
+    var snapshot = Object.assign({}, d);
+    snapshot.evidence = Object.assign({}, d.evidence);
+    delete snapshot.evidence.items;
+    return assessmentCanon(snapshot);
+  }
+
+  function assessmentRequest(artifactId, cursor) {
+    var url = "/api/v1/artifacts/" + encodeURIComponent(String(artifactId)) + "/assessment";
+    if (cursor) url += "?evidenceCursor=" + encodeURIComponent(cursor);
+    return fetch(url, {headers: {"Accept": "application/json"}, cache: "no-store", redirect: "error"})
+      .then(function (res) {
+        if (!res.ok) {
+          return res.json().then(function (body) {
+            var message = body && body.error && body.error.message;
+            var known = [
+              "Invalid assessment request.", "Invalid artifact identifier.",
+              "Artifact not found.", "Assessment is unavailable.",
+              "Assessment projection is invalid.", "Request could not be completed."
+            ];
+            return { error: known.indexOf(message) >= 0 ? message : null };
+          });
+        }
+        var next = res.headers.get("X-Assessment-Evidence-Next-Cursor");
+        return res.json().then(function (data) { return {data: data, cursor: next}; });
+      });
+  }
+
+  function assessmentCurrent(state) {
+    return assessmentReadState === state &&
+      assessmentView.artifactId === state.artifactId &&
+      assessmentView.generation === state.gen;
+  }
+
+  function assessmentClear() {
+    [artifactEvidenceIdentity, artifactEvidenceScope, artifactEvidenceGaps,
+     artifactEvidencePerEvidence, artifactEvidenceOperations, artifactEvidenceStatus]
+      .forEach(function (el) { if (el) el.innerHTML = ""; });
+  }
+
+  function assessmentFail(state, invalid, message) {
+    if (!assessmentCurrent(state)) return;
+    state.loading = false; state.error = true; state.finished = false;
+    state.cursor = null; state.items = []; state.snapshot = null;
+    state.stableKey = null; state.seen = Object.create(null);
+    state.usedCursors = Object.create(null);
+    assessmentClear();
+    var host = artifactEvidenceStatus || artifactEvidenceIdentity;
+    if (!host) return;
+    host.innerHTML = '<div class="error-state"><p>' +
+      (message ? escHtml(message) : (invalid ? "The assessment response is invalid." : "The assessment could not be loaded.")) +
+      ' Reload to fetch the current snapshot.</p>' +
+      '<p><button type="button" id="assessment-reload-btn">Reload</button></p></div>';
+    var btn = document.getElementById("assessment-reload-btn");
+    if (btn) btn.addEventListener("click", function () {
+      if (assessmentCurrent(state)) openArtifactEvidenceCompletion(state.artifactId);
+    });
+  }
+
+  function assessmentApplyPage(state, data, nextCursor, first) {
+    if (!assessmentDetailOk(data, state.artifactId)) return assessmentFail(state, true);
+    var key = assessmentStableKey(data);
+    if (first) {
+      state.snapshot = data; state.stableKey = key; state.items = [];
+      state.seen = Object.create(null); state.usedCursors = Object.create(null);
+    } else if (key !== state.stableKey) return assessmentFail(state, true);
+    var page = data.evidence.items, local = Object.create(null), i;
+    if (state.items.length + page.length > data.evidence.candidateCount) return assessmentFail(state, true);
+    for (i = 0; i < page.length; i++) {
+      var id = page[i].evidenceId;
+      if (local[id] === true || state.seen[id] === true) return assessmentFail(state, true);
+      local[id] = true;
+    }
+    for (i = 0; i < page.length; i++) {
+      state.seen[page[i].evidenceId] = true;
+      state.items.push(page[i]);
+    }
+    var cursor = (typeof nextCursor === "string" && nextCursor.length > 0) ? nextCursor : null;
+    if (cursor) {
+      if (!page.length || state.items.length >= data.evidence.candidateCount) return assessmentFail(state, true);
+      if (state.usedCursors[cursor] === true) return assessmentFail(state, true);
+      state.usedCursors[cursor] = true;
+      state.cursor = cursor; state.finished = false;
+    } else {
+      if (data.evidence.truncated === true ||
+          state.items.length !== data.evidence.candidateCount) return assessmentFail(state, true);
+      state.cursor = null; state.finished = true;
+    }
+    state.loading = false; state.error = false;
+    if (first) renderAssessmentDetails(state);
+    renderAssessmentEvidence(state);
+  }
+
+  function assessmentLoadPage(state, cursor, first) {
+    if (!assessmentCurrent(state)) return;
+    state.loading = true;
+    if (!first) renderAssessmentEvidence(state);
+    assessmentRequest(state.artifactId, cursor).then(function (res) {
+      if (!assessmentCurrent(state)) return;
+      if ("error" in res) return assessmentFail(state, false, res.error);
+      assessmentApplyPage(state, res.data, res.cursor, first);
+    }).catch(function () {
+      if (!assessmentCurrent(state)) return;
+      assessmentFail(state, false);
+    });
+  }
+
+  function loadMoreAssessment(state) {
+    if (!assessmentCurrent(state) || state.busy || state.loading || state.finished || state.error) return;
+    if (!state.snapshot || !state.cursor) return;
+    assessmentLoadPage(state, state.cursor, false);
+  }
+
+  async function chooseAssessmentUpstream(state, valid) {
+    const snap = state.snapshot;
+    const data = await fetchJSON("/api/v1/artifacts/" +
+      encodeURIComponent(snap.artifactId) + "/operation-eligibility");
+    if (!valid()) return null;
+    const art = data.artifact;
+    if (!art || art.id !== snap.artifactId || art.repositoryUri !== snap.repositoryUri ||
+        art.digest !== snap.digest) throw new Error("Invalid upstream target");
+    const ops = data.operations.filter(op => op.operationType === "verify-upstream");
+    const entries = ops.length === 1 && ops[0].upstreamOptions;
+    if (!Array.isArray(entries) || !entries.length) throw new Error("Missing upstream options");
+    const options = new Map();
+    for (const raw of entries) {
+      const id = raw.id, mode = raw.repositoryMode;
+      if (typeof id !== "string" || !/^[A-Za-z0-9._-]{1,64}$/.test(id) ||
+          options.has(id) || (mode !== "fixed" && mode !== "user-declared") ||
+          (mode === "fixed" ? !assessmentPathValid(raw.fixedRepositoryPath) :
+            raw.fixedRepositoryPath !== undefined)) throw new Error("Invalid upstream option");
+      options.set(id, { id, mode, fixed: raw.fixedRepositoryPath });
+    }
+    const opts = Array.from(options.values(), o =>
+      `<option value="${escHtml(o.id)}">${escHtml(o.id)} (${o.mode})</option>`).join("");
+    artifactEvidenceStatus.innerHTML =
+      '<label for="assessment-upstream-select">Upstream</label> ' +
+      '<select id="assessment-upstream-select"><option value="">Select an upstream</option>' +
+      opts + '</select> <label for="assessment-upstream-path">Repository path</label> ' +
+      '<input id="assessment-upstream-path" type="text" readonly maxlength="512">' +
+      '<p id="assessment-upstream-error" role="alert"></p>' +
+      '<button class="btn" id="assessment-upstream-continue" type="button">Continue</button> ' +
+      '<button class="btn" id="assessment-upstream-cancel" type="button">Cancel</button>';
+    return new Promise(resolve => {
+      const sel = document.getElementById("assessment-upstream-select");
+      const inp = document.getElementById("assessment-upstream-path");
+      const err = document.getElementById("assessment-upstream-error");
+      let chosen;
+      sel.addEventListener("change", () => {
+        if (!valid()) return;
+        chosen = options.get(sel.value);
+        inp.value = chosen && chosen.fixed || "";
+        inp.readOnly = !chosen || chosen.mode === "fixed";
+        err.textContent = "";
+      });
+      document.getElementById("assessment-upstream-continue").addEventListener("click", () => {
+        if (!valid()) return;
+        if (!chosen || chosen.id !== sel.value || !assessmentPathValid(inp.value) ||
+            (chosen.mode === "fixed" && chosen.fixed !== inp.value)) {
+          err.textContent = "Select an upstream and enter a valid repository path.";
+          return;
+        }
+        const selected = chosen, path = inp.value;
+        resolve({ id: selected.id, mode: selected.mode, path,
+          unchanged: () => chosen === selected && sel.value === selected.id && inp.value === path });
+      });
+      document.getElementById("assessment-upstream-cancel").addEventListener("click", () => resolve(null));
+    });
+  }
+
+  function assessmentPathValid(path) {
+    if (typeof path !== "string" || path.length > 512) return false;
+    const parts = path.split("/");
+    return parts.length <= 32 && !parts[0].includes(".") && parts[0] !== "localhost" &&
+      parts.every(part => part.length <= 128 && /^[a-z0-9]+(?:[._-][a-z0-9]+)*$/.test(part));
+  }
+
+  async function assessmentMaterial(state, item, valid) {
+    const snap = state.snapshot;
+    const artifact = { id: snap.artifactId, repositoryUri: snap.repositoryUri, digest: snap.digest };
+    const predicate = item.predicate === "sbom" ? PEV_CRL_MEMBER_PREDICATES[0] :
+      item.predicate === "vuln" ? PEV_CRL_MEMBER_PREDICATES[1] : null;
+    if (!predicate || !valid()) throw new Error("Invalid evidence");
+    var url = "/api/v1/evidence/" + encodeURIComponent(item.evidenceId) + "/verification-request";
+    const res = await fetch(url, {
+      method: "GET", headers: { "X-CRL-Admin-Token": adminTokenStore.token },
+      credentials: "omit", cache: "no-store", redirect: "error",
+    });
+    if (!valid() || res.status !== 200) {
+      pevCancelResponseBody(res);
+      throw new Error("Evidence material unavailable");
+    }
+    const material = pevParseJsonObject((await pevReadBoundedResponse(res)).text);
+    if (!valid() || !material || material.available !== true || !material.target ||
+        typeof material.target.digest !== "string" ||
+        !/^sha256:[0-9a-f]{64}$/.test(material.target.digest)) {
+      throw new Error("Invalid evidence material");
+    }
+    const record = { evidenceId: item.evidenceId, statementSha256: material.target.digest.slice(7),
+      predicateType: predicate };
+    var target = pevExpectedTarget(artifact, record);
+    var request = pevSanitizeRequest(material, record, artifact);
+    if (!pevTargetMatches(material.target, target) || !request) {
+      throw new Error("evidence material mismatch");
+    }
+    return { operationType: "verify-evidence", target, request };
+  }
+
+  async function confirmAssessmentEvidence(state, item, valid) {
+    const first = await assessmentMaterial(state, item, valid);
+    if (!valid()) return null;
+    const snap = state.snapshot;
+    const message = "Verify evidence and record a new verification result?\n" +
+      snap.artifactId + "\n" + snap.repositoryUri + "@" + snap.digest +
+      "\nEvidence " + item.evidenceId + "\nPredicate " + first.request.statement.predicateType +
+      "\nStatement " + first.target.digest;
+    if (window.confirm(message) !== true || !valid()) return null;
+    const second = await assessmentMaterial(state, item, valid);
+    if (!valid()) return null;
+    const binding = payload => JSON.stringify([payload.target,
+      Object.assign({}, payload.request, { requestId: null })]);
+    if (binding(first) !== binding(second)) throw new Error("Evidence changed");
+    return second;
+  }
+
+  async function runAssessmentAction(state, action, item) {
+    if (!assessmentCurrent(state) || !state.snapshot || state.loading ||
+        state.error || state.busy || !adminTokenHas()) return;
+    const snap = state.snapshot, epoch = pevTokenEpoch;
+    if (item ? !state.items.includes(item) :
+        !snap.actions.items.includes(action) || action.qualified !== true) return;
+    const submissionKey = JSON.stringify([
+      snap.artifactId, item ? "verify-evidence" : action.actionType, item ? item.evidenceId : null
+    ]);
+    if (assessmentSubmissions.has(submissionKey)) return;
+    state.busy = true;
+    const valid = () => assessmentCurrent(state) && state.snapshot === snap &&
+      !state.loading && !state.error && state.busy && pevTokenEpoch === epoch && adminTokenHas();
+    artifactEvidenceStatus.textContent = "";
+    try {
+      let payload;
+      if (item) {
+        payload = await confirmAssessmentEvidence(state, item, valid);
+      } else {
+        let up;
+        if (action.actionType === "verify-upstream") {
+          up = await chooseAssessmentUpstream(state, valid);
+          if (!valid()) return;
+          artifactEvidenceStatus.innerHTML = "";
+          if (!up) return;
+        }
+        const impact = {
+          "generate-artifact-sbom": "Generate a new SBOM observation",
+          "scan-artifact-vulnerabilities": "Scan and record a new vulnerability observation",
+          "attest-crl-observation": "Sign the current CRL observations",
+          "verify-upstream": "Verify and record the upstream origin"
+        }[action.actionType];
+        const message = impact + "?\n" + action.actionType + "\n" + snap.artifactId +
+          "\n" + snap.repositoryUri + "@" + snap.digest +
+          (up ? "\nUpstream " + up.id + " (" + up.mode + ")\nRepository " + up.path : "");
+        if (!impact || window.confirm(message) !== true || !valid() || (up && !up.unchanged())) return;
+        payload = buildEvidenceCompletionPayload(action.actionType, {
+          id: snap.artifactId, repositoryUri: snap.repositoryUri, digest: snap.digest
+        }, up && up.id, up && up.path);
+      }
+      if (!payload || !valid()) return;
+      if (assessmentSubmissions.has(submissionKey)) return;
+      artifactEvidenceStatus.textContent = "Submitting…";
+      const key = generateIdempotencyKey();
+      let confirmed = false;
+      assessmentSubmissions.add(submissionKey);
+      try {
+        const response = await fetch("/api/v1/operations", {
+          method: "POST", credentials: "omit", cache: "no-store", redirect: "error",
+          headers: { "Content-Type": "application/json", "X-CRL-Admin-Token": adminTokenStore.token,
+            "Idempotency-Key": key },
+          body: JSON.stringify(payload)
+        });
+        const op = pevParseJsonObject((await pevReadBoundedResponse(response)).text);
+        confirmed = response.ok && op && (item ? pevConfirmationValid(op, payload.target) :
+          PEV_OP_ID_RE.test(op.id) && op.operationType === action.actionType &&
+          op.targetKind === "ociArtifact" && op.targetUri === snap.repositoryUri &&
+          op.targetDigest === snap.digest && pevOwnTrue(PEV_CONFIRMED_STATUSES, op.status));
+      } catch (_) {
+        confirmed = false;
+      } finally {
+        assessmentSubmissions.delete(submissionKey);
+      }
+      if (!valid()) return;
+      openArtifactEvidenceCompletion(state.artifactId);
+      artifactEvidenceStatus.textContent = confirmed ? "Submission confirmed. Refreshing assessment." :
+        "Submission not confirmed. Check the operation status before retrying.";
+    } catch (_) {
+      if (valid()) artifactEvidenceStatus.textContent = "Cannot confirm this operation. Reload and check the target or material.";
+    } finally {
+      state.busy = false;
     }
   }
 
-  var _submitSeq = 0;
-
-  function nextSubmitSeq() {
-    _submitSeq += 1;
-    return _submitSeq;
+  function openAssessment(artifactId, gen) {
+    var state = {
+      artifactId: artifactId, gen: gen, loading: true, error: false, finished: false,
+      cursor: null, snapshot: null, stableKey: null, items: [],
+      seen: Object.create(null), usedCursors: Object.create(null)
+    };
+    assessmentReadState = state;
+    artifactEvidenceTitle.textContent = "Artifact assessment — " + artifactId;
+    assessmentLoadPage(state, null, true);
   }
 
-  function isSubmitCurrent(submit) {
-    return !!eligibilityDraft.submit &&
-      eligibilityDraft.submit.seq === submit.seq &&
-      isEligibilityCurrent(submit.generation);
+  function assessmentCountsText(counts) {
+    return Object.keys(counts).sort().map(function (k) {
+      return assessmentText(k) + ": " + assessmentText(counts[k]);
+    }).join(", ");
   }
 
-  function clearEvidenceSubmit() {
-    stopEligibilityPolling();
-    eligibilityDraft.submit = null;
-  }
+  function renderAssessmentHistory(state, d) {
+    if (!artifactEvidenceIdentity || !d) return;
+    var host = artifactEvidenceIdentity;
+    var legacy = d.legacy || {};
+    var ref = legacy.summaryRef;
+    var canView = typeof ref === "string" && ref.length >= 3 && ref.length <= 64 &&
+      /^[a-z][a-z0-9]*(?:-[a-z0-9]+)*$/.test(ref) &&
+      !/[\r\n\u2028\u2029]/.test(ref);
+    if (!(legacy.legacyHistoryOnly === "legacy_history_only" || legacy.fixedPolicyPresent === true ||
+          legacy.batchPresent === true || canView)) return;
 
-  function renderEvidenceStatusError(msg, err) {
-    if (!artifactEvidenceStatus) return;
-    var html = '<div class="error-state"><p>' + escHtml(msg) + "</p>";
-    if (err && err.code) {
-      html += "<p>Code: <code>" + escHtml(err.code) + "</code></p>";
+    var html = "<div class='assessment-history' id='artifact-history'>" +
+      "<p id='artifact-history-marker'>Legacy history only. This is not a current trust decision.</p>";
+    if (canView) {
+      html += "<button type='button' id='artifact-history-button'>View legacy fixed-policy history</button>" +
+        "<div id='artifact-history-result' role='status'></div>";
     }
-    html += "</div>";
-    artifactEvidenceStatus.innerHTML = html;
+    host.innerHTML += html + "</div>";
+    if (!canView) return;
+
+    var button = document.getElementById("artifact-history-button");
+    var resultNode = document.getElementById("artifact-history-result");
+    if (!button || !resultNode) return;
+    resultNode.innerHTML = "";
+
+    var busy = false;
+    var dm = /^sha256:([0-9a-f]{64})$/.exec(d.digest);
+    var LOADING = "Loading legacy fixed-policy history...";
+    var NONE = "<p>No matching legacy fixed-policy history in this response.</p>";
+    var FAILED = "<p>Legacy fixed-policy history could not be loaded.</p>";
+
+    function current() {
+      return assessmentCurrent(state) &&
+        resultNode === document.getElementById("artifact-history-result");
+    }
+
+    button.addEventListener("click", function () {
+      if (busy || !current()) return;
+      busy = true;
+      button.disabled = true;
+      if (!dm) {
+        resultNode.innerHTML = FAILED;
+        return;
+      }
+      resultNode.innerHTML = LOADING;
+      fetchJSON("/api/v1/trust/artifacts?digest=" + dm[1] + "&limit=200").then(function (data) {
+        if (!current()) return;
+        var items = data && Array.isArray(data.items) ? data.items : null;
+        if (!items) {
+          resultNode.innerHTML = FAILED;
+          return;
+        }
+        var matches = items.filter(function (item) {
+          return item && item.artifactId === d.artifactId &&
+            item.repositoryUri === d.repositoryUri && item.digest === d.digest;
+        });
+        if (matches.length !== 1 || !matches[0].latestVerification) {
+          resultNode.innerHTML = NONE;
+          return;
+        }
+        var v = matches[0].latestVerification;
+        resultNode.innerHTML = "<h4>Legacy fixed-policy history (read-only)</h4><dl>" +
+          "<dt>Status</dt><dd>" + assessmentText(v.status) + "</dd>" +
+          "<dt>Verified at</dt><dd>" + assessmentText(v.verifiedAt) + "</dd>" +
+          "<dt>Trust policy digest</dt><dd><code class='break-all'>" +
+          assessmentText(v.trustPolicyDigest) + "</code></dd></dl>";
+      }, function () {
+        if (!current()) return;
+        resultNode.innerHTML = FAILED;
+        busy = button.disabled = false;
+      });
+    });
   }
 
-  function renderEvidencePanelError(msg) {
-    eligibilityDraft.data = null;
-    if (artifactEvidenceIdentity) artifactEvidenceIdentity.innerHTML = "";
+  function renderAssessmentDetails(state) {
+    var d = state.snapshot;
+    if (artifactEvidenceIdentity) {
+      artifactEvidenceIdentity.innerHTML = "<h3>Artifact identity</h3><dl>" +
+        "<dt>Artifact ID</dt><dd><code>" + assessmentText(d.artifactId) + "</code></dd>" +
+        "<dt>Repository</dt><dd><code class='break-all'>" + assessmentText(d.repositoryUri) + "</code></dd>" +
+        "<dt>Digest</dt><dd><code class='break-all'>" + assessmentText(d.digest) + "</code></dd>" +
+        "<dt>Evaluated at</dt><dd>" + assessmentText(d.evaluatedAt) + "</dd></dl>";
+    }
+    renderAssessmentHistory(state, d);
     if (artifactEvidenceScope) {
-      artifactEvidenceScope.innerHTML =
-        '<div class="error-state"><p>' + escHtml(msg) + "</p>" +
-        '<p class="obs-note">The server response is invalid; no operation ' +
-        "can be submitted.</p></div>";
+      var s = "<h3>Scope</h3><dl><dt>Status</dt><dd><code>" +
+        assessmentText(d.scope.status) + "</code></dd></dl>";
+      if (d.scope.status === "inactive") {
+        s += "<p>Scope is inactive. Verified facts remain visible.</p>";
+      }
+      artifactEvidenceScope.innerHTML = s;
     }
-    if (artifactEvidenceGaps) artifactEvidenceGaps.innerHTML = "";
-    if (artifactEvidencePerEvidence) artifactEvidencePerEvidence.innerHTML = "";
-    if (artifactEvidenceOperations) artifactEvidenceOperations.innerHTML = "";
-    if (artifactEvidenceStatus) artifactEvidenceStatus.innerHTML = "";
+    if (artifactEvidenceGaps) {
+      var gh = "<h3>Gaps</h3><dl>";
+      Object.keys(d.gaps).sort().forEach(function (k) {
+        if (k === "evidence") {
+          Object.keys(d.gaps.evidence).sort().forEach(function (p) {
+            var g = d.gaps.evidence[p];
+            gh += "<dt>Evidence: <code>" + assessmentText(p) + "</code></dt><dd>Status: <code>" +
+              assessmentText(g.status) + "</code><div>Counts: " + assessmentCountsText(g.counts) + "</div>" +
+              (g.nonVerifiedTruncated === true ? "<div>Non-verified list truncated.</div>" : "") +
+              "</dd>";
+          });
+        } else {
+          var gap = d.gaps[k];
+          gh += "<dt>" + assessmentText(k) + "</dt><dd>Status: <code>" + assessmentText(gap.status) + "</code>";
+          if (gap.reason !== null && gap.reason !== undefined && gap.reason !== "") {
+            gh += " · Reason: <code>" + assessmentText(gap.reason) + "</code>";
+          }
+          gh += "</dd>";
+        }
+      });
+      artifactEvidenceGaps.innerHTML = gh + "</dl>";
+    }
+    if (artifactEvidenceOperations) {
+      var oh = "<h3>Members</h3><dl><dt>Member count</dt><dd>" +
+        assessmentText(d.members.memberCount) + "</dd><dt>Verified members</dt><dd>" +
+        assessmentText(d.members.verifiedCount) + "</dd></dl>";
+      if (d.members.items.length === 0) {
+        oh += '<div class="empty-state"><p>No members.</p></div>';
+      } else {
+        oh += '<div class="table-scroll"><table class="matrix-table">' + "<thead><tr><th>Evidence ID</th><th>Attempt ID</th><th>Predicate</th>" +
+          "<th>Status</th><th>Observed at</th></tr></thead><tbody>";
+        d.members.items.forEach(function (it) {
+          oh += "<tr><td><code>" + assessmentText(it.evidenceId) + "</code></td><td><code>" +
+            assessmentText(it.attemptId) + "</code></td><td>" + assessmentText(it.predicate) + "</td><td>" +
+            assessmentText(it.status) + "</td><td>" + assessmentText(it.observedAt) + "</td></tr>";
+        });
+        oh += "</tbody></table></div>";
+      }
+      oh += "<h3>Manifest</h3><dl><dt>Status</dt><dd><code>" + assessmentText(d.manifest.status) +
+        "</code></dd><dt>Currentness</dt><dd><code>" + assessmentText(d.manifest.currentness) +
+        "</code></dd><dt>Source</dt><dd><code>" + assessmentText(d.manifest.source) +
+        "</code></dd><dt>Attempt ID</dt><dd><code>" + assessmentText(d.manifest.attemptId) +
+        "</code></dd><dt>Reason</dt><dd>" +
+        (d.manifest.reason ? "<code>" + assessmentText(d.manifest.reason) + "</code>" : "") +
+        "</dd><dt>Verified at</dt><dd>" + assessmentText(d.manifest.verifiedAt) + "</dd></dl>";
+      oh += "<h3>Actions</h3>";
+      if (!adminTokenHas()) oh += "<p>Set an admin token to submit operations.</p>";
+      oh += "<ul>";
+      d.actions.items.forEach(function (a, index) {
+        oh += "<li><code>" + assessmentText(a.actionType) + "</code> — Qualified: " +
+          (a.qualified ? "yes" : "no") + ", Suggested: " + (a.suggested ? "yes" : "no") +
+          ", Fillable: " + (a.fillable ? "yes" : "no") + ", Cause: <code>" +
+          assessmentText(a.cause) + "</code>, In flight: " + (a.inFlight ? assessmentText(a.inFlight.status) + " " + assessmentText(a.inFlight.id) : "no");
+        if (adminTokenHas() && a.qualified) {
+          oh += ' <button class="btn" type="button" id="assessment-action-' + index + '">Review action</button>';
+        }
+        oh += "</li>";
+      });
+      artifactEvidenceOperations.innerHTML = oh + "</ul>";
+      d.actions.items.forEach(function (action, index) {
+        var button = document.getElementById("assessment-action-" + index);
+        if (button && action.qualified && adminTokenHas()) {
+          button.addEventListener("click", function () { runAssessmentAction(state, action, null); });
+        }
+      });
+    }
+  }
+
+  function renderAssessmentEvidence(state) {
+    if (!artifactEvidencePerEvidence) return;
+    var ev = state.snapshot.evidence;
+    var h = "<h3>Evidence</h3><dl><dt>Candidates</dt><dd>" + assessmentText(ev.candidateCount) +
+      "</dd><dt>Verified</dt><dd>" + assessmentText(ev.verifiedCount) +
+      "</dd><dt>Counts</dt><dd>" + assessmentCountsText(ev.counts) +
+      "</dd><dt>Latest observed at</dt><dd>" + assessmentText(ev.latestObservedAt) +
+      "</dd><dt>Latest verified observed at</dt><dd>" + assessmentText(ev.latestVerifiedObservedAt) +
+      "</dd></dl>";
+    if (state.items.length === 0) {
+      if (!state.loading) h += '<div class="empty-state"><p>No evidence items.</p></div>';
+    } else {
+      h += '<div class="table-scroll"><table class="matrix-table">' + "<thead><tr><th>Evidence ID</th><th>Attempt ID</th><th>Predicate</th>" +
+        "<th>Status</th><th>Source</th><th>Observed at</th><th>Verified at</th></tr></thead><tbody>";
+      state.items.forEach(function (it, index) {
+        h += "<tr><td><code>" + assessmentText(it.evidenceId) + "</code>" +
+          (adminTokenHas() && !state.loading ? ' <button type="button" class="btn" id="assessment-verify-' +
+            index + '">Verify evidence</button>' : "") + "</td><td><code>" +
+          assessmentText(it.attemptId) + "</code></td><td>" + assessmentText(it.predicate) + "</td><td>" +
+          assessmentText(it.status) + "</td><td>" + assessmentText(it.source) + "</td><td>" +
+          assessmentText(it.observedAt) + "</td><td>" + assessmentText(it.verifiedAt) + "</td></tr>";
+      });
+      h += "</tbody></table></div>";
+    }
+    if (state.loading) {
+      h += '<div class="empty-state"><p>Loading more&hellip;</p></div>';
+    } else if (!state.finished) {
+      h += '<p><button type="button" id="assessment-load-more-btn">Load more evidence</button></p>';
+    } else {
+      h += "<p>All evidence loaded.</p>";
+    }
+    artifactEvidencePerEvidence.innerHTML = h;
+    if (adminTokenHas() && !state.loading) {
+      state.items.forEach(function (item, index) {
+        var button = document.getElementById("assessment-verify-" + index);
+        if (button) button.addEventListener("click", function () { runAssessmentAction(state, null, item); });
+      });
+    }
+    var btn = document.getElementById("assessment-load-more-btn");
+    if (btn) btn.addEventListener("click", function () { loadMoreAssessment(state); });
   }
 
   function openArtifactEvidenceCompletion(artifactId) {
-    var gen = nextEligibilityGeneration();
-    clearEvidenceSubmit();
-    releasePevMaterial();
-    stopPevPolling();
-    pevNotice = null;
-    eligibilityDraft.artifactId = artifactId;
-    eligibilityDraft.data = null;
-    eligibilityDraft.idempotencyKeys = {};
-    eligibilityDraft.upstream = null;
+    assessmentReadState = null;
+    nextOriginPathsGeneration();
+    if (artifactOriginPathsPanel) artifactOriginPathsPanel.className = "hidden";
+    var gen = nextAssessmentGeneration();
+    assessmentView.artifactId = artifactId;
     if (artifactsList) artifactsList.className = "hidden";
     if (artifactEvidencePanel) artifactEvidencePanel.className = "";
     if (artifactEvidenceTitle) {
@@ -1504,17 +2118,7 @@
     if (artifactEvidenceOperations) artifactEvidenceOperations.innerHTML = "";
     if (artifactEvidenceStatus) artifactEvidenceStatus.innerHTML = "";
     pushEvidenceView(artifactId);
-    fetchJSON("/api/v1/artifacts/" + encodeURIComponent(String(artifactId)) +
-              "/operation-eligibility")
-      .then(function (data) {
-        if (!isEligibilityCurrent(gen)) return;
-        eligibilityDraft.data = data;
-        renderEvidenceCompletionPanel(data);
-      })
-      .catch(function (err) {
-        if (!isEligibilityCurrent(gen)) return;
-        renderEvidencePanelError("Failed to load eligibility: " + err.message);
-      });
+    openAssessment(artifactId, gen);
   }
 
   // ---- Browser back/forward integration for the Evidence Completion panel --
@@ -1524,10 +2128,6 @@
   // mirror the in-panel Back button.  When the History API is unavailable
   // (the Node test sandbox), the panel still opens/cleans up exactly as
   // before — the URL and history code paths are no-ops.
-  //
-  // G5-R3 note: the popstate re-entry calls the same production open/close
-  // entry points, so the existing submit-seq + generation guards keep a late
-  // A callback from ever polluting B after a Back/Forward navigation.
 
   var EVIDENCE_VIEW_STATE = "evidence";
 
@@ -1566,50 +2166,33 @@
     }
   }
 
-  function unwindEvidenceView() {
-    // The panel is currently the active history entry: let the browser unwind
-    // it.  The popstate handler re-enters backToArtifactsList() with a
-    // non-evidence state, which performs the actual UI cleanup exactly once.
-    if (typeof window !== "undefined" && window.history
-        && typeof window.history.back === "function") {
-      try {
-        window.history.back();
-        return;
-      } catch (e) {
-        // Fall through to the direct cleanup below.
-      }
-    }
-    backToArtifactsList();
-  }
-
   function handlePopState(event) {
     var state = event && event.state;
     if (state && state.view === EVIDENCE_VIEW_STATE
         && isValidArtifactId(state.artifactId)) {
       openArtifactEvidenceCompletion(state.artifactId);
     } else {
-      backToArtifactsList();
+      closeArtifactPanel();
     }
   }
 
   function backToArtifactsList() {
-    // A History-backed panel returns by unwinding one entry; the resulting
-    // popstate re-enters this function with a non-evidence state and performs
-    // the cleanup below.  Direct (non-history) callers skip straight to it.
     var state = currentViewState();
-    if (state && state.view === EVIDENCE_VIEW_STATE) {
-      unwindEvidenceView();
-      return;
+    closeArtifactPanel();
+    if (state && state.view === EVIDENCE_VIEW_STATE && typeof window.history.back === "function") {
+      try {
+        window.history.back();
+      } catch (_) {
+        // The panel is already closed even if the History API is unavailable.
+      }
     }
-    clearEvidenceSubmit();
-    releasePevMaterial();
-    stopPevPolling();
-    pevNotice = null;
-    eligibilityDraft.artifactId = null;
-    eligibilityDraft.data = null;
-    eligibilityDraft.idempotencyKeys = {};
-    eligibilityDraft.upstream = null;
-    nextEligibilityGeneration();
+  }
+
+  function closeArtifactPanel() {
+    nextOriginPathsGeneration();
+    assessmentReadState = null;
+    assessmentView.artifactId = null;
+    nextAssessmentGeneration();
     if (artifactEvidencePanel) artifactEvidencePanel.className = "hidden";
     if (artifactOriginPathsPanel) artifactOriginPathsPanel.className = "hidden";
     if (artifactsList) artifactsList.className = "";
@@ -1621,6 +2204,9 @@
   function nextOriginPathsGeneration() { return ++originPathsGen; }
 
   function openArtifactOriginPaths(artifactId) {
+    assessmentReadState = null;
+    assessmentView.artifactId = null;
+    nextAssessmentGeneration();
     var gen = nextOriginPathsGeneration();
     if (artifactsList) artifactsList.className = "hidden";
     if (artifactEvidencePanel) artifactEvidencePanel.className = "hidden";
@@ -1760,196 +2346,7 @@
     artifactOriginPathsList.innerHTML = html;
   }
 
-  function renderEvidenceCompletionPanel(data) {
-    var shapeError = validateEligibilitySnapshot(data);
-    if (shapeError && shapeError !== "scope is invalid") {
-      renderEvidencePanelError(shapeError);
-      return;
-    }
-    var art = data.artifact;
-    if (artifactEvidenceTitle) {
-      artifactEvidenceTitle.textContent = "Evidence completion — " + art.repositoryUri;
-    }
-    renderEvidenceIdentity(art);
-    renderEvidenceScope(data.scope);
-    renderEvidenceGaps(data.gaps);
-    renderPerEvidenceVerification(data.perEvidenceGap);
-    renderEvidenceOperations(data);
-  }
-
-  function renderEvidenceIdentity(art) {
-    if (!artifactEvidenceIdentity) return;
-    var html = "<h3>Artifact identity</h3><dl>";
-    html += "<dt>Platform ID</dt><dd><code>" + escHtml(art.id) + "</code></dd>";
-    html += "<dt>Repository</dt><dd><code class='break-all'>" +
-      escHtml(art.repositoryUri) + "</code></dd>";
-    html += "<dt>Digest</dt><dd><code class='break-all'>" +
-      escHtml(art.digest) + "</code></dd>";
-    html += "</dl>";
-    artifactEvidenceIdentity.innerHTML = html;
-  }
-
-  function renderEvidenceScope(scope) {
-    if (!artifactEvidenceScope) return;
-    if (!scope || typeof scope !== "object" || Array.isArray(scope)) {
-      artifactEvidenceScope.innerHTML =
-        '<div class="error-state"><p>Scope data is invalid.</p></div>';
-      return;
-    }
-    var html = "<h3>Scope</h3><dl>";
-    html += "<dt>Source</dt><dd>" + badge(scope.source || "none", "info") + "</dd>";
-    html += "<dt>Effective</dt><dd>" +
-      badge(scope.effective ? "Effective" : "Not effective",
-            scope.effective ? "success" : "warning") + "</dd>";
-    if (scope.reasonCode) {
-      html += "<dt>Reason</dt><dd><code>" + escHtml(scope.reasonCode) + "</code></dd>";
-    }
-    if (scope.projectName) {
-      html += "<dt>Project</dt><dd>" + escHtml(scope.projectName) + "</dd>";
-    }
-    html += "</dl>";
-    artifactEvidenceScope.innerHTML = html;
-  }
-
-  function renderEvidenceGaps(gaps) {
-    if (!artifactEvidenceGaps) return;
-    if (!gaps || typeof gaps !== "object") {
-      artifactEvidenceGaps.innerHTML =
-        '<div class="error-state"><p>Gap data is invalid.</p></div>';
-      return;
-    }
-    var html = "<dl>";
-    Object.keys(G5_GAP_LABELS).forEach(function (key) {
-      var gap = gaps[key];
-      var rawStatus = (gap && typeof gap.status === "string")
-        ? gap.status : "unknown";
-      var recognized = G5_GAP_STATUSES.indexOf(rawStatus) !== -1;
-      var status = recognized ? rawStatus : "unknown";
-      html += "<dt>" + escHtml(G5_GAP_LABELS[key]) +
-        '</dt><dd data-g5-gap-key="' + escHtml(key) + '">';
-      html += badge(g5GapStatusLabel(status), g5GapStatusBadgeClass(status));
-      if (!recognized) {
-        html += ' <span class="g5-gap-unrecognized" ' +
-          'data-g5-gap-unrecognized="1">' + escHtml(rawStatus) + "</span>";
-      }
-      if (status === "mixed") {
-        html += ' <span class="g5-gap-warning" data-g5-gap-warning="1">' +
-          "Verified and non-verified evidence coexist.</span>";
-      }
-      if (key === "crlObservationAttestation" && gap &&
-          gap.observationsComplete === false) {
-        html += ' <span class="obs-note">Observations incomplete — ' +
-          "run the SBOM and vulnerability operations first</span>";
-      }
-      if (key === "crlObservationAttestation" && gap &&
-          typeof gap.reasonCode === "string" && gap.reasonCode) {
-        var reasonCopy = g5AttestationReasonCopy(gap.reasonCode);
-        if (reasonCopy) {
-          html += ' <small class="obs-note" data-g5-gap-reason="' +
-            escHtml(gap.reasonCode) + '">' + escHtml(reasonCopy) + "</small>";
-        }
-      }
-      html += "</dd>";
-    });
-    html += "</dl>";
-    artifactEvidenceGaps.innerHTML = html;
-  }
-
-  var PEV_STATUS_VALUES = [
-    "verified", "rejected", "execution_error", "unverified", "unknown",
-    "missing", "not_covered", "pending",
-  ];
   var PEV_HEX64_RE = /^[0-9a-f]{64}$/;
-
-  function validatePerEvidenceGap(gap) {
-    if (!gap || typeof gap !== "object" || Array.isArray(gap)) {
-      return "Per-evidence verification data is unavailable or invalid.";
-    }
-    if (!gap.manifest || typeof gap.manifest !== "object" ||
-        Array.isArray(gap.manifest)) {
-      return "Per-evidence verification data is unavailable or invalid.";
-    }
-    if (!gap.members || typeof gap.members !== "object" ||
-        Array.isArray(gap.members) || !Array.isArray(gap.members.items)) {
-      return "Per-evidence verification data is unavailable or invalid.";
-    }
-    if (!gap.evidence || typeof gap.evidence !== "object" ||
-        Array.isArray(gap.evidence) || !Array.isArray(gap.evidence.items)) {
-      return "Per-evidence verification data is unavailable or invalid.";
-    }
-    return null;
-  }
-
-  function pevText(value, nullText) {
-    if (value === null || value === undefined || value === "") {
-      return '<span class="pev-null">' + escHtml(nullText || "未提供") + "</span>";
-    }
-    if (typeof value === "number") return escHtml(String(value));
-    if (typeof value === "boolean") return value ? "true" : "false";
-    if (typeof value === "string") return escHtml(value);
-    return '<span class="pev-invalid-value">invalid</span>';
-  }
-
-  function pevStatusClass(status) {
-    if (status === "verified") return "success";
-    if (status === "rejected") return "danger";
-    if (status === "execution_error" || status === "unverified" ||
-        status === "missing") return "warning";
-    if (status === "pending") return "info";
-    return "default";
-  }
-
-  function pevStatusHtml(value) {
-    if (value === null || value === undefined) return pevText(value);
-    if (typeof value !== "string") {
-      return '<span class="pev-invalid-value">invalid</span>';
-    }
-    var recognized = PEV_STATUS_VALUES.indexOf(value) !== -1;
-    var label = value === "missing" ? "Missing" : value;
-    var html = '<span class="pev-status" data-pev-status="' +
-      escHtml(value) + '">' + badge(label, pevStatusClass(value));
-    if (!recognized) {
-      html += ' <span class="pev-unrecognized" data-pev-unrecognized="1">' +
-        "unrecognized / unknown</span>";
-    }
-    html += "</span>";
-    return html;
-  }
-
-  function pevDigestHtml(value, kind, nullText) {
-    if (value === null || value === undefined) return pevText(value, nullText);
-    if (typeof value !== "string") return pevText(value, nullText);
-    if (!PEV_HEX64_RE.test(value)) return escHtml(value);
-    var html = '<code class="break-all pev-digest" data-pev-digest="' +
-      escHtml(value) + '">' + escHtml(value) + "</code>";
-    html += ' <span class="pev-copy" role="button" tabindex="0" ' +
-      'data-pev-copy-ref="' + escHtml(kind) + '" data-pev-copy="' +
-      escHtml(value) + '" aria-label="Copy ' + escHtml(kind) + '">Copy</span>';
-    return html;
-  }
-
-  function pevField(label, field, valueHtml) {
-    return "<dt>" + escHtml(label) + '</dt><dd data-pev-field="' +
-      escHtml(field) + '">' + valueHtml + "</dd>";
-  }
-
-  function pevBasisHtml(value) {
-    if (value === true) return "true (可用)";
-    if (value === false) {
-      return 'false <span class="pev-basis-unavailable" ' +
-        'data-pev-basis-unavailable="1">当前 basis 不可用</span>';
-    }
-    return pevText(value);
-  }
-
-  // ---- Phase 4B: single-evidence manual verification controls -----------
-  //
-  // One explicit user click drives one material GET followed by at most one
-  // POST /api/v1/operations.  All network state, the idempotency key and the
-  // exact serialized body live only in page memory.  Nothing is ever written
-  // to storage, the URL, the DOM or the console; the Admin Token stays in the
-  // existing memory/sessionStorage session.
-
   var PEV_BUNDLE_MEDIA_TYPE =
     "application/vnd.dev.sigstore.bundle.v0.3+json";
   var PEV_MANIFEST_PREDICATE =
@@ -1958,18 +2355,6 @@
     "https://cyclonedx.org/bom",
     "https://cosign.sigstore.dev/attestation/vuln/v1",
   ];
-  var PEV_SUPPORTED_EXTERNAL_PREDICATES = [
-    "https://cyclonedx.org/bom",
-    "https://cosign.sigstore.dev/attestation/vuln/v1",
-    "https://slsa.dev/provenance/v1",
-  ];
-  var PEV_EXECUTABLE_STATUSES = {
-    unverified: true,
-    rejected: true,
-    execution_error: true,
-    unknown: true,
-    not_covered: true,
-  };
   var PEV_CONFIRMED_STATUSES = {
     queued: true,
     running: true,
@@ -1978,135 +2363,16 @@
     blocked: true,
     cancelled: true,
   };
-  var PEV_MANIFEST_ACTIVE_STATUSES = { queued: true, running: true };
   var PEV_MATERIAL_MAX_BYTES = 25165824;
   var PEV_OP_ID_RE = /^op-[0-9a-f]{64}$/;
 
-  var PEV_ERROR_COPY = {
-    admin_token_required:
-      "An admin token is required or was rejected.",
-    operations_disabled:
-      "Operations are disabled for this deployment configuration.",
-    operation_type_disabled:
-      "This operation type is not enabled in the server configuration.",
-    repository_inactive:
-      "The repository is inactive; new work is rejected until it is reactivated.",
-    invalid_target:
-      "The target was rejected by the server.",
-    target_not_found:
-      "The target was not found.",
-    not_found:
-      "The requested resource was not found.",
-    target_not_allowed:
-      "The target repository is not in the authoritative scope.",
-    bad_request:
-      "The request was rejected by the server.",
-    invalid_idempotency_key:
-      "An explicit Idempotency-Key is required.",
-    request_too_large:
-      "The request body is too large.",
-    unsupported_media_type:
-      "The request must use Content-Type application/json.",
-    idempotency_conflict:
-      "The same idempotency key was reused with a different request.",
-    operation_already_running:
-      "A matching operation is already running.",
-    database_unavailable:
-      "The platform database is temporarily unavailable.",
-    storage_unavailable:
-      "Object storage is temporarily unavailable.",
-    material_timeout:
-      "Preparing the material timed out.",
-  };
-
-  var PEV_MATERIAL_REASON_COPY = {
-    evidence_not_linked:
-      "The evidence is not linked to this row.",
-    unsupported_evidence:
-      "The evidence type is not supported.",
-    unsupported_route:
-      "No verification route is available for this evidence.",
-    subject_mismatch:
-      "The evidence subject does not match the artifact.",
-    basis_unavailable:
-      "The current verification basis is unavailable.",
-    operation_active:
-      "A matching per-evidence operation is already active.",
-    manifest_member_not_current:
-      "The evidence is not a current CRL observation member.",
-    manifest_object_missing:
-      "The signed manifest object is missing.",
-    manifest_object_too_large:
-      "The signed manifest object is too large.",
-    manifest_object_mismatch:
-      "The signed manifest object does not match its record.",
-    manifest_content_mismatch:
-      "The signed manifest content does not match.",
-    manifest_subject_mismatch:
-      "The signed manifest subject does not match the artifact.",
-    manifest_set_digest_not_current:
-      "The signed manifest member set is no longer current.",
-    evidence_object_missing:
-      "The evidence envelope object is missing.",
-    evidence_object_too_large:
-      "The evidence envelope object is too large.",
-    evidence_object_mismatch:
-      "The evidence envelope object does not match its record.",
-    evidence_object_unreadable:
-      "The evidence envelope object is not readable.",
-    evidence_bundle_invalid:
-      "The evidence envelope is not a valid bundle.",
-    evidence_statement_mismatch:
-      "The evidence statement does not match the envelope.",
-    evidence_payload_predicate_mismatch:
-      "The evidence predicate does not match its record.",
-    evidence_payload_subject_mismatch:
-      "The evidence subject does not match the artifact.",
-    material_response_too_large:
-      "The verification material response is too large.",
-  };
-
-  var PEV_PRE_ENQUEUE_REJECTIONS = {
-    400: {
-      invalid_target: true,
-      bad_request: true,
-      invalid_idempotency_key: true,
-    },
-    401: { admin_token_required: true },
-    403: { admin_token_required: true, target_not_allowed: true },
-    404: { target_not_found: true, not_found: true },
-    409: { repository_inactive: true },
-    413: { request_too_large: true },
-    415: { unsupported_media_type: true },
-    503: {
-      admin_token_required: true,
-      operations_disabled: true,
-      operation_type_disabled: true,
-    },
-  };
-
   var pevTokenEpoch = 0;
-  var pevSubmission = null;
-  var pevMaterialInflight = null;
-  var pevMaterialSeq = 0;
-  var pevConfirmations = [];
-  var pevNotice = null;
-  var pevPollTimer = null;
-  var pevPollRecord = null;
-  var pevPollAttempt = 0;
-  var PEV_POLL_INTERVAL_MS = 1000;
-  var PEV_POLL_MAX_ATTEMPTS = 20;
-
   function pevPlainObject(value) {
     return !!value && typeof value === "object" && !Array.isArray(value);
   }
 
   function pevOwn(object, key) {
     return !!object && Object.prototype.hasOwnProperty.call(object, key);
-  }
-
-  function pevOwnValue(object, key) {
-    return pevOwn(object, key) ? object[key] : undefined;
   }
 
   function pevOwnTrue(object, key) {
@@ -2120,242 +2386,6 @@
   function pevNonNegativeInt(value) {
     return typeof value === "number" && isFinite(value) &&
       Math.floor(value) === value && value >= 0;
-  }
-
-  function pevGenericErrorText() {
-    return "The request could not be completed. " +
-      "Please retry or check the operation records.";
-  }
-
-  function pevErrorNoticeText(code) {
-    var copy = typeof code === "string"
-      ? pevOwnValue(PEV_ERROR_COPY, code) : undefined;
-    if (typeof copy === "string" && copy) {
-      return copy + " (" + code + ")";
-    }
-    return pevGenericErrorText();
-  }
-
-  function pevMaterialUnavailableText(reasonCode) {
-    var copy = typeof reasonCode === "string"
-      ? pevOwnValue(PEV_MATERIAL_REASON_COPY, reasonCode) : undefined;
-    if (typeof copy === "string" && copy) {
-      return "Material unavailable: " + copy + " (" + reasonCode + ")";
-    }
-    return "Material unavailable: the reason is not available.";
-  }
-
-  function pevActionLabelForStatus(status) {
-    if (status === "verified") {
-      return { kind: "reverify", text: "Re-verify" };
-    }
-    if (status === "rejected" || status === "execution_error") {
-      return { kind: "retry", text: "Retry" };
-    }
-    return { kind: "verify", text: "Verify" };
-  }
-
-  function pevPageLockReason() {
-    if (pevSubmission) {
-      if (pevSubmission.state === "uncertain") {
-        return "submission unresolved";
-      }
-      return "request in progress";
-    }
-    if (pevMaterialInflight) return "request in progress";
-    return null;
-  }
-
-  function pevEvaluateAction(box, index, item, gap, data) {
-    if (box === "evidence" && item &&
-        item.producer === "crl-observation") {
-      return { omit: true };
-    }
-    var status = (item && typeof item.status === "string")
-      ? item.status : null;
-    var label = pevActionLabelForStatus(status);
-    var evidenceId = item ? item.evidenceId : null;
-    if (typeof evidenceId !== "string" || evidenceId.length === 0) {
-      return {
-        omit: false, hasControl: false, evidenceId: null,
-        labelKind: label.kind, buttonText: label.text,
-        disabled: true, reason: "evidence not linked",
-      };
-    }
-    function disabled(reason) {
-      return {
-        omit: false, hasControl: true, evidenceId: evidenceId,
-        labelKind: label.kind, buttonText: label.text,
-        disabled: true, reason: reason,
-      };
-    }
-    if (box === "member") {
-      if (typeof item.producerId !== "string" ||
-          item.producerId !== "crl-observation" ||
-          typeof item.predicateType !== "string" ||
-          PEV_CRL_MEMBER_PREDICATES.indexOf(item.predicateType) === -1) {
-        return disabled("route unavailable");
-      }
-    } else {
-      if (typeof item.producer !== "string" ||
-          item.producer.length === 0 ||
-          typeof item.predicateType !== "string" ||
-          item.predicateType.length === 0) {
-        return disabled("route unavailable");
-      }
-      if (item.predicateType === PEV_MANIFEST_PREDICATE ||
-          PEV_SUPPORTED_EXTERNAL_PREDICATES.indexOf(
-            item.predicateType) === -1) {
-        return disabled("unsupported route");
-      }
-    }
-    var lock = pevPageLockReason();
-    if (lock) return disabled(lock);
-    if (!adminTokenHas()) return disabled("Admin Token required");
-    var evidence = gap && gap.evidence;
-    if (!pevPlainObject(evidence) || evidence.basisAvailable !== true) {
-      return disabled("current basis unavailable");
-    }
-    var scope = data && data.scope;
-    if (!pevPlainObject(scope) || scope.effective !== true) {
-      return disabled("repository not in scope");
-    }
-    if (status === null) return disabled("status unavailable");
-    if (status === "missing") return disabled("status missing");
-    if (status !== "verified" &&
-        !pevOwnTrue(PEV_EXECUTABLE_STATUSES, status)) {
-      return disabled("unrecognized status");
-    }
-    if (box === "member") {
-      var manifest = (gap && gap.manifest) || {};
-      if (pevOwnTrue(PEV_MANIFEST_ACTIVE_STATUSES,
-                     manifest.currentAttemptStatus)) {
-        return disabled("manifest verification active (artifact-level)");
-      }
-      if (!pevHex64(manifest.signatureObjectSha256) ||
-          !pevHex64(manifest.setDigest)) {
-        return disabled("no usable signed manifest object");
-      }
-    }
-    return {
-      omit: false, hasControl: true, evidenceId: evidenceId,
-      labelKind: label.kind, buttonText: label.text,
-      disabled: false, reason: null,
-    };
-  }
-
-  function pevActionBlockHtml(box, index, item, gap, data) {
-    var evaluation = pevEvaluateAction(box, index, item, gap, data);
-    if (evaluation.omit) return "";
-    var html = '<div class="pev-action" data-pev-action-box="' +
-      escHtml(box) + '" data-pev-action-index="' + index + '">';
-    if (evaluation.hasControl) {
-      html += '<span class="btn pev-action-btn" role="button" ' +
-        'tabindex="0" data-pev-action="' +
-        escHtml(box + ":" + index) + '" ' +
-        'data-pev-action-label="' + escHtml(evaluation.labelKind) + '" ' +
-        'data-pev-action-target="' + escHtml(evaluation.evidenceId) + '" ' +
-        'aria-disabled="' + (evaluation.disabled ? "true" : "false") +
-        '">' + escHtml(evaluation.buttonText) + "</span>";
-    }
-    if (evaluation.reason) {
-      html += '<span class="pev-action-reason" data-pev-action-reason="1">' +
-        escHtml(evaluation.reason) + "</span>";
-    }
-    html += "</div>";
-    return html;
-  }
-
-  function pevLookupRow(gap, box, index) {
-    if (!gap || !pevPlainObject(gap)) return null;
-    var group = box === "member" ? gap.members : gap.evidence;
-    if (!group || !Array.isArray(group.items)) return null;
-    var raw = group.items[index];
-    if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
-    return raw;
-  }
-
-  function pevCurrentArtifactId() {
-    var art = eligibilityDraft.data && eligibilityDraft.data.artifact;
-    return art && typeof art.id === "string" ? art.id : null;
-  }
-
-  function pevPendingHtml() {
-    if (!pevSubmission) return "";
-    var current = pevCurrentArtifactId();
-    if (!current || current !== pevSubmission.artifactId) return "";
-    var html = '<div class="pev-pending" data-pev-pending="' +
-      escHtml(pevSubmission.state) + '">';
-    if (pevSubmission.state === "uncertain") {
-      html += "<p>Previous verification request is unconfirmed. " +
-        "Retry reuses exactly the same request; discarding lets you " +
-        "start another attempt.</p>";
-      var retryDisabled = !adminTokenHas();
-      html += '<span class="btn pev-retry-btn" role="button" ' +
-        'tabindex="0" data-pev-action-retry="1" aria-disabled="' +
-        (retryDisabled ? "true" : "false") +
-        '">Retry original request</span>';
-      if (retryDisabled) {
-        html += '<span class="pev-action-reason" ' +
-          'data-pev-action-reason="1">Admin Token required</span>';
-      }
-      html += ' <span class="btn pev-discard-btn" role="button" ' +
-        'tabindex="0" data-pev-action-discard="1">Discard</span>';
-    } else {
-      html += "<p>Verification request in progress…</p>";
-    }
-    html += "</div>";
-    return html;
-  }
-
-  function pevNoticeHtml() {
-    if (!pevNotice || !pevNotice.message) return "";
-    return '<div class="pev-notice" data-pev-notice="' +
-      escHtml(pevNotice.kind || "info") + '">' +
-      escHtml(pevNotice.message) + "</div>";
-  }
-
-  function pevConfirmationsHtml() {
-    var current = pevCurrentArtifactId();
-    var rows = "";
-    pevConfirmations.forEach(function (entry) {
-      if (!current || entry.artifactId !== current) return;
-      rows += '<div class="pev-confirmation" ' +
-        'data-pev-confirmation-evidence="' + escHtml(entry.evidenceId) +
-        '" data-pev-confirmation-id="' + escHtml(entry.id) +
-        '" data-pev-confirmation-status="' + escHtml(entry.status) + '">' +
-        "Operation <code>" + escHtml(entry.id) + "</code> &mdash; " +
-        escHtml(entry.status) + "</div>";
-    });
-    if (!rows) return "";
-    return '<div class="pev-confirmations" data-pev-confirmations="1">' +
-      '<h5>Confirmed verification operations</h5>' + rows + "</div>";
-  }
-
-  function pevStatusAreaHtml() {
-    var html = pevNoticeHtml() + pevPendingHtml() + pevConfirmationsHtml();
-    html += '<p class="obs-note pev-static-hint" data-pev-static-hint="1">' +
-      "未完成验证不会跨刷新恢复，如刚中断请先检查操作记录</p>";
-    return html;
-  }
-
-  function refreshPevActionState() {
-    if (!artifactEvidencePerEvidence) return;
-    if (!eligibilityDraft.artifactId || !eligibilityDraft.data) return;
-    renderPerEvidenceVerification(eligibilityDraft.data.perEvidenceGap);
-  }
-
-  function releasePevMaterial() {
-    pevMaterialInflight = null;
-  }
-
-  function stopPevPolling() {
-    if (pevPollTimer) {
-      clearTimeout(pevPollTimer);
-      pevPollTimer = null;
-    }
-    pevPollRecord = null;
-    pevPollAttempt = 0;
   }
 
   function pevCancelResponseBody(res) {
@@ -2526,25 +2556,6 @@
     });
   }
 
-  function pevMaterialIsCurrent(record) {
-    return pevMaterialInflight === record &&
-      record.tokenEpoch === pevTokenEpoch &&
-      eligibilityDraft.generation === record.generation &&
-      eligibilityDraft.artifactId === record.artifactId;
-  }
-
-  function pevFinishMaterialFailure(record, notice) {
-    if (pevMaterialInflight === record) pevMaterialInflight = null;
-    if (!notice) return;
-    if (eligibilityDraft.artifactId === record.artifactId &&
-        eligibilityDraft.generation === record.generation &&
-        pevTokenEpoch === record.tokenEpoch &&
-        eligibilityDraft.data) {
-      pevNotice = notice;
-      refreshPevActionState();
-    }
-  }
-
   function pevExpectedTarget(artifact, record) {
     return {
       kind: "evidence",
@@ -2652,15 +2663,6 @@
     return null;
   }
 
-  function pevSerializeOperationBody(body) {
-    var hooks = (typeof window !== "undefined" &&
-      window.__CRL_TEST_HOOKS__) ? window.__CRL_TEST_HOOKS__ : null;
-    if (hooks && typeof hooks.serializeOperationBody === "function") {
-      return hooks.serializeOperationBody(body);
-    }
-    return JSON.stringify(body);
-  }
-
   function pevConfirmationValid(op, target) {
     if (!pevPlainObject(op)) return false;
     if (typeof op.id !== "string" || !PEV_OP_ID_RE.test(op.id)) {
@@ -2673,920 +2675,6 @@
     if (op.targetUri !== target.repositoryUri) return false;
     if (op.targetDigest !== target.digest) return false;
     return true;
-  }
-
-  function pevIsPreEnqueueRejection(status, code) {
-    if (typeof code !== "string") return false;
-    if (!pevOwn(PEV_PRE_ENQUEUE_REJECTIONS, status)) return false;
-    var allowed = pevOwnValue(PEV_PRE_ENQUEUE_REJECTIONS, status);
-    return pevOwnTrue(allowed, code);
-  }
-
-  function pevUpsertConfirmation(artifactId, evidenceId, id, status) {
-    var next = [];
-    pevConfirmations.forEach(function (entry) {
-      if (entry.artifactId === artifactId &&
-          entry.evidenceId === evidenceId) return;
-      next.push(entry);
-    });
-    next.push({
-      artifactId: artifactId,
-      evidenceId: evidenceId,
-      id: id,
-      status: status,
-    });
-    while (next.length > 8) next.shift();
-    pevConfirmations = next;
-  }
-
-  function pevRefreshAfterConfirm(record, pollAttempt) {
-    var attempt = typeof pollAttempt === "number" ? pollAttempt : 0;
-    var artifactId = record.artifactId;
-    var generation = record.generation;
-    var tokenEpoch = record.tokenEpoch;
-    fetchJSON("/api/v1/artifacts/" + encodeURIComponent(String(artifactId)) +
-              "/operation-eligibility")
-      .then(function (data) {
-        if (eligibilityDraft.artifactId !== artifactId) return;
-        if (eligibilityDraft.generation !== generation) return;
-        if (pevTokenEpoch !== tokenEpoch) return;
-        if (validateEligibilitySnapshot(data)) return;
-        eligibilityDraft.data = data;
-        renderEvidenceCompletionPanel(data);
-        var manifest = (data.perEvidenceGap &&
-          data.perEvidenceGap.manifest) || {};
-        if (pevOwnTrue(PEV_MANIFEST_ACTIVE_STATUSES,
-                       manifest.currentAttemptStatus)) {
-          if (attempt < PEV_POLL_MAX_ATTEMPTS) {
-            stopPevPolling();
-            pevPollRecord = record;
-            pevPollAttempt = attempt + 1;
-            pevPollTimer = setTimeout(function () {
-              pevPollTimer = null;
-              if (pevPollRecord !== record) return;
-              pevRefreshAfterConfirm(record, pevPollAttempt);
-            }, PEV_POLL_INTERVAL_MS);
-          } else {
-            stopPevPolling();
-            pevNotice = {
-              kind: "info",
-              message: "Verification is still running. Refresh or reopen " +
-                "this panel to see the result.",
-            };
-            refreshPevActionState();
-          }
-        } else {
-          stopPevPolling();
-        }
-      })
-      .catch(function () {
-        if (eligibilityDraft.artifactId !== artifactId) return;
-        if (eligibilityDraft.generation !== generation) return;
-        if (pevTokenEpoch !== tokenEpoch) return;
-        stopPevPolling();
-        pevNotice = {
-          kind: "info",
-          message: "Could not refresh verification status. Reopen this " +
-            "panel to check the result.",
-        };
-        refreshPevActionState();
-      });
-  }
-
-  function pevOnConfirmed(record, operation) {
-    if (pevSubmission === record) pevSubmission = null;
-    record.key = null;
-    record.body = null;
-    pevUpsertConfirmation(
-      record.artifactId, record.evidenceId, operation.id, operation.status);
-    var samePanel = eligibilityDraft.artifactId === record.artifactId &&
-      eligibilityDraft.generation === record.generation &&
-      pevTokenEpoch === record.tokenEpoch &&
-      !!eligibilityDraft.data;
-    if (!samePanel) return;
-    pevNotice = null;
-    refreshPevActionState();
-    pevRefreshAfterConfirm(record);
-  }
-
-  function pevOnUncertain(record) {
-    record.state = "uncertain";
-    record.hadUncertain = true;
-    record.firstPost = false;
-    var samePanel = eligibilityDraft.artifactId === record.artifactId &&
-      eligibilityDraft.generation === record.generation &&
-      pevTokenEpoch === record.tokenEpoch &&
-      !!eligibilityDraft.data;
-    if (samePanel) refreshPevActionState();
-  }
-
-  function pevOnRejectedPreEnqueue(record, code) {
-    if (pevSubmission === record) pevSubmission = null;
-    record.key = null;
-    record.body = null;
-    var samePanel = eligibilityDraft.artifactId === record.artifactId &&
-      eligibilityDraft.generation === record.generation &&
-      pevTokenEpoch === record.tokenEpoch &&
-      !!eligibilityDraft.data;
-    if (!samePanel) return;
-    pevNotice = { kind: "rejected", message: pevErrorNoticeText(code) };
-    refreshPevActionState();
-  }
-
-  function pevSendPost(record) {
-    if (pevSubmission !== record) return;
-    record.state = "post_inflight";
-    var token = adminTokenStore.token;
-    if (!token) {
-      pevOnUncertain(record);
-      return;
-    }
-    record.tokenEpoch = pevTokenEpoch;
-    fetch("/api/v1/operations", {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        "X-CRL-Admin-Token": token,
-        "Idempotency-Key": record.key,
-      },
-      credentials: "omit",
-      cache: "no-store",
-      redirect: "error",
-      body: record.body,
-    }).then(function (res) {
-      var status = Number(res && res.status);
-      return pevReadBoundedResponse(res).then(function (read) {
-        return { status: status, text: read.text };
-      });
-    }).then(function (resp) {
-      if (pevSubmission !== record) return;
-      if (resp.status >= 200 && resp.status < 300) {
-        var obj = pevParseJsonObject(resp.text);
-        if (obj && pevConfirmationValid(obj, record.target)) {
-          pevOnConfirmed(record, obj);
-        } else {
-          pevOnUncertain(record);
-        }
-        return;
-      }
-      var errObj = pevParseJsonObject(resp.text);
-      var code = (errObj && pevPlainObject(errObj.error) &&
-        typeof errObj.error.code === "string")
-        ? errObj.error.code : null;
-      if (record.firstPost && !record.hadUncertain &&
-          pevIsPreEnqueueRejection(resp.status, code)) {
-        pevOnRejectedPreEnqueue(record, code);
-      } else {
-        pevOnUncertain(record);
-      }
-    }).catch(function () {
-      if (pevSubmission !== record) return;
-      pevOnUncertain(record);
-    });
-  }
-
-  function startPevAction(box, index) {
-    if (!eligibilityDraft.data || !eligibilityDraft.artifactId) return;
-    if (pevSubmission || pevMaterialInflight) return;
-    stopPevPolling();
-    var data = eligibilityDraft.data;
-    var gap = data.perEvidenceGap;
-    var artifact = data.artifact;
-    var item = pevLookupRow(gap, box, index);
-    if (!item) return;
-    var evaluation = pevEvaluateAction(box, index, item, gap, data);
-    if (evaluation.omit || !evaluation.hasControl || evaluation.disabled) {
-      return;
-    }
-    if (!artifact || typeof artifact.id !== "string" ||
-        typeof artifact.repositoryUri !== "string" ||
-        typeof artifact.digest !== "string" ||
-        typeof item.evidenceId !== "string" ||
-        typeof item.statementSha256 !== "string" ||
-        typeof item.predicateType !== "string") {
-      pevNotice = { kind: "stale", message: "material incompatible/stale" };
-      refreshPevActionState();
-      return;
-    }
-    pevMaterialSeq += 1;
-    var record = {
-      seq: pevMaterialSeq,
-      tokenEpoch: pevTokenEpoch,
-      generation: eligibilityDraft.generation,
-      artifactId: artifact.id,
-      repositoryUri: artifact.repositoryUri,
-      artifactDigest: artifact.digest,
-      evidenceId: item.evidenceId,
-      statementSha256: item.statementSha256,
-      predicateType: item.predicateType,
-      box: box,
-      index: index,
-    };
-    pevMaterialInflight = record;
-    pevNotice = null;
-    refreshPevActionState();
-    var token = adminTokenStore.token;
-    var url = "/api/v1/evidence/" + encodeURIComponent(record.evidenceId) +
-      "/verification-request";
-    fetch(url, {
-      method: "GET",
-      headers: { "X-CRL-Admin-Token": token },
-      credentials: "omit",
-      cache: "no-store",
-      redirect: "error",
-    }).then(function (res) {
-      if (!pevMaterialIsCurrent(record)) {
-        pevCancelResponseBody(res);
-        throw { stale: true };
-      }
-      var status = Number(res && res.status);
-      return pevReadBoundedResponse(res).then(function (read) {
-        if (!pevMaterialIsCurrent(record)) throw { stale: true };
-        return { status: status, text: read.text };
-      });
-    }).then(function (resp) {
-      if (!pevMaterialIsCurrent(record)) return;
-      if (resp.status !== 200) {
-        var errObj = pevParseJsonObject(resp.text);
-        var code = (errObj && pevPlainObject(errObj.error) &&
-          typeof errObj.error.code === "string")
-          ? errObj.error.code : null;
-        pevFinishMaterialFailure(record, {
-          kind: "error",
-          message: pevErrorNoticeText(code),
-        });
-        return;
-      }
-      var material = pevParseJsonObject(resp.text);
-      if (!material) {
-        pevFinishMaterialFailure(record, {
-          kind: "error", message: pevGenericErrorText(),
-        });
-        return;
-      }
-      if (material.available === false) {
-        pevFinishMaterialFailure(record, {
-          kind: "unavailable",
-          message: pevMaterialUnavailableText(material.reasonCode),
-        });
-        return;
-      }
-      if (material.available !== true) {
-        pevFinishMaterialFailure(record, {
-          kind: "error", message: pevGenericErrorText(),
-        });
-        return;
-      }
-      var currentData = eligibilityDraft.data;
-      var currentArt = currentData && currentData.artifact;
-      var currentGap = currentData && currentData.perEvidenceGap;
-      var currentItem = pevLookupRow(currentGap, record.box, record.index);
-      if (!currentArt ||
-          currentArt.id !== record.artifactId ||
-          currentArt.repositoryUri !== record.repositoryUri ||
-          currentArt.digest !== record.artifactDigest ||
-          !currentItem ||
-          currentItem.evidenceId !== record.evidenceId ||
-          currentItem.statementSha256 !== record.statementSha256 ||
-          currentItem.predicateType !== record.predicateType) {
-        pevFinishMaterialFailure(record, {
-          kind: "stale", message: "material incompatible/stale",
-        });
-        return;
-      }
-      var expectedTarget = pevExpectedTarget(currentArt, record);
-      if (!pevTargetMatches(material.target, expectedTarget)) {
-        pevFinishMaterialFailure(record, {
-          kind: "stale", message: "material incompatible/stale",
-        });
-        return;
-      }
-      var sanitized = pevSanitizeRequest(material, record, currentArt);
-      if (!sanitized) {
-        pevFinishMaterialFailure(record, {
-          kind: "error",
-          message: "Material response was invalid; nothing was submitted.",
-        });
-        return;
-      }
-      var body = {
-        operationType: "verify-evidence",
-        target: expectedTarget,
-        request: sanitized,
-      };
-      var bodyText;
-      try {
-        bodyText = pevSerializeOperationBody(body);
-      } catch (e) {
-        bodyText = null;
-      }
-      if (typeof bodyText !== "string") {
-        pevFinishMaterialFailure(record, {
-          kind: "error", message: pevGenericErrorText(),
-        });
-        return;
-      }
-      var byteLength = pevUtf8ByteLength(bodyText);
-      if (byteLength < 0 || byteLength > PEV_MATERIAL_MAX_BYTES) {
-        pevFinishMaterialFailure(record, {
-          kind: "error",
-          message: "The request is too large to submit.",
-        });
-        return;
-      }
-      pevMaterialInflight = null;
-      var key;
-      try {
-        key = generateIdempotencyKey();
-      } catch (e) {
-        pevNotice = { kind: "error", message: pevGenericErrorText() };
-        refreshPevActionState();
-        return;
-      }
-      var pending = {
-        state: "post_inflight",
-        firstPost: true,
-        hadUncertain: false,
-        key: key,
-        body: bodyText,
-        target: expectedTarget,
-        artifactId: record.artifactId,
-        evidenceId: record.evidenceId,
-        generation: eligibilityDraft.generation,
-        tokenEpoch: pevTokenEpoch,
-        seq: nextSubmitSeq(),
-      };
-      pevSubmission = pending;
-      pevNotice = null;
-      refreshPevActionState();
-      pevSendPost(pending);
-    }).catch(function (err) {
-      if (err && err.stale) {
-        if (pevMaterialInflight === record) pevMaterialInflight = null;
-        return;
-      }
-      if (!pevMaterialIsCurrent(record)) return;
-      pevFinishMaterialFailure(record, {
-        kind: "error", message: pevGenericErrorText(),
-      });
-    });
-  }
-
-  function retryPevUncertain() {
-    if (!pevSubmission || pevSubmission.state !== "uncertain") return;
-    if (!adminTokenHas()) return;
-    if (!eligibilityDraft.data ||
-        eligibilityDraft.artifactId !== pevSubmission.artifactId) return;
-    pevSubmission.generation = eligibilityDraft.generation;
-    pevSubmission.tokenEpoch = pevTokenEpoch;
-    pevSubmission.state = "post_inflight";
-    pevNotice = null;
-    refreshPevActionState();
-    pevSendPost(pevSubmission);
-  }
-
-  function discardPevUncertain() {
-    if (!pevSubmission || pevSubmission.state !== "uncertain") return;
-    pevSubmission.key = null;
-    pevSubmission.body = null;
-    pevSubmission = null;
-    pevNotice = null;
-    refreshPevActionState();
-  }
-
-  function handlePerEvidenceActionClick(e) {
-    if (!artifactEvidencePerEvidence) return;
-    var retry = drillDownClosest(
-      e && e.target, artifactEvidencePerEvidence, "data-pev-action-retry");
-    if (retry) {
-      if (e && e.preventDefault) e.preventDefault();
-      retryPevUncertain();
-      return;
-    }
-    var discard = drillDownClosest(
-      e && e.target, artifactEvidencePerEvidence, "data-pev-action-discard");
-    if (discard) {
-      if (e && e.preventDefault) e.preventDefault();
-      discardPevUncertain();
-      return;
-    }
-    var btn = drillDownClosest(
-      e && e.target, artifactEvidencePerEvidence, "data-pev-action");
-    if (!btn) return;
-    var value = btn.getAttribute("data-pev-action");
-    if (typeof value !== "string") return;
-    var match = /^(member|evidence):(\d+)$/.exec(value);
-    if (!match) return;
-    if (e && e.preventDefault) e.preventDefault();
-    startPevAction(match[1], parseInt(match[2], 10));
-  }
-
-  function handlePerEvidenceActionKeydown(e) {
-    if (!e || !artifactEvidencePerEvidence) return;
-    if (e.key !== "Enter" && e.key !== " " && e.key !== "Spacebar") return;
-    var target = null;
-    var attrs = ["data-pev-action-retry", "data-pev-action-discard",
-                 "data-pev-action"];
-    for (var i = 0; i < attrs.length; i += 1) {
-      var found = drillDownClosest(
-        e.target, artifactEvidencePerEvidence, attrs[i]);
-      if (found) { target = found; break; }
-    }
-    if (!target) return;
-    if (e.preventDefault) e.preventDefault();
-    handlePerEvidenceActionClick({ target: target });
-  }
-
-  function pevDebugState() {
-    return {
-      pendingState: pevSubmission ? pevSubmission.state : null,
-      pendingUncertain: !!(pevSubmission &&
-        pevSubmission.state === "uncertain"),
-      pendingKeyPresent: !!(pevSubmission &&
-        typeof pevSubmission.key === "string" &&
-        pevSubmission.key.length > 0),
-      pendingBodyPresent: !!(pevSubmission &&
-        typeof pevSubmission.body === "string" &&
-        pevSubmission.body.length > 0),
-      materialState: pevMaterialInflight ? "inflight" : "idle",
-      tokenEpoch: pevTokenEpoch,
-      confirmationSummary: pevConfirmations.map(function (entry) {
-        return {
-          artifactId: entry.artifactId,
-          evidenceId: entry.evidenceId,
-          id: entry.id,
-          status: entry.status,
-        };
-      }),
-    };
-  }
-
-  function renderPerEvidenceVerification(gap) {
-    if (!artifactEvidencePerEvidence) return;
-    var shapeError = validatePerEvidenceGap(gap);
-    if (shapeError) {
-      artifactEvidencePerEvidence.innerHTML =
-        '<div class="error-state pev-unavailable" data-pev-state="unavailable">' +
-        "<p>" + escHtml(shapeError) + "</p></div>";
-      return;
-    }
-    var manifest = gap.manifest;
-    var members = gap.members;
-    var evidence = gap.evidence;
-    var html = '<div class="pev-block" data-pev-block="1">';
-    html += '<p class="obs-note">Read-only per-evidence verification projection.</p>';
-
-    html += '<h5>Manifest slot</h5><dl data-pev-group="manifest">';
-    html += pevField("status", "manifest.status",
-      pevStatusHtml(manifest.status));
-    html += '<dt>Members verified</dt><dd data-pev-members-verified="1">' +
-      pevText(manifest.memberVerifiedCount) + " / " +
-      pevText(manifest.memberCount) + "</dd>";
-    html += "</dl>";
-    var manifestAdvanced = "";
-    manifestAdvanced += pevField("currentAttemptId", "manifest.currentAttemptId",
-      pevText(manifest.currentAttemptId));
-    manifestAdvanced += pevField("currentAttemptStatus",
-      "manifest.currentAttemptStatus",
-      pevText(manifest.currentAttemptStatus));
-    manifestAdvanced += pevField("signatureObjectSha256",
-      "manifest.signatureObjectSha256",
-      pevDigestHtml(manifest.signatureObjectSha256,
-        "manifest.signatureObjectSha256"));
-    manifestAdvanced += pevField("setDigest", "manifest.setDigest",
-      pevDigestHtml(manifest.setDigest, "manifest.setDigest"));
-    manifestAdvanced += pevField("setDigestVersion", "manifest.setDigestVersion",
-      pevText(manifest.setDigestVersion));
-    manifestAdvanced += pevField("memberCount", "manifest.memberCount",
-      pevText(manifest.memberCount));
-    manifestAdvanced += pevField("memberVerifiedCount",
-      "manifest.memberVerifiedCount",
-      pevText(manifest.memberVerifiedCount));
-    manifestAdvanced += pevField("denominator", "manifest.denominator",
-      pevText(manifest.denominator));
-    html += '<details class="pev-advanced" data-pev-advanced="manifest">' +
-      '<summary>Advanced details</summary><dl data-pev-group="manifest-advanced">' +
-      manifestAdvanced + "</dl></details>";
-
-    html += '<h5>Members</h5><dl data-pev-group="members-summary">';
-    html += pevField("total", "members.total", pevText(members.total));
-    html += pevField("denominator", "members.denominator",
-      pevText(members.denominator));
-    html += "</dl>";
-    var memberItems = members.items;
-    if (memberItems.length === 0) {
-      html += '<p class="pev-empty" data-pev-empty="members">空集合：' +
-        "members.items 为空（共 " + pevText(members.total) + " 个成员）</p>";
-    } else {
-      if (typeof members.total === "number" &&
-          memberItems.length < members.total) {
-        html += '<p class="pev-paging" data-pev-paging="members">已显示 ' +
-          pevText(memberItems.length) + " / 共 " +
-          pevText(members.total) + "</p>";
-      }
-      memberItems.forEach(function (rawItem, index) {
-        var item = (rawItem && typeof rawItem === "object" &&
-          !Array.isArray(rawItem)) ? rawItem : {};
-        var prefix = "members.items[" + index + "].";
-        html += '<details class="pev-row" open data-pev-row="member" ' +
-          'data-pev-row-index="' + index + '"><summary>Member ' +
-          (index + 1) + "</summary><dl>";
-        html += pevField("status", prefix + "status",
-          pevStatusHtml(item.status));
-        html += pevField("predicateType", prefix + "predicateType",
-          pevText(item.predicateType));
-        html += pevField("verifiedAt", prefix + "verifiedAt",
-          pevText(item.verifiedAt));
-        html += pevField("observedAt", prefix + "observedAt",
-          pevText(item.observedAt));
-        html += pevField("errorCode", prefix + "errorCode",
-          pevText(item.errorCode));
-        html += "</dl></details>";
-        var memberAdvanced = "";
-        memberAdvanced += pevField("producerId", prefix + "producerId",
-          pevText(item.producerId));
-        memberAdvanced += pevField("statementSha256", prefix + "statementSha256",
-          pevDigestHtml(item.statementSha256, prefix + "statementSha256"));
-        memberAdvanced += pevField("evidenceId", prefix + "evidenceId",
-          pevText(item.evidenceId, "未关联"));
-        html += '<details class="pev-advanced" data-pev-advanced="member:' +
-          index + '"><summary>Advanced details</summary><dl>' +
-          memberAdvanced + "</dl></details>";
-        html += pevActionBlockHtml(
-          "member", index, item, gap, eligibilityDraft.data);
-      });
-    }
-
-    var evidenceItems = [];
-    evidence.items.forEach(function (rawItem, index) {
-      if (rawItem && typeof rawItem === "object" &&
-          !Array.isArray(rawItem) && rawItem.producer === "crl-observation") {
-        return;
-      }
-      evidenceItems.push({ item: rawItem, index: index });
-    });
-    var hiddenCrlObservationCount =
-      evidence.items.length - evidenceItems.length;
-    html += "<h5>External evidence</h5>";
-    if (hiddenCrlObservationCount > 0) {
-      html += '<p class="obs-note" data-pev-external-hidden="' +
-        pevText(hiddenCrlObservationCount) + '">' +
-        "Showing " + pevText(evidenceItems.length) +
-        " non-CRL external candidate(s); " +
-        pevText(hiddenCrlObservationCount) +
-        " CRL observation candidate(s) are hidden here and listed under " +
-        "Members (candidateCount includes both).</p>";
-    }
-    if (evidenceItems.length === 0) {
-      var emptyEvidenceText = evidence.items.length === 0
-        ? "空集合：evidence.items 为空（共 " +
-          pevText(evidence.candidateCount) + " 个候选）"
-        : "当前没有非 CRL 外部证据。";
-      html += '<p class="pev-empty" data-pev-empty="evidence">' +
-        emptyEvidenceText + "</p>";
-    } else {
-      evidenceItems.forEach(function (entry, position) {
-        var rawItem = entry.item;
-        var index = entry.index;
-        var item = (rawItem && typeof rawItem === "object" &&
-          !Array.isArray(rawItem)) ? rawItem : {};
-        var prefix = "evidence.items[" + index + "].";
-        html += '<details class="pev-row" open data-pev-row="evidence" ' +
-          'data-pev-row-index="' + index + '"><summary>Evidence ' +
-          (position + 1) + "</summary><dl>";
-        html += pevField("status", prefix + "status",
-          pevStatusHtml(item.status));
-        html += pevField("predicateType", prefix + "predicateType",
-          pevText(item.predicateType));
-        html += pevField("producer", prefix + "producer",
-          pevText(item.producer));
-        html += pevField("statementSha256", prefix + "statementSha256",
-          pevDigestHtml(item.statementSha256, prefix + "statementSha256"));
-        html += pevField("signatureObjectSha256",
-          prefix + "signatureObjectSha256",
-          pevDigestHtml(
-            item.signatureObjectSha256, prefix + "signatureObjectSha256"));
-        html += pevField("attemptScope", prefix + "attemptScope",
-          pevText(item.attemptScope));
-        html += pevField("kind", prefix + "kind", pevText(item.kind));
-        html += pevField("currentAttemptId", prefix + "currentAttemptId",
-          pevText(item.currentAttemptId));
-        html += pevField("verifiedAt", prefix + "verifiedAt",
-          pevText(item.verifiedAt));
-        html += pevField("observedAt", prefix + "observedAt",
-          pevText(item.observedAt));
-        html += pevField("evidenceId", prefix + "evidenceId",
-          pevText(item.evidenceId, "未关联"));
-        html += pevField("errorCode", prefix + "errorCode",
-          pevText(item.errorCode));
-        html += pevField("setDigest", prefix + "setDigest",
-          pevDigestHtml(item.setDigest, prefix + "setDigest"));
-        html += "</dl></details>";
-        html += pevActionBlockHtml(
-          "evidence", index, item, gap, eligibilityDraft.data);
-      });
-    }
-
-    if (evidence.basisAvailable === false) {
-      html += '<p class="pev-basis-note" data-pev-basis-note="unavailable">' +
-        "当前 basis 不可用 (basisAvailable=false)</p>";
-    }
-    html += '<details class="pev-advanced" data-pev-advanced="summary">' +
-      '<summary>Summary (advanced)</summary><dl data-pev-group="summary">';
-    html += pevField("basisAvailable", "evidence.basisAvailable",
-      pevBasisHtml(evidence.basisAvailable));
-    html += pevField("candidateCount (incl. CRL observations)",
-      "evidence.candidateCount", pevText(evidence.candidateCount));
-    html += pevField("verifiedEvidenceCount",
-      "evidence.verifiedEvidenceCount",
-      pevText(evidence.verifiedEvidenceCount));
-    html += pevField("verifiedEvidenceSetDigest",
-      "evidence.verifiedEvidenceSetDigest",
-      pevDigestHtml(evidence.verifiedEvidenceSetDigest,
-        "evidence.verifiedEvidenceSetDigest"));
-    html += pevField("verifiedEvidenceSetDigestVersion",
-      "evidence.verifiedEvidenceSetDigestVersion",
-      pevText(evidence.verifiedEvidenceSetDigestVersion));
-    html += pevField("manifestVerifiedCount",
-      "evidence.manifestVerifiedCount",
-      pevText(evidence.manifestVerifiedCount));
-    html += pevField("manifestMemberVerifiedCount",
-      "evidence.manifestMemberVerifiedCount",
-      pevText(evidence.manifestMemberVerifiedCount, "不适用"));
-    html += pevField("manifestMemberCount",
-      "evidence.manifestMemberCount",
-      pevText(evidence.manifestMemberCount));
-    html += pevField("latestVerifiedObservedAt", "latestVerifiedObservedAt",
-      pevText(gap.latestVerifiedObservedAt));
-    html += pevField("latestObservedAt", "latestObservedAt",
-      pevText(gap.latestObservedAt));
-    html += "</dl></details>";
-    html += pevStatusAreaHtml();
-    html += "</div>";
-    artifactEvidencePerEvidence.innerHTML = html;
-  }
-
-  function pevMarkCopied(el) {
-    if (el && typeof el.setAttribute === "function") {
-      try {
-        el.setAttribute("data-pev-copied", "1");
-      } catch (e) { /* non-fatal */ }
-    }
-  }
-
-  function copyPerEvidenceValue(value, el) {
-    if (typeof navigator === "undefined" || !navigator.clipboard ||
-        typeof navigator.clipboard.writeText !== "function") {
-      return;
-    }
-    try {
-      var result = navigator.clipboard.writeText(value);
-      if (result && typeof result.then === "function") {
-        result.then(function () { pevMarkCopied(el); }, function () {});
-      } else {
-        pevMarkCopied(el);
-      }
-    } catch (e) { /* clipboard unavailable */ }
-  }
-
-  function handlePerEvidenceCopyClick(e) {
-    if (!artifactEvidencePerEvidence) return;
-    var btn = drillDownClosest(
-      e && e.target, artifactEvidencePerEvidence, "data-pev-copy");
-    if (!btn) return;
-    var value = btn.getAttribute("data-pev-copy");
-    if (typeof value !== "string" || !value) return;
-    if (e && e.preventDefault) e.preventDefault();
-    copyPerEvidenceValue(value, btn);
-  }
-
-  function handlePerEvidenceCopyKeydown(e) {
-    if (!e || !artifactEvidencePerEvidence) return;
-    if (e.key !== "Enter" && e.key !== " " && e.key !== "Spacebar") return;
-    var btn = drillDownClosest(
-      e.target, artifactEvidencePerEvidence, "data-pev-copy");
-    if (!btn) return;
-    var value = btn.getAttribute("data-pev-copy");
-    if (typeof value !== "string" || !value) return;
-    if (e.preventDefault) e.preventDefault();
-    copyPerEvidenceValue(value, btn);
-  }
-
-  function renderEvidenceOperations(data) {
-    if (!artifactEvidenceOperations) return;
-    var ops = data.operations || [];
-    var pendingActionKey = eligibilityDraft.submit
-      ? eligibilityDraft.submit.actionKey : null;
-    var html = "";
-    ops.forEach(function (op) {
-      if (op.operationType === "verify-artifact") return;
-      var rowHtml = '<div class="evidence-op-row" data-evidence-row="' +
-        escHtml(op.operationType) + '">';
-      rowHtml += "<h4>" + escHtml(G5_OPERATION_LABELS[op.operationType] ||
-                                  op.operationType) + "</h4>";
-      rowHtml += "<dl>";
-      rowHtml += "<dt>Eligibility</dt><dd>" +
-        badge(op.eligible ? "Eligible" : "Not eligible",
-              op.eligible ? "success" : "warning");
-      if (op.recommended) rowHtml += " " + badge("Recommended", "info");
-      rowHtml += "</dd>";
-      if (op.reasonCode) {
-        rowHtml += "<dt>Status</dt><dd><code>" + escHtml(op.reasonCode) + "</code>";
-        var explanation = g5ReasonCopy(op.reasonCode);
-        if (explanation) {
-          rowHtml += ' <span class="obs-note">' + escHtml(explanation) + "</span>";
-        }
-        rowHtml += "</dd>";
-      }
-      if (op.activeOperation) {
-        rowHtml += "<dt>Active operation</dt><dd>";
-        rowHtml += badge(operationStatusLabel(op.activeOperation.status) || "Active",
-                         operationStatusBadgeClass(op.activeOperation.status));
-        rowHtml += ' <code>' + escHtml(op.activeOperation.id) + "</code>";
-        rowHtml += "</dd>";
-      }
-      rowHtml += "</dl>";
-      rowHtml += renderEvidenceOperationAction(op, pendingActionKey);
-      rowHtml += "</div>";
-      html += rowHtml;
-    });
-    html += renderSyncEvidenceAction(data, pendingActionKey);
-    artifactEvidenceOperations.innerHTML = html;
-  }
-
-  // v0.1 scope-discovery-sync: repository-level "sync external evidence"
-  // action.  It is NOT one of the five G5 completion entries (the eligibility
-  // snapshot stays exactly five): it re-runs the repository's registry
-  // discovery to import newly published external evidence.  Disabled when the
-  // repository is not in scope or no Admin Token is connected.
-  function renderSyncEvidenceAction(data, pendingActionKey) {
-    var scope = (data && data.scope) || {};
-    var inScope = scope.effective === true;
-    var disabled = !!pendingActionKey || !adminTokenHas() || !inScope;
-    var label = "Sync evidence";
-    if (pendingActionKey === "sync-evidence") label = "In progress…";
-    var html = '<div class="evidence-op-row" data-evidence-row="sync-evidence">';
-    html += "<h4>Sync external evidence (registry import)</h4>";
-    html += '<p class="obs-note">Re-runs this repository&rsquo;s registry discovery to ' +
-      "import newly published external evidence (attestations, SBOM referrers). " +
-      "This is external evidence import, not CRL-generated evidence completion.</p>";
-    html += "<dl><dt>Eligibility</dt><dd>" +
-      badge(inScope ? "Repository in scope" : "Repository not in scope",
-            inScope ? "success" : "warning") + "</dd></dl>";
-    html += '<div class="form-actions">';
-    html += '<button type="button" class="btn" data-sync-evidence="1"' +
-      (disabled ? " disabled" : "") + ">" + escHtml(label) + "</button>";
-    html += "</div></div>";
-    return html;
-  }
-
-  function renderEvidenceOperationAction(op, pendingActionKey) {
-    var html = "";
-    if (op.activeOperation) {
-      return html; // Already active — no enqueue button.
-    }
-    if (!op.eligible) {
-      return html; // Disabled — the reason is shown above.
-    }
-    // While a submit is in flight, every action is disabled so a double click
-    // or a second action can never create an overlapping poller (G5-R3).
-    var disabled = !!pendingActionKey || !adminTokenHas();
-    var actionLabel = op.recommended ? "Run" : "Run again / Re-verify";
-    if (pendingActionKey !== null) {
-      actionLabel = "In progress…";
-    }
-    if (op.operationType === "verify-upstream") {
-      html += renderVerifyUpstreamFields(op, disabled);
-    }
-    html += '<div class="form-actions">';
-    html += '<button type="button" class="btn" data-evidence-op="' +
-      escHtml(op.operationType) + '"' +
-      (disabled ? " disabled" : "") + ">" + escHtml(actionLabel) +
-      "</button>";
-    html += "</div>";
-    return html;
-  }
-
-  // ---- Phase 2: verify-upstream registry selector + repository path ----
-  //
-  // The registry is only ever the stable option id returned by the server
-  // eligibility snapshot — never a URL/registry/host/header/credential typed
-  // by the user.  The repository path is an editable/read-only input whose
-  // server-side validator remains authoritative; the browser only applies a
-  // lightweight presentation check (design §10).
-
-  function resolveVerifyUpstreamSelected(options, draft) {
-    var selId = draft && draft.selectedId ? draft.selectedId : "";
-    if (selId) {
-      for (var i = 0; i < options.length; i++) {
-        if (options[i].id === selId) return options[i];
-      }
-    }
-    return null;
-  }
-
-  function verifyUpstreamPathValue(selected, op, draft) {
-    if (selected && selected.repositoryMode === "fixed") {
-      // Fixed entries always show the configured path, read-only.
-      return (selected.fixedRepositoryPath || "");
-    }
-    if (draft && draft.repositoryPath !== null &&
-        draft.repositoryPath !== undefined) {
-      return draft.repositoryPath;
-    }
-    // User-declared (or no selection yet): suggest the server's default.
-    return op.defaultRepositoryPath || "";
-  }
-
-  // Presentation-only lightweight syntax check — never a security boundary.
-  // The server shared validator is authoritative for every decision.
-  function lightRepositoryPathError(value) {
-    if (!value) return "An upstream repository path is required.";
-    if (value.length > 512) {
-      return "The upstream repository path is too long.";
-    }
-    if (value !== value.trim()) {
-      return "The upstream repository path must not have leading or trailing whitespace.";
-    }
-    if (/[A-Z]/.test(value)) {
-      return "The upstream repository path must be lowercase.";
-    }
-    if (/\s/.test(value)) {
-      return "The upstream repository path must not contain whitespace.";
-    }
-    if (/\\/.test(value) || /%/.test(value) || /[\[\]@:]/.test(value) ||
-        /:\/\//.test(value)) {
-      return "The upstream repository path must be a plain repository path " +
-        "(no registry, tag, digest, userinfo or URL).";
-    }
-    if (value[0] === "/" || value[value.length - 1] === "/" ||
-        value.indexOf("//") !== -1) {
-      return "The upstream repository path must not have leading/trailing " +
-        "or repeated slashes.";
-    }
-    return null;
-  }
-
-  function renderVerifyUpstreamFields(op, disabled) {
-    var options = op.upstreamOptions || [];
-    if (!options.length) return "";
-    var draft = eligibilityDraft.upstream || {};
-    var selected = resolveVerifyUpstreamSelected(options, draft);
-    var isFixed = !!(selected && selected.repositoryMode === "fixed");
-    var pathValue = verifyUpstreamPathValue(selected, op, draft);
-    var fieldError = draft.fieldError || null;
-    var html = "";
-    html += '<div class="form-field"><label for="evidence-upstream-' +
-      escHtml(op.operationType) + '">Trusted registry (required)</label>';
-    html += '<select data-evidence-upstream="' + escHtml(op.operationType) + '"' +
-      (disabled ? " disabled" : "") + '>';
-    html += '<option value="">Choose a trusted registry&hellip;</option>';
-    options.forEach(function (o) {
-      html += '<option value="' + escHtml(o.id) + '"' +
-        (selected && selected.id === o.id ? " selected" : "") + ">" +
-        escHtml(o.id) + "</option>";
-    });
-    html += "</select></div>";
-    html += '<div class="form-field"><label for="evidence-path-' +
-      escHtml(op.operationType) + '">Upstream repository path</label>';
-    html += '<input type="text" data-evidence-path="' + escHtml(op.operationType) +
-      '" maxlength="512" autocomplete="off" autocapitalize="none" ' +
-      'spellcheck="false" value="' + escHtml(pathValue) + '"' +
-      (disabled || isFixed ? " disabled" : "") + ">";
-    html += '<p class="obs-note">Suggested from the Harbor repository name. ' +
-      "Confirm or edit it; the suggestion is not trusted until digest " +
-      "verification succeeds.</p>";
-    if (fieldError) {
-      html += '<p class="form-error" data-evidence-field-error="' +
-        escHtml(op.operationType) + '">' + escHtml(fieldError) + "</p>";
-    }
-    html += "</div>";
-    return html;
-  }
-
-  // Update the verify-upstream draft from the live DOM before a submit or a
-  // change event, so the draft is the single source that survives re-renders.
-  // A fixed option's path is derived from the option (read-only), so the
-  // editable draft path is only captured for user-declared selections AND only
-  // while the input is actually editable — a disabled input still showing the
-  // fixed path of the previous selection must never overwrite the user's typed
-  // draft when switching back to user-declared (design §10.4/§10.8).
-  function syncVerifyUpstreamDraft(row, op) {
-    if (!eligibilityDraft.upstream) eligibilityDraft.upstream = {};
-    var sel = row ? row.querySelector("[data-evidence-upstream]") : null;
-    var input = row ? row.querySelector("[data-evidence-path]") : null;
-    if (sel) eligibilityDraft.upstream.selectedId = sel.value || "";
-    var selected = resolveVerifyUpstreamSelected(
-      op ? op.upstreamOptions || [] : [], eligibilityDraft.upstream);
-    var isFixed = !!(selected && selected.repositoryMode === "fixed");
-    if (input && !isFixed && !input.disabled) {
-      eligibilityDraft.upstream.repositoryPath = input.value || "";
-    }
-    eligibilityDraft.upstream.fieldError = null;
-  }
-
-  function clearVerifyUpstreamIdempotencyKeys() {
-    eligibilityDraft.idempotencyKeys = {};
   }
 
   function buildEvidenceCompletionPayload(operationType, artifact, upstreamId, repositoryPath) {
@@ -3604,252 +2692,6 @@
       if (repositoryPath) payload.repositoryPath = repositoryPath;
     }
     return payload;
-  }
-
-  function submitEvidenceCompletionOperation(operationType, upstreamId, repositoryPath) {
-    if (!adminTokenHas()) {
-      renderEvidenceStatusError("Connect the admin token first.");
-      return;
-    }
-    var data = eligibilityDraft.data;
-    var art = data && data.artifact;
-    if (!data || !art || validateEligibilitySnapshot(data)) {
-      renderEvidenceStatusError(
-        "The eligibility snapshot is invalid or stale; please reopen the panel.");
-      return;
-    }
-    // Phase 2: the action identity includes the final repository path so a
-    // path edit generates a fresh idempotency key (design §10.8) while an
-    // unchanged-payload retry after an uncertain outcome reuses the same key.
-    var actionKey = operationType + ":" + (upstreamId || "") + ":" +
-      (repositoryPath || "");
-    // Same action already in flight — never double-enqueue (G5-R3).  A
-    // deliberately different action stops the previous poller below.
-    if (eligibilityDraft.submit && eligibilityDraft.submit.actionKey === actionKey) {
-      return;
-    }
-    // A new explicit action stops any prior poller/timer for this panel.
-    stopEligibilityPolling();
-    var seq = nextSubmitSeq();
-    var key = eligibilityDraft.idempotencyKeys[actionKey] || generateIdempotencyKey();
-    eligibilityDraft.idempotencyKeys[actionKey] = key;
-    var payload = buildEvidenceCompletionPayload(
-      operationType, art, upstreamId, repositoryPath);
-    var submit = {
-      seq: seq,
-      generation: eligibilityDraft.generation,
-      artifactId: art.id,
-      operationType: operationType,
-      upstreamId: upstreamId || null,
-      repositoryPath: repositoryPath || null,
-      actionKey: actionKey,
-      key: key,
-      payload: JSON.stringify(payload),
-    };
-    eligibilityDraft.submit = submit;
-    renderEvidenceOperations(data);
-    if (artifactEvidenceStatus) artifactEvidenceStatus.innerHTML = "";
-    submitOperation(payload, { idempotencyKey: key }).then(function (result) {
-      if (!isSubmitCurrent(submit)) return;
-      eligibilityDraft.idempotencyKeys[actionKey] = null;
-      trackEvidenceCompletionOperation(result.operation, submit);
-    }).catch(function (err) {
-      if (!isSubmitCurrent(submit)) return;
-      eligibilityDraft.submit = null;
-      // A definitive 4xx is a server rejection of THIS payload (e.g. a
-      // repository_path_* or upstream_fixed_repository_mismatch field error):
-      // keep the draft, show a sanitized field hint and let the user correct
-      // it.  Anything else is an uncertain outcome — reuse the same key on a
-      // retry and never silently double-enqueue.
-      var definite = err && typeof err.status === "number" &&
-        err.status >= 400 && err.status < 500;
-      eligibilityDraft.idempotencyKeys[actionKey] = key;
-      if (definite && operationType === "verify-upstream") {
-        renderVerifyUpstreamServerFieldError(err);
-      } else if (definite) {
-        renderEvidenceOperations(eligibilityDraft.data);
-        renderEvidenceStatusError(operationErrorCopy(err.code) || err.message, err);
-      } else {
-        renderEvidenceOperations(eligibilityDraft.data);
-        renderEvidenceStatusError(
-          "The result is uncertain. Retry reuses the same idempotency key.", err);
-      }
-    });
-  }
-
-  // v0.1 scope-discovery-sync: enqueue one repository-level follow Operation
-  // that re-imports external evidence.  A fresh Idempotency-Key is generated
-  // for each explicit action; an uncertain-outcome retry reuses the SAME key
-  // so the server collapses it to one Operation.  The request body is empty —
-  // the server derives adapter/application from the authoritative scope row.
-  function submitSyncEvidence() {
-    if (!adminTokenHas()) {
-      renderEvidenceStatusError("Connect the admin token first.");
-      return;
-    }
-    var data = eligibilityDraft.data;
-    var art = data && data.artifact;
-    if (!data || !art || validateEligibilitySnapshot(data)) {
-      renderEvidenceStatusError(
-        "The eligibility snapshot is invalid or stale; please reopen the panel.");
-      return;
-    }
-    if (!data.scope || data.scope.effective !== true) {
-      renderEvidenceStatusError("The artifact repository is not in scope.");
-      return;
-    }
-    var actionKey = "sync-evidence";
-    if (eligibilityDraft.submit && eligibilityDraft.submit.actionKey === actionKey) {
-      return;
-    }
-    stopEligibilityPolling();
-    var seq = nextSubmitSeq();
-    var key = eligibilityDraft.idempotencyKeys[actionKey] || generateIdempotencyKey();
-    eligibilityDraft.idempotencyKeys[actionKey] = key;
-    var submit = {
-      seq: seq,
-      generation: eligibilityDraft.generation,
-      artifactId: art.id,
-      operationType: actionKey,
-      actionKey: actionKey,
-      key: key,
-    };
-    eligibilityDraft.submit = submit;
-    renderEvidenceOperations(data);
-    if (artifactEvidenceStatus) artifactEvidenceStatus.innerHTML = "";
-    adminFetchJSON("/api/v1/artifacts/" + encodeURIComponent(String(art.id)) +
-                   "/sync-evidence", "POST", {}, { idempotencyKey: key })
-      .then(function (result) {
-        if (!isSubmitCurrent(submit)) return;
-        eligibilityDraft.idempotencyKeys[actionKey] = null;
-        trackEvidenceCompletionOperation(result.data, submit);
-      })
-      .catch(function (err) {
-        if (!isSubmitCurrent(submit)) return;
-        eligibilityDraft.submit = null;
-        eligibilityDraft.idempotencyKeys[actionKey] = key;
-        renderEvidenceOperations(eligibilityDraft.data);
-        var definite = err && typeof err.status === "number" &&
-          err.status >= 400 && err.status < 500;
-        if (definite) {
-          renderEvidenceStatusError(
-            operationErrorCopy(err.code) || err.message, err);
-        } else {
-          renderEvidenceStatusError(
-            "The result is uncertain. Retry reuses the same idempotency key.", err);
-        }
-      });
-  }
-
-  // Phase 2: show a stable, sanitized field-level hint under the repository
-  // path input and preserve the selector + path draft so the user can correct
-  // it (design §10.7).  The server error message never echoes the raw input.
-  function renderVerifyUpstreamServerFieldError(err) {
-    var copy = repositoryPathErrorCopy(err.code);
-    if (!eligibilityDraft.upstream) eligibilityDraft.upstream = {};
-    eligibilityDraft.upstream.fieldError = copy ||
-      (err.message ? String(err.message) : "The server rejected this request.");
-    renderEvidenceOperations(eligibilityDraft.data);
-    if (artifactEvidenceStatus) artifactEvidenceStatus.innerHTML = "";
-  }
-
-  function repositoryPathErrorCopy(code) {
-    var copy = {
-      repository_path_required:
-        "An upstream repository path is required for this registry.",
-      repository_path_invalid_type:
-        "The upstream repository path must be a string.",
-      repository_path_too_long:
-        "The upstream repository path exceeds the maximum length.",
-      repository_path_too_many_segments:
-        "The upstream repository path has too many segments.",
-      repository_path_invalid_segment:
-        "The upstream repository path contains an invalid segment.",
-      repository_path_not_lowercase:
-        "The upstream repository path must be lowercase.",
-      repository_path_control_character:
-        "The upstream repository path contains whitespace or control characters.",
-      repository_path_uri_forbidden:
-        "The upstream repository path must be a plain repository path.",
-      repository_path_registry_prefix_forbidden:
-        "The upstream repository path must not repeat the registry host.",
-      repository_path_tag_forbidden:
-        "The upstream repository path must not contain a tag.",
-      repository_path_digest_forbidden:
-        "The upstream repository path must not contain a digest.",
-      upstream_fixed_repository_mismatch:
-        "The repository path must exactly equal the configured fixed repository.",
-    };
-    return copy[code] || null;
-  }
-
-  function trackEvidenceCompletionOperation(operation, submit) {
-    if (!isSubmitCurrent(submit)) return;
-    if (!artifactEvidenceStatus) return;
-    if (isOperationTerminal(operation.status)) {
-      artifactEvidenceStatus.innerHTML = renderOperationStatus(operation);
-      reloadEligibilityForArtifact(
-        submit.artifactId, submit.generation, submit.seq);
-      return;
-    }
-    eligibilityDraft.polling = trackOperation(operation, artifactEvidenceStatus, {
-      onUpdate: function (op) {
-        if (!isSubmitCurrent(submit)) return;
-        artifactEvidenceStatus.innerHTML = renderOperationStatus(op);
-      },
-      onDone: function (op) {
-        if (!isSubmitCurrent(submit)) return;
-        // Render the ACTUAL terminal operation, never the initial queued
-        // snapshot.
-        artifactEvidenceStatus.innerHTML = renderOperationStatus(op);
-        reloadEligibilityForArtifact(
-          submit.artifactId, submit.generation, submit.seq);
-      },
-      onTimeout: function () {
-        if (!isSubmitCurrent(submit)) return;
-        artifactEvidenceStatus.innerHTML = renderOperationStatusUnknown(operation);
-        eligibilityDraft.submit = null;
-        renderEvidenceOperations(eligibilityDraft.data);
-      },
-      onInvalid: function () {
-        if (!isSubmitCurrent(submit)) return;
-        artifactEvidenceStatus.innerHTML = renderOperationStatusUnknown(operation);
-        eligibilityDraft.submit = null;
-        renderEvidenceOperations(eligibilityDraft.data);
-      },
-    });
-  }
-
-  function reloadEligibilityForArtifact(artifactId, gen, seq) {
-    if (!artifactId) return;
-    fetchJSON("/api/v1/artifacts/" + encodeURIComponent(String(artifactId)) +
-              "/operation-eligibility")
-      .then(function (data) {
-        if (!isEligibilityCurrent(gen)) return;
-        if (eligibilityDraft.submit && eligibilityDraft.submit.seq !== seq) return;
-        if (eligibilityDraft.artifactId !== artifactId) return;
-        eligibilityDraft.data = data;
-        eligibilityDraft.submit = null;
-        renderEvidenceCompletionPanel(data);
-      })
-      .catch(function () {
-        // Terminal outcome reload is best-effort; re-enable the actions.
-        if (!isEligibilityCurrent(gen)) return;
-        eligibilityDraft.submit = null;
-        renderEvidenceOperations(eligibilityDraft.data);
-      });
-  }
-
-  // G5-R7: re-render the G5 action buttons when the Admin Token session
-  // changes (Connect/Disconnect) — no Token is ever written back to the DOM.
-  function refreshEvidenceAdminState() {
-    if (!eligibilityDraft.artifactId || !eligibilityDraft.data) {
-      updateAebToolbar();
-      return;
-    }
-    if (eligibilityDraft.submit) return; // an action is in flight — keep state
-    renderEvidenceOperations(eligibilityDraft.data);
-    updateAebToolbar();
   }
 
   // ---- Artifact Evidence Batch Completion (Phase C) -----------------------
@@ -4416,9 +3258,6 @@
   if (artifactOriginPathsBack && artifactOriginPathsBack.addEventListener) {
     artifactOriginPathsBack.addEventListener("click", backToArtifactsList);
   }
-  // Browser Back/Forward must drive the same single production close/open
-  // path.  No-op in the Node test sandbox (window.addEventListener absent),
-  // where the History API is unavailable anyway.
   if (typeof window !== "undefined" && window.addEventListener) {
     window.addEventListener("popstate", handlePopState);
   }
@@ -4446,119 +3285,6 @@
       openArtifactEvidenceCompletion(artifactId);
     });
   }
-  if (artifactEvidenceOperations && artifactEvidenceOperations.addEventListener) {
-    artifactEvidenceOperations.addEventListener("click", function (e) {
-      var t = e.target;
-      var syncBtn = drillDownClosest(t, artifactEvidenceOperations, "data-sync-evidence");
-      if (syncBtn) {
-        submitSyncEvidence();
-        return;
-      }
-      var btn = drillDownClosest(t, artifactEvidenceOperations, "data-evidence-op");
-      if (!btn) return;
-      var opType = btn.getAttribute("data-evidence-op");
-      if (G5_OPERATION_TYPES.indexOf(opType) === -1) return;
-      var upstreamId = null;
-      var repositoryPath = null;
-      if (opType === "verify-upstream") {
-        var row = drillDownClosest(t, artifactEvidenceOperations, "data-evidence-row");
-        var sel = row ? row.querySelector("[data-evidence-upstream]") : null;
-        upstreamId = sel ? sel.value : "";
-        if (!upstreamId) {
-          if (artifactEvidenceStatus) {
-            artifactEvidenceStatus.innerHTML =
-              '<div class="error-state"><p>Choose a trusted upstream first.</p></div>';
-          }
-          return;
-        }
-        var op = null;
-        var ops = eligibilityDraft.data && eligibilityDraft.data.operations;
-        if (ops) {
-          for (var i = 0; i < ops.length; i++) {
-            if (ops[i].operationType === opType) op = ops[i];
-          }
-        }
-        var selected = resolveVerifyUpstreamSelected(op ? op.upstreamOptions || [] : [], {
-          selectedId: upstreamId,
-        });
-        var pathInput = row ? row.querySelector("[data-evidence-path]") : null;
-        repositoryPath = pathInput ? pathInput.value : "";
-        // Sync the draft so re-renders preserve the selector + path.
-        syncVerifyUpstreamDraft(row, op);
-        var requiresPath = !!(selected && selected.repositoryMode === "user-declared");
-        if (requiresPath) {
-          var localError = lightRepositoryPathError(repositoryPath);
-          if (localError) {
-            if (!eligibilityDraft.upstream) eligibilityDraft.upstream = {};
-            eligibilityDraft.upstream.fieldError = localError;
-            renderEvidenceOperations(eligibilityDraft.data);
-            if (artifactEvidenceStatus) artifactEvidenceStatus.innerHTML = "";
-            return;
-          }
-        }
-      }
-      submitEvidenceCompletionOperation(opType, upstreamId, repositoryPath);
-    });
-    function verifyUpstreamOperation() {
-      var ops = eligibilityDraft.data && eligibilityDraft.data.operations;
-      if (!ops) return null;
-      for (var i = 0; i < ops.length; i++) {
-        if (ops[i].operationType === "verify-upstream") return ops[i];
-      }
-      return null;
-    }
-
-    // Registry selector change: switching fixed/user-declared may change the
-    // path field's editable/read-only state, so the row is re-rendered (the
-    // draft preserves the selection + path).  Idempotency keys are cleared
-    // (design §10.8).  A redraw is acceptable here because the select already
-    // holds the focus.
-    function onVerifyUpstreamRegistryChange(e) {
-      var t = e.target;
-      if (!t || !t.getAttribute ||
-          t.getAttribute("data-evidence-upstream") === null) return;
-      if (eligibilityDraft.submit) return; // keep state during an in-flight submit
-      var row = drillDownClosest(t, artifactEvidenceOperations, "data-evidence-row");
-      syncVerifyUpstreamDraft(row, verifyUpstreamOperation());
-      clearVerifyUpstreamIdempotencyKeys();
-      renderEvidenceOperations(eligibilityDraft.data);
-    }
-
-    // Path input/change: update the draft IN PLACE and clear the old key and
-    // any stale field hint.  The input node is never rebuilt — a redraw would
-    // destroy the element and drop focus/cursor on every keystroke.  A fixed
-    // (read-only) path can never be user-edited, so it is never drafted.
-    function onVerifyUpstreamPathInput(e) {
-      var t = e.target;
-      if (!t || !t.getAttribute ||
-          t.getAttribute("data-evidence-path") === null) return;
-      if (eligibilityDraft.submit) return; // keep state during an in-flight submit
-      var op = verifyUpstreamOperation();
-      var selId = eligibilityDraft.upstream ? eligibilityDraft.upstream.selectedId : "";
-      var selected = resolveVerifyUpstreamSelected(
-        op ? op.upstreamOptions || [] : [], { selectedId: selId });
-      if (selected && selected.repositoryMode === "fixed") return;
-      if (!eligibilityDraft.upstream) eligibilityDraft.upstream = {};
-      eligibilityDraft.upstream.repositoryPath = t.value || "";
-      eligibilityDraft.upstream.fieldError = null;
-      var row = drillDownClosest(t, artifactEvidenceOperations, "data-evidence-row");
-      if (row) {
-        var hint = row.querySelector("[data-evidence-field-error]");
-        if (hint && hint.parentNode) hint.parentNode.removeChild(hint);
-      }
-      clearVerifyUpstreamIdempotencyKeys();
-    }
-    artifactEvidenceOperations.addEventListener("change", onVerifyUpstreamRegistryChange);
-    artifactEvidenceOperations.addEventListener("change", onVerifyUpstreamPathInput);
-    artifactEvidenceOperations.addEventListener("input", onVerifyUpstreamPathInput);
-  }
-  if (artifactEvidencePerEvidence && artifactEvidencePerEvidence.addEventListener) {
-    artifactEvidencePerEvidence.addEventListener("click", handlePerEvidenceCopyClick);
-    artifactEvidencePerEvidence.addEventListener("keydown", handlePerEvidenceCopyKeydown);
-    artifactEvidencePerEvidence.addEventListener("click", handlePerEvidenceActionClick);
-    artifactEvidencePerEvidence.addEventListener("keydown", handlePerEvidenceActionKeydown);
-  }
-
   // ---- sync status page -------------------------------------------------
 
   function loadSyncStatus() {
@@ -4661,6 +3387,11 @@
   if (artifactSearch) {
     artifactSearch.addEventListener("input", function () {
       clearTimeout(artifactTimer);
+      artifactListGeneration++;
+      artifactsListPending = true;
+      artifactsCache = [];
+      clearAssessmentSummaries();
+      artifactsList.innerHTML = '<div class="empty-state"><p>Loading&hellip;</p></div>';
       artifactTimer = setTimeout(function () {
         loadArtifacts(artifactSearch.value.trim() || null);
       }, 300);
@@ -4757,9 +3488,7 @@
       if (adminTokenClearButton) adminTokenClearButton.className = "btn";
       if (adminTokenSetButton) adminTokenSetButton.className = "btn hidden";
       if (adminTokenStatus) adminTokenStatus.textContent = "Connected. Token kept in memory.";
-      // G5-R7: re-render the G5 action buttons so a connected admin can
-      // submit without closing/reopening the panel.
-      refreshEvidenceAdminState();
+      updateAebToolbar();
     });
   }
   if (adminTokenClearButton && adminTokenClearButton.addEventListener) {
@@ -4769,9 +3498,7 @@
       if (adminTokenSetButton) adminTokenSetButton.className = "btn";
       if (adminTokenClearButton) adminTokenClearButton.className = "btn hidden";
       if (adminTokenStatus) adminTokenStatus.textContent = "Disconnected. Token cleared.";
-      // G5-R7: re-render so the enabled buttons become disabled (submit guard
-      // stays as the final authority).
-      refreshEvidenceAdminState();
+      updateAebToolbar();
     });
   }
 
@@ -5475,26 +4202,12 @@
 
   // ---- init -------------------------------------------------------------
 
-  if (typeof window !== "undefined" && window.addEventListener) {
+
+  if (window.addEventListener) {
     window.addEventListener("beforeunload", function (event) {
-      var pendingActive = !!(pevSubmission &&
-        (pevSubmission.state === "post_inflight" ||
-         pevSubmission.state === "uncertain"));
-      if (!pendingActive && !pevMaterialInflight) return;
-      if (event && typeof event.preventDefault === "function") {
-        event.preventDefault();
-      }
-      if (event) {
-        event.returnValue =
-          "An unconfirmed verification request will not be recovered.";
-      }
-    });
-    window.addEventListener("unload", function () {
-      stopPevPolling();
-      pevSubmission = null;
-      releasePevMaterial();
-      pevConfirmations = [];
-      pevNotice = null;
+      if (!assessmentSubmissions.size) return;
+      event.preventDefault();
+      event.returnValue = true;
     });
   }
 
@@ -5586,30 +4299,9 @@
       // the actual save/load/submit flows instead of copying any logic.
       adminFetchJSON: adminFetchJSON,
       validateProfileClient: validateProfileClient,
-      // Phase G5 — Artifact Evidence Completion UI helpers (pure + render +
-      // real event-flow entry points).
       isValidArtifactId: isValidArtifactId,
-      G5_OPERATION_TYPES: G5_OPERATION_TYPES,
-      G5_OPERATION_LABELS: G5_OPERATION_LABELS,
-      G5_GAP_LABELS: G5_GAP_LABELS,
-      g5ReasonCopy: g5ReasonCopy,
-      g5GapStatusLabel: g5GapStatusLabel,
-      g5GapStatusBadgeClass: g5GapStatusBadgeClass,
-      validateEligibilitySnapshot: validateEligibilitySnapshot,
-      renderEvidenceIdentity: renderEvidenceIdentity,
-      renderEvidenceScope: renderEvidenceScope,
-      renderEvidenceGaps: renderEvidenceGaps,
-      renderPerEvidenceVerification: renderPerEvidenceVerification,
-      pevDebugState: pevDebugState,
-      renderEvidenceOperations: renderEvidenceOperations,
-      renderEvidenceOperationAction: renderEvidenceOperationAction,
-      renderSyncEvidenceAction: renderSyncEvidenceAction,
-      buildEvidenceCompletionPayload: buildEvidenceCompletionPayload,
       openArtifactEvidenceCompletion: openArtifactEvidenceCompletion,
       backToArtifactsList: backToArtifactsList,
-      submitEvidenceCompletionOperation: submitEvidenceCompletionOperation,
-      submitSyncEvidence: submitSyncEvidence,
-      refreshEvidenceAdminState: refreshEvidenceAdminState,
       // Artifact Evidence Batch Completion (Phase C) helpers (pure + event
       // flow) — used by the Node test sandbox.
       aebSelectionHas: aebSelectionHas,

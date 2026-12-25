@@ -173,6 +173,8 @@ _BATCH_CONSUMER_MODULES = (
 # preview-path planner/eligibility); the coordinator is Worker-side only.
 _READ_ONLY_CONSUMER_MODULES = (
     "api.py",
+    "assessment/actions.py",
+    "assessment/http.py",
     "artifact_evidence_batch_planner.py",
     "operation_eligibility.py",
 )
@@ -254,6 +256,17 @@ EXPECTED_CONFIG_CONSUMER_ATTRS_BY_MODULE: dict[str, tuple[str, ...]] = {
         "ops_enabled",
         "ops_refresh_crl_evidence_gate_open",
         "ops_signing_enabled",
+    ),
+    "assessment/actions.py": (
+        "ops_allow_tool_operations",
+        "ops_allowed_operation_types",
+        "ops_enabled",
+        "ops_signing_enabled",
+    ),
+    "assessment/http.py": (
+        "trusted_upstream_options_for_repository",
+        "trusted_upstreams",
+        "trusted_vendors",
     ),
     "per_evidence_verification.py": (
         "expected_precise_policy_digest",
@@ -440,6 +453,13 @@ EXPECTED_CONFIG_RECEIVER_FUNCTIONS_BY_MODULE: dict[str, tuple[str, ...]] = {
         "_scope_status",
         "compute_batch_plan",
     ),
+    "assessment/actions.py": (
+        "_common_gate",
+        "_gate",
+        "_project",
+        "project_actions",
+    ),
+    "assessment/http.py": ("_load_detail",),
     "per_evidence_verification.py": (
         "expected_basis_from_config",
     ),

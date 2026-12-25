@@ -672,6 +672,13 @@ class _Handler(ReadDeadlineHandlerMixin, BaseHTTPRequestHandler):
         raw_path = self.path.split("?")[0]
         path = raw_path.rstrip("/") or "/"
 
+        if path == "/api/v1/artifact-assessment-summaries" or (
+            path.startswith(_ARTIFACTS_SUB_ROUTES_PREFIX) and path.endswith("/assessment")
+        ):
+            from .assessment.http import dispatch
+            if dispatch(self, method, path, _expected_basis_for_attestation(self.config)):
+                return
+
         # Sub-routes of /api/v1/operations/ allow POST for cancel.
         # Check this before the exact-path lookup so
         # /api/v1/operations/{id}/cancel bypasses _FALLBACK_ALLOWED.
@@ -4291,6 +4298,7 @@ class _Handler(ReadDeadlineHandlerMixin, BaseHTTPRequestHandler):
 
     def _json_response(self, status: int, obj: Any, body: bool,
                        *, raw: bytes | None = None,
+                       headers: dict[str, str] | None = None,
                        deadline_at: float | None = None) -> None:
         if raw is None:
             raw = _json_bytes(obj)
@@ -4298,6 +4306,8 @@ class _Handler(ReadDeadlineHandlerMixin, BaseHTTPRequestHandler):
         self.send_response(status)
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Content-Length", str(len(raw)))
+        for name, value in (headers or {}).items():
+            self.send_header(name, value)
         self._security_headers()
         self._apply_write_deadline(deadline_at)
         self.end_headers()

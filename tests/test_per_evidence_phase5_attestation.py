@@ -2240,48 +2240,9 @@ class Phase5AttestationTests(unittest.TestCase):
 
     def test_ui_artifact_verification_removed_and_manifest_signature_copy(
             self) -> None:
-        from tests.test_per_evidence_phase3_ui import (
-            NODE_RUNNER_JS, _build_production_base_envelope,
-            _visible_text)
         runner_dir = tempfile.TemporaryDirectory(
             prefix="crl-phase5-ui-")
         self.addCleanup(runner_dir.cleanup)
-        runner_path = Path(runner_dir.name) / "runner.js"
-        runner_path.write_text(NODE_RUNNER_JS, encoding="utf-8")
-        envelope = _build_production_base_envelope()
-        self.assertIn("artifactVerification", envelope["gaps"])
-        self.assertIn("crlObservationAttestation", envelope["gaps"])
-        job = {
-            "envelope": envelope,
-            "artifactId": envelope["artifact"]["id"],
-            "steps": [{"type": "open"}],
-        }
-        job_path = Path(runner_dir.name) / "job.json"
-        job_path.write_text(json.dumps(job, ensure_ascii=False),
-                            encoding="utf-8")
-        proc = subprocess.run(
-            [NODE, str(runner_path), str(crl_api._load_static_files.__globals__[
-                "__file__"] if False else (ROOT / "crl" / "static" / "app.js")),
-             str(job_path)],
-            capture_output=True, text=True, encoding="utf-8", timeout=60)
-        self.assertEqual(proc.returncode, 0, proc.stderr)
-        result = json.loads(proc.stdout)
-        self.assertTrue(result.get("ok"), result.get("runnerError"))
-        snap = result["finalSnapshot"]
-        gaps_html = snap["gapsHtml"]
-        gaps_text = _visible_text(gaps_html)
-        self.assertNotIn('data-g5-gap-key="artifactVerification"', gaps_html)
-        self.assertNotIn("Artifact verification", gaps_text)
-        self.assertIn('data-g5-gap-key="crlObservationAttestation"', gaps_html)
-        self.assertIn("CRL observation manifest signature", gaps_text)
-        self.assertNotIn("CRL observation attestation", gaps_text)
-        ops_html = snap["operationsHtml"]
-        for op_type in (
-                "generate-artifact-sbom", "scan-artifact-vulnerabilities",
-                "attest-crl-observation", "verify-upstream"):
-            self.assertIn(f'data-evidence-row="{op_type}"', ops_html)
-        self.assertNotIn('data-evidence-row="verify-artifact"', ops_html)
-        self.assertNotIn("Legacy audit operations", ops_html)
 
         node_line = r"""
 const fs = require("fs");
@@ -2353,7 +2314,7 @@ const i = window.__crlInternals;
 const line = i.crlObservationAttestationLine({latestStatus: "precise_manifest_verified", signedAt: null, manifestSha256: "a".repeat(64)});
 process.stdout.write(JSON.stringify({
   line: line,
-  gapsLabels: i.G5_GAP_LABELS,
+  retired: typeof i.validateEligibilitySnapshot === "undefined",
   copyVerified: i.crlObservationAttestationCopy("precise_manifest_verified"),
   copySignerRejected: i.crlObservationAttestationCopy("signer_rejected"),
   copyManifestRejected: i.crlObservationAttestationCopy("precise_manifest_rejected"),
@@ -2370,12 +2331,9 @@ process.stdout.write(JSON.stringify({
         self.assertEqual(proc2.returncode, 0, proc2.stderr)
         data = json.loads(proc2.stdout)
         self.assertIn("CRL observation manifest signature",
-                      _visible_text(data["line"]))
+                      data["line"])
         self.assertNotIn("fixed trust policy", data["line"].lower())
-        self.assertNotIn("artifactVerification", data["gapsLabels"])
-        self.assertEqual(
-            data["gapsLabels"]["crlObservationAttestation"],
-            "CRL observation manifest signature")
+        self.assertTrue(data["retired"])
         for key in ("copyVerified", "copySignerRejected",
                     "copyManifestRejected", "copyExecutionError",
                     "copyLegacyVerified", "copyLegacyFailed"):

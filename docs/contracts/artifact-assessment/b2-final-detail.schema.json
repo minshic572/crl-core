@@ -1,0 +1,353 @@
+{
+  "$defs": {
+    "actions": {
+      "additionalProperties": false,
+      "properties": {
+        "items": {
+          "items": false,
+          "maxItems": 4,
+          "minItems": 4,
+          "prefixItems": [
+            {
+              "additionalProperties": false,
+              "properties": {
+                "actionType": {
+                  "const": "generate-artifact-sbom"
+                },
+                "cause": {
+                  "$ref": "#/$defs/cause"
+                },
+                "fillable": {
+                  "type": "boolean"
+                },
+                "inFlight": {
+                  "$ref": "#/$defs/inFlight"
+                },
+                "qualified": {
+                  "type": "boolean"
+                },
+                "suggested": {
+                  "type": "boolean"
+                }
+              },
+              "required": [
+                "actionType",
+                "fillable",
+                "qualified",
+                "suggested",
+                "cause",
+                "inFlight"
+              ],
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
+              "properties": {
+                "actionType": {
+                  "const": "scan-artifact-vulnerabilities"
+                },
+                "cause": {
+                  "$ref": "#/$defs/cause"
+                },
+                "fillable": {
+                  "type": "boolean"
+                },
+                "inFlight": {
+                  "$ref": "#/$defs/inFlight"
+                },
+                "qualified": {
+                  "type": "boolean"
+                },
+                "suggested": {
+                  "type": "boolean"
+                }
+              },
+              "required": [
+                "actionType",
+                "fillable",
+                "qualified",
+                "suggested",
+                "cause",
+                "inFlight"
+              ],
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
+              "properties": {
+                "actionType": {
+                  "const": "attest-crl-observation"
+                },
+                "cause": {
+                  "$ref": "#/$defs/cause"
+                },
+                "fillable": {
+                  "type": "boolean"
+                },
+                "inFlight": {
+                  "$ref": "#/$defs/inFlight"
+                },
+                "qualified": {
+                  "type": "boolean"
+                },
+                "suggested": {
+                  "type": "boolean"
+                }
+              },
+              "required": [
+                "actionType",
+                "fillable",
+                "qualified",
+                "suggested",
+                "cause",
+                "inFlight"
+              ],
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
+              "properties": {
+                "actionType": {
+                  "const": "verify-upstream"
+                },
+                "cause": {
+                  "$ref": "#/$defs/cause"
+                },
+                "fillable": {
+                  "type": "boolean"
+                },
+                "inFlight": {
+                  "$ref": "#/$defs/inFlight"
+                },
+                "qualified": {
+                  "type": "boolean"
+                },
+                "suggested": {
+                  "type": "boolean"
+                }
+              },
+              "required": [
+                "actionType",
+                "fillable",
+                "qualified",
+                "suggested",
+                "cause",
+                "inFlight"
+              ],
+              "type": "object"
+            }
+          ],
+          "type": "array"
+        }
+      },
+      "required": [
+        "items"
+      ],
+      "type": "object"
+    },
+    "cause": {
+      "enum": [
+        "operation_already_active",
+        "operations_disabled",
+        "operation_type_disabled",
+        "tool_operations_disabled",
+        "signing_disabled",
+        "target_not_allowed",
+        "incomplete_crl_observation_evidence",
+        "upstream_not_configured",
+        "upstream_target_not_allowed",
+        "upstream_not_applicable",
+        "evidence_missing",
+        "up_to_date"
+      ],
+      "type": "string"
+    },
+    "error": {
+      "$ref": "detail.schema.json#/$defs/error"
+    },
+    "evidence": {
+      "additionalProperties": false,
+      "properties": {
+        "candidateCount": {
+          "$ref": "detail.schema.json#/$defs/evidence/properties/candidateCount"
+        },
+        "counts": {
+          "$ref": "detail.schema.json#/$defs/statusCounts"
+        },
+        "items": {
+          "items": {
+            "$ref": "detail.schema.json#/$defs/evidenceItem"
+          },
+          "maxItems": 100,
+          "type": "array"
+        },
+        "latestObservedAt": {
+          "$ref": "detail.schema.json#/$defs/evidence/properties/latestObservedAt"
+        },
+        "latestVerifiedObservedAt": {
+          "$ref": "detail.schema.json#/$defs/evidence/properties/latestVerifiedObservedAt"
+        },
+        "truncated": {
+          "$ref": "detail.schema.json#/$defs/evidence/properties/truncated"
+        },
+        "verifiedCount": {
+          "$ref": "detail.schema.json#/$defs/evidence/properties/verifiedCount"
+        }
+      },
+      "required": [
+        "items",
+        "verifiedCount",
+        "candidateCount",
+        "counts",
+        "latestObservedAt",
+        "latestVerifiedObservedAt",
+        "truncated"
+      ],
+      "type": "object"
+    },
+    "inFlight": {
+      "additionalProperties": false,
+      "properties": {
+        "id": {
+          "maxLength": 67,
+          "minLength": 3,
+          "pattern": "^[a-z][a-z0-9]*(?:-[a-z0-9]+)*$",
+          "type": "string"
+        },
+        "status": {
+          "enum": [
+            "queued",
+            "running"
+          ],
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "status"
+      ],
+      "type": [
+        "object",
+        "null"
+      ]
+    },
+    "pageBoundary": {
+      "additionalProperties": false,
+      "properties": {
+        "cursorInBody": {
+          "const": false
+        },
+        "cursorTotalLength": {
+          "const": 220
+        },
+        "evidenceLimitDefault": {
+          "const": 50
+        },
+        "evidenceLimitMax": {
+          "const": 100
+        },
+        "evidenceLimitMin": {
+          "const": 1
+        },
+        "evidenceTotalMax": {
+          "const": 4096
+        },
+        "membersMax": {
+          "const": 64
+        },
+        "nextHeader": {
+          "const": "X-Assessment-Evidence-Next-Cursor"
+        }
+      },
+      "required": [
+        "evidenceLimitDefault",
+        "evidenceLimitMin",
+        "evidenceLimitMax",
+        "evidenceTotalMax",
+        "membersMax",
+        "cursorTotalLength",
+        "nextHeader",
+        "cursorInBody"
+      ],
+      "type": "object"
+    },
+    "pageRequest": {
+      "additionalProperties": false,
+      "properties": {
+        "evidenceCursor": {
+          "maxLength": 220,
+          "minLength": 220,
+          "pattern": "^evc1\\.[A-Za-z0-9_-]{215}$",
+          "type": "string"
+        },
+        "evidenceLimit": {
+          "pattern": "^(?:[1-9]|[1-9][0-9]|100)$",
+          "type": "string"
+        }
+      },
+      "type": "object"
+    }
+  },
+  "$id": "https://contracts.example.invalid/artifact-assessment/b2-final-detail.schema.json",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "Closed B2 detail response extending B1 primitives with C actions.items and D evidence pagination bounds.",
+  "properties": {
+    "actions": {
+      "$ref": "#/$defs/actions"
+    },
+    "artifactId": {
+      "$ref": "detail.schema.json#/$defs/artifactId"
+    },
+    "digest": {
+      "$ref": "detail.schema.json#/$defs/digest"
+    },
+    "evaluatedAt": {
+      "$ref": "detail.schema.json#/$defs/timestamp"
+    },
+    "evidence": {
+      "$ref": "#/$defs/evidence"
+    },
+    "gaps": {
+      "$ref": "detail.schema.json#/$defs/gaps"
+    },
+    "legacy": {
+      "$ref": "detail.schema.json#/$defs/legacy"
+    },
+    "manifest": {
+      "$ref": "detail.schema.json#/$defs/manifest"
+    },
+    "members": {
+      "$ref": "detail.schema.json#/$defs/members"
+    },
+    "observations": {
+      "$ref": "detail.schema.json#/$defs/observations"
+    },
+    "origins": {
+      "$ref": "detail.schema.json#/$defs/origins"
+    },
+    "repositoryUri": {
+      "$ref": "detail.schema.json#/$defs/repositoryUri"
+    },
+    "scope": {
+      "$ref": "detail.schema.json#/$defs/scope"
+    }
+  },
+  "required": [
+    "artifactId",
+    "repositoryUri",
+    "digest",
+    "evaluatedAt",
+    "scope",
+    "evidence",
+    "manifest",
+    "members",
+    "observations",
+    "gaps",
+    "origins",
+    "legacy",
+    "actions"
+  ],
+  "title": "ArtifactAssessment B2 final single-artifact detail",
+  "type": "object"
+}

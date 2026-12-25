@@ -1,0 +1,354 @@
+from __future__ import annotations
+
+import http.client
+import json
+import threading
+import unittest
+from datetime import datetime, timedelta, timezone
+from unittest.mock import patch
+from urllib.parse import urlencode
+
+from crl.api import _load_static_files, create_server
+from crl.assessment import actions, facts
+from crl.shared import stable_id
+from tests.test_w3_batch import project_summary
+from tests.contracts import test_artifact_assessment_b2_contract as b2
+from tests import test_assessment_core as t
+from tests.test_api import TestConfig as _Config
+
+SUMMARY_ROOTS = (
+    "artifactId", "repositoryUri", "digest", "evaluatedAt", "scope",
+    "evidence", "manifest", "members", "legacy",
+)
+NEXT_CURSOR = "x-assessment-evidence-next-cursor"
+FIXED_REQUEST_MESSAGE = "Invalid assessment request."
+
+
+class AssessmentHTTPTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.case = t.AssessmentCoreTests()
+        self.case.setUp()
+        self.addCleanup(self.case.doCleanups)
+
+        self.case._full_current()
+        for i in range(260):
+            t._seed_evidence(
+                self.case.conn,
+                self.case.store,
+                stable_id("ev", str(i)),
+                predicate=t.VULN,
+                producer="vendor-ext",
+                discovery="oci_referrers",
+                observed_at="2026-12-20T13:00:00+00:00",
+            )
+        self.case.conn.commit()
+
+        config = _Config(self.case.tmp.name)
+        config.expected_precise_policy_digest = t.BASIS["precisePolicyDigest"]
+        config.expected_signer_id = t.BASIS["signerId"]
+        config.expected_public_key_sha256 = t.BASIS["publicKeySha256"]
+        config.expected_trust_anchor_digest = t.BASIS["trustAnchorDigest"]
+
+        _load_static_files()
+        self.server = create_server(config, config.db_path)
+        self.thread = None
+        self.addCleanup(self._stop_server)
+
+        self.host = config.listen_host
+        self.port = self.server.server_address[1]
+        self.thread = threading.Thread(
+            target=self.server.serve_forever, daemon=True)
+        self.thread.start()
+
+    def _stop_server(self) -> None:
+        if self.thread is not None:
+            self.server.shutdown()
+            self.thread.join(timeout=2)
+        self.server.server_close()
+
+    def _request(self, method: str, path: str):
+        conn = http.client.HTTPConnection(self.host, self.port, timeout=10)
+        try:
+            conn.request(method, path)
+            resp = conn.getresponse()
+            body = resp.read()
+            headers = {k.lower(): v for k, v in resp.getheaders()}
+            return resp.status, headers, body
+        finally:
+            conn.close()
+
+    def _expect_error(self, path: str, status: int, code: str, message: str):
+        got_status, headers, body = self._request("GET", path)
+        self.assertEqual(got_status, status, (path, body[:200]))
+        self.assertEqual(
+            headers.get("content-type"), "application/json; charset=utf-8")
+        self.assertEqual(headers.get("content-length"), str(len(body)))
+        payload = json.loads(body)
+        self.assertIn("error", payload)
+        error = payload["error"]
+        self.assertEqual(error["code"], code)
+        self.assertEqual(error["message"], message)
+        self.assertIsInstance(error.get("requestId"), str)
+        self.assertTrue(error["requestId"])
+        self.assertNotIn("items", payload)
+        self.assertNotIn("summary", payload)
+        text = body.decode("utf-8", "replace")
+        self.assertNotIn(self.case.tmp.name, text)
+        self.assertNotIn("Traceback", text)
+        return headers, body
+
+    @staticmethod
+    def _tamper(token: str) -> str:
+        for i in range(len(token) // 2, len(token)):
+            if token[i].isalnum():
+                replacement = "A" if token[i] != "A" else "B"
+                return token[:i] + replacement + token[i + 1:]
+        raise AssertionError("cursor has no mutable character")
+
+    def test_detail_uses_one_read_transaction(self) -> None:
+        path = f"/api/v1/artifacts/{t.ARTIFACT_ID}/assessment"
+        project = actions.project_actions
+        with patch.object(facts, "load_facts", wraps=facts.load_facts) as load:
+            def check(conn, detail, config):
+                self.assertIs(conn, load.call_args.kwargs["connection"])
+                self.assertTrue(conn.in_transaction)
+                self.assertEqual(conn.execute("PRAGMA query_only").fetchone()[0], 1)
+                return project(conn, detail, config)
+
+            with patch.object(actions, "project_actions", side_effect=check) as action:
+                self.assertEqual(self._request("GET", path)[0], 200)
+                action.assert_called_once()
+                load.assert_called_once()
+
+    def test_batch_head_and_method(self) -> None:
+        path = "/api/v1/artifact-assessment-summaries"
+        for query, expected in (("", 400), ("?artifactId=" + t.ARTIFACT_ID, 200)):
+            status, headers, body = self._request("HEAD", path + query)
+            self.assertEqual((status, body), (expected, b""))
+            self.assertEqual(headers["cache-control"], "no-store")
+        self.assertEqual(self._request("POST", path)[0], 405)
+
+    def test_upstream_config_in_http(self) -> None:
+        config = self.server.RequestHandlerClass.config
+        config.ops_enabled = True
+        config.ops_allowed_operation_types = ["verify-upstream"]
+        path = f"/api/v1/artifacts/{t.ARTIFACT_ID}/assessment"
+
+        def detail():
+            status, _, body = self._request("GET", path)
+            self.assertEqual(status, 200)
+            return json.loads(body)
+
+        def upstream(payload):
+            return next(a for a in payload["actions"]["items"]
+                        if a["actionType"] == "verify-upstream")
+
+        with patch.object(config, "trusted_upstream_options_for_repository",
+                          create=True, return_value=[]) as options:
+            self.assertEqual(upstream(detail())["cause"], "upstream_not_configured")
+            options.assert_not_called()
+            config.trusted_upstreams = [{"id": "fixture"}]
+            self.assertEqual(upstream(detail())["cause"], "upstream_target_not_allowed")
+            options.assert_called_once_with(t.REPOSITORY)
+            options.return_value = config.trusted_upstreams
+            matched = detail()
+            self.assertTrue(upstream(matched)["qualified"])
+            self.assertEqual(matched["gaps"]["vendor"]["status"], "not_applicable")
+            config.trusted_vendors = [{"id": "fixture"}]
+            self.assertEqual(detail()["gaps"]["vendor"]["status"], "missing")
+            options.side_effect = RuntimeError("private text")
+            self._expect_error(path, 503, "assessment_unavailable", "Assessment is unavailable.")
+
+    def test_native_evidence_storage(self) -> None:
+        config = self.server.RequestHandlerClass.config
+        config.ops_enabled = config.ops_signing_enabled = True
+        config.ops_allowed_operation_types = ["attest-crl-observation"]
+        path = f"/api/v1/artifacts/{t.ARTIFACT_ID}/assessment"
+        for split, expected in ((2, True), (3, False)):
+            with self.subTest(split=split):
+                self.case.conn.execute(
+                    "UPDATE evidence_records SET "
+                    "envelope_storage_uri = 'objects://sha256/' || "
+                    "substr(envelope_sha256, 1, ?) || '/' || substr(envelope_sha256, ?), "
+                    "statement_storage_uri = 'objects://sha256/' || "
+                    "substr(statement_sha256, 1, ?) || '/' || substr(statement_sha256, ?)",
+                    (split, split + 1, split, split + 1),
+                )
+                self.case.conn.commit()
+                status, _, body = self._request("GET", path)
+                self.assertEqual(status, 200)
+                detail = json.loads(body)
+                self.assertIs(detail["observations"]["complete"], expected)
+                attest = next(a for a in detail["actions"]["items"]
+                              if a["actionType"] == "attest-crl-observation")
+                self.assertIs(attest["qualified"], expected)
+
+    def test_http_contract(self) -> None:
+        before = t._db_snapshot(self.case.db_path)
+        detail = f"/api/v1/artifacts/{t.ARTIFACT_ID}/assessment"
+
+        first_path = detail + "?" + urlencode({"evidenceLimit": "100"})
+        status, headers, body = self._request("GET", first_path)
+        self.assertEqual(status, 200)
+        first = json.loads(body)
+        self.assertEqual(len(first["actions"]["items"]), 4)
+
+        pages = [first]
+        page_headers = [headers]
+        cursor = headers.get(NEXT_CURSOR)
+        while cursor:
+            self.assertLess(len(pages), 3)
+            path = detail + "?" + urlencode({"evidenceCursor": cursor})
+            status, headers, body = self._request("GET", path)
+            self.assertEqual(status, 200)
+            pages.append(json.loads(body))
+            page_headers.append(headers)
+            cursor = headers.get(NEXT_CURSOR)
+
+        self.assertEqual(len(pages), 3)
+        self.assertIn(NEXT_CURSOR, page_headers[0])
+        self.assertIn(NEXT_CURSOR, page_headers[1])
+        self.assertNotIn(NEXT_CURSOR, page_headers[2])
+        self.assertEqual(
+            [len(page["evidence"]["items"]) for page in pages],
+            [100, 100, 62],
+        )
+
+        ids = [
+            item["evidenceId"]
+            for page in pages
+            for item in page["evidence"]["items"]
+        ]
+        self.assertEqual(len(ids), 262)
+        self.assertEqual(len(set(ids)), 262)
+        self.assertEqual(ids[0], "evd-sbom-0001")
+        self.assertEqual(ids[1:], sorted(ids[1:]))
+
+        validator = b2.B2ContractTests()
+        validator.setUpClass()
+        for page in pages:
+            self.assertEqual(validator.vdetail(page), [])
+            evidence = page["evidence"]
+            self.assertFalse(evidence["truncated"])
+            self.assertEqual(evidence["candidateCount"], 262)
+            self.assertEqual(page["evaluatedAt"], first["evaluatedAt"])
+            for key in (
+                "verifiedCount", "candidateCount", "counts",
+                "latestObservedAt", "latestVerifiedObservedAt",
+            ):
+                self.assertEqual(evidence[key], first["evidence"][key])
+            self.assertEqual(page["members"], first["members"])
+
+        batch_path = "/api/v1/artifact-assessment-summaries?" + urlencode([
+            ("artifactId", t.ARTIFACT_ID),
+            ("artifactId", t.ARTIFACT_ID),
+        ])
+        status, _, body = self._request("GET", batch_path)
+        self.assertEqual(status, 200)
+        self.assertEqual(validator.vbatch(json.loads(body)), [])
+        items = json.loads(body)["items"]
+        self.assertEqual(len(items), 1)
+        item = items[0]
+        self.assertEqual(item["artifactId"], t.ARTIFACT_ID)
+        self.assertEqual(item["status"], "available")
+        summary = item["summary"]
+        self.assertEqual(set(summary), set(SUMMARY_ROOTS))
+        for key in ("actions", "gaps", "origins", "observations"):
+            self.assertNotIn(key, summary)
+        self.assertNotIn("items", summary["evidence"])
+        self.assertNotIn("items", summary["members"])
+
+        expected = project_summary(first)
+        for key, value in expected.items():
+            if key != "evaluatedAt":
+                self.assertEqual(summary[key], value, key)
+        self.assertRegex(summary["evaluatedAt"], r"^\d{4}-\d{2}-\d{2}T")
+
+        status, head_headers, head_body = self._request("HEAD", first_path)
+        self.assertEqual(status, 200)
+        self.assertEqual(head_body, b"")
+        self.assertEqual(
+            head_headers.get("content-type"), headers.get("content-type"))
+        self.assertEqual(
+            head_headers.get("content-length"), page_headers[0].get("content-length"))
+        self.assertIn(NEXT_CURSOR, head_headers)
+
+        bad_limit_path = detail + "?" + urlencode({"evidenceLimit": "101"})
+        error_headers, _ = self._expect_error(
+            bad_limit_path, 400, "out_of_range", FIXED_REQUEST_MESSAGE)
+        status, head_headers, head_body = self._request("HEAD", bad_limit_path)
+        self.assertEqual(status, 400)
+        self.assertEqual(head_body, b"")
+        self.assertEqual(
+            head_headers.get("content-type"), error_headers.get("content-type"))
+        self.assertEqual(
+            head_headers.get("content-length"),
+            error_headers.get("content-length"),
+        )
+        self.assertNotIn(NEXT_CURSOR, head_headers)
+
+        error_cases = [
+            (
+                detail + "?" + urlencode([
+                    ("evidenceLimit", "1"), ("evidenceLimit", "1")]),
+                "invalid_assessment_request",
+                FIXED_REQUEST_MESSAGE,
+            ),
+            (
+                detail + "?" + urlencode({
+                    "evidenceLimit": "1", "unknown": "1"}),
+                "invalid_assessment_request",
+                FIXED_REQUEST_MESSAGE,
+            ),
+            (
+                "/api/v1/artifacts/not-valid/assessment",
+                "invalid_artifact_id",
+                "Invalid artifact identifier.",
+            ),
+            (
+                detail + "?" + urlencode({
+                    "evidenceCursor": "not-a-valid-cursor"}),
+                "invalid_cursor",
+                FIXED_REQUEST_MESSAGE,
+            ),
+            (
+                "/api/v1/artifact-assessment-summaries?" + urlencode(
+                    [("artifactId", t.ARTIFACT_ID)] * 21),
+                "invalid_assessment_request",
+                FIXED_REQUEST_MESSAGE,
+            ),
+        ]
+        for path, code, message in error_cases:
+            self._expect_error(path, 400, code, message)
+
+        valid_cursor = page_headers[0][NEXT_CURSOR]
+        tampered = self._tamper(valid_cursor)
+        _, body = self._expect_error(
+            detail + "?" + urlencode({"evidenceCursor": tampered}),
+            400, "tampered", FIXED_REQUEST_MESSAGE)
+        self.assertNotIn(tampered, body.decode("utf-8", "replace"))
+
+        with patch("crl.assessment.http._utc_now", return_value=(
+            datetime.now(timezone.utc) + timedelta(seconds=601)
+        )):
+            self._expect_error(
+                detail + "?" + urlencode({"evidenceCursor": valid_cursor}),
+                410, "expired", FIXED_REQUEST_MESSAGE)
+
+        status, headers, body = self._request("GET", detail)
+        self.assertEqual(status, 200)
+        default_page = json.loads(body)
+        self.assertEqual(len(default_page["evidence"]["items"]), 50)
+        self.assertEqual(default_page["evidence"]["candidateCount"], 262)
+        self.assertIn(NEXT_CURSOR, headers)
+
+        for path in ("/api/v1/healthz", "/api/v1/summary"):
+            status, _, body = self._request("GET", path)
+            self.assertEqual(status, 200, path)
+            self.assertIsInstance(json.loads(body), dict)
+
+        self.assertEqual(t._db_snapshot(self.case.db_path), before)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -1,0 +1,436 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://contracts.example.invalid/artifact-assessment/detail.schema.json",
+  "title": "ArtifactAssessment B1 single-artifact detail",
+  "description": "Closed read-only detail contract for one OCI artifact. All references are local shared definitions; unknown fields are rejected.",
+  "type": "object",
+  "$defs": {
+    "artifactId": {
+      "type": "string",
+      "description": "Stable artifact address: art- followed by 64 lowercase hex characters.",
+      "pattern": "^art-[0-9a-f]{64}$",
+      "maxLength": 68
+    },
+    "digest": {
+      "type": "string",
+      "description": "Full OCI manifest digest in canonical sha256:<64 lowercase hex> form.",
+      "pattern": "^sha256:[0-9a-f]{64}$",
+      "maxLength": 71
+    },
+    "digestHex": {
+      "type": "string",
+      "description": "Bare 64 lowercase hex digest form. Shared only; not a top-level detail field.",
+      "pattern": "^[0-9a-f]{64}$",
+      "maxLength": 64
+    },
+    "sha256": {
+      "type": "string",
+      "description": "Full content SHA-256 digest in canonical sha256:<64 lowercase hex> form.",
+      "pattern": "^sha256:[0-9a-f]{64}$",
+      "maxLength": 71
+    },
+    "repositoryUri": {
+      "type": "string",
+      "description": "Canonical lowercase OCI repository URI without tag, digest suffix, query, fragment, or credentials.",
+      "pattern": "^oci://[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:[.][a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*(?::[1-9][0-9]{0,4})?/[a-z0-9]+(?:[._-][a-z0-9]+)*(?:/[a-z0-9]+(?:[._-][a-z0-9]+)*)*$",
+      "maxLength": 255
+    },
+    "timestamp": {
+      "type": "string",
+      "description": "UTC timestamp in YYYY-MM-DDTHH:MM:SS.sssZ form.",
+      "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}[.][0-9]{3}Z$",
+      "maxLength": 24
+    },
+    "nullableTimestamp": {
+      "type": ["string", "null"],
+      "description": "Nullable UTC timestamp in YYYY-MM-DDTHH:MM:SS.sssZ form.",
+      "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}[.][0-9]{3}Z$",
+      "maxLength": 24
+    },
+    "id": {
+      "type": "string",
+      "description": "Stable lowercase identifier with hyphen-separated segments.",
+      "pattern": "^[a-z][a-z0-9]*(?:-[a-z0-9]+)*$",
+      "minLength": 3,
+      "maxLength": 64
+    },
+    "nullableId": {
+      "type": ["string", "null"],
+      "description": "Nullable stable lowercase identifier.",
+      "pattern": "^[a-z][a-z0-9]*(?:-[a-z0-9]+)*$",
+      "minLength": 3,
+      "maxLength": 64
+    },
+    "evidenceId": {
+      "type": "string",
+      "description": "Evidence identifier: legacy 3-64 character stable ID or exact ev- followed by 64 lowercase hex characters.",
+      "pattern": "^(?:(?:ev-[0-9a-f]{64})|(?=.{3,64}(?![\\s\\S]))[a-z][a-z0-9]*(?:-[a-z0-9]+)*)(?![\\s\\S])",
+      "minLength": 3,
+      "maxLength": 67
+    },
+    "attemptId": {
+      "type": ["string", "null"],
+      "description": "Nullable attempt identifier: legacy 3-64 character stable ID, exact op- followed by 64 lowercase hex characters, or null.",
+      "pattern": "^(?:(?:op-[0-9a-f]{64})|(?=.{3,64}(?![\\s\\S]))[a-z][a-z0-9]*(?:-[a-z0-9]+)*)(?![\\s\\S])",
+      "minLength": 3,
+      "maxLength": 67
+    },
+    "sourceKey": {
+      "type": "string",
+      "description": "Normalized origin source key: unknown-local or <category>:<source-record-id>.",
+      "pattern": "^(?:unknown-local|[a-z][a-z0-9-]{0,31}:[A-Za-z0-9][A-Za-z0-9._-]{0,63})$",
+      "maxLength": 97
+    },
+    "predicate": {
+      "type": "string",
+      "enum": ["sbom", "vuln"]
+    },
+    "sixStatus": {
+      "type": "string",
+      "enum": ["verified", "rejected", "execution_error", "unknown", "not_covered", "unverified"]
+    },
+    "statusCounts": {
+      "type": "object",
+      "description": "Logical counts across the frozen identity set, independent of any bounded list truncation.",
+      "properties": {
+        "verified": {"type": "integer", "minimum": 0, "maximum": 4096},
+        "rejected": {"type": "integer", "minimum": 0, "maximum": 4096},
+        "execution_error": {"type": "integer", "minimum": 0, "maximum": 4096},
+        "unknown": {"type": "integer", "minimum": 0, "maximum": 4096},
+        "not_covered": {"type": "integer", "minimum": 0, "maximum": 4096},
+        "unverified": {"type": "integer", "minimum": 0, "maximum": 4096}
+      },
+      "required": ["verified", "rejected", "execution_error", "unknown", "not_covered", "unverified"],
+      "additionalProperties": false
+    },
+    "evidenceSource": {
+      "type": ["string", "null"],
+      "enum": ["external", "member", null]
+    },
+    "evidenceItem": {
+      "type": "object",
+      "properties": {
+        "evidenceId": {"$ref": "#/$defs/evidenceId"},
+        "predicate": {"$ref": "#/$defs/predicate"},
+        "status": {"$ref": "#/$defs/sixStatus"},
+        "source": {"$ref": "#/$defs/evidenceSource"},
+        "observedAt": {"$ref": "#/$defs/nullableTimestamp"},
+        "verifiedAt": {"$ref": "#/$defs/nullableTimestamp"},
+        "attemptId": {"$ref": "#/$defs/attemptId"}
+      },
+      "required": ["evidenceId", "predicate", "status", "source", "observedAt", "verifiedAt", "attemptId"],
+      "additionalProperties": false
+    },
+    "evidence": {
+      "type": "object",
+      "properties": {
+        "items": {
+          "type": "array",
+          "maxItems": 256,
+          "items": {"$ref": "#/$defs/evidenceItem"}
+        },
+        "verifiedCount": {"type": "integer", "minimum": 0, "maximum": 4096},
+        "candidateCount": {"type": "integer", "minimum": 0, "maximum": 4096},
+        "counts": {"$ref": "#/$defs/statusCounts"},
+        "latestObservedAt": {"$ref": "#/$defs/nullableTimestamp"},
+        "latestVerifiedObservedAt": {"$ref": "#/$defs/nullableTimestamp"},
+        "truncated": {"type": "boolean"}
+      },
+      "required": ["items", "verifiedCount", "candidateCount", "counts", "latestObservedAt", "latestVerifiedObservedAt", "truncated"],
+      "additionalProperties": false
+    },
+    "memberStatus": {
+      "type": "string",
+      "enum": ["verified", "unknown", "not_covered"]
+    },
+    "memberItem": {
+      "type": "object",
+      "properties": {
+        "evidenceId": {"$ref": "#/$defs/evidenceId"},
+        "predicate": {"$ref": "#/$defs/predicate"},
+        "status": {"$ref": "#/$defs/memberStatus"},
+        "observedAt": {"$ref": "#/$defs/nullableTimestamp"},
+        "attemptId": {"$ref": "#/$defs/attemptId"}
+      },
+      "required": ["evidenceId", "predicate", "status", "observedAt", "attemptId"],
+      "additionalProperties": false
+    },
+    "members": {
+      "type": "object",
+      "properties": {
+        "items": {
+          "type": "array",
+          "maxItems": 64,
+          "items": {"$ref": "#/$defs/memberItem"}
+        },
+        "memberCount": {"type": "integer", "minimum": 0, "maximum": 64},
+        "verifiedCount": {"type": "integer", "minimum": 0, "maximum": 64}
+      },
+      "required": ["items", "memberCount", "verifiedCount"],
+      "additionalProperties": false
+    },
+    "manifestStatus": {
+      "type": "string",
+      "enum": ["verified", "rejected", "execution_error", "unknown", "not_covered", "missing", "not_applicable"]
+    },
+    "manifestCurrentness": {
+      "type": "string",
+      "enum": ["current", "stale", "unknown", "not_applicable"]
+    },
+    "manifestSource": {
+      "type": "string",
+      "enum": ["single", "precise", "object_only", "none"]
+    },
+    "manifestReason": {
+      "type": ["string", "null"],
+      "enum": [null, "object_missing", "object_unreadable", "object_mismatch", "projection_invalid", "binding_or_projection_unavailable", "basis_unavailable", "ownership_indeterminate", "manifest_missing"]
+    },
+    "manifest": {
+      "type": "object",
+      "properties": {
+        "status": {"$ref": "#/$defs/manifestStatus"},
+        "currentness": {"$ref": "#/$defs/manifestCurrentness"},
+        "reason": {"$ref": "#/$defs/manifestReason"},
+        "source": {"$ref": "#/$defs/manifestSource"},
+        "attemptId": {"$ref": "#/$defs/attemptId"},
+        "verifiedAt": {"$ref": "#/$defs/nullableTimestamp"}
+      },
+      "required": ["status", "currentness", "reason", "source", "attemptId", "verifiedAt"],
+      "additionalProperties": false
+    },
+    "scope": {
+      "type": "object",
+      "properties": {
+        "status": {
+          "type": "string",
+          "enum": ["active", "inactive", "not_in_scope"]
+        }
+      },
+      "required": ["status"],
+      "additionalProperties": false
+    },
+    "observationStatus": {
+      "type": "string",
+      "enum": ["available", "missing", "invalid"]
+    },
+    "observationReason": {
+      "type": ["string", "null"],
+      "enum": [null, "observation_missing", "object_missing", "object_unreadable", "content_mismatch"]
+    },
+    "observationItem": {
+      "type": "object",
+      "properties": {
+        "predicate": {"$ref": "#/$defs/predicate"},
+        "status": {"$ref": "#/$defs/observationStatus"},
+        "reason": {"$ref": "#/$defs/observationReason"}
+      },
+      "required": ["predicate", "status", "reason"],
+      "additionalProperties": false
+    },
+    "observations": {
+      "type": "object",
+      "properties": {
+        "items": {
+          "type": "array",
+          "minItems": 2,
+          "maxItems": 2,
+          "items": {"$ref": "#/$defs/observationItem"}
+        },
+        "complete": {"type": "boolean"}
+      },
+      "required": ["items", "complete"],
+      "additionalProperties": false
+    },
+    "evidenceGapStatus": {
+      "type": "string",
+      "enum": ["verified", "rejected", "execution_error", "not_covered", "unverified", "unknown", "mixed", "missing"]
+    },
+    "evidenceGap": {
+      "type": "object",
+      "properties": {
+        "status": {"$ref": "#/$defs/evidenceGapStatus"},
+        "counts": {"$ref": "#/$defs/statusCounts"},
+        "nonVerifiedRefs": {
+          "type": "array",
+          "maxItems": 64,
+          "items": {"$ref": "#/$defs/evidenceId"}
+        },
+        "nonVerifiedTruncated": {"type": "boolean"}
+      },
+      "required": ["status", "counts", "nonVerifiedRefs", "nonVerifiedTruncated"],
+      "additionalProperties": false
+    },
+    "upstreamStatus": {
+      "type": "string",
+      "enum": ["verified", "rejected", "execution_error", "missing", "not_applicable"]
+    },
+    "upstreamReason": {
+      "type": ["string", "null"],
+      "enum": [null, "not_configured", "no_allowed_selector", "protected_source", "no_source", "unknown_local"]
+    },
+    "upstreamGap": {
+      "type": "object",
+      "properties": {
+        "status": {"$ref": "#/$defs/upstreamStatus"},
+        "reason": {"$ref": "#/$defs/upstreamReason"}
+      },
+      "required": ["status", "reason"],
+      "additionalProperties": false
+    },
+    "vendorStatus": {
+      "type": "string",
+      "enum": ["verified", "rejected", "execution_error", "missing", "not_applicable"]
+    },
+    "vendorGap": {
+      "type": "object",
+      "properties": {
+        "status": {"$ref": "#/$defs/vendorStatus"}
+      },
+      "required": ["status"],
+      "additionalProperties": false
+    },
+    "manifestGapStatus": {
+      "type": "string",
+      "enum": ["verified", "rejected", "execution_error", "not_covered", "stale", "missing", "invalid", "unknown"]
+    },
+    "manifestGap": {
+      "type": "object",
+      "properties": {
+        "status": {"$ref": "#/$defs/manifestGapStatus"},
+        "reason": {"$ref": "#/$defs/manifestReason"}
+      },
+      "required": ["status", "reason"],
+      "additionalProperties": false
+    },
+    "gaps": {
+      "type": "object",
+      "properties": {
+        "evidence": {
+          "type": "object",
+          "properties": {
+            "sbom": {"$ref": "#/$defs/evidenceGap"},
+            "vuln": {"$ref": "#/$defs/evidenceGap"}
+          },
+          "required": ["sbom", "vuln"],
+          "additionalProperties": false
+        },
+        "upstream": {"$ref": "#/$defs/upstreamGap"},
+        "vendor": {"$ref": "#/$defs/vendorGap"},
+        "manifest": {"$ref": "#/$defs/manifestGap"}
+      },
+      "required": ["evidence", "upstream", "vendor", "manifest"],
+      "additionalProperties": false
+    },
+    "originStatus": {
+      "type": "string",
+      "enum": ["verified", "mixed", "rejected", "execution_error", "unverified", "unknown", "not_applicable", "missing"]
+    },
+    "sourceCategory": {
+      "type": "string",
+      "enum": ["external", "member", "upstream", "unknown_local"]
+    },
+    "originGroup": {
+      "type": "object",
+      "properties": {
+        "key": {"$ref": "#/$defs/sourceKey"},
+        "status": {"$ref": "#/$defs/originStatus"},
+        "sourceCategories": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 4,
+          "items": {"$ref": "#/$defs/sourceCategory"}
+        },
+        "ref": {"$ref": "#/$defs/nullableId"}
+      },
+      "required": ["key", "status", "sourceCategories", "ref"],
+      "additionalProperties": false
+    },
+    "origins": {
+      "type": "object",
+      "properties": {
+        "status": {"$ref": "#/$defs/originStatus"},
+        "groupCount": {"type": "integer", "minimum": 0, "maximum": 4096},
+        "truncated": {"type": "boolean"},
+        "items": {
+          "type": "array",
+          "maxItems": 64,
+          "items": {"$ref": "#/$defs/originGroup"}
+        }
+      },
+      "required": ["status", "groupCount", "truncated", "items"],
+      "additionalProperties": false
+    },
+    "legacy": {
+      "type": "object",
+      "properties": {
+        "fixedPolicyPresent": {"type": "boolean"},
+        "batchPresent": {"type": "boolean"},
+        "legacyHistoryOnly": {
+          "type": ["string", "null"],
+          "enum": ["legacy_history_only", null]
+        },
+        "summaryRef": {"$ref": "#/$defs/nullableId"}
+      },
+      "required": ["fixedPolicyPresent", "batchPresent", "legacyHistoryOnly", "summaryRef"],
+      "additionalProperties": false
+    },
+    "actions": {
+      "type": "object",
+      "properties": {},
+      "additionalProperties": false
+    },
+    "errorCode": {
+      "type": "string",
+      "pattern": "^[a-z][a-z0-9]*(?:_[a-z0-9]+)*$",
+      "minLength": 3,
+      "maxLength": 64
+    },
+    "errorMessage": {
+      "type": "string",
+      "enum": [
+        "Invalid artifact identifier.",
+        "Artifact not found.",
+        "Invalid assessment request.",
+        "Assessment is unavailable.",
+        "Forbidden public field.",
+        "Assessment projection is invalid.",
+        "Request could not be completed."
+      ],
+      "maxLength": 80
+    },
+    "error": {
+      "type": "object",
+      "properties": {
+        "error": {
+          "type": "object",
+          "properties": {
+            "code": {"$ref": "#/$defs/errorCode"},
+            "message": {"$ref": "#/$defs/errorMessage"},
+            "requestId": {"$ref": "#/$defs/id"}
+          },
+          "required": ["code", "message", "requestId"],
+          "additionalProperties": false
+        }
+      },
+      "required": ["error"],
+      "additionalProperties": false
+    }
+  },
+  "properties": {
+    "artifactId": {"$ref": "#/$defs/artifactId"},
+    "repositoryUri": {"$ref": "#/$defs/repositoryUri"},
+    "digest": {"$ref": "#/$defs/digest"},
+    "evaluatedAt": {"$ref": "#/$defs/timestamp"},
+    "scope": {"$ref": "#/$defs/scope"},
+    "evidence": {"$ref": "#/$defs/evidence"},
+    "manifest": {"$ref": "#/$defs/manifest"},
+    "members": {"$ref": "#/$defs/members"},
+    "observations": {"$ref": "#/$defs/observations"},
+    "gaps": {"$ref": "#/$defs/gaps"},
+    "origins": {"$ref": "#/$defs/origins"},
+    "legacy": {"$ref": "#/$defs/legacy"},
+    "actions": {"$ref": "#/$defs/actions"}
+  },
+  "required": ["artifactId", "repositoryUri", "digest", "evaluatedAt", "scope", "evidence", "manifest", "members", "observations", "gaps", "origins", "legacy", "actions"],
+  "additionalProperties": false
+}

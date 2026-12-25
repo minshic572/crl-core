@@ -1,0 +1,808 @@
+{
+  "artifacts": {
+    "batchSchema": "docs/contracts/artifact-assessment/b2-final-batch.schema.json",
+    "contract": "docs/contracts/artifact-assessment/b2-final-contract.json",
+    "detailSchema": "docs/contracts/artifact-assessment/b2-final-detail.schema.json",
+    "examples": "docs/contracts/artifact-assessment/b2-final-examples.json"
+  },
+  "batch": {
+    "availableItemKeys": [
+      "artifactId",
+      "status",
+      "summary"
+    ],
+    "dedupe": true,
+    "failure": {
+      "code": "assessment_unavailable",
+      "items": false,
+      "message": "Assessment is unavailable.",
+      "status": 503
+    },
+    "forbiddenKeys": [
+      "actions",
+      "observations",
+      "gaps",
+      "origins",
+      "items",
+      "truncated",
+      "eligibility",
+      "recommendation",
+      "up_to_date",
+      "upToDate",
+      "cursor",
+      "cursorToken",
+      "key",
+      "keyId",
+      "secret",
+      "stack",
+      "traceback",
+      "path",
+      "tableName",
+      "columnName",
+      "diagnostics",
+      "performanceMetrics",
+      "writes",
+      "batchResults"
+    ],
+    "forbiddenLeafPaths": [
+      "actions",
+      "observations",
+      "gaps",
+      "origins",
+      "evidence.items",
+      "evidence.truncated",
+      "members.items"
+    ],
+    "headNoBody": true,
+    "inheritForbiddenFrom": "docs/contracts/artifact-assessment/contract.json#forbidden",
+    "itemErrorCodes": [
+      "artifact_not_found",
+      "invalid_assessment_projection"
+    ],
+    "itemErrorKeys": [
+      "code",
+      "message",
+      "requestId"
+    ],
+    "leafPaths": [
+      "artifactId",
+      "repositoryUri",
+      "digest",
+      "evaluatedAt",
+      "scope.status",
+      "evidence.verifiedCount",
+      "evidence.candidateCount",
+      "evidence.counts.verified",
+      "evidence.counts.rejected",
+      "evidence.counts.execution_error",
+      "evidence.counts.unknown",
+      "evidence.counts.not_covered",
+      "evidence.counts.unverified",
+      "evidence.latestObservedAt",
+      "evidence.latestVerifiedObservedAt",
+      "manifest.status",
+      "manifest.currentness",
+      "manifest.reason",
+      "manifest.source",
+      "manifest.attemptId",
+      "manifest.verifiedAt",
+      "members.memberCount",
+      "members.verifiedCount",
+      "legacy.fixedPolicyPresent",
+      "legacy.batchPresent",
+      "legacy.legacyHistoryOnly",
+      "legacy.summaryRef"
+    ],
+    "limits": {
+      "artifactIdLength": 68,
+      "artifactIdSuffixLength": 64,
+      "batchRawMax": 20,
+      "batchRawMin": 1,
+      "cursorBase64Length": 215,
+      "cursorCollectionEvidence": 1,
+      "cursorDecodedBytes": 161,
+      "cursorFingerprintBytes": 32,
+      "cursorKeyBytes": 32,
+      "cursorKeyIdBytes": 8,
+      "cursorMacBytes": 32,
+      "cursorOffsetBytes": 2,
+      "cursorPageLimitBytes": 1,
+      "cursorPayloadBytes": 129,
+      "cursorTimeBytes": 8,
+      "cursorTotalLength": 220,
+      "cursorTtlMs": 600000,
+      "cursorVersion": 1,
+      "evidenceLimitDefault": 50,
+      "evidenceLimitMax": 100,
+      "evidenceLimitMin": 1,
+      "evidenceTotalMax": 4096,
+      "membersMax": 64
+    },
+    "method": [
+      "GET",
+      "HEAD"
+    ],
+    "path": "/api/v1/artifact-assessment-summaries",
+    "queryKeys": [
+      "artifactId"
+    ],
+    "rawOccurrences": {
+      "max": 20,
+      "min": 1
+    },
+    "responseKeys": [
+      "items"
+    ],
+    "rootKeys": [
+      "artifactId",
+      "repositoryUri",
+      "digest",
+      "evaluatedAt",
+      "scope",
+      "evidence",
+      "manifest",
+      "members",
+      "legacy"
+    ],
+    "sharedEvaluatedAt": true,
+    "singleSnapshot": true,
+    "sort": "artifactId:asc",
+    "unavailableItemKeys": [
+      "artifactId",
+      "status",
+      "error"
+    ],
+    "version": "w3-d-batch-v1"
+  },
+  "compatibility": {
+    "b1": {
+      "actions": "empty-object-only",
+      "reinterpretedAsB2": false,
+      "unchanged": true,
+      "version": "b1-artifact-assessment-v1"
+    },
+    "b2": {
+      "additions": [
+        "actions.items",
+        "detail-pagination",
+        "batch-summary"
+      ],
+      "cVersion": "w3-c-actions-v1",
+      "dVersion": "w3-d-batch-v1",
+      "extends": "b1-artifact-assessment-v1",
+      "otherCoreUnchanged": true,
+      "version": "b2-artifact-assessment-v1"
+    }
+  },
+  "contractVersion": "b2-artifact-assessment-v1",
+  "detail": {
+    "actions": {
+      "container": "actions",
+      "inFlight": {
+        "additionalProperties": false,
+        "idMaxLength": 67,
+        "idMinLength": 3,
+        "idPattern": "^[a-z][a-z0-9]*(?:-[a-z0-9]+)*$",
+        "nullable": true,
+        "objectKeys": [
+          "id",
+          "status"
+        ],
+        "statuses": [
+          "queued",
+          "running"
+        ]
+      },
+      "itemCount": 4,
+      "itemKeys": [
+        "actionType",
+        "fillable",
+        "qualified",
+        "suggested",
+        "cause",
+        "inFlight"
+      ],
+      "itemOrder": [
+        "generate-artifact-sbom",
+        "scan-artifact-vulnerabilities",
+        "attest-crl-observation",
+        "verify-upstream"
+      ],
+      "itemsField": "items",
+      "legacyOnlyActions": [
+        "verify-artifact"
+      ]
+    },
+    "caps": {
+      "evidenceTotal": 4096,
+      "members": 64
+    },
+    "contextChange": {
+      "code": "context_mismatch",
+      "status": 409
+    },
+    "cursor": {
+      "expiry": {
+        "renews": false,
+        "rule": "now >= issuedAt + 600000",
+        "ttlMs": 600000
+      },
+      "hmac": {
+        "algorithm": "HMAC-SHA-256",
+        "domain": "evc1",
+        "separatorHex": "00",
+        "signed": "payload"
+      },
+      "key": {
+        "bytes": 32,
+        "keyIdBytes": 8,
+        "purpose": "pagination-auth-only",
+        "restartInvalidates": true,
+        "shared": false,
+        "storage": "process-memory"
+      },
+      "payloadLayout": [
+        {
+          "bytes": 1,
+          "name": "version",
+          "value": 1
+        },
+        {
+          "bytes": 8,
+          "name": "keyId"
+        },
+        {
+          "bytes": 68,
+          "encoding": "ascii",
+          "name": "artifactId"
+        },
+        {
+          "bytes": 1,
+          "name": "collection",
+          "value": 1
+        },
+        {
+          "bytes": 1,
+          "name": "pageLimit"
+        },
+        {
+          "bytes": 2,
+          "endian": "big",
+          "name": "nextOffset"
+        },
+        {
+          "bytes": 8,
+          "name": "issuedAt",
+          "unit": "unix_ms"
+        },
+        {
+          "bytes": 8,
+          "name": "evaluatedAt",
+          "unit": "unix_ms"
+        },
+        {
+          "bytes": 32,
+          "name": "snapshotFingerprint"
+        }
+      ],
+      "shape": {
+        "base64Length": 215,
+        "decodedBytes": 161,
+        "macBytes": 32,
+        "pattern": "^evc1\\.[A-Za-z0-9_-]{215}$",
+        "payloadBytes": 129,
+        "prefix": "evc1.",
+        "totalLength": 220
+      },
+      "snapshotFingerprint": {
+        "algorithm": "SHA-256",
+        "excludes": [
+          "evaluatedAt",
+          "evidence.items",
+          "evidence.truncated",
+          "pagination"
+        ],
+        "includes": [
+          "artifact identity",
+          "repositoryUri",
+          "digest",
+          "scope",
+          "complete evidence facts and order metadata",
+          "evidence counts",
+          "evidence latest times",
+          "manifest",
+          "members",
+          "observations",
+          "gaps",
+          "origins",
+          "legacy",
+          "actions"
+        ]
+      },
+      "validationOrder": [
+        "request_syntax",
+        "cursor_shape",
+        "keyId_and_integrity",
+        "collection",
+        "artifact",
+        "expiry",
+        "limit_and_snapshot_context",
+        "position"
+      ]
+    },
+    "cursorInBody": false,
+    "evidenceCursor": {
+      "max": 1,
+      "min": 0,
+      "shape": {
+        "base64Length": 215,
+        "decodedBytes": 161,
+        "macBytes": 32,
+        "pattern": "^evc1\\.[A-Za-z0-9_-]{215}$",
+        "payloadBytes": 129,
+        "prefix": "evc1.",
+        "totalLength": 220
+      },
+      "singleOpaqueToken": true
+    },
+    "evidenceLimit": {
+      "default": 50,
+      "max": 100,
+      "min": 1,
+      "syntax": "canonical-decimal"
+    },
+    "evidenceTruncated": false,
+    "limits": {
+      "artifactIdLength": 68,
+      "artifactIdSuffixLength": 64,
+      "batchRawMax": 20,
+      "batchRawMin": 1,
+      "cursorBase64Length": 215,
+      "cursorCollectionEvidence": 1,
+      "cursorDecodedBytes": 161,
+      "cursorFingerprintBytes": 32,
+      "cursorKeyBytes": 32,
+      "cursorKeyIdBytes": 8,
+      "cursorMacBytes": 32,
+      "cursorOffsetBytes": 2,
+      "cursorPageLimitBytes": 1,
+      "cursorPayloadBytes": 129,
+      "cursorTimeBytes": 8,
+      "cursorTotalLength": 220,
+      "cursorTtlMs": 600000,
+      "cursorVersion": 1,
+      "evidenceLimitDefault": 50,
+      "evidenceLimitMax": 100,
+      "evidenceLimitMin": 1,
+      "evidenceTotalMax": 4096,
+      "membersMax": 64
+    },
+    "membersComplete": true,
+    "method": [
+      "GET",
+      "HEAD"
+    ],
+    "nextHeader": "X-Assessment-Evidence-Next-Cursor",
+    "order": [
+      "predicate:sbom",
+      "predicate:vuln",
+      "evidenceId:asc"
+    ],
+    "pageOffsetStart": 0,
+    "path": "/api/v1/artifacts/{artifactId}/assessment",
+    "position": {
+      "code": "out_of_range",
+      "maxExclusive": "total",
+      "min": 1
+    },
+    "queryKeys": [
+      "evidenceLimit",
+      "evidenceCursor"
+    ],
+    "stableAcrossPages": [
+      "evaluatedAt",
+      "evidence.verifiedCount",
+      "evidence.candidateCount",
+      "evidence.counts",
+      "evidence.latestObservedAt",
+      "evidence.latestVerifiedObservedAt",
+      "manifest",
+      "members",
+      "origins",
+      "legacy",
+      "actions"
+    ]
+  },
+  "errors": {
+    "coreMessagesFrozenFromBase": true,
+    "messages": {
+      "artifact_not_found": "Artifact not found.",
+      "assessment_unavailable": "Assessment is unavailable.",
+      "collection_mismatch": "Invalid assessment request.",
+      "context_mismatch": "Invalid assessment request.",
+      "cross_artifact": "Invalid assessment request.",
+      "expired": "Invalid assessment request.",
+      "invalid_artifact_id": "Invalid artifact identifier.",
+      "invalid_assessment_projection": "Assessment projection is invalid.",
+      "invalid_assessment_request": "Invalid assessment request.",
+      "invalid_cursor": "Invalid assessment request.",
+      "out_of_range": "Invalid assessment request.",
+      "request_failed": "Request could not be completed.",
+      "tampered": "Invalid assessment request."
+    },
+    "status": {
+      "artifact_not_found": 404,
+      "assessment_unavailable": 503,
+      "collection_mismatch": 400,
+      "context_mismatch": 409,
+      "cross_artifact": 400,
+      "expired": 410,
+      "invalid_artifact_id": 400,
+      "invalid_assessment_projection": 500,
+      "invalid_assessment_request": 400,
+      "invalid_cursor": 400,
+      "out_of_range": 400,
+      "request_failed": 500,
+      "tampered": 400
+    }
+  },
+  "extends": {
+    "b1Modified": false,
+    "c": "w3-c-actions-v1",
+    "contractVersion": "b1-artifact-assessment-v1",
+    "d": "w3-d-batch-v1",
+    "mode": "declared-compatible-extension",
+    "silentReinterpretation": false
+  },
+  "forbidden": {
+    "baselineSubstitutes": [
+      "projection_golden",
+      "current_assessment_output"
+    ],
+    "detailInstanceKeys": [
+      "projectionBasis",
+      "memberIdentity",
+      "dualSource",
+      "dualSourceDetails",
+      "sourceDetails",
+      "rawProviderResponse",
+      "internalStoragePath",
+      "storagePath",
+      "tableName",
+      "columnName",
+      "diagnostics",
+      "reasonCode",
+      "reasonCodes",
+      "originAggregate",
+      "originCounts",
+      "originPriority",
+      "originTieBreak",
+      "originTruncation",
+      "policyDecision",
+      "policyResult",
+      "trustDecision",
+      "trusted",
+      "allowed",
+      "eligibility",
+      "recommendation",
+      "recommendedAction",
+      "actionReasons",
+      "actionReasonCodes",
+      "gates",
+      "gateResults",
+      "fillableBy",
+      "up_to_date",
+      "upToDate",
+      "activeOperations",
+      "limit",
+      "offset",
+      "cursor",
+      "cursorToken",
+      "batch",
+      "batchResults",
+      "performanceMetrics",
+      "performanceCounts",
+      "workUnits",
+      "elapsedMs",
+      "providerId",
+      "tag",
+      "branch",
+      "commit",
+      "commitPrefix",
+      "digestHex",
+      "legacyVerified",
+      "legacyCurrent",
+      "partialAssessment",
+      "queuedOperation",
+      "writes"
+    ],
+    "legacyActionTypes": [
+      "verify-artifact"
+    ],
+    "summaryKeys": [
+      "actionReasonCodes",
+      "actionReasons",
+      "actions",
+      "activeOperations",
+      "allowed",
+      "batch",
+      "batchResults",
+      "branch",
+      "columnName",
+      "commit",
+      "commitPrefix",
+      "cursor",
+      "cursorToken",
+      "diagnostics",
+      "digestHex",
+      "dualSource",
+      "dualSourceDetails",
+      "elapsedMs",
+      "eligibility",
+      "fillableBy",
+      "gaps",
+      "gateResults",
+      "gates",
+      "internalStoragePath",
+      "items",
+      "key",
+      "keyId",
+      "legacyCurrent",
+      "legacyVerified",
+      "limit",
+      "memberIdentity",
+      "observations",
+      "offset",
+      "originAggregate",
+      "originCounts",
+      "originPriority",
+      "originTieBreak",
+      "originTruncation",
+      "origins",
+      "partialAssessment",
+      "path",
+      "performanceCounts",
+      "performanceMetrics",
+      "policyDecision",
+      "policyResult",
+      "projectionBasis",
+      "providerId",
+      "queuedOperation",
+      "rawProviderResponse",
+      "reasonCode",
+      "reasonCodes",
+      "recommendation",
+      "recommendedAction",
+      "secret",
+      "sourceDetails",
+      "stack",
+      "storagePath",
+      "tableName",
+      "tag",
+      "traceback",
+      "truncated",
+      "trustDecision",
+      "trusted",
+      "upToDate",
+      "up_to_date",
+      "workUnits",
+      "writes"
+    ],
+    "summaryLeafPaths": [
+      "actions",
+      "observations",
+      "gaps",
+      "origins",
+      "evidence.items",
+      "evidence.truncated",
+      "members.items"
+    ]
+  },
+  "redaction": {
+    "deniedValueClasses": [
+      "credential",
+      "canary",
+      "auth-header",
+      "userinfo",
+      "stack-trace",
+      "internal-path",
+      "raw-cursor"
+    ],
+    "mode": "static-public-value-scan",
+    "runtimeReportCheck": "NOT_VERIFIED"
+  },
+  "references": {
+    "b1": {
+      "actionsContract": "docs/contracts/artifact-assessment/actions.json",
+      "contract": "docs/contracts/artifact-assessment/contract.json",
+      "contractVersion": "b1-artifact-assessment-v1",
+      "error": "docs/contracts/artifact-assessment/error.json",
+      "example": "docs/contracts/artifact-assessment/example.json",
+      "schema": "docs/contracts/artifact-assessment/detail.schema.json"
+    },
+    "c": {
+      "actions": [
+        "generate-artifact-sbom",
+        "scan-artifact-vulnerabilities",
+        "attest-crl-observation",
+        "verify-upstream"
+      ],
+      "extension": {
+        "additionalProperties": false,
+        "container": "actions",
+        "inFlight": {
+          "additionalProperties": false,
+          "idMaxLength": 67,
+          "idMinLength": 3,
+          "idPattern": "^[a-z][a-z0-9]*(?:-[a-z0-9]+)*$",
+          "nullable": true,
+          "objectKeys": [
+            "id",
+            "status"
+          ],
+          "statuses": [
+            "queued",
+            "running"
+          ]
+        },
+        "itemCount": 4,
+        "itemKeys": [
+          "actionType",
+          "fillable",
+          "qualified",
+          "suggested",
+          "cause",
+          "inFlight"
+        ],
+        "itemsField": "items"
+      },
+      "gateEvaluation": {
+        "activePrecedesAll": true,
+        "fallback": false,
+        "firstFailureWins": true,
+        "resultOnFailure": {
+          "qualified": false,
+          "suggested": false
+        }
+      },
+      "gateOrder": {
+        "attest-crl-observation": [
+          "operations_disabled",
+          "operation_type_disabled",
+          "signing_disabled",
+          "target_not_allowed",
+          "incomplete_crl_observation_evidence"
+        ],
+        "generate-artifact-sbom": [
+          "operations_disabled",
+          "operation_type_disabled",
+          "tool_operations_disabled",
+          "target_not_allowed"
+        ],
+        "scan-artifact-vulnerabilities": [
+          "operations_disabled",
+          "operation_type_disabled",
+          "tool_operations_disabled",
+          "target_not_allowed"
+        ],
+        "verify-upstream": [
+          "operations_disabled",
+          "operation_type_disabled",
+          "target_not_allowed",
+          "upstream_not_configured",
+          "upstream_target_not_allowed",
+          "upstream_not_applicable"
+        ]
+      },
+      "legacyIsolation": {
+        "legacyActionOrder": [
+          "generate-artifact-sbom",
+          "scan-artifact-vulnerabilities",
+          "attest-crl-observation",
+          "verify-artifact",
+          "verify-upstream"
+        ],
+        "legacyActiveEntersInFlight": false,
+        "legacyEndpointAndGoldenUnchanged": true,
+        "legacyFixedPolicyRecommendationForNew": false,
+        "legacyOnlyActions": [
+          "verify-artifact"
+        ],
+        "legacyVerificationAffectsNewSuggested": false,
+        "newActionOrder": [
+          "generate-artifact-sbom",
+          "scan-artifact-vulnerabilities",
+          "attest-crl-observation",
+          "verify-upstream"
+        ],
+        "separateBaselineOnly": true
+      },
+      "source": "docs/contracts/artifact-assessment/actions.json",
+      "version": "w3-c-actions-v1"
+    },
+    "d": {
+      "limits": {
+        "artifactIdLength": 68,
+        "artifactIdSuffixLength": 64,
+        "batchRawMax": 20,
+        "batchRawMin": 1,
+        "cursorBase64Length": 215,
+        "cursorCollectionEvidence": 1,
+        "cursorDecodedBytes": 161,
+        "cursorFingerprintBytes": 32,
+        "cursorKeyBytes": 32,
+        "cursorKeyIdBytes": 8,
+        "cursorMacBytes": 32,
+        "cursorOffsetBytes": 2,
+        "cursorPageLimitBytes": 1,
+        "cursorPayloadBytes": 129,
+        "cursorTimeBytes": 8,
+        "cursorTotalLength": 220,
+        "cursorTtlMs": 600000,
+        "cursorVersion": 1,
+        "evidenceLimitDefault": 50,
+        "evidenceLimitMax": 100,
+        "evidenceLimitMin": 1,
+        "evidenceTotalMax": 4096,
+        "membersMax": 64
+      },
+      "source": "docs/contracts/artifact-assessment/batch.json",
+      "version": "w3-d-batch-v1"
+    }
+  },
+  "sourceHashes": {
+    "docs/contracts/artifact-assessment/actions.json": "ab508837b3f9e7fd6a0a67fc86c50a6ae02297c7b3d1abd10dea2e26a6494a11",
+    "docs/contracts/artifact-assessment/batch.json": "e2b5e69f0eba4d7b29b57f98e8aa31af89f327e1d2dfdf799dd4ece00f3d9d42",
+    "docs/contracts/artifact-assessment/contract.json": "87be59b0e9660cb7ac8f8a55ed2ee8aea820f2ed22038a21b42ba53453283245",
+    "docs/contracts/artifact-assessment/detail.schema.json": "9b220594237d3e401693b39ad3cb4345380f8e266e0ad2433414956e104a0e52",
+    "docs/contracts/artifact-assessment/error.json": "5a580a5efb6923e89524caa834225f0835ff703277cebee2b2cff59c39ed1471",
+    "docs/contracts/artifact-assessment/example.json": "d9afc95a1f78fe378a539023d6249f6ae5132388a0ff20e7609a70dcf14a6f61"
+  },
+  "stageGates": {
+    "designAudit": "EG-B2-1",
+    "handoff": "EG-B2-3",
+    "machineValidation": "EG-B2-2",
+    "prerequisites": [
+      "W2/B1",
+      "W3/C",
+      "W3/D"
+    ]
+  },
+  "status": "offline-frozen-contract",
+  "verification": {
+    "designAudit": "SEPARATE_GATE",
+    "doesNotClaim": [
+      "real-http",
+      "runtime-zero-write",
+      "no-outbound",
+      "no-new-persistence",
+      "cursor-key-lifecycle",
+      "no-n-plus-one",
+      "performance-budget"
+    ],
+    "independentOf": [
+      "I",
+      "E",
+      "product-implementation",
+      "projection-golden",
+      "dynamic-output"
+    ],
+    "legacyHttpForbiddenSubstitutes": [
+      "projection_golden",
+      "current_assessment_output"
+    ],
+    "legacyHttpPolicy": "independent-frozen-input-required-or-source-separation-only",
+    "machineValidation": "SEPARATE_GATE",
+    "runtimeClaims": {
+      "cursorKeyLifecycle": "NOT_VERIFIED",
+      "http": "NOT_VERIFIED",
+      "noNPlusOne": "NOT_VERIFIED",
+      "noNewPersistence": "NOT_VERIFIED",
+      "noOutbound": "NOT_VERIFIED",
+      "performance": "NOT_VERIFIED",
+      "zeroWrite": "NOT_VERIFIED"
+    },
+    "scope": "offline-contract-only"
+  },
+  "version": "b2-artifact-assessment-v1"
+}

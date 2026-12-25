@@ -229,6 +229,7 @@ class FixedPolicyLatestApiTests(unittest.TestCase):
         from crl.config import load_config
         _load_static_files()
         self._config = load_config(str(config_path))
+        self._config.listen_port = 0
         self._server = create_server(self._config, self._db_path)
         self._thread = threading.Thread(target=self._server.serve_forever,
                                         daemon=True)

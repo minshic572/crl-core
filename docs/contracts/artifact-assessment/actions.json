@@ -1,0 +1,1164 @@
+{
+  "id": "artifact-assessment-actions",
+  "version": "w3-c-actions-v1",
+  "status": "offline-frozen-contract",
+  "extends": {
+    "contractVersion": "b1-artifact-assessment-v1",
+    "schemaFile": "detail.schema.json",
+    "container": "actions",
+    "mode": "b2-declared-extension",
+    "b1Modified": false
+  },
+  "extension": {
+    "container": "actions",
+    "itemsField": "items",
+    "itemKeys": ["actionType", "fillable", "qualified", "suggested", "cause", "inFlight"],
+    "itemCount": 4,
+    "additionalProperties": false,
+    "inFlight": {
+      "nullable": true,
+      "objectKeys": ["id", "status"],
+      "statuses": ["queued", "running"],
+      "idPattern": "^[a-z][a-z0-9]*(?:-[a-z0-9]+)*$",
+      "idMinLength": 3,
+      "idMaxLength": 67,
+      "additionalProperties": false
+    }
+  },
+  "actions": [
+    "generate-artifact-sbom",
+    "scan-artifact-vulnerabilities",
+    "attest-crl-observation",
+    "verify-upstream"
+  ],
+  "fields": {
+    "actionType": {
+      "type": "string",
+      "values": [
+        "generate-artifact-sbom",
+        "scan-artifact-vulnerabilities",
+        "attest-crl-observation",
+        "verify-upstream"
+      ],
+      "ordered": true,
+      "count": 4
+    },
+    "fillable": {
+      "type": "boolean",
+      "meaning": "semantic completion route exists for the gap"
+    },
+    "qualified": {
+      "type": "boolean",
+      "meaning": "no inFlight and every hard gate passes in this read-only snapshot"
+    },
+    "suggested": {
+      "type": "boolean",
+      "meaning": "qualified and fillable"
+    },
+    "cause": {
+      "type": "string",
+      "values": [
+        "operation_already_active",
+        "operations_disabled",
+        "operation_type_disabled",
+        "tool_operations_disabled",
+        "signing_disabled",
+        "target_not_allowed",
+        "incomplete_crl_observation_evidence",
+        "upstream_not_configured",
+        "upstream_target_not_allowed",
+        "upstream_not_applicable",
+        "evidence_missing",
+        "up_to_date"
+      ],
+      "suggestedValue": "evidence_missing",
+      "satisfiedValue": "up_to_date",
+      "failureValuesAreStable": true
+    },
+    "inFlight": {
+      "type": ["object", "null"],
+      "objectKeys": ["id", "status"],
+      "statuses": ["queued", "running"],
+      "projection": ["id", "status"]
+    }
+  },
+  "bounds": {
+    "itemsExact": 4,
+    "itemKeysExact": 6,
+    "inFlightKeysExact": 2,
+    "inFlightStatusCount": 2,
+    "actionTypeCount": 4,
+    "causeCount": 12,
+    "itemAdditionalProperties": false,
+    "inFlightAdditionalProperties": false,
+    "scopeAuthorities": ["scope_repositories"],
+    "legacyExactAllowlistFallback": false,
+    "legacyOnlyActionExcluded": true
+  },
+  "inFlightSelection": {
+    "sameArtifact": true,
+    "sameActionType": true,
+    "statusesIn": ["queued", "running"],
+    "latestOrder": ["createdAt:desc", "id:desc"],
+    "filterByScope": false,
+    "filterBySwitches": false,
+    "includeLegacyActionTypes": false,
+    "returnedProjection": ["id", "status"],
+    "visibleWhenOutOfScope": true
+  },
+  "gateOrder": {
+    "generate-artifact-sbom": [
+      "operations_disabled",
+      "operation_type_disabled",
+      "tool_operations_disabled",
+      "target_not_allowed"
+    ],
+    "scan-artifact-vulnerabilities": [
+      "operations_disabled",
+      "operation_type_disabled",
+      "tool_operations_disabled",
+      "target_not_allowed"
+    ],
+    "attest-crl-observation": [
+      "operations_disabled",
+      "operation_type_disabled",
+      "signing_disabled",
+      "target_not_allowed",
+      "incomplete_crl_observation_evidence"
+    ],
+    "verify-upstream": [
+      "operations_disabled",
+      "operation_type_disabled",
+      "target_not_allowed",
+      "upstream_not_configured",
+      "upstream_target_not_allowed",
+      "upstream_not_applicable"
+    ]
+  },
+  "gateEvaluation": {
+    "firstFailureWins": true,
+    "fallback": false,
+    "activePrecedesAll": true,
+    "resultOnFailure": {
+      "qualified": false,
+      "suggested": false
+    }
+  },
+  "fillableRules": {
+    "independentOf": [
+      "opsEnabled",
+      "permittedTypes",
+      "toolOperations",
+      "signingEnabled",
+      "scope",
+      "inFlight"
+    ],
+    "byAction": {
+      "generate-artifact-sbom": {
+        "source": "sbomObservation",
+        "statusIn": ["missing", "invalid"]
+      },
+      "scan-artifact-vulnerabilities": {
+        "source": "vulnObservation",
+        "statusIn": ["missing", "invalid"]
+      },
+      "attest-crl-observation": {
+        "source": "attestation",
+        "statusIn": ["missing", "invalid", "rejected", "execution_error", "stale"],
+        "requiresObservationsComplete": true
+      },
+      "verify-upstream": {
+        "source": "upstream",
+        "statusIn": ["missing", "rejected", "execution_error"],
+        "reasonNotIn": ["protected_origin_class", "protected_source"],
+        "notApplicableIsFalse": true
+      }
+    }
+  },
+  "resultRules": {
+    "activeFirst": true,
+    "qualified": "no inFlight and no hard gate failure",
+    "suggested": "qualified and fillable",
+    "causePrecedence": [
+      "operation_already_active",
+      "first_failed_hard_gate",
+      "evidence_missing",
+      "up_to_date"
+    ],
+    "recommendedCause": "evidence_missing",
+    "satisfiedCause": "up_to_date",
+    "gateFailureNeverFallsBack": true,
+    "satisfiedNotMean": [
+      "verified",
+      "trusted",
+      "policy_accepted",
+      "authorized",
+      "released"
+    ]
+  },
+  "scopeRules": {
+    "authority": "server-managed-scope-only",
+    "source": "scope_repositories",
+    "invalidScopeGate": "target_not_allowed",
+    "legacyExactAllowlistFallback": false,
+    "hideOutOfScopeInFlight": false,
+    "crossRepositoryDisclosure": false,
+    "legacyFactMutation": false
+  },
+  "legacyIsolation": {
+    "legacyActionOrder": [
+      "generate-artifact-sbom",
+      "scan-artifact-vulnerabilities",
+      "attest-crl-observation",
+      "verify-artifact",
+      "verify-upstream"
+    ],
+    "newActionOrder": [
+      "generate-artifact-sbom",
+      "scan-artifact-vulnerabilities",
+      "attest-crl-observation",
+      "verify-upstream"
+    ],
+    "legacyOnlyActions": ["verify-artifact"],
+    "legacyActiveEntersInFlight": false,
+    "legacyVerificationAffectsNewSuggested": false,
+    "legacyEndpointAndGoldenUnchanged": true,
+    "legacyFixedPolicyRecommendationForNew": false,
+    "separateBaselineOnly": true
+  },
+  "redaction": {
+    "staticProjectionOnly": true,
+    "prohibitedValueClasses": [
+      "secret",
+      "registry_token",
+      "authorization_header",
+      "upstream_userinfo",
+      "stack_trace",
+      "internal_path",
+      "canary",
+      "policy_conclusion",
+      "trust_conclusion",
+      "release_conclusion"
+    ],
+    "onlyProjectedKeys": [
+      "actions",
+      "items",
+      "actionType",
+      "fillable",
+      "qualified",
+      "suggested",
+      "cause",
+      "inFlight",
+      "id",
+      "status"
+    ],
+    "runtimeZeroWriteAndNoOutboundDeferredTo": ["I2", "W4"],
+    "w3DoesNotClaimRuntimeReadOnlyPass": true
+  },
+  "references": {
+    "schema": "docs/contracts/artifact-assessment/detail.schema.json",
+    "contract": "docs/contracts/artifact-assessment/contract.json",
+    "design": "docs/review-handoffs/artifact-assessment-actions-design.md"
+  },
+  "syntheticSamples": [
+    {
+      "id": "C-SYN-COMPLETE",
+      "kind": "behavior",
+      "description": "All four gaps satisfied, all gates pass, no active operation.",
+      "scenario": {
+        "scope": {
+          "status": "active",
+          "source": "scope_repositories",
+          "legacyAllowlistMatch": false
+        },
+        "config": {
+          "opsEnabled": true,
+          "permittedTypes": [
+            "generate-artifact-sbom",
+            "scan-artifact-vulnerabilities",
+            "attest-crl-observation",
+            "verify-upstream"
+          ],
+          "toolOperations": true,
+          "signingEnabled": true,
+          "upstreamConfigured": true,
+          "selectorMatches": true
+        },
+        "gaps": {
+          "sbomObservation": {"status": "available"},
+          "vulnObservation": {"status": "available"},
+          "attestation": {"status": "available", "observationsComplete": true},
+          "upstream": {"status": "verified", "reason": null}
+        },
+        "active": []
+      },
+      "expected": {
+        "items": [
+          {
+            "actionType": "generate-artifact-sbom",
+            "fillable": false,
+            "qualified": true,
+            "suggested": false,
+            "cause": "up_to_date",
+            "inFlight": null
+          },
+          {
+            "actionType": "scan-artifact-vulnerabilities",
+            "fillable": false,
+            "qualified": true,
+            "suggested": false,
+            "cause": "up_to_date",
+            "inFlight": null
+          },
+          {
+            "actionType": "attest-crl-observation",
+            "fillable": false,
+            "qualified": true,
+            "suggested": false,
+            "cause": "up_to_date",
+            "inFlight": null
+          },
+          {
+            "actionType": "verify-upstream",
+            "fillable": false,
+            "qualified": true,
+            "suggested": false,
+            "cause": "up_to_date",
+            "inFlight": null
+          }
+        ]
+      }
+    },
+    {
+      "id": "C-SYN-MISSING",
+      "kind": "behavior",
+      "description": "SBOM and VULN missing, observations incomplete, upstream missing with matching selector.",
+      "scenario": {
+        "scope": {
+          "status": "active",
+          "source": "scope_repositories",
+          "legacyAllowlistMatch": false
+        },
+        "config": {
+          "opsEnabled": true,
+          "permittedTypes": [
+            "generate-artifact-sbom",
+            "scan-artifact-vulnerabilities",
+            "attest-crl-observation",
+            "verify-upstream"
+          ],
+          "toolOperations": true,
+          "signingEnabled": true,
+          "upstreamConfigured": true,
+          "selectorMatches": true
+        },
+        "gaps": {
+          "sbomObservation": {"status": "missing"},
+          "vulnObservation": {"status": "missing"},
+          "attestation": {"status": "missing", "observationsComplete": false},
+          "upstream": {"status": "missing", "reason": null}
+        },
+        "active": []
+      },
+      "expected": {
+        "items": [
+          {
+            "actionType": "generate-artifact-sbom",
+            "fillable": true,
+            "qualified": true,
+            "suggested": true,
+            "cause": "evidence_missing",
+            "inFlight": null
+          },
+          {
+            "actionType": "scan-artifact-vulnerabilities",
+            "fillable": true,
+            "qualified": true,
+            "suggested": true,
+            "cause": "evidence_missing",
+            "inFlight": null
+          },
+          {
+            "actionType": "attest-crl-observation",
+            "fillable": false,
+            "qualified": false,
+            "suggested": false,
+            "cause": "incomplete_crl_observation_evidence",
+            "inFlight": null
+          },
+          {
+            "actionType": "verify-upstream",
+            "fillable": true,
+            "qualified": true,
+            "suggested": true,
+            "cause": "evidence_missing",
+            "inFlight": null
+          }
+        ]
+      }
+    },
+    {
+      "id": "C-SYN-OPS-OFF",
+      "kind": "behavior",
+      "description": "Same gaps as missing, operations disabled, scope inactive, no active operation.",
+      "scenario": {
+        "scope": {
+          "status": "inactive",
+          "source": "scope_repositories",
+          "legacyAllowlistMatch": true
+        },
+        "config": {
+          "opsEnabled": false,
+          "permittedTypes": [
+            "generate-artifact-sbom",
+            "scan-artifact-vulnerabilities",
+            "attest-crl-observation",
+            "verify-upstream"
+          ],
+          "toolOperations": true,
+          "signingEnabled": true,
+          "upstreamConfigured": true,
+          "selectorMatches": true
+        },
+        "gaps": {
+          "sbomObservation": {"status": "missing"},
+          "vulnObservation": {"status": "missing"},
+          "attestation": {"status": "missing", "observationsComplete": false},
+          "upstream": {"status": "missing", "reason": null}
+        },
+        "active": []
+      },
+      "expected": {
+        "items": [
+          {
+            "actionType": "generate-artifact-sbom",
+            "fillable": true,
+            "qualified": false,
+            "suggested": false,
+            "cause": "operations_disabled",
+            "inFlight": null
+          },
+          {
+            "actionType": "scan-artifact-vulnerabilities",
+            "fillable": true,
+            "qualified": false,
+            "suggested": false,
+            "cause": "operations_disabled",
+            "inFlight": null
+          },
+          {
+            "actionType": "attest-crl-observation",
+            "fillable": false,
+            "qualified": false,
+            "suggested": false,
+            "cause": "operations_disabled",
+            "inFlight": null
+          },
+          {
+            "actionType": "verify-upstream",
+            "fillable": true,
+            "qualified": false,
+            "suggested": false,
+            "cause": "operations_disabled",
+            "inFlight": null
+          }
+        ]
+      }
+    },
+    {
+      "id": "C-SYN-ATT-SIGN",
+      "kind": "behavior",
+      "description": "Signing disabled, scope inactive, CRL observations incomplete.",
+      "scenario": {
+        "scope": {
+          "status": "inactive",
+          "source": "scope_repositories",
+          "legacyAllowlistMatch": true
+        },
+        "config": {
+          "opsEnabled": true,
+          "permittedTypes": [
+            "generate-artifact-sbom",
+            "scan-artifact-vulnerabilities",
+            "attest-crl-observation",
+            "verify-upstream"
+          ],
+          "toolOperations": true,
+          "signingEnabled": false,
+          "upstreamConfigured": true,
+          "selectorMatches": true
+        },
+        "gaps": {
+          "sbomObservation": {"status": "missing"},
+          "vulnObservation": {"status": "missing"},
+          "attestation": {"status": "missing", "observationsComplete": false},
+          "upstream": {"status": "missing", "reason": null}
+        },
+        "active": []
+      },
+      "expected": {
+        "items": [
+          {
+            "actionType": "generate-artifact-sbom",
+            "fillable": true,
+            "qualified": false,
+            "suggested": false,
+            "cause": "target_not_allowed",
+            "inFlight": null
+          },
+          {
+            "actionType": "scan-artifact-vulnerabilities",
+            "fillable": true,
+            "qualified": false,
+            "suggested": false,
+            "cause": "target_not_allowed",
+            "inFlight": null
+          },
+          {
+            "actionType": "attest-crl-observation",
+            "fillable": false,
+            "qualified": false,
+            "suggested": false,
+            "cause": "signing_disabled",
+            "inFlight": null
+          },
+          {
+            "actionType": "verify-upstream",
+            "fillable": true,
+            "qualified": false,
+            "suggested": false,
+            "cause": "target_not_allowed",
+            "inFlight": null
+          }
+        ]
+      }
+    },
+    {
+      "id": "C-SYN-ATT-SCOPE",
+      "kind": "behavior",
+      "description": "Signing enabled, scope inactive, CRL observations incomplete.",
+      "scenario": {
+        "scope": {
+          "status": "inactive",
+          "source": "scope_repositories",
+          "legacyAllowlistMatch": true
+        },
+        "config": {
+          "opsEnabled": true,
+          "permittedTypes": [
+            "generate-artifact-sbom",
+            "scan-artifact-vulnerabilities",
+            "attest-crl-observation",
+            "verify-upstream"
+          ],
+          "toolOperations": true,
+          "signingEnabled": true,
+          "upstreamConfigured": true,
+          "selectorMatches": true
+        },
+        "gaps": {
+          "sbomObservation": {"status": "missing"},
+          "vulnObservation": {"status": "missing"},
+          "attestation": {"status": "missing", "observationsComplete": false},
+          "upstream": {"status": "missing", "reason": null}
+        },
+        "active": []
+      },
+      "expected": {
+        "items": [
+          {
+            "actionType": "generate-artifact-sbom",
+            "fillable": true,
+            "qualified": false,
+            "suggested": false,
+            "cause": "target_not_allowed",
+            "inFlight": null
+          },
+          {
+            "actionType": "scan-artifact-vulnerabilities",
+            "fillable": true,
+            "qualified": false,
+            "suggested": false,
+            "cause": "target_not_allowed",
+            "inFlight": null
+          },
+          {
+            "actionType": "attest-crl-observation",
+            "fillable": false,
+            "qualified": false,
+            "suggested": false,
+            "cause": "target_not_allowed",
+            "inFlight": null
+          },
+          {
+            "actionType": "verify-upstream",
+            "fillable": true,
+            "qualified": false,
+            "suggested": false,
+            "cause": "target_not_allowed",
+            "inFlight": null
+          }
+        ]
+      }
+    },
+    {
+      "id": "C-SYN-UP-TARGET",
+      "kind": "behavior",
+      "description": "Upstream configured but no matching selector.",
+      "scenario": {
+        "scope": {
+          "status": "active",
+          "source": "scope_repositories",
+          "legacyAllowlistMatch": false
+        },
+        "config": {
+          "opsEnabled": true,
+          "permittedTypes": [
+            "generate-artifact-sbom",
+            "scan-artifact-vulnerabilities",
+            "attest-crl-observation",
+            "verify-upstream"
+          ],
+          "toolOperations": true,
+          "signingEnabled": true,
+          "upstreamConfigured": true,
+          "selectorMatches": false
+        },
+        "gaps": {
+          "sbomObservation": {"status": "available"},
+          "vulnObservation": {"status": "available"},
+          "attestation": {"status": "available", "observationsComplete": true},
+          "upstream": {"status": "not_applicable", "reason": "not_configured"}
+        },
+        "active": []
+      },
+      "expected": {
+        "items": [
+          {
+            "actionType": "generate-artifact-sbom",
+            "fillable": false,
+            "qualified": true,
+            "suggested": false,
+            "cause": "up_to_date",
+            "inFlight": null
+          },
+          {
+            "actionType": "scan-artifact-vulnerabilities",
+            "fillable": false,
+            "qualified": true,
+            "suggested": false,
+            "cause": "up_to_date",
+            "inFlight": null
+          },
+          {
+            "actionType": "attest-crl-observation",
+            "fillable": false,
+            "qualified": true,
+            "suggested": false,
+            "cause": "up_to_date",
+            "inFlight": null
+          },
+          {
+            "actionType": "verify-upstream",
+            "fillable": false,
+            "qualified": false,
+            "suggested": false,
+            "cause": "upstream_target_not_allowed",
+            "inFlight": null
+          }
+        ]
+      }
+    },
+    {
+      "id": "C-SYN-UP-PROTECT",
+      "kind": "behavior",
+      "description": "Upstream selector matches but the origin source is protected.",
+      "scenario": {
+        "scope": {
+          "status": "active",
+          "source": "scope_repositories",
+          "legacyAllowlistMatch": false
+        },
+        "config": {
+          "opsEnabled": true,
+          "permittedTypes": [
+            "generate-artifact-sbom",
+            "scan-artifact-vulnerabilities",
+            "attest-crl-observation",
+            "verify-upstream"
+          ],
+          "toolOperations": true,
+          "signingEnabled": true,
+          "upstreamConfigured": true,
+          "selectorMatches": true
+        },
+        "gaps": {
+          "sbomObservation": {"status": "available"},
+          "vulnObservation": {"status": "available"},
+          "attestation": {"status": "available", "observationsComplete": true},
+          "upstream": {"status": "not_applicable", "reason": "protected_origin_class"}
+        },
+        "active": []
+      },
+      "expected": {
+        "items": [
+          {
+            "actionType": "generate-artifact-sbom",
+            "fillable": false,
+            "qualified": true,
+            "suggested": false,
+            "cause": "up_to_date",
+            "inFlight": null
+          },
+          {
+            "actionType": "scan-artifact-vulnerabilities",
+            "fillable": false,
+            "qualified": true,
+            "suggested": false,
+            "cause": "up_to_date",
+            "inFlight": null
+          },
+          {
+            "actionType": "attest-crl-observation",
+            "fillable": false,
+            "qualified": true,
+            "suggested": false,
+            "cause": "up_to_date",
+            "inFlight": null
+          },
+          {
+            "actionType": "verify-upstream",
+            "fillable": false,
+            "qualified": false,
+            "suggested": false,
+            "cause": "upstream_not_applicable",
+            "inFlight": null
+          }
+        ]
+      }
+    },
+    {
+      "id": "C-SYN-ACTIVE-OOS",
+      "kind": "behavior",
+      "description": "Out-of-scope artifact with a queued same-action operation; foreign and legacy operations ignored for scan.",
+      "scenario": {
+        "scope": {
+          "status": "inactive",
+          "source": "scope_repositories",
+          "legacyAllowlistMatch": true
+        },
+        "config": {
+          "opsEnabled": true,
+          "permittedTypes": [
+            "generate-artifact-sbom",
+            "scan-artifact-vulnerabilities",
+            "attest-crl-observation",
+            "verify-upstream"
+          ],
+          "toolOperations": true,
+          "signingEnabled": true,
+          "upstreamConfigured": true,
+          "selectorMatches": true
+        },
+        "gaps": {
+          "sbomObservation": {"status": "missing"},
+          "vulnObservation": {"status": "missing"},
+          "attestation": {"status": "missing", "observationsComplete": false},
+          "upstream": {"status": "missing", "reason": null}
+        },
+        "active": [
+          {
+            "artifactId": "subject",
+            "actionType": "generate-artifact-sbom",
+            "status": "queued",
+            "id": "op-0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+            "createdAt": "2026-01-01T00:00:01.000Z"
+          },
+          {
+            "artifactId": "other",
+            "actionType": "generate-artifact-sbom",
+            "status": "running",
+            "id": "op-other-8",
+            "createdAt": "2026-01-01T00:00:03.000Z"
+          },
+          {
+            "artifactId": "subject",
+            "actionType": "verify-artifact",
+            "status": "running",
+            "id": "op-verify-9",
+            "createdAt": "2026-01-01T00:00:04.000Z"
+          }
+        ]
+      },
+      "expected": {
+        "items": [
+          {
+            "actionType": "generate-artifact-sbom",
+            "fillable": true,
+            "qualified": false,
+            "suggested": false,
+            "cause": "operation_already_active",
+            "inFlight": {"id": "op-0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef", "status": "queued"}
+          },
+          {
+            "actionType": "scan-artifact-vulnerabilities",
+            "fillable": true,
+            "qualified": false,
+            "suggested": false,
+            "cause": "target_not_allowed",
+            "inFlight": null
+          },
+          {
+            "actionType": "attest-crl-observation",
+            "fillable": false,
+            "qualified": false,
+            "suggested": false,
+            "cause": "target_not_allowed",
+            "inFlight": null
+          },
+          {
+            "actionType": "verify-upstream",
+            "fillable": true,
+            "qualified": false,
+            "suggested": false,
+            "cause": "target_not_allowed",
+            "inFlight": null
+          }
+        ]
+      }
+    },
+    {
+      "id": "C-SYN-LEGACY",
+      "kind": "behavior",
+      "description": "Legacy verify-artifact running and fixed-policy verified; new four-action gaps remain missing.",
+      "scenario": {
+        "scope": {
+          "status": "active",
+          "source": "scope_repositories",
+          "legacyAllowlistMatch": false
+        },
+        "config": {
+          "opsEnabled": true,
+          "permittedTypes": [
+            "generate-artifact-sbom",
+            "scan-artifact-vulnerabilities",
+            "attest-crl-observation",
+            "verify-artifact",
+            "verify-upstream"
+          ],
+          "toolOperations": true,
+          "signingEnabled": true,
+          "upstreamConfigured": true,
+          "selectorMatches": true
+        },
+        "gaps": {
+          "sbomObservation": {"status": "missing"},
+          "vulnObservation": {"status": "missing"},
+          "attestation": {"status": "missing", "observationsComplete": false},
+          "upstream": {"status": "missing", "reason": null}
+        },
+        "active": [
+          {
+            "artifactId": "subject",
+            "actionType": "verify-artifact",
+            "status": "running",
+            "id": "op-legacy-verify-1",
+            "createdAt": "2026-01-01T00:00:05.000Z"
+          },
+          {
+            "artifactId": "other",
+            "actionType": "generate-artifact-sbom",
+            "status": "running",
+            "id": "op-other-g-2",
+            "createdAt": "2026-01-01T00:00:06.000Z"
+          }
+        ],
+        "legacyFixedPolicy": "verified"
+      },
+      "expected": {
+        "items": [
+          {
+            "actionType": "generate-artifact-sbom",
+            "fillable": true,
+            "qualified": true,
+            "suggested": true,
+            "cause": "evidence_missing",
+            "inFlight": null
+          },
+          {
+            "actionType": "scan-artifact-vulnerabilities",
+            "fillable": true,
+            "qualified": true,
+            "suggested": true,
+            "cause": "evidence_missing",
+            "inFlight": null
+          },
+          {
+            "actionType": "attest-crl-observation",
+            "fillable": false,
+            "qualified": false,
+            "suggested": false,
+            "cause": "incomplete_crl_observation_evidence",
+            "inFlight": null
+          },
+          {
+            "actionType": "verify-upstream",
+            "fillable": true,
+            "qualified": true,
+            "suggested": true,
+            "cause": "evidence_missing",
+            "inFlight": null
+          }
+        ]
+      }
+    },
+    {
+      "id": "C-SYN-STALE",
+      "kind": "behavior",
+      "description": "Observations complete and attestation gap stale.",
+      "scenario": {
+        "scope": {
+          "status": "active",
+          "source": "scope_repositories",
+          "legacyAllowlistMatch": false
+        },
+        "config": {
+          "opsEnabled": true,
+          "permittedTypes": [
+            "generate-artifact-sbom",
+            "scan-artifact-vulnerabilities",
+            "attest-crl-observation",
+            "verify-upstream"
+          ],
+          "toolOperations": true,
+          "signingEnabled": true,
+          "upstreamConfigured": true,
+          "selectorMatches": true
+        },
+        "gaps": {
+          "sbomObservation": {"status": "available"},
+          "vulnObservation": {"status": "available"},
+          "attestation": {"status": "stale", "observationsComplete": true},
+          "upstream": {"status": "verified", "reason": null}
+        },
+        "active": []
+      },
+      "expected": {
+        "items": [
+          {
+            "actionType": "generate-artifact-sbom",
+            "fillable": false,
+            "qualified": true,
+            "suggested": false,
+            "cause": "up_to_date",
+            "inFlight": null
+          },
+          {
+            "actionType": "scan-artifact-vulnerabilities",
+            "fillable": false,
+            "qualified": true,
+            "suggested": false,
+            "cause": "up_to_date",
+            "inFlight": null
+          },
+          {
+            "actionType": "attest-crl-observation",
+            "fillable": true,
+            "qualified": true,
+            "suggested": true,
+            "cause": "evidence_missing",
+            "inFlight": null
+          },
+          {
+            "actionType": "verify-upstream",
+            "fillable": false,
+            "qualified": true,
+            "suggested": false,
+            "cause": "up_to_date",
+            "inFlight": null
+          }
+        ]
+      }
+    },
+    {
+      "id": "C-SYN-ACTIVE-PRIORITY",
+      "kind": "behavior",
+      "description": "Active operation wins over operations_disabled and an invalid scope.",
+      "scenario": {
+        "scope": {
+          "status": "inactive",
+          "source": "scope_repositories",
+          "legacyAllowlistMatch": true
+        },
+        "config": {
+          "opsEnabled": false,
+          "permittedTypes": [
+            "generate-artifact-sbom",
+            "scan-artifact-vulnerabilities",
+            "attest-crl-observation",
+            "verify-upstream"
+          ],
+          "toolOperations": true,
+          "signingEnabled": true,
+          "upstreamConfigured": true,
+          "selectorMatches": true
+        },
+        "gaps": {
+          "sbomObservation": {"status": "missing"},
+          "vulnObservation": {"status": "missing"},
+          "attestation": {"status": "missing", "observationsComplete": false},
+          "upstream": {"status": "missing", "reason": null}
+        },
+        "active": [
+          {
+            "artifactId": "subject",
+            "actionType": "generate-artifact-sbom",
+            "status": "running",
+            "id": "op-sbom-5",
+            "createdAt": "2026-01-01T00:00:02.000Z"
+          }
+        ]
+      },
+      "expected": {
+        "items": [
+          {
+            "actionType": "generate-artifact-sbom",
+            "fillable": true,
+            "qualified": false,
+            "suggested": false,
+            "cause": "operation_already_active",
+            "inFlight": {"id": "op-sbom-5", "status": "running"}
+          },
+          {
+            "actionType": "scan-artifact-vulnerabilities",
+            "fillable": true,
+            "qualified": false,
+            "suggested": false,
+            "cause": "operations_disabled",
+            "inFlight": null
+          },
+          {
+            "actionType": "attest-crl-observation",
+            "fillable": false,
+            "qualified": false,
+            "suggested": false,
+            "cause": "operations_disabled",
+            "inFlight": null
+          },
+          {
+            "actionType": "verify-upstream",
+            "fillable": true,
+            "qualified": false,
+            "suggested": false,
+            "cause": "operations_disabled",
+            "inFlight": null
+          }
+        ]
+      }
+    },
+    {
+      "id": "C-SYN-KEYS",
+      "kind": "key-surface",
+      "cleanFragmentFrom": "C-SYN-COMPLETE",
+      "instanceKeys": [
+        "actions",
+        "items",
+        "actionType",
+        "fillable",
+        "qualified",
+        "suggested",
+        "cause",
+        "inFlight",
+        "id",
+        "status"
+      ],
+      "negativeInjections": [
+        {"key": "eligibility", "target": "item"},
+        {"key": "recommendation", "target": "item"},
+        {"key": "up_to_date", "target": "item"},
+        {"key": "activeOperations", "target": "root"},
+        {"key": "fillableBy", "target": "item"},
+        {"key": "reasonCode", "target": "item"},
+        {"key": "trusted", "target": "item"},
+        {"key": "allowed", "target": "root"}
+      ],
+      "valueProbe": {"key": "cause", "value": "up_to_date", "accepted": true}
+    },
+    {
+      "id": "C-SYN-SECRET",
+      "kind": "redaction",
+      "sensitiveInputKinds": [
+        "registry_token",
+        "authorization_header",
+        "upstream_userinfo",
+        "exception_stack",
+        "canary"
+      ],
+      "projectedPaths": [
+        "actions",
+        "actions.items",
+        "actions.items[].actionType",
+        "actions.items[].fillable",
+        "actions.items[].qualified",
+        "actions.items[].suggested",
+        "actions.items[].cause",
+        "actions.items[].inFlight",
+        "actions.items[].inFlight.id",
+        "actions.items[].inFlight.status"
+      ],
+      "prohibitedValueClasses": [
+        "canary",
+        "userinfo",
+        "authorization",
+        "token",
+        "stack_trace",
+        "internal_path"
+      ],
+      "runtimeDeferredTo": ["I2", "W4"]
+    }
+  ],
+  "baseline": {
+    "fixture": "C-SYN-BASELINE",
+    "sampleRef": "C-SYN-LEGACY",
+    "legacySystem": {
+      "label": "synthetic-old-five-action-response",
+      "fieldOrder": ["operationType", "eligible", "recommended", "reasonCode", "activeOperation"],
+      "rows": [
+        ["generate-artifact-sbom", true, true, "evidence_missing", null],
+        ["scan-artifact-vulnerabilities", true, true, "evidence_missing", null],
+        ["attest-crl-observation", false, false, "incomplete_crl_observation_evidence", null],
+        [
+          "verify-artifact",
+          false,
+          false,
+          "operation_already_active",
+          {
+            "id": "op-legacy-verify-1",
+            "operationType": "verify-artifact",
+            "status": "running",
+            "createdAt": "2026-01-01T00:00:05.000Z",
+            "updatedAt": "2026-01-01T00:00:06.000Z",
+            "links": {"self": "/api/v1/operations/op-legacy-verify-1"}
+          }
+        ],
+        ["verify-upstream", true, true, "evidence_missing", null]
+      ]
+    },
+    "newSystem": {
+      "label": "artifact-assessment-actions-c",
+      "actionNames": [
+        "generate-artifact-sbom",
+        "scan-artifact-vulnerabilities",
+        "attest-crl-observation",
+        "verify-upstream"
+      ]
+    },
+    "provenance": {
+      "accepted": true,
+      "source": "independent_synthetic_legacy_http",
+      "sameBaseAsB1": true,
+      "realHttpClaimed": false,
+      "rejectedSources": ["projection_golden", "current_assessment_output"]
+    }
+  }
+}

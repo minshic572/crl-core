@@ -1,0 +1,7 @@
+{
+  "error": {
+    "code": "invalid_artifact_id",
+    "message": "Invalid artifact identifier.",
+    "requestId": "req-0001"
+  }
+}

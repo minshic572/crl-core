@@ -1,0 +1,286 @@
+{
+  "batch": {
+    "items": [
+      {
+        "artifactId": "art-1568d753a32df718445ff9e32006e7cfec4831a13a994dcbc7b3d1c8c8b48c75",
+        "status": "available",
+        "summary": {
+          "artifactId": "art-1568d753a32df718445ff9e32006e7cfec4831a13a994dcbc7b3d1c8c8b48c75",
+          "digest": "sha256:0011223344556677001122334455667700112233445566770011223344556677",
+          "evaluatedAt": "2026-12-20T12:00:00.000Z",
+          "evidence": {
+            "candidateCount": 2,
+            "counts": {
+              "execution_error": 0,
+              "not_covered": 0,
+              "rejected": 0,
+              "unknown": 0,
+              "unverified": 0,
+              "verified": 2
+            },
+            "latestObservedAt": "2026-12-20T10:30:00.000Z",
+            "latestVerifiedObservedAt": "2026-12-20T10:30:00.000Z",
+            "verifiedCount": 2
+          },
+          "legacy": {
+            "batchPresent": false,
+            "fixedPolicyPresent": false,
+            "legacyHistoryOnly": null,
+            "summaryRef": null
+          },
+          "manifest": {
+            "attemptId": "att-manifest-0001",
+            "currentness": "current",
+            "reason": null,
+            "source": "single",
+            "status": "verified",
+            "verifiedAt": "2026-12-20T11:10:00.000Z"
+          },
+          "members": {
+            "memberCount": 2,
+            "verifiedCount": 2
+          },
+          "repositoryUri": "oci://registry.example.test/team/artifact-assessments",
+          "scope": {
+            "status": "active"
+          }
+        }
+      }
+    ]
+  },
+  "detail": {
+    "actions": {
+      "items": [
+        {
+          "actionType": "generate-artifact-sbom",
+          "cause": "up_to_date",
+          "fillable": false,
+          "inFlight": null,
+          "qualified": true,
+          "suggested": false
+        },
+        {
+          "actionType": "scan-artifact-vulnerabilities",
+          "cause": "up_to_date",
+          "fillable": false,
+          "inFlight": null,
+          "qualified": true,
+          "suggested": false
+        },
+        {
+          "actionType": "attest-crl-observation",
+          "cause": "up_to_date",
+          "fillable": false,
+          "inFlight": null,
+          "qualified": true,
+          "suggested": false
+        },
+        {
+          "actionType": "verify-upstream",
+          "cause": "upstream_not_configured",
+          "fillable": false,
+          "inFlight": null,
+          "qualified": false,
+          "suggested": false
+        }
+      ]
+    },
+    "artifactId": "art-1568d753a32df718445ff9e32006e7cfec4831a13a994dcbc7b3d1c8c8b48c75",
+    "digest": "sha256:0011223344556677001122334455667700112233445566770011223344556677",
+    "evaluatedAt": "2026-12-20T12:00:00.000Z",
+    "evidence": {
+      "candidateCount": 2,
+      "counts": {
+        "execution_error": 0,
+        "not_covered": 0,
+        "rejected": 0,
+        "unknown": 0,
+        "unverified": 0,
+        "verified": 2
+      },
+      "items": [
+        {
+          "attemptId": "att-sbom-0001",
+          "evidenceId": "evd-sbom-0001",
+          "observedAt": "2026-12-20T10:00:00.000Z",
+          "predicate": "sbom",
+          "source": "member",
+          "status": "verified",
+          "verifiedAt": "2026-12-20T11:00:00.000Z"
+        },
+        {
+          "attemptId": "att-vuln-0001",
+          "evidenceId": "evd-vuln-0001",
+          "observedAt": "2026-12-20T10:30:00.000Z",
+          "predicate": "vuln",
+          "source": "member",
+          "status": "verified",
+          "verifiedAt": "2026-12-20T11:05:00.000Z"
+        }
+      ],
+      "latestObservedAt": "2026-12-20T10:30:00.000Z",
+      "latestVerifiedObservedAt": "2026-12-20T10:30:00.000Z",
+      "truncated": false,
+      "verifiedCount": 2
+    },
+    "gaps": {
+      "evidence": {
+        "sbom": {
+          "counts": {
+            "execution_error": 0,
+            "not_covered": 0,
+            "rejected": 0,
+            "unknown": 0,
+            "unverified": 0,
+            "verified": 1
+          },
+          "nonVerifiedRefs": [],
+          "nonVerifiedTruncated": false,
+          "status": "verified"
+        },
+        "vuln": {
+          "counts": {
+            "execution_error": 0,
+            "not_covered": 0,
+            "rejected": 0,
+            "unknown": 0,
+            "unverified": 0,
+            "verified": 1
+          },
+          "nonVerifiedRefs": [],
+          "nonVerifiedTruncated": false,
+          "status": "verified"
+        }
+      },
+      "manifest": {
+        "reason": null,
+        "status": "verified"
+      },
+      "upstream": {
+        "reason": "not_configured",
+        "status": "not_applicable"
+      },
+      "vendor": {
+        "status": "not_applicable"
+      }
+    },
+    "legacy": {
+      "batchPresent": false,
+      "fixedPolicyPresent": false,
+      "legacyHistoryOnly": null,
+      "summaryRef": null
+    },
+    "manifest": {
+      "attemptId": "att-manifest-0001",
+      "currentness": "current",
+      "reason": null,
+      "source": "single",
+      "status": "verified",
+      "verifiedAt": "2026-12-20T11:10:00.000Z"
+    },
+    "members": {
+      "items": [
+        {
+          "attemptId": "att-member-sbom-0001",
+          "evidenceId": "evd-sbom-0001",
+          "observedAt": "2026-12-20T10:00:00.000Z",
+          "predicate": "sbom",
+          "status": "verified"
+        },
+        {
+          "attemptId": "att-member-vuln-0001",
+          "evidenceId": "evd-vuln-0001",
+          "observedAt": "2026-12-20T10:30:00.000Z",
+          "predicate": "vuln",
+          "status": "verified"
+        }
+      ],
+      "memberCount": 2,
+      "verifiedCount": 2
+    },
+    "observations": {
+      "complete": true,
+      "items": [
+        {
+          "predicate": "sbom",
+          "reason": null,
+          "status": "available"
+        },
+        {
+          "predicate": "vuln",
+          "reason": null,
+          "status": "available"
+        }
+      ]
+    },
+    "origins": {
+      "groupCount": 2,
+      "items": [
+        {
+          "key": "member:crl-20261220-sbom",
+          "ref": "evd-sbom-0001",
+          "sourceCategories": [
+            "member"
+          ],
+          "status": "verified"
+        },
+        {
+          "key": "member:crl-20261220-vuln",
+          "ref": "evd-vuln-0001",
+          "sourceCategories": [
+            "member"
+          ],
+          "status": "verified"
+        }
+      ],
+      "status": "verified",
+      "truncated": false
+    },
+    "repositoryUri": "oci://registry.example.test/team/artifact-assessments",
+    "scope": {
+      "status": "active"
+    }
+  },
+  "fixture": {
+    "aliases": {
+      "W": "art-8b1a669ca085bd53bd15e9a818c7e4505a99cdc67d175d3a004ec56065591881",
+      "Z": "art-1568d753a32df718445ff9e32006e7cfec4831a13a994dcbc7b3d1c8c8b48c75"
+    },
+    "id": "B2-FIXED",
+    "seed": "B2-FIXED-20261220"
+  },
+  "frozenOverrides": {
+    "config.upstreamConfigured": {
+      "source": {
+        "field": "gaps.upstream.reason",
+        "path": "docs/contracts/artifact-assessment/example.json"
+      },
+      "value": false
+    },
+    "gaps.upstream": {
+      "source": {
+        "field": "gaps.upstream",
+        "path": "docs/contracts/artifact-assessment/example.json"
+      },
+      "value": {
+        "reason": "not_configured",
+        "status": "not_applicable"
+      }
+    }
+  },
+  "sourceRefs": {
+    "b1Example": {
+      "path": "docs/contracts/artifact-assessment/example.json",
+      "sha256": "d9afc95a1f78fe378a539023d6249f6ae5132388a0ff20e7609a70dcf14a6f61"
+    },
+    "cComplete": {
+      "path": "docs/contracts/artifact-assessment/actions.json",
+      "role": "template-only",
+      "sample": "C-SYN-COMPLETE"
+    },
+    "dBatch": {
+      "path": "docs/contracts/artifact-assessment/batch.json"
+    }
+  },
+  "version": "b2-artifact-assessment-v1"
+}
