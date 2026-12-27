@@ -128,6 +128,82 @@ class _Harness:
             conn.commit()
         return artifact_id
 
+    def seed_evidence(self, artifact_id: str) -> tuple[str, str, dict]:
+        import base64
+        from crl.per_evidence_verification import BUNDLE_MEDIA_TYPE
+        statement_sha = "b" * 64
+        bundle = json.dumps({
+            "mediaType": BUNDLE_MEDIA_TYPE,
+            "dsseEnvelope": {"payload": base64.b64encode(b"{}").decode()},
+        }, sort_keys=True).encode()
+        envelope_sha = hashlib.sha256(bundle).hexdigest()
+        with open_connection(self.db_path) as conn:
+            conn.execute(
+                "INSERT INTO evidence_records "
+                "(id, artifact_id, subject_kind, subject_uri, "
+                " subject_digest_algorithm, subject_digest_hex, "
+                " predicate_type, producer_id, discovery_method, "
+                " envelope_sha256, envelope_size_bytes, envelope_storage_uri, "
+                " statement_sha256, statement_size_bytes, "
+                " statement_storage_uri, statement_media_type, observed_at, "
+                " last_seen_at, status, summary_json) VALUES "
+                "('ev-1', ?, 'ociArtifact', ?, 'sha256', ?, "
+                " 'https://slsa.dev/provenance/v1', 'test', 'oci_referrers', "
+                " ?, ?, ?, ?, ?, ?, 'application/vnd.in-toto+json', "
+                " '2026-01-01T00:00:00+00:00', '2026-01-01T00:00:00+00:00', "
+                " 'discovered_unverified', '{}')",
+                (artifact_id, _URI, _DIGEST_HEX, envelope_sha, len(bundle),
+                 "objects://sha256/" + envelope_sha, statement_sha,
+                 len(b"{}"), "objects://sha256/" + statement_sha),
+            )
+            conn.commit()
+        request = {
+            "protocolVersion": "1",
+            "requestId": "req-1",
+            "kind": "external-bundle",
+            "object": {
+                "mediaType": BUNDLE_MEDIA_TYPE,
+                "encoding": "base64",
+                "bytes": base64.b64encode(bundle).decode("ascii"),
+                "sha256": envelope_sha,
+                "sizeBytes": len(bundle),
+            },
+            "statement": {
+                "sha256": statement_sha,
+                "predicateType": "https://slsa.dev/provenance/v1",
+            },
+            "subject": {
+                "repositoryUri": _URI,
+                "digest": _DIGEST,
+            },
+        }
+        return "ev-1", statement_sha, request
+
+    def enqueue_verify_evidence(
+        self, artifact_id: str, evidence_id: str, statement_sha: str,
+        request: dict,
+    ) -> str:
+        with open_connection(self.db_path) as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                result = create_operation(
+                    conn, operation_type="verify-evidence",
+                    target={
+                        "kind": "evidence", "artifactId": artifact_id,
+                        "evidenceId": evidence_id,
+                        "repositoryUri": _URI,
+                        "digest": "sha256:" + statement_sha,
+                    },
+                    requested_by="test", idempotency_key="k-verify-evidence",
+                    ops_config={"sync_applications": []},
+                    verification_request=request,
+                )
+                conn.commit()
+            except BaseException:
+                conn.rollback()
+                raise
+        return result["operation"]["id"]
+
     def enqueue(self, operation_type: str, artifact_id: str) -> str:
         with open_connection(self.db_path) as conn:
             conn.execute("BEGIN IMMEDIATE")
@@ -229,7 +305,7 @@ def _fake_trivy_run(calls, *, success=True):
 class F_H1SecretSelectorTests(unittest.TestCase):
     def _verify_doc(self):
         return _raw_doc({
-            "allowed_operation_types": ["verify-artifact"],
+            "allowed_operation_types": ["verify-evidence"],
             "verifier": {"verifier_url": "https://verifier.internal:4961/v"},
         })
 
@@ -251,10 +327,16 @@ class F_H1SecretSelectorTests(unittest.TestCase):
         })
 
     def _run_blocked_case(self, raw, operation_type, handler_attr,
-                          env, expected_code):
+                          env, expected_code, *, verify_evidence=False):
         harness = _Harness(self, raw)
         artifact_id = harness.seed_scope_and_artifact()
-        op_id = harness.enqueue(operation_type, artifact_id)
+        if verify_evidence:
+            evidence_id, statement_sha, request = harness.seed_evidence(
+                artifact_id)
+            op_id = harness.enqueue_verify_evidence(
+                artifact_id, evidence_id, statement_sha, request)
+        else:
+            op_id = harness.enqueue(operation_type, artifact_id)
         patcher = _env(**env)
         try:
             config = harness.config()
@@ -275,12 +357,21 @@ class F_H1SecretSelectorTests(unittest.TestCase):
         self.assertEqual(row["status"], "blocked")
         self.assertEqual(row["error_code"], expected_code)
         self.assertEqual(harness.tmp_files(op_id), [])
-        self.assertEqual(harness.counts()["evidence_records"], 0)
+        self.assertEqual(harness.counts()["evidence_records"], 1 if verify_evidence else 0)
 
-    def test_missing_verifier_token_blocks_verify_artifact(self):
+    def test_missing_verifier_token_blocks_verify_evidence(self):
         self._run_blocked_case(
-            self._verify_doc(), "verify-artifact", "_handle_verify_artifact",
-            {}, "operation_type_disabled")
+            self._verify_doc(), "verify-evidence", "_handle_verify_evidence",
+            {}, "operation_type_disabled", verify_evidence=True)
+
+    def test_retired_verify_artifact_is_not_enqueueable(self):
+        from crl.evidence_importer import LegacyVerificationRetired
+        harness = _Harness(self, self._verify_doc())
+        artifact_id = harness.seed_scope_and_artifact()
+        with self.assertRaises(ValueError) as ctx:
+            harness.enqueue("verify-artifact", artifact_id)
+        self.assertEqual(
+            str(ctx.exception), "operation_type_retired: verify-artifact")
 
     def test_missing_signer_token_blocks_attestation(self):
         # Verifier token present, signer token absent.

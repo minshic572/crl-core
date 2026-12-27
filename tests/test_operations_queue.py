@@ -295,10 +295,8 @@ class SharedInactiveCreationGateTests(unittest.TestCase):
             "generate-artifact-sbom",
             "scan-artifact-vulnerabilities",
             "attest-crl-observation",
-            "verify-artifact",
             "scan-image",
             "generate-image-sbom",
-            "sign-evidence",
         )
         for index, operation_type in enumerate(operation_types):
             with self.subTest(operation_type=operation_type):

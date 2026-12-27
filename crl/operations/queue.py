@@ -42,6 +42,8 @@ from ..scope_repositories import (
     scope_repository_uri,
 )
 from ..validation import (
+    ERR_OPERATION_TYPE_RETIRED,
+    RETIRED_OPERATION_TYPES,
     validate_sha256_digest,
     validate_sha256_digest_hex,
     validate_commit_sha,
@@ -63,8 +65,8 @@ _WORKER_RUN_PREFIX = "wr"
 # ---------------------------------------------------------------------------
 
 _VALID_OPERATION_TYPES = frozenset({
-    "verify-artifact", "scan-source", "trusted-build",
-    "scan-image", "generate-image-sbom", "sign-evidence",
+    "scan-source", "trusted-build",
+    "scan-image", "generate-image-sbom",
     "verify-upstream",
     # CRL Observation Evidence generation.
     "generate-artifact-sbom", "scan-artifact-vulnerabilities",
@@ -235,8 +237,8 @@ def _validate_target(
     if target_kind not in _VALID_TARGET_KINDS:
         raise ValueError(f"{ERR_INVALID_TARGET}: unknown target kind '{target_kind}'")
 
-    if operation_type in ("verify-artifact", "scan-image", "generate-image-sbom",
-                          "sign-evidence", "verify-upstream",
+    if operation_type in ("scan-image", "generate-image-sbom",
+                          "verify-upstream",
                           "generate-artifact-sbom", "scan-artifact-vulnerabilities",
                           "attest-crl-observation"):
         if target_kind != "ociArtifact":
@@ -1298,6 +1300,10 @@ def create_operation(
         Dict with the operation record and whether it was created or
         already existed.
     """
+    # Reject retired operation types before any idempotency lookup or write.
+    if operation_type in RETIRED_OPERATION_TYPES:
+        raise ValueError(f"{ERR_OPERATION_TYPE_RETIRED}: {operation_type}")
+
     # Validate operation type.
     if operation_type not in _VALID_OPERATION_TYPES:
         raise ValueError(f"unknown operation type: {operation_type}")

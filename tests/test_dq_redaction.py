@@ -15,8 +15,9 @@ Named counterexamples covered here:
 - CE-2c: valid non-Link-A Evidence (CycloneDX SBOM, vulnerability proof) imports
   normally and produces no Link-A candidate or DQ.
 - CE-2d: a valid SLSA / Evidence Manifest candidate with a full commit but no
-  Source Revision still calls the Artifact Verifier; the Verifier can succeed
-  while the new Link remains ``not_verified`` + ``unresolvable_source_commit``.
+  Source Revision no longer calls the legacy Artifact Verifier; the new Link
+  remains ``not_verified`` + ``unresolvable_source_commit`` with zero
+  fixed-policy verification rows.
 
 No external network: every server binds 127.0.0.1 on an ephemeral port.
 """
@@ -445,7 +446,7 @@ class NewLinkADqWriteTests(_DiscoveryHarness):
         self.assertEqual(self._links(), [])
         self.assertEqual(self._link_a_dq_rows(), [])
 
-    def test_ce_2d_missing_revision_still_calls_verifier_but_link_not_verified(self):
+    def test_ce_2d_missing_revision_not_verified_without_legacy_verifier(self):
         digest = self._prepare_artifact("dq-missing-revision")
         self._add_referrer(
             digest, SLSA_PREDICATE,
@@ -466,8 +467,8 @@ class NewLinkADqWriteTests(_DiscoveryHarness):
         with open_connection(self.db_path) as conn:
             verification = conn.execute(
                 "SELECT status FROM verification_records").fetchall()
-        self.assertTrue(verification)
-        self.assertTrue(all(row["status"] == "verified" for row in verification))
+        self.assertEqual(verification, [])
+        self.assertEqual(self.verifier.calls, 0)
 
         links = self._links()
         self.assertEqual(len(links), 2)

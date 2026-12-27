@@ -122,7 +122,7 @@ class FixedPolicyIsolationTests(unittest.TestCase):
                          "missing")
 
 
-class ImporterWritesFixedPolicyTests(unittest.TestCase):
+class ImporterFixedPolicyUpsertRetiredTests(unittest.TestCase):
     def setUp(self):
         self._conn = connect(":memory:")
         migrate(self._conn)
@@ -131,7 +131,8 @@ class ImporterWritesFixedPolicyTests(unittest.TestCase):
     def tearDown(self):
         self._conn.close()
 
-    def test_importer_upsert_writes_fixed_policy_with_anchor(self):
+    def test_importer_upsert_is_rejected_with_zero_write(self):
+        from crl.evidence_importer import LegacyVerificationRetired
         entry = {
             "id": "vr-imp",
             "artifact_id": "art-x",
@@ -145,16 +146,12 @@ class ImporterWritesFixedPolicyTests(unittest.TestCase):
             "error_message": None,
             "details_json": "{}",
         }
-        _upsert_verification_record(self._conn, entry)
+        with self.assertRaises(LegacyVerificationRetired) as ctx:
+            _upsert_verification_record(self._conn, entry)
+        self.assertEqual(ctx.exception.code, "legacy_verification_retired")
         row = self._conn.execute(
-            "SELECT verification_kind, trust_anchor_digest, vendor_id, "
-            "subject_referrer_digest, public_key_sha256 "
-            "FROM verification_records WHERE id = 'vr-imp'").fetchone()
-        self.assertEqual(row["verification_kind"], "fixed-policy")
-        self.assertEqual(row["trust_anchor_digest"], "sha256:deadbeef")
-        self.assertIsNone(row["vendor_id"])
-        self.assertIsNone(row["subject_referrer_digest"])
-        self.assertIsNone(row["public_key_sha256"])
+            "SELECT COUNT(*) AS n FROM verification_records").fetchone()
+        self.assertEqual(row["n"], 0)
         self._conn.commit()
 
 

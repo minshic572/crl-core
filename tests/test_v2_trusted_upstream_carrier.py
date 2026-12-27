@@ -146,7 +146,6 @@ VERIFY_UPSTREAM_CREATE_PATH_NON_SPECIFIC_ATTRS = frozenset({
     "ops_signing_enabled",
     "harbor_origin",
     "ops_operation_type_allowed",
-    "ops_signing_allowed",
     "ops_crl_observation_attestation_allowed",
 })
 
@@ -392,7 +391,6 @@ def _batch_raw_doc(port: int = 5999) -> dict:
             "generate-artifact-sbom",
             "scan-artifact-vulnerabilities",
             "attest-crl-observation",
-            "verify-artifact",
             "complete-artifact-evidence-batch",
         ],
         "allow_tool_operations": True,

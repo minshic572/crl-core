@@ -803,25 +803,6 @@
     return copy[code] || (code || "Unknown reason");
   }
 
-  function policyDecisionBadge(decision) {
-    var cls = "default";
-    if (decision === "allow") cls = "success";
-    if (decision === "deny") cls = "danger";
-    if (decision === "needs_approval") cls = "warning";
-    if (decision === "unknown") cls = "warning";
-    return badge(decision, cls);
-  }
-
-  function policyDecisionCopy(decision) {
-    var copy = {
-      allow: "Observed allow",
-      deny: "Observed deny",
-      needs_approval: "Needs approval",
-      unknown: "Cannot determine",
-    };
-    return copy[decision] || "Unknown";
-  }
-
   root.CRLAppCore = {
     safeExternalUrl: safeExternalUrl,
     escHtml: escHtml,
@@ -878,7 +859,5 @@
     aebStepStatusLabel: aebStepStatusLabel,
     aebBatchStatusLabel: aebBatchStatusLabel,
     aebBatchReasonCopy: aebBatchReasonCopy,
-    policyDecisionBadge: policyDecisionBadge,
-    policyDecisionCopy: policyDecisionCopy,
   };
 })(typeof window !== "undefined" ? window : globalThis);

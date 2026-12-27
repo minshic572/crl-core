@@ -65,18 +65,17 @@ BATCH_MODE_FILL_GAPS = "fill-gaps"
 BATCH_MODE_REFRESH = "refresh-crl-evidence"
 BATCH_MODES = frozenset({BATCH_MODE_FILL_GAPS, BATCH_MODE_REFRESH})
 
-PLAN_SCHEMA_VERSION = "crl.artifact-evidence-batch-plan/v1"
+PLAN_SCHEMA_VERSION = "crl.artifact-evidence-batch-plan/v2"
 
 MAX_SELECTED = 200
 _MIN_SELECTED = 1
 
-# The four fixed child Operation types (order matters — this is also the
+# The three fixed child Operation types (order matters — this is also the
 # planner's stable step output order).
 BATCH_CHILD_OPERATION_TYPES = (
     "generate-artifact-sbom",
     "scan-artifact-vulnerabilities",
     "attest-crl-observation",
-    "verify-artifact",
 )
 
 # Stable reason codes (design §12).
@@ -322,13 +321,11 @@ def _fill_gaps_steps(
         "generate-artifact-sbom": [],
         "scan-artifact-vulnerabilities": [],
         "attest-crl-observation": [],
-        "verify-artifact": [],
     }
 
     sbom_planned = False
     vuln_planned = False
     attest_planned = False
-    verify_planned = False
 
     # 1. SBOM observation.
     if gaps["crlSbomObservation"]["status"] in (GAP_MISSING, GAP_INVALID):
@@ -357,22 +354,11 @@ def _fill_gaps_steps(
         steps.append(_fill_step(config, "attest-crl-observation", reason))
         attest_planned = True
 
-    # 4. Verification.
-    ver_gap = gaps["artifactVerification"]["status"]
-    if ver_gap in (GAP_MISSING, GAP_REJECTED, GAP_EXECUTION_ERROR):
-        steps.append(_fill_step(config, "verify-artifact", None))
-        verify_planned = True
-
-    # Dependencies (attest waits for sbom+vuln; verify waits for attest when
-    # an attest is planned in this batch).
     if attest_planned:
         depends_on["attest-crl-observation"] = [
             "generate-artifact-sbom", "scan-artifact-vulnerabilities",
         ]
-    if verify_planned and attest_planned:
-        depends_on["verify-artifact"] = ["attest-crl-observation"]
 
-    planned_types = {s["action"] for s in steps}
     for step in steps:
         step["dependsOn"] = depends_on.get(step["action"], [])
     return steps
@@ -391,7 +377,7 @@ def _fill_step(
 
 
 def _refresh_steps(config: Any) -> list[dict[str, Any]]:
-    """Fixed four-Step plan for ``refresh-crl-evidence``.
+    """Fixed three-Step plan for ``refresh-crl-evidence``.
 
     The batch-level gate (tool operations + signing fully open) is enforced by
     the caller BEFORE this runs; here every step is simply planned.
@@ -411,8 +397,6 @@ def _refresh_steps(config: Any) -> list[dict[str, Any]]:
             step["dependsOn"] = [
                 "generate-artifact-sbom", "scan-artifact-vulnerabilities",
             ]
-        elif step["action"] == "verify-artifact":
-            step["dependsOn"] = ["attest-crl-observation"]
     return steps
 
 
@@ -653,7 +637,6 @@ def _operation_count_key(operation_type: str) -> str:
         "generate-artifact-sbom": "generateArtifactSbom",
         "scan-artifact-vulnerabilities": "scanArtifactVulnerabilities",
         "attest-crl-observation": "attestCrlObservation",
-        "verify-artifact": "verifyArtifact",
     }[operation_type]
 
 

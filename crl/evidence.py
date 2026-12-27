@@ -274,14 +274,6 @@ def run_programmatic_evidence_discovery(config: Config) -> list[dict[str, Any]]:
 
     store = ObjectStore(config.objects_dir, config.max_object_bytes)
 
-    verifier_client = None
-    if config.crl_verifier_token_env:
-        verifier_client = VerifierClient(
-            verifier_url=config.verifier_url,
-            verifier_token=config.crl_verifier_token_env,
-            timeout_seconds=config.evidence_verifier_timeout_seconds,
-        )
-
     try:
         subjects = _managed_target_source(config).enumerate_authorized()
     except ValueError as exc:
@@ -292,7 +284,7 @@ def run_programmatic_evidence_discovery(config: Config) -> list[dict[str, Any]]:
             "errorMessage": "managed-scope evidence target limit exceeded",
         }]
 
-    engine = _build_engine(config, store, verifier_client, None)
+    engine = _build_engine(config, store, None, None)
     results: list[dict[str, Any]] = []
     for subject in subjects:
         result = engine.discover(subject, verify_only=False)
@@ -329,6 +321,14 @@ def main() -> None:
         help="Only re-verify, no OCI discovery",
     )
     args = parser.parse_args()
+
+    if args.verify_only:
+        print(
+            "evidence_verify_only_retired: --verify-only is retired; "
+            "use verify-evidence",
+            file=sys.stderr,
+        )
+        sys.exit(2)
 
     # Mutual exclusivity.
     modes = [bool(args.target), bool(args.artifact_id), args.all]
@@ -378,15 +378,6 @@ def main() -> None:
     # Object store.
     store = ObjectStore(config.objects_dir, config.max_object_bytes)
 
-    # Verifier client (optional).
-    verifier_client = None
-    if config.crl_verifier_token_env:
-        verifier_client = VerifierClient(
-            verifier_url=config.verifier_url,
-            verifier_token=config.crl_verifier_token_env,
-            timeout_seconds=config.evidence_verifier_timeout_seconds,
-        )
-
     # Resolve target subjects.
     try:
         if args.artifact_id:
@@ -406,12 +397,12 @@ def main() -> None:
         print("error: no matching artifacts found", file=sys.stderr)
         sys.exit(1)
 
-    engine = _build_engine(config, store, verifier_client, None)
+    engine = _build_engine(config, store, None, None)
 
     # Process each subject serially.
     results: list[dict[str, Any]] = []
     for subject in subjects:
-        result = engine.discover(subject, verify_only=args.verify_only)
+        result = engine.discover(subject, verify_only=False)
         results.append(result)
 
     # Print summary.

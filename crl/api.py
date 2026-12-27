@@ -82,7 +82,11 @@ from .application_identity import (
     is_simple_application_slug,
     is_valid_application_key,
 )
-from .validation import validate_commit_sha
+from .validation import (
+    ERR_OPERATION_TYPE_RETIRED,
+    RETIRED_OPERATION_TYPES,
+    validate_commit_sha,
+)
 from .validation import validate_sha256_digest_hex
 from .object_store import (
     BoundedObjectReadError,
@@ -401,7 +405,6 @@ _G5_EVIDENCE_COMPLETION_TYPES = frozenset({
     "generate-artifact-sbom",
     "scan-artifact-vulnerabilities",
     "attest-crl-observation",
-    "verify-artifact",
     "verify-upstream",
     "verify-evidence",
 })
@@ -588,7 +591,9 @@ class _Handler(ReadDeadlineHandlerMixin, BaseHTTPRequestHandler):
         try:
             if self._dispatch_scope("POST"):
                 return
-            self._check_content_length()
+            path = self.path.split("?", 1)[0].rstrip("/") or "/"
+            if path != "/api/v1/operations":
+                self._check_content_length()
             self._route("POST")
         except _EnqueueDeadlineExpired:
             # R11 P1-DEADLINE: expiry closes the connection with no readable
@@ -4753,11 +4758,6 @@ def _create_operation(self, body: bool) -> None:  # type: ignore[no-untyped-def]
 
     is_v2 = isinstance(self.config, _V2ReadOnlyConfig)
 
-    # v1 keeps the existing operations-enabled gate before body parsing.
-    if not is_v2 and not _ops_enabled(self.config):
-        raise _HttpError(503, ERR_OPERATIONS_DISABLED,
-                        "Operations are disabled in local config")
-
     # Validate Content-Type.
     content_type = self.headers.get("Content-Type", "")
     if "application/json" not in content_type:
@@ -4773,6 +4773,9 @@ def _create_operation(self, body: bool) -> None:  # type: ignore[no-untyped-def]
         cl = int(cl_str)
     except (ValueError, TypeError):
         raise _HttpError(400, "bad_request", "Content-Length must be an integer")
+    if cl < 0:
+        raise _HttpError(400, "bad_request",
+                         "Content-Length must not be negative")
     if cl <= 0:
         raise _HttpError(400, "bad_request", "request body is required")
     if cl > max_body:
@@ -4797,6 +4800,11 @@ def _create_operation(self, body: bool) -> None:  # type: ignore[no-untyped-def]
     if operation_type != "verify-evidence" and cl > 65536:
         raise _HttpError(413, ERR_REQUEST_TOO_LARGE,
                          "request body exceeds the applicable limit")
+
+    if operation_type in RETIRED_OPERATION_TYPES:
+        raise _HttpError(
+            410, ERR_OPERATION_TYPE_RETIRED,
+            "operation type is retired; use verify-evidence")
 
     deadline_at = None
     if operation_type == "verify-evidence":
@@ -4933,8 +4941,8 @@ def _create_operation(self, body: bool) -> None:  # type: ignore[no-untyped-def]
     try:
         # Check operation type is allowed.
         _valid_types = {
-            "verify-artifact", "scan-source", "trusted-build",
-            "scan-image", "generate-image-sbom", "sign-evidence",
+            "scan-source", "trusted-build",
+            "scan-image", "generate-image-sbom",
             "verify-upstream",
             # Phase D — CRL Observation Evidence generation.
             "generate-artifact-sbom", "scan-artifact-vulnerabilities",
@@ -4956,12 +4964,6 @@ def _create_operation(self, body: bool) -> None:  # type: ignore[no-untyped-def]
         # body was extracted into a named seam so the implementation audit can
         # prove it is load-bearing.
         _enforce_tool_operation_gate(self.config, operation_type)
-
-        # Slice 6: sign-evidence requires signing enabled.
-        if operation_type == "sign-evidence":
-            if not self.config.ops_signing_allowed():
-                raise _HttpError(503, ERR_SIGNING_DISABLED,
-                                "Evidence signing is disabled in local config")
 
         # Phase E: attest-crl-observation requires signing enabled too (it calls
         # the independent Signer), but not allow_tool_operations (no local tools).
@@ -5789,11 +5791,7 @@ class _V2ReadOnlyConfig:
         )
 
     def ops_signing_allowed(self) -> bool:
-        return (
-            self.ops_enabled
-            and "sign-evidence" in self.ops_allowed_operation_types
-            and self.ops_signing_enabled
-        )
+        return False
 
     def ops_crl_observation_attestation_allowed(self) -> bool:
         return (
@@ -5820,7 +5818,6 @@ class _V2ReadOnlyConfig:
                     "generate-artifact-sbom",
                     "scan-artifact-vulnerabilities",
                     "attest-crl-observation",
-                    "verify-artifact",
                 )
             )
         )

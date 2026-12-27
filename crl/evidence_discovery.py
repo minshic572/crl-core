@@ -233,6 +233,14 @@ class EvidenceDiscoveryEngine:
                 "EvidenceDiscoveryEngine.discover requires an "
                 "AuthorizedArtifactSubject"
             )
+        if verify_only:
+            return {
+                "targetKey": subject.target_key,
+                "status": "failed",
+                "errorCode": "evidence_verify_only_retired",
+                "errorMessage": (
+                    "--verify-only is retired; use verify-evidence"),
+            }
 
         # Pre-network revalidation: the target-selection snapshot may already
         # be stale.
@@ -257,127 +265,9 @@ class EvidenceDiscoveryEngine:
             }
         try:
             adapter = self._adapter_resolver(subject)
-            if verify_only:
-                return self._verify_only(subject, adapter)
             return self._full_discovery(subject, adapter)
         finally:
             release_evidence_lock(lock_fd, self._config.evidence_lock_path)
-
-    # ------------------------------------------------------------------
-    # Verify-only mode
-    # ------------------------------------------------------------------
-
-    def _verify_only(self, subject: AuthorizedArtifactSubject, adapter) -> dict[str, Any]:
-        """Re-verify an existing artifact without re-discovery."""
-
-        if self._verifier_client is None:
-            return {
-                "targetKey": subject.target_key,
-                "status": "failed",
-                "errorCode": "verifier_not_configured",
-                "errorMessage": "CRL_VERIFIER_TOKEN is not configured",
-            }
-
-        image_ref = _subject_image_ref(subject)
-        verifier_result = self._verifier_client.verify(image_ref)
-
-        run_id = stable_id(
-            "ocirun", f"{subject.target_key}:verify-only:{utcnow()}")
-        try:
-            begin_discovery_run(
-                self._config.db_path, run_id, subject.target_key,
-                subject.artifact_id, subject.repository_uri, subject.digest_hex,
-            )
-        except Exception:
-            pass
-
-        verifier_status = verifier_result["status"]
-        verifier_origin = self._config.verifier_url
-        verifier_parsed = "/".join(verifier_origin.split("/")[:3])
-
-        verification_entry = {
-            "id": stable_id("ver", f"{subject.artifact_id}:{utcnow()}"),
-            "artifact_id": subject.artifact_id,
-            "evidence_id": None,
-            "verifier_id": "crl-verifier",
-            "verifier_url_origin": verifier_parsed,
-            "trust_policy_digest": verifier_result.get("trust_policy_digest") or "",
-            "status": verifier_status,
-            "verified_at": utcnow(),
-            "error_code": verifier_result.get("error_code"),
-            "error_message": verifier_result.get("error_message"),
-            "details_json": json.dumps(
-                verifier_result.get("details", {}), sort_keys=True),
-        }
-
-        try:
-            complete_discovery_run(
-                db_path=self._config.db_path,
-                run_id=run_id,
-                target_key=subject.target_key,
-                artifact_id=subject.artifact_id,
-                repository_uri=subject.repository_uri,
-                digest_hex=subject.digest_hex,
-                harbor_origin=self._config.harbor_origin,
-                referrers_capability="unknown",
-                legacy_fallback_state="not_attempted",
-                referrers_pages_fetched=0,
-                referrers_seen=0,
-                manifests_fetched=0,
-                blobs_fetched=0,
-                evidence_entries=[],
-                referrer_entries=[],
-                verification_entry=verification_entry,
-                verifier_status=verifier_status,
-                dq_entries=[],
-                evidence_imported=0,
-                records_quarantined=0,
-                evidence_state="unknown",
-                # Verify-only's terminal TOCTOU window (covering the verifier
-                # call) closes through the SAME injected TargetSource inside
-                # BEGIN IMMEDIATE — never the Harbor-specific path.
-                terminal_revalidator=self._terminal_revalidator(subject),
-            )
-        except DiscoveryScopeRevoked as exc:
-            try:
-                fail_discovery_run(
-                    self._config.db_path, run_id, subject.target_key,
-                    subject.artifact_id, subject.repository_uri,
-                    subject.digest_hex,
-                    exc.code,
-                    "artifact scope was revoked before evidence write",
-                )
-            except Exception:
-                pass
-            return {
-                "targetKey": subject.target_key,
-                "status": "failed",
-                "errorCode": exc.code,
-                "errorMessage": "artifact scope was revoked before evidence write",
-            }
-        except Exception:
-            try:
-                fail_discovery_run(
-                    self._config.db_path, run_id, subject.target_key,
-                    subject.artifact_id, subject.repository_uri,
-                    subject.digest_hex,
-                    "import_failed", "evidence import failed",
-                )
-            except Exception:
-                pass
-            return {
-                "targetKey": subject.target_key,
-                "status": "failed",
-                "errorCode": "import_failed",
-                "errorMessage": "evidence import failed",
-            }
-
-        return {
-            "targetKey": subject.target_key,
-            "status": "succeeded",
-            "verifierStatus": verifier_status,
-            "trustPolicyDigest": verifier_result.get("trust_policy_digest"),
-        }
 
     # ------------------------------------------------------------------
     # Full discovery
@@ -810,55 +700,8 @@ class EvidenceDiscoveryEngine:
         ):
             evidence_state = "no_evidence"
 
-        # Verifier call.
         verification_entry = None
         verifier_status = "not_run"
-        image_ref = _subject_image_ref(subject)
-
-        if self._verifier_client is not None:
-            verifier_result = self._verifier_client.verify(image_ref)
-            verifier_status = verifier_result["status"]
-
-            if verifier_status == "verified":
-                for ev in evidence_entries:
-                    ev["status"] = "verified"
-
-            verifier_origin = self._config.verifier_url
-            verifier_origin_parsed = "/".join(verifier_origin.split("/")[:3])
-
-            verification_entry = {
-                "id": stable_id("ver", f"{artifact_id}:{utcnow()}"),
-                "artifact_id": artifact_id,
-                "evidence_id": None,
-                "verifier_id": "crl-verifier",
-                "verifier_url_origin": verifier_origin_parsed,
-                "trust_policy_digest": verifier_result.get("trust_policy_digest") or "",
-                "status": verifier_status,
-                "verified_at": utcnow(),
-                "error_code": verifier_result.get("error_code"),
-                "error_message": verifier_result.get("error_message"),
-                "details_json": json.dumps(
-                    verifier_result.get("details", {}), sort_keys=True),
-            }
-        else:
-            verifier_status = "execution_error"
-            verifier_origin = self._config.verifier_url
-            verifier_parsed = (
-                "/".join(verifier_origin.split("/")[:3]) if verifier_origin else ""
-            )
-            verification_entry = {
-                "id": stable_id("ver", f"{artifact_id}:{utcnow()}"),
-                "artifact_id": artifact_id,
-                "evidence_id": None,
-                "verifier_id": "crl-verifier",
-                "verifier_url_origin": verifier_parsed,
-                "trust_policy_digest": "",
-                "status": "execution_error",
-                "verified_at": utcnow(),
-                "error_code": "verifier_execution_error",
-                "error_message": "CRL_VERIFIER_TOKEN is not configured",
-                "details_json": "{}",
-            }
 
         # External-Origin Phase 5: vendor background verification (design §6.2).
         vendor_scan = None
@@ -974,8 +817,6 @@ class EvidenceDiscoveryEngine:
         warnings: list[str] = []
         if records_quarantined > 0:
             warnings.append(f"{records_quarantined} records quarantined")
-        if verifier_status == "execution_error":
-            warnings.append("verifier execution error — verification incomplete")
         if vendor_scan is not None:
             vendor_fatal = vendor_scan.get("fatal")
             if vendor_fatal is not None:

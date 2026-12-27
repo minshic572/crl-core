@@ -698,7 +698,7 @@ class RepositoryOperationTests(_Harness):
                 "INSERT INTO operations (id, operation_type, target_kind, "
                 "target_uri, request_json, requested_by, idempotency_key, "
                 "status, created_at, queued_at, updated_at) VALUES "
-                "('op-sync', 'verify-artifact', 'ociArtifact', ?, '{}', "
+                "('op-sync', 'generate-artifact-sbom', 'ociArtifact', ?, '{}', "
                 "'api', 'k-sync', 'queued', ?, ?, ?)",
                 (REPOSITORY, NOW, NOW, NOW))
             conn.commit()
@@ -787,8 +787,8 @@ class ApiManagementTests(_Harness):
     def setUp(self) -> None:
         super().setUp()
         self.raw["operations"] = {
-            "allowed_operation_types": ["verify-artifact"],
-            "verifier": {"verifier_url": "http://127.0.0.1:9999"},
+            "allowed_operation_types": ["generate-artifact-sbom"],
+            "allow_tool_operations": True,
         }
         self.doc = validate_and_build_config_v2(self.raw)
         self._env = unittest.mock.patch.dict(
@@ -1023,7 +1023,7 @@ class ApiManagementTests(_Harness):
             _seed_evidence(conn, artifact_id, REPOSITORY, "default")
             conn.commit()
         status, body = self._post({
-            "operationType": "verify-artifact",
+            "operationType": "generate-artifact-sbom",
             "target": {"kind": "ociArtifact", "artifactId": artifact_id,
                        "repositoryUri": REPOSITORY,
                        "digest": "sha256:" + "0" * 64}}, "v1")
@@ -1046,7 +1046,7 @@ class ApiManagementTests(_Harness):
         with unittest.mock.patch(
                 "crl.api._reject_inactive_target", lambda *_a, **_k: None):
             status, body = self._post({
-                "operationType": "verify-artifact",
+                "operationType": "generate-artifact-sbom",
                 "target": {"kind": "ociArtifact", "artifactId": artifact_id,
                            "repositoryUri": REPOSITORY,
                            "digest": "sha256:" + "0" * 64}},
@@ -1140,7 +1140,7 @@ class InactiveAndWorkerTests(_Harness):
                 "INSERT INTO operations (id, operation_type, target_kind, "
                 "target_uri, request_json, requested_by, idempotency_key, "
                 "status, created_at, queued_at, updated_at) VALUES "
-                "('op-tier2', 'verify-artifact', 'ociArtifact', ?, '{}', "
+                "('op-tier2', 'generate-artifact-sbom', 'ociArtifact', ?, '{}', "
                 "'api', 'key-tier2', 'queued', ?, ?, ?)",
                 (REPOSITORY, NOW, NOW, NOW))
             conn.commit()

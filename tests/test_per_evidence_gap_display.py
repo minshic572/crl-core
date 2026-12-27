@@ -1459,8 +1459,8 @@ class IsolationBatchTests(unittest.TestCase):
                 conn, config, config.objects_dir, "fill-gaps", [ART_ID])
         item = plan["items"][0]
         self.assertEqual(item["artifactId"], ART_ID)
-        self.assertEqual(item["itemStatus"], "planned")
-        self.assertIsNone(item["reasonCode"])
+        self.assertEqual(item["itemStatus"], "blocked")
+        self.assertEqual(item["reasonCode"], "operation_type_disabled")
         self.assertEqual(item["steps"], [
             {"action": "scan-artifact-vulnerabilities", "status": "blocked",
              "reason": "operation_type_disabled", "dependsOn": []},
@@ -1469,14 +1469,17 @@ class IsolationBatchTests(unittest.TestCase):
              "dependsOn": [
                  "generate-artifact-sbom",
                  "scan-artifact-vulnerabilities"]},
-            {"action": "verify-artifact", "status": "planned",
-             "reason": None, "dependsOn": ["attest-crl-observation"]},
         ])
+        self.assertNotIn(
+            "verify-artifact", {step["action"] for step in item["steps"]})
 
     def test_acceptance_row_54_iso_g2_coordinator_recheck_branch(self) -> None:
         tmp = tempfile.TemporaryDirectory(prefix="crl-gap-display-isog2c-")
         self.addCleanup(tmp.cleanup)
         config = self._seed_iso(tmp.name, "ISO-G2", fixed_policy=False)
+        config.ops_allowed_operation_types = ["attest-crl-observation"]
+        config.ops_signing_enabled = True
+        config.ops_signing_allowed = lambda: True
         with _query_only_connection(config.db_path) as conn:
             plan = compute_batch_plan(
                 conn, config, config.objects_dir, "fill-gaps", [ART_ID])
@@ -1507,14 +1510,15 @@ class IsolationBatchTests(unittest.TestCase):
                     "ON i.id = s.batch_item_id "
                     "WHERE i.batch_id = ?", (batch_id,)).fetchall()
             }
-            child_verify = conn.execute(
+            children = conn.execute(
                 "SELECT COUNT(*) AS n FROM operations "
-                "WHERE operation_type = 'verify-artifact'").fetchone()["n"]
-        self.assertEqual(steps["verify-artifact"]["status"], "blocked")
+                "WHERE requested_by = ?", (f"batch:{batch_id}",)).fetchone()["n"]
+        self.assertEqual(steps["attest-crl-observation"]["status"], "blocked")
         self.assertEqual(
-            steps["verify-artifact"]["reason_code"], "dependency_failed")
-        self.assertIsNone(steps["verify-artifact"]["operation_id"])
-        self.assertEqual(child_verify, 0)
+            steps["attest-crl-observation"]["reason_code"], "dependency_failed")
+        self.assertIsNone(steps["attest-crl-observation"]["operation_id"])
+        self.assertNotIn("verify-artifact", steps)
+        self.assertEqual(children, 0)
 
     def test_acceptance_rows_48_55_to_58_iso_br_http_legacy_recommendation(
             self) -> None:
@@ -1571,12 +1575,8 @@ class IsolationBatchTests(unittest.TestCase):
             plan = compute_batch_plan(
                 conn, config, config.objects_dir, "fill-gaps", [ART_ID])
         item = plan["items"][0]
-        verify_plan = [
-            step for step in item["steps"]
-            if step["action"] == "verify-artifact"
-        ]
-        self.assertEqual(len(verify_plan), 1)
-        self.assertEqual(verify_plan[0]["status"], "planned")
+        self.assertNotIn(
+            "verify-artifact", {step["action"] for step in item["steps"]})
         with database.open_connection(config.db_path) as conn:
             conn.execute("BEGIN IMMEDIATE")
             try:
@@ -1610,11 +1610,7 @@ class IsolationBatchTests(unittest.TestCase):
             child_verify = conn.execute(
                 "SELECT COUNT(*) AS n FROM operations "
                 "WHERE operation_type = 'verify-artifact'").fetchone()["n"]
-        self.assertEqual(
-            steps["verify-artifact"]["status"], "already_satisfied")
-        self.assertEqual(
-            steps["verify-artifact"]["reason_code"], "already_satisfied")
-        self.assertIsNone(steps["verify-artifact"]["operation_id"])
+        self.assertNotIn("verify-artifact", steps)
         self.assertEqual(child_verify, 0)
 
 
@@ -1874,7 +1870,9 @@ class CounterexampleTests(unittest.TestCase):
             legacy["gaps"]["artifactVerification"]["status"], "missing")
         actions = {
             step["action"]: step for step in plan["items"][0]["steps"]}
-        self.assertEqual(actions["verify-artifact"]["status"], "planned")
+        self.assertNotIn("verify-artifact", actions)
+        self.assertEqual(actions["scan-artifact-vulnerabilities"]["status"],
+                         "blocked")
 
     def test_counterexample_br_legacy_verified(self) -> None:
         result = _fetch_scenario(

@@ -16,30 +16,10 @@ def persist_terminal_handler_records(
     conn: Any, claimed: dict[str, Any], result: dict[str, Any],
 ) -> None:
     """Write handler-produced records inside the terminal transaction."""
-    # If the handler produced a verification record or dispatch
-    # record, write it now inside the same transaction.
-    if "verification_record" in result:
-        vr = result["verification_record"]
-        conn.execute(
-            """INSERT OR IGNORE INTO verification_records
-               (id, artifact_id, verifier_id, verifier_url_origin,
-                trust_policy_digest, verification_kind,
-                trust_anchor_digest, status, verified_at,
-                evidence_id, error_code, error_message,
-                details_json)
-               VALUES (?, ?, ?, ?, ?, 'fixed-policy', ?, ?, ?, ?,
-                       ?, ?, ?)""",
-            (
-                vr["id"], vr["artifact_id"],
-                vr["verifier_id"], vr["verifier_url_origin"],
-                vr["trust_policy_digest"],
-                vr.get("trust_anchor_digest",
-                       vr.get("trust_policy_digest", "")),
-                vr["status"], vr["verified_at"], vr["evidence_id"],
-                vr["error_code"], vr["error_message"],
-                vr["details_json"],
-            ),
-        )
+    if "verification_record" in result or "signature_record" in result:
+        raise ValueError("operation_type_retired")
+    # If the handler produced a dispatch record, write it now inside the
+    # same transaction.
     if "dispatch_record" in result:
         dr = result["dispatch_record"]
         conn.execute(
@@ -95,13 +75,7 @@ def persist_terminal_handler_records(
             "crl_scan_db_ref, crl_config_digest, crl_started_at, crl_finished_at) "
             "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "
             "ON CONFLICT(artifact_id, predicate_type, producer_id, statement_sha256) "
-            "DO UPDATE SET "
-            "last_seen_at = excluded.last_seen_at, "
-            "crl_tool_name = COALESCE(excluded.crl_tool_name, evidence_records.crl_tool_name), "
-            "crl_tool_version = COALESCE(excluded.crl_tool_version, evidence_records.crl_tool_version), "
-            "crl_vuln_db_version = COALESCE(excluded.crl_vuln_db_version, evidence_records.crl_vuln_db_version), "
-            "crl_scan_db_ref = COALESCE(excluded.crl_scan_db_ref, evidence_records.crl_scan_db_ref), "
-            "crl_config_digest = COALESCE(excluded.crl_config_digest, evidence_records.crl_config_digest)",
+            "DO NOTHING",
             (
                 ee["id"], ee["artifact_id"],
                 ee.get("application_id"),
@@ -202,33 +176,7 @@ def persist_terminal_handler_records(
             )
 
     # Slice 6: signature record from sign-evidence handler.
-    if "signature_record" in result:
-        sr = result["signature_record"]
-        # Use INSERT OR REPLACE so the record transitions from
-        # signing_requested to its final status.
-        conn.execute(
-            """INSERT OR REPLACE INTO operation_signature_records
-               (id, operation_id, artifact_id, repository_uri,
-                digest_hex, signer_id, signer_url_origin,
-                evidence_set_sha256, evidence_manifest_sha256,
-                request_sha256, status, signed_at,
-                verifier_record_id, error_code, error_message,
-                response_summary_json, created_at, updated_at)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-            (
-                sr["id"], sr["operation_id"],
-                sr["artifact_id"], sr["repository_uri"],
-                sr["digest_hex"], sr["signer_id"],
-                sr["signer_url_origin"], sr["evidence_set_sha256"],
-                sr["evidence_manifest_sha256"], sr["request_sha256"],
-                sr["status"], sr.get("signed_at"),
-                sr.get("verifier_record_id"),
-                sr.get("error_code"), sr.get("error_message"),
-                sr["response_summary_json"],
-                sr["created_at"], sr.get("updated_at", sr["created_at"]),
-            ),
-        )
-
+    # Retired at the top of the function; no signature record may be written.
 
 def persist_source_link_result(
     conn: Any, claimed: dict[str, Any], result: dict[str, Any],

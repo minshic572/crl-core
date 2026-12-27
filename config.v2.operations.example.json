@@ -48,7 +48,6 @@
     "allowed_operation_types": [
       "generate-artifact-sbom",
       "scan-artifact-vulnerabilities",
-      "verify-artifact",
       "verify-upstream"
     ],
     "allow_tool_operations": true,

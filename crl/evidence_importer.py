@@ -53,6 +53,158 @@ class DiscoveryScopeRevoked(Exception):
         super().__init__(code)
 
 
+ERR_LEGACY_VERIFICATION_RETIRED = "legacy_verification_retired"
+
+
+class LegacyVerificationRetired(ValueError):
+    """A discovery import carried a legacy fixed-policy verification payload."""
+
+    def __init__(self):
+        self.code = ERR_LEGACY_VERIFICATION_RETIRED
+        super().__init__(ERR_LEGACY_VERIFICATION_RETIRED)
+
+
+_LEGACY_VERIFICATION_MARKER_KEYS = frozenset({
+    "verification_entry",
+    "verificationEntry",
+    "verification",
+    "verification_kind",
+    "verificationKind",
+    "verification_status",
+    "verificationStatus",
+    "fixed_policy",
+    "fixedPolicy",
+    "legacy_fixed_policy",
+    "legacyFixedPolicy",
+    "legacy_verification",
+    "legacyVerification",
+    "trust_policy_digest",
+    "trustPolicyDigest",
+    "verifier_id",
+    "verifierId",
+    "verifier_url_origin",
+    "verifierUrlOrigin",
+    "verified_at",
+    "verifiedAt",
+})
+
+
+_MAX_LEGACY_DECLARATION_DEPTH = 64
+_MAX_LEGACY_DECLARATION_NODES = 100_000
+
+
+def _legacy_marker_is_empty(value: Any) -> bool:
+    if value is None or value is False:
+        return True
+    if isinstance(value, str):
+        return value == ""
+    if isinstance(value, (list, dict)):
+        return len(value) == 0
+    return False
+
+
+def _is_json_scalar(value: Any) -> bool:
+    return value is None or isinstance(value, (str, bool, int, float))
+
+
+class _LegacyDeclarationScanState:
+    __slots__ = ("nodes", "seen")
+
+    def __init__(self):
+        self.nodes = 0
+        self.seen: set[int] = set()
+
+
+def _scan_legacy_declaration_tree(
+    value: Any,
+    *,
+    start_depth: int,
+    state: _LegacyDeclarationScanState,
+) -> bool:
+    stack: list[tuple[Any, int]] = [(value, start_depth)]
+    while stack:
+        node, node_depth = stack.pop()
+        state.nodes += 1
+        if state.nodes > _MAX_LEGACY_DECLARATION_NODES:
+            return True
+        if isinstance(node, dict):
+            if node_depth > _MAX_LEGACY_DECLARATION_DEPTH:
+                return True
+            node_id = id(node)
+            if node_id in state.seen:
+                return True
+            state.seen.add(node_id)
+            for key, item in node.items():
+                state.nodes += 1
+                if state.nodes > _MAX_LEGACY_DECLARATION_NODES:
+                    return True
+                if not isinstance(key, str):
+                    return True
+                if key == "status" and isinstance(item, str) and \
+                        item == "verified":
+                    return True
+                if key in _LEGACY_VERIFICATION_MARKER_KEYS:
+                    if not _legacy_marker_is_empty(item):
+                        return True
+                    if isinstance(item, (dict, list)):
+                        stack.append((item, node_depth + 1))
+                    elif not _is_json_scalar(item):
+                        return True
+                    continue
+                if isinstance(item, (dict, list)):
+                    stack.append((item, node_depth + 1))
+                elif not _is_json_scalar(item):
+                    return True
+        elif isinstance(node, list):
+            if node_depth > _MAX_LEGACY_DECLARATION_DEPTH:
+                return True
+            node_id = id(node)
+            if node_id in state.seen:
+                return True
+            state.seen.add(node_id)
+            for item in node:
+                state.nodes += 1
+                if state.nodes > _MAX_LEGACY_DECLARATION_NODES:
+                    return True
+                if isinstance(item, (dict, list)):
+                    stack.append((item, node_depth + 1))
+                elif not _is_json_scalar(item):
+                    return True
+        elif not _is_json_scalar(node):
+            return True
+    return False
+
+
+def _contains_legacy_verification_declaration(
+    value: Any, depth: int = 0
+) -> bool:
+    return _scan_legacy_declaration_tree(
+        value,
+        start_depth=depth + 1,
+        state=_LegacyDeclarationScanState(),
+    )
+
+
+def validate_discovery_import_payload(
+    verification_entry: Any,
+    evidence_entries: Any,
+    verifier_status: Any = None,
+) -> None:
+    if verification_entry is not None:
+        raise LegacyVerificationRetired()
+    if verifier_status not in (None, "not_run"):
+        raise LegacyVerificationRetired()
+    if not isinstance(evidence_entries, list):
+        raise LegacyVerificationRetired()
+    state = _LegacyDeclarationScanState()
+    for entry in evidence_entries:
+        if not isinstance(entry, dict):
+            raise LegacyVerificationRetired()
+        if _scan_legacy_declaration_tree(
+                entry, start_depth=1, state=state):
+            raise LegacyVerificationRetired()
+
+
 def begin_discovery_run(
     db_path: str,
     run_id: str,
@@ -199,6 +351,8 @@ def complete_discovery_run(
     orphans (objects written pre-transaction) are intentionally preserved for
     future reconciliation.
     """
+    validate_discovery_import_payload(
+        verification_entry, evidence_entries, verifier_status)
     with database.open_connection(db_path) as conn:
         # Phase G6-R1-R2: explicitly acquire the SQLite write lock with
         # BEGIN IMMEDIATE BEFORE the terminal revalidation.  `with conn:`
@@ -235,24 +389,22 @@ def complete_discovery_run(
             _release_evidence_object_leases(conn, evidence_entries)
 
             # 1. Upsert evidence records (+ Link-A source artifact links).
-            pending_verified_links: list[str] = []
             touched_link_ids: list[str] = []
             for ev in evidence_entries:
                 ev_id = _upsert_evidence_record(conn, ev)
                 candidates = ev.get("source_candidates", [])
                 if candidates:
-                    verified_ids, touched_ids = _upsert_source_artifact_links(
+                    _verified_ids, touched_ids = _upsert_source_artifact_links(
                         conn,
                         artifact_id=ev.get("artifact_id", artifact_id),
                         repository_uri=ev.get("subject_uri", repository_uri),
                         digest_hex=ev.get("subject_digest_hex", digest_hex),
                         candidates=candidates,
                         evidence_id=ev_id,
-                        verification_entry=verification_entry,
+                        verification_entry=None,
                         dq_entries=dq_entries,
                         dq_target_key=target_key,
                     )
-                    pending_verified_links.extend(verified_ids)
                     touched_link_ids.extend(touched_ids)
 
             # 1b. Conservative retention (design §4.5): when a re-sync of this
@@ -277,18 +429,6 @@ def complete_discovery_run(
             # 2. Upsert referrer records.
             for ref in referrer_entries:
                 _upsert_referrer_record(conn, ref)
-
-            # 3. Upsert verification record, then backfill verification_record_id
-            # on links that were verified in this same batch.
-            if verification_entry:
-                _upsert_verification_record(conn, verification_entry)
-                if pending_verified_links:
-                    placeholders = ",".join("?" for _ in pending_verified_links)
-                    conn.execute(
-                        "UPDATE source_artifact_links SET verification_record_id = ? "
-                        f"WHERE id IN ({placeholders}) AND link_status = 'verified'",
-                        (verification_entry["id"], *pending_verified_links),
-                    )
 
             # 4. External-Origin Phase 6: the deterministic main-class
             # recompute owns the current origin projection from the active
@@ -357,9 +497,7 @@ def complete_discovery_run(
             )
 
             # 8. Mark run succeeded/succeeded_with_warnings.
-            has_warnings = records_quarantined > 0 or (
-                verification_entry and verification_entry.get("status") == "execution_error"
-            )
+            has_warnings = records_quarantined > 0
             if vendor_scan is not None:
                 has_warnings = (
                     has_warnings
@@ -451,10 +589,13 @@ def _upsert_evidence_record(
     entry: dict[str, Any],
 ) -> str | None:
     """Upsert an evidence record. Returns the evidence ID, or None on conflict."""
+    if entry.get("status") == "verified" or \
+            _contains_legacy_verification_declaration(entry):
+        raise LegacyVerificationRetired()
     ev_id = entry.get("id", stable_id("ev", entry.get("statement_sha256", utcnow())))
 
     existing = conn.execute(
-        "SELECT id, observed_at FROM evidence_records "
+        "SELECT id FROM evidence_records "
         "WHERE artifact_id = ? AND predicate_type = ? "
         "AND producer_id = ? AND statement_sha256 = ?",
         (entry["artifact_id"], entry["predicate_type"],
@@ -462,35 +603,6 @@ def _upsert_evidence_record(
     ).fetchone()
 
     if existing:
-        # Update last_seen_at, keep original observed_at.  Refresh the
-        # signature profile too: migration 011 floors legacy rows with
-        # 'not-applicable' because it cannot read the object store, so a
-        # re-discovery of the same envelope must re-classify them.
-        # Phase D: refresh the CRL Observation audit columns if the new
-        # entry carries them (a re-run of the same generated evidence).
-        conn.execute(
-            "UPDATE evidence_records SET last_seen_at = ?, status = ?, "
-            "signature_profile = ?, signature_identity = ?, "
-            "crl_tool_name = COALESCE(?, crl_tool_name), "
-            "crl_tool_version = COALESCE(?, crl_tool_version), "
-            "crl_vuln_db_version = COALESCE(?, crl_vuln_db_version), "
-            "crl_scan_db_ref = COALESCE(?, crl_scan_db_ref), "
-            "crl_config_digest = COALESCE(?, crl_config_digest), "
-            "crl_started_at = COALESCE(?, crl_started_at), "
-            "crl_finished_at = COALESCE(?, crl_finished_at) "
-            "WHERE id = ?",
-            (utcnow(), entry.get("status", "discovered_unverified"),
-             entry.get("signature_profile", SIGNATURE_PROFILE_NOT_APPLICABLE),
-             entry.get("signature_identity"),
-             entry.get("crl_tool_name"),
-             entry.get("crl_tool_version"),
-             entry.get("crl_vuln_db_version"),
-             entry.get("crl_scan_db_ref"),
-             entry.get("crl_config_digest"),
-             entry.get("crl_started_at"),
-             entry.get("crl_finished_at"),
-             existing["id"]),
-        )
         return existing["id"]
     else:
         conn.execute(
@@ -530,7 +642,7 @@ def _upsert_evidence_record(
                 entry["statement_media_type"],
                 entry["observed_at"],
                 entry["last_seen_at"],
-                entry.get("status", "discovered_unverified"),
+                "discovered_unverified",
                 entry["summary_json"],
                 entry.get("signature_profile", SIGNATURE_PROFILE_NOT_APPLICABLE),
                 entry.get("signature_identity"),
@@ -574,23 +686,9 @@ def _verification_matches(
     artifact_id: str,
     evidence_id: str | None,
 ) -> bool:
-    """Return True when this batch's verification covers the current evidence.
-
-    The verification record applies to a link only when the verifier returned
-    ``verified`` for the *same artifact* and, when set, the *same evidence*.
-    An artifact-level verification (evidence_id is None) covers every evidence
-    record of the artifact in the same batch.
-    """
-    if not verification_entry:
-        return False
-    if verification_entry.get("status") != "verified":
-        return False
-    if verification_entry.get("artifact_id") != artifact_id:
-        return False
-    vev = verification_entry.get("evidence_id")
-    if vev is not None and vev != evidence_id:
-        return False
-    return True
+    if verification_entry is not None:
+        raise LegacyVerificationRetired()
+    return False
 
 
 def _source_link_id(
@@ -1119,25 +1217,18 @@ def _upsert_source_artifact_links(
     dq_entries: list[dict[str, Any]],
     dq_target_key: str,
 ) -> tuple[list[str], list[str]]:
-    """Upsert source_artifact_links for the parsed candidates of one evidence.
+    """Upsert not-verified source_artifact_links for parsed candidates.
 
-    Runs inside the caller's transaction.  Identity columns always carry the
-    current target artifact; conflicts only flow to ``link_reason`` and DQ.
-    Never deletes existing rows.
-
-    Returns ``(pending_verified, touched_ids)``:
-    - *pending_verified* — link IDs whose link_status was set to ``verified``
-      in this batch (for verification_record_id backfill);
-    - *touched_ids* — every link ID upserted here (for §4.5 retention logic).
+    New raw discovery never promotes a Link to ``verified`` from legacy
+    fixed-policy verification.  An existing verified historical Link keeps its
+    status and provenance via ``_upsert_link_row``.
     """
+    if verification_entry is not None:
+        raise LegacyVerificationRetired()
     now = utcnow()
-    verified_by_batch = _verification_matches(
-        verification_entry, artifact_id, evidence_id,
-    )
     pending_verified: list[str] = []
     touched_ids: list[str] = []
 
-    # source_conflict detection: one digest referenced by multiple commits.
     commits_by_digest: dict[str, set[str]] = {}
     for cand in candidates:
         commits_by_digest.setdefault(str(cand.get("digest_hex", "")), set()).add(
@@ -1146,8 +1237,6 @@ def _upsert_source_artifact_links(
 
     for cand in candidates:
         try:
-            # Rejected identity guard: never write a row whose identity
-            # diverges from the current target artifact (design §4.2).
             if cand.get("digest_hex") != digest_hex or cand.get(
                 "artifact_repository_uri"
             ) != repository_uri:
@@ -1168,10 +1257,7 @@ def _upsert_source_artifact_links(
                 continue
 
             source_revision_id: str | None = None
-            build_run_id: str | None = None
             link_reason: str | None = None
-            preserve_provenance = False
-            verified_candidate = False
 
             repo_row = conn.execute(
                 "SELECT id, provider FROM repositories WHERE canonical_uri = ?",
@@ -1201,148 +1287,19 @@ def _upsert_source_artifact_links(
                     )
                 else:
                     source_revision_id = rev_row["id"]
-                    run_id = cand.get("external_run_id")
-                    attempt = cand.get("attempt")
-                    verified_candidate = verified_by_batch
-                    if verified_candidate:
-                        incoming_complete = _identity_complete(
-                            provider, run_id, attempt, source_revision_id)
-                        link_id = _source_link_id(
-                            cand["source_repository_uri"], cand["commit_sha"],
-                            repository_uri, digest_hex, cand["link_source"],
-                        )
-                        existing_link = conn.execute(
-                            "SELECT link_status, source_revision_id, "
-                            "       build_run_id, provider, external_run_id, "
-                            "       attempt FROM source_artifact_links "
-                            "WHERE id = ?",
-                            (link_id,),
-                        ).fetchone()
-                        incoming_build_run_id = (
-                            _find_build_run_id(
-                                conn,
-                                repository_id=repo_row["id"],
-                                provider=provider,
-                                external_run_id=run_id,
-                                attempt=attempt,
-                            ) if incoming_complete else None
-                        )
-                        existing_has_attribution = (
-                            existing_link is not None
-                            and (
-                                existing_link["build_run_id"] is not None
-                                or existing_link["provider"] is not None
-                                or existing_link["external_run_id"] is not None
-                                or existing_link["attempt"] is not None
-                            )
-                        )
-                        if not existing_has_attribution:
-                            if incoming_complete:
-                                build_run_id = _ensure_verified_build_run(
-                                    conn,
-                                    repository_id=repo_row["id"],
-                                    provider=provider,
-                                    external_run_id=run_id,
-                                    attempt=attempt,
-                                    revision_id=source_revision_id,
-                                    dq_entries=dq_entries,
-                                    dq_target_key=dq_target_key,
-                                )
-                        else:
-                            conflict = (
-                                not incoming_complete
-                                or incoming_build_run_id is None
-                            )
-                            if not conflict:
-                                loaded = load_build_attribution(conn, link_id)
-                                expected = {
-                                    "link_id": link_id,
-                                    "link_source": cand["link_source"],
-                                    "source_repository_uri":
-                                        cand["source_repository_uri"],
-                                    "commit_sha": cand["commit_sha"],
-                                    "artifact_id": artifact_id,
-                                    "artifact_repository_uri": repository_uri,
-                                    "digest_hex": digest_hex,
-                                    "digest_algorithm": "sha256",
-                                    "build_run_id": incoming_build_run_id,
-                                    "build_run_repository_id": repo_row["id"],
-                                    "provider": provider,
-                                    "external_run_id": run_id,
-                                    "attempt": attempt,
-                                    "revision_id": source_revision_id,
-                                    "revision_repository_id": repo_row["id"],
-                                    "revision_commit_sha": cand["commit_sha"],
-                                }
-                                if loaded is None or not build_attribution_matches(
-                                    link=loaded["link"],
-                                    build_run=loaded["build_run"],
-                                    revision=loaded["revision"],
-                                    artifact=loaded["artifact"],
-                                    canonical_repository_uri=loaded[
-                                        "canonical_repository_uri"],
-                                    expected=expected,
-                                ):
-                                    conflict = True
-                                    if loaded is not None and \
-                                            loaded["revision"]["id"] \
-                                            != source_revision_id:
-                                        _append_build_dq(
-                                            dq_entries, dq_target_key,
-                                            "build_run_revision_conflict",
-                                            str(run_id or "")[:64],
-                                            "verified Commit does not match "
-                                            "the BuildRun's fixed Revision",
-                                        )
-                            if conflict:
-                                preserve_provenance = True
-                                build_run_id = existing_link["build_run_id"]
-                                _append_build_dq(
-                                    dq_entries, dq_target_key,
-                                    "build_run_attribution_conflict",
-                                    str(run_id or "")[:64],
-                                    "verified run identity is incomplete or "
-                                    "conflicts with the durable Link "
-                                    "attribution",
-                                )
-                            else:
-                                build_run_id = _ensure_verified_build_run(
-                                    conn,
-                                    repository_id=repo_row["id"],
-                                    provider=provider,
-                                    external_run_id=run_id,
-                                    attempt=attempt,
-                                    revision_id=source_revision_id,
-                                    dq_entries=dq_entries,
-                                    dq_target_key=dq_target_key,
-                                )
-                    elif provider and run_id and attempt is not None:
-                        br_row = conn.execute(
-                            "SELECT id FROM build_runs WHERE repository_id = ? "
-                            "AND provider = ? AND external_run_id = ? AND attempt = ?",
-                            (repo_row["id"], provider, run_id, attempt),
-                        ).fetchone()
-                        if br_row is not None:
-                            build_run_id = br_row["id"]
 
-            link_status = "verified" if verified_candidate else "not_verified"
             link_id = _upsert_link_row(
                 conn, cand, artifact_id, repository_uri, digest_hex,
                 source_revision_id=source_revision_id,
-                build_run_id=build_run_id,
+                build_run_id=None,
                 provider=provider,
-                link_status=link_status,
+                link_status="not_verified",
                 link_reason=link_reason,
                 evidence_id=evidence_id,
                 verification_record_id=None,
                 now=now,
-                preserve_provenance=preserve_provenance,
             )
             touched_ids.append(link_id)
-            if link_status == "verified" and not preserve_provenance:
-                pending_verified.append(link_id)
-                if build_run_id is not None:
-                    _write_build_artifact_marker(conn, link_id)
             _record_attribution_inconsistent(
                 conn, link_id, dq_entries, dq_target_key)
         except Exception as exc:
@@ -1373,43 +1330,13 @@ def _upsert_source_artifact_links(
     return pending_verified, touched_ids
 
 
-# ---------------------------------------------------------------------------
-# Verification record upsert
-# ---------------------------------------------------------------------------
-
 def _upsert_verification_record(
     conn: sqlite3.Connection,
     entry: dict[str, Any],
 ) -> None:
-    """Upsert a fixed-policy verification record."""
-    trust_policy_digest = entry.get("trust_policy_digest", "")
-    conn.execute(
-        "INSERT OR IGNORE INTO verification_records "
-        "(id, artifact_id, evidence_id, verifier_id, verifier_url_origin, "
-        "trust_policy_digest, verification_kind, trust_anchor_digest, "
-        "status, verified_at, error_code, error_message, "
-        "details_json) "
-        "VALUES (?, ?, ?, ?, ?, ?, 'fixed-policy', ?, ?, ?, ?, ?, ?)",
-        (
-            entry["id"],
-            entry["artifact_id"],
-            entry.get("evidence_id"),
-            entry["verifier_id"],
-            entry["verifier_url_origin"],
-            trust_policy_digest,
-            trust_policy_digest,
-            entry["status"],
-            entry["verified_at"],
-            entry.get("error_code"),
-            entry.get("error_message"),
-            entry["details_json"],
-        ),
-    )
+    """Legacy fixed-policy verification upsert is retired."""
+    raise LegacyVerificationRetired()
 
-
-# ---------------------------------------------------------------------------
-# Referrer record upsert
-# ---------------------------------------------------------------------------
 
 def _upsert_referrer_record(
     conn: sqlite3.Connection,
@@ -1898,8 +1825,9 @@ def upsert_crl_observation_record(
 
     Returns the evidence ID, or ``None`` if the exact statement was already
     present for the (artifact_id, predicate_type, producer_id) tuple (in which
-    case the audit columns / last_seen_at are refreshed).
+    case an existing row is preserved unchanged).
     """
+    validate_discovery_import_payload(None, [entry], "not_run")
     with database.open_connection(db_path) as conn:
         with conn:
             return _upsert_evidence_record(conn, entry)

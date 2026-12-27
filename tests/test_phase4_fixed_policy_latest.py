@@ -72,7 +72,7 @@ def _base_config(data_dir: str) -> dict:
                        "max_result_json_bytes": 65536, "tool_timeout_seconds": 10,
                        "tool_output_max_bytes": 16777216,
                        "allow_tool_operations": False,
-                       "allowed_operation_types": ["verify-artifact"],
+                       "allowed_operation_types": ["verify-evidence"],
                        "gitea_dispatch": {"enabled": False, "timeout_seconds": 30,
                                           "repositories": []}},
         "trusted_upstreams": [],
@@ -291,24 +291,25 @@ class FixedPolicyLatestApiTests(unittest.TestCase):
         self.assertEqual(detail["verificationHistory"][0]["status"], "rejected")
 
 
-class ImporterStillWritesFixedPolicyTests(unittest.TestCase):
-    def test_upsert_keeps_kind_and_anchor(self):
+class ImporterFixedPolicyUpsertRetiredTests(unittest.TestCase):
+    def test_upsert_is_rejected_with_zero_write(self):
+        from crl.evidence_importer import LegacyVerificationRetired
         conn = connect(":memory:")
         migrate(conn)
         _insert_artifact(conn, "art-x", DIGEST_X)
-        _upsert_verification_record(conn, {
-            "id": "vr-imp", "artifact_id": "art-x", "evidence_id": None,
-            "verifier_id": "crl-verifier",
-            "verifier_url_origin": "http://verifier.example:8091",
-            "trust_policy_digest": "sha256:deadbeef", "status": "verified",
-            "verified_at": SAME_AT, "error_code": None, "error_message": None,
-            "details_json": "{}",
-        })
+        with self.assertRaises(LegacyVerificationRetired) as ctx:
+            _upsert_verification_record(conn, {
+                "id": "vr-imp", "artifact_id": "art-x", "evidence_id": None,
+                "verifier_id": "crl-verifier",
+                "verifier_url_origin": "http://verifier.example:8091",
+                "trust_policy_digest": "sha256:deadbeef", "status": "verified",
+                "verified_at": SAME_AT, "error_code": None, "error_message": None,
+                "details_json": "{}",
+            })
+        self.assertEqual(ctx.exception.code, "legacy_verification_retired")
         row = conn.execute(
-            "SELECT verification_kind, trust_anchor_digest FROM "
-            "verification_records WHERE id = 'vr-imp'").fetchone()
-        self.assertEqual(row["verification_kind"], "fixed-policy")
-        self.assertEqual(row["trust_anchor_digest"], "sha256:deadbeef")
+            "SELECT COUNT(*) AS n FROM verification_records").fetchone()
+        self.assertEqual(row["n"], 0)
         conn.close()
 
 

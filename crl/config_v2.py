@@ -84,6 +84,10 @@ from .application_identity import (
     normalize_application_reference,
     normalize_display_name,
 )
+from .validation import (
+    ERR_OPERATION_TYPE_RETIRED,
+    RETIRED_OPERATION_TYPES,
+)
 from .upstream_config import (
     TRUSTED_UPSTREAM_KNOWN_KEYS_V2,
     validate_trusted_upstreams,
@@ -149,7 +153,6 @@ V2_OPERATION_TYPES = frozenset({
     "generate-artifact-sbom",
     "scan-artifact-vulnerabilities",
     "attest-crl-observation",
-    "verify-artifact",
     "verify-upstream",
     "complete-artifact-evidence-batch",
     "verify-evidence",
@@ -158,7 +161,7 @@ _V2_MAX_ALLOWED_OPERATION_TYPES = len(V2_OPERATION_TYPES)
 # Types backed by the server-fixed Trivy endpoint (frozen implementation
 # contract): listing any of them requires ``operations.tool.trivy_server_url``.
 V2_TRIVY_BACKED_OPERATION_TYPES = frozenset({"scan-artifact-vulnerabilities"})
-_V2_VERIFIER_BACKED_OPERATION_TYPES = frozenset({"verify-artifact", "verify-evidence"})
+_V2_VERIFIER_BACKED_OPERATION_TYPES = frozenset({"verify-evidence"})
 
 _MAX_COMPLETION_BASE_URL_LENGTH = 2048
 _SIGNER_ID_RE = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
@@ -1364,6 +1367,10 @@ _BATCHES_KNOWN_KEYS = frozenset({
 
 
 def _parse_allowed_operation_types(value: Any) -> tuple[str, ...]:
+    if isinstance(value, list):
+        for item in value:
+            if isinstance(item, str) and item in RETIRED_OPERATION_TYPES:
+                raise ConfigV2Error(f"{ERR_OPERATION_TYPE_RETIRED}: {item}")
     raw = _require_list(
         value, "operations.allowed_operation_types",
         max_len=_V2_MAX_ALLOWED_OPERATION_TYPES,
@@ -1375,6 +1382,8 @@ def _parse_allowed_operation_types(value: Any) -> tuple[str, ...]:
             raise ConfigV2Error(
                 "config_v2.operations.allowed_operation_types must be strings"
             )
+        if item in RETIRED_OPERATION_TYPES:
+            raise ConfigV2Error(f"{ERR_OPERATION_TYPE_RETIRED}: {item}")
         if item not in V2_OPERATION_TYPES:
             raise ConfigV2Error(
                 "config_v2.operations.allowed_operation_types contains an "
@@ -1569,10 +1578,10 @@ def _validate_operations_cross(ops: OperationsV2) -> None:
             "config_v2.operations.tool.trivy_server_url is required when a "
             "Trivy-backed operation type is listed"
         )
-    if types & {"verify-artifact", "verify-evidence"} and ops.verifier.verifier_url is None:
+    if types & _V2_VERIFIER_BACKED_OPERATION_TYPES and ops.verifier.verifier_url is None:
         raise ConfigV2Error(
             "config_v2.operations.verifier.verifier_url is required when "
-            "'verify-artifact' or 'verify-evidence' is listed"
+            "'verify-evidence' is listed"
         )
     if "attest-crl-observation" in types:
         if ops.signing.signer_url is None or ops.verifier.verifier_url is None:

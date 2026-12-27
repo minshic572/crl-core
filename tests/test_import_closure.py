@@ -52,7 +52,7 @@ crl.config_v2_assembly crl.dsse_parser crl.evidence
 crl.evidence_level crl.http_transport crl.models crl.normalized_imports
 crl.object_store crl.oci_client crl.oci_manifest_resolution crl.oci_transport
 crl.operations.crl_observation_manifest crl.operations.dispatch_client
-crl.operations.evidence_set crl.operations.scan_resolver
+crl.operations.scan_resolver
 crl.operations.signer_client crl.operations.tool_handlers
 crl.operations.upstream_verifier crl.origin_paths crl.per_evidence_verification crl.policy
 crl.policy_validation crl.provenance crl.sbom_validator

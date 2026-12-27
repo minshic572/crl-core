@@ -93,8 +93,8 @@ _RESULT_OBJECT_LEASE_TTL_SECONDS = 6 * 3600
 # OCI Artifact/Repository-targeted operations whose dynamic managed project
 # scope must be re-validated by the Worker before execution (Phase G2).
 _OCI_OPERATION_TYPES = frozenset({
-    "verify-artifact", "scan-image", "generate-image-sbom",
-    "sign-evidence", "verify-upstream",
+    "scan-image", "generate-image-sbom",
+    "verify-upstream",
     "generate-artifact-sbom", "scan-artifact-vulnerabilities",
     "attest-crl-observation", "verify-evidence",
 })
@@ -266,25 +266,10 @@ class Worker:
             raise ConfigError("operations.enabled is not set to true")
 
         # Verify worker-only secrets.
-        if "verify-artifact" in config.ops_allowed_operation_types:
-            if not config.verifier_token:
-                raise ConfigError(
-                    "CRL_VERIFIER_TOKEN must be set when verify-artifact is allowed"
-                )
         if config.ops_gitea_dispatch_enabled:
             if not config.gitea_dispatch_token:
                 raise ConfigError(
                     "GITEA_DISPATCH_TOKEN must be set when gitea_dispatch is enabled"
-                )
-        # Slice 6: sign-evidence requires signer and verifier tokens.
-        if "sign-evidence" in config.ops_allowed_operation_types:
-            if not config.signer_token:
-                raise ConfigError(
-                    "CRL_SIGNER_TOKEN must be set when sign-evidence is allowed"
-                )
-            if not config.verifier_token:
-                raise ConfigError(
-                    "CRL_VERIFIER_TOKEN must be set when sign-evidence is allowed"
                 )
         # Phase E: attest-crl-observation also calls the independent Signer.
         if "attest-crl-observation" in config.ops_allowed_operation_types:
@@ -1197,9 +1182,7 @@ class Worker:
                                 else "status_changed"
                                 if op_type in MANAGEMENT_OPERATION_TYPES
                                 else "external_result"
-                                if op_type in ("verify-artifact",
-                                               "verify-evidence",
-                                               "sign-evidence",
+                                if op_type in ("verify-evidence",
                                                "scan-source",
                                                "trusted-build",
                                                "verify-upstream",
@@ -1255,6 +1238,17 @@ class Worker:
         self, claimed: dict[str, Any], op_type: str,
     ) -> dict[str, Any]:
         from .operations.queue import MANAGEMENT_OPERATION_TYPES
+        from .validation import (
+            ERR_OPERATION_TYPE_RETIRED,
+            RETIRED_OPERATION_TYPES,
+        )
+
+        if op_type in RETIRED_OPERATION_TYPES:
+            return {
+                "status": "blocked",
+                "error_code": ERR_OPERATION_TYPE_RETIRED,
+                "error_message": "operation type is retired; use verify-evidence",
+            }
 
         # Phase G2: re-validate the managed project scope for OCI
         # operations before any handler runs.  The Worker never trusts the
@@ -1272,10 +1266,6 @@ class Worker:
         scope_block = self._managed_scope_preflight(claimed, op_type)
         if scope_block is not None:
             return scope_block
-        if op_type == "verify-artifact":
-            return self._handle_verify_artifact(claimed)
-        if op_type == "sign-evidence":
-            return self._handle_sign_evidence(claimed)
         if op_type in ("scan-source", "trusted-build"):
             return self._handle_gitea_dispatch(claimed, op_type)
         if op_type == "scan-image":
@@ -1869,19 +1859,6 @@ class Worker:
         except OSError:
             pass
 
-        verifier_client = None
-        verifier_url = getattr(self._config, "verifier_url", None)
-        verifier_token = getattr(self._config, "verifier_token", None)
-        if verifier_url and verifier_token:
-            from .verifier_client import VerifierClient
-
-            verifier_client = VerifierClient(
-                verifier_url=verifier_url,
-                verifier_token=verifier_token,
-                timeout_seconds=getattr(
-                    self._config, "evidence_verifier_timeout_seconds", 30),
-            )
-
         summaries: list[dict[str, Any]] = []
         for entry, key in targeted:
             try:
@@ -1892,7 +1869,6 @@ class Worker:
                     max_object_bytes=selection_doc.limits.max_response_bytes,
                     evidence_lock_dir=evidence_lock_dir,
                     target_key=key,
-                    verifier_client=verifier_client,
                 )
             except Exception:
                 engine = {"status": "failed",
@@ -2390,117 +2366,12 @@ class Worker:
     # ----------------------------------------------------------------
 
     def _handle_verify_artifact(self, claimed: dict[str, Any]) -> dict[str, Any]:
-        """Call the Verifier for an artifact."""
-        from .verifier_client import VerifierClient
-
-        client = VerifierClient(
-            verifier_url=self._config.verifier_url,
-            verifier_token=self._config.verifier_token,
-            timeout_seconds=self._config.evidence_verifier_timeout_seconds,
-        )
-
-        # Build image_ref from target.
-        target_uri = claimed["target_uri"]
-        target_digest = claimed["target_digest"]
-        # target_uri is like oci://harbor.crl:5080/target-v3-cicd/target-v3-cicd
-        # Strip oci:// prefix and replace with the registry host:port.
-        if target_uri.startswith("oci://"):
-            # Build: harbor.crl:5080/target-v3-cicd/target-v3-cicd@sha256:<hex>
-            rest = target_uri[6:]  # Remove oci://
-            image_ref = f"{rest}@{target_digest}"
-        else:
-            image_ref = f"{target_uri}@{target_digest}"
-
-        result = client.verify(image_ref)
-
-        now = utcnow()
-
-        # Build verification_records entry.
-        from crl.shared import stable_id
-        import hashlib
-        import json as _json
-
-        ver_record = {
-            "id": stable_id(
-                "vr",
-                f"{claimed['target_id']}|{self._config.verifier_url}|{now}",
-            ),
-            "artifact_id": claimed["target_id"],
-            "verifier_id": "crl-verifier",
-            "verifier_url_origin": self._config.verifier_url,
-            "trust_policy_digest": result.get("trust_policy_digest") or "",
-            "verification_kind": "fixed-policy",
-            "trust_anchor_digest": result.get("trust_policy_digest") or "",
-            "status": result["status"],
-            "verified_at": now,
-            "evidence_id": None,
-            "error_code": result.get("error_code"),
-            "error_message": result.get("error_message"),
-            "details_json": _json.dumps(
-                result.get("details", {}), ensure_ascii=False,
-            )[:65536],
-        }
-
-        # Build verification record — caller writes it atomically in the
-        # same transaction as the Operation terminal state.
-        ver_record = {
-            "id": stable_id(
-                "vr",
-                f"{claimed['target_id']}|{self._config.verifier_url}|{now}",
-            ),
-            "artifact_id": claimed["target_id"],
-            "verifier_id": "crl-verifier",
-            "verifier_url_origin": self._config.verifier_url,
-            "trust_policy_digest": result.get("trust_policy_digest") or "",
-            "verification_kind": "fixed-policy",
-            "trust_anchor_digest": result.get("trust_policy_digest") or "",
-            "status": result["status"],
-            "verified_at": now,
-            "evidence_id": None,
-            "error_code": result.get("error_code"),
-            "error_message": result.get("error_message"),
-            "details_json": _json.dumps(
-                result.get("details", {}), ensure_ascii=False,
-            )[:65536],
-        }
-
-        if result["status"] == "verified":
-            op_status = "succeeded"
-            op_error_code = None
-            op_error_message = None
-        elif result["status"] == "rejected":
-            op_status = "failed"
-            op_error_code = "verifier_rejected"
-            op_error_message = self._verifier_rejected_message(
-                claimed["target_id"],
-                result,
-            )
-        else:
-            op_status = "failed"
-            op_error_code = result.get("error_code", "verifier_execution_error")
-            op_error_message = result.get("error_message",
-                                          "Verifier could not execute")[:1024]
-
         return {
-            "status": op_status,
-            "error_code": op_error_code,
-            "error_message": op_error_message,
-            "result_json": _json.dumps({
-                "verificationStatus": result["status"],
-                "trustPolicyDigest": result.get("trust_policy_digest"),
-            }),
-            "event_message": f"Verifier returned {result['status']}",
-            "event_details_json": _json.dumps(
-                {"verificationStatus": result["status"],
-                 "trustPolicyDigest": result.get("trust_policy_digest")},
-                ensure_ascii=False,
-            ),
-            # Pass the verification record to the caller so it can be
-            # written atomically in the Operation terminal transaction.
-            "verification_record": ver_record,
+            "status": "blocked",
+            "error_code": "operation_type_retired",
+            "error_message": "operation type is retired; use verify-evidence",
         }
 
-    # ----------------------------------------------------------------
     # Handler: verify-evidence (per-evidence external bundle / manifest)
     # ----------------------------------------------------------------
 
@@ -3697,270 +3568,12 @@ class Worker:
     def _handle_sign_evidence(
         self, claimed: dict[str, Any]
     ) -> dict[str, Any]:
-        """Sign evidence for an artifact — full Slice 6 flow:
+        return {
+            "status": "blocked",
+            "error_code": "operation_type_retired",
+            "error_message": "operation type is retired; use verify-evidence",
+        }
 
-        1. Select complete verified evidence set.
-        2. Build and validate Signer request.
-        3. Call independent Signer.
-        4. Call independent Verifier (post-sign).
-        5. Return terminal state with signature record for atomic write.
-        """
-        from .operations.evidence_set import (
-            select_evidence_set, build_signer_request,
-            ERR_INCOMPLETE_EVIDENCE_SET, ERR_EVIDENCE_NOT_VERIFIED,
-        )
-        from .operations.signer_client import (
-            SignerClient, SIGNER_SIGNED, SIGNER_REJECTED, SIGNER_EXECUTION_ERROR,
-            ALREADY_SIGNED, SIGNER_BAD_REQUEST, SIGNER_UNAUTHORIZED,
-            SIGNER_TIMEOUT, SIGNER_NETWORK_ERROR, SIGNER_HTTP_ERROR,
-            SIGNER_MALFORMED_RESPONSE,
-        )
-        from .verifier_client import VerifierClient
-        from .object_store import ObjectStore
-        from crl.shared import stable_id as _stable_id, utcnow as _utcnow
-        import json as _json
-        import hashlib as _hashlib
-
-        target_uri = claimed["target_uri"]
-        target_digest = claimed["target_digest"]  # sha256:<64-hex>
-        artifact_id = claimed.get("target_id", "")
-
-        if not target_digest or not target_digest.startswith("sha256:"):
-            return {
-                "status": "failed",
-                "error_code": "invalid_target",
-                "error_message": "sign-evidence requires a sha256 digest",
-            }
-        digest_hex = target_digest[7:]
-
-        now = _utcnow()
-
-        # ---- Build image_ref from target ----
-        if target_uri.startswith("oci://"):
-            rest = target_uri[6:]
-            image_ref = f"{rest}@{target_digest}"
-        else:
-            image_ref = f"{target_uri}@{target_digest}"
-
-        # ---- 1. Select evidence set (preflight - Transaction A) ----
-        with open_connection(self._db_path) as conn:
-            store = ObjectStore(self._config.objects_dir)
-            evidence_set, err_code, failures = select_evidence_set(
-                conn,
-                store,
-                artifact_id=artifact_id,
-                repository_uri=target_uri,
-                digest_hex=digest_hex,
-                require_verified=self._config.ops_signing_require_verified_before_signing,
-            )
-
-            if evidence_set is None:
-                error_code = err_code or ERR_INCOMPLETE_EVIDENCE_SET
-                error_message = (
-                    "Evidence set is incomplete or not verified"
-                )
-                if failures:
-                    error_message = "; ".join(
-                        f.get("message", f.get("error", ""))
-                        for f in failures[:3]
-                    )
-
-                # Write preflight event.
-                max_seq = conn.execute(
-                    "SELECT COALESCE(MAX(sequence), 0) as mx "
-                    "FROM operation_events WHERE operation_id = ?",
-                    (claimed["id"],),
-                ).fetchone()["mx"]
-                conn.execute(
-                    """INSERT INTO operation_events
-                       (operation_id, sequence, event_type, status, message,
-                        details_json, created_at)
-                       VALUES (?, ?, 'signer_preflight', ?, ?, ?, ?)""",
-                    (
-                        claimed["id"], max_seq + 1,
-                        "blocked",
-                        f"Evidence set preflight failed: {error_code}",
-                        _json.dumps({
-                            "errorCode": error_code,
-                            "failures": [
-                                {"predicateType": f.get("predicateType"),
-                                 "error": f.get("error")}
-                                for f in failures[:10]
-                            ],
-                        }, ensure_ascii=False),
-                        now,
-                    ),
-                )
-                conn.commit()
-
-                return {
-                    "status": "blocked" if error_code == ERR_INCOMPLETE_EVIDENCE_SET
-                              else "failed",
-                    "error_code": error_code,
-                    "error_message": error_message[:1024],
-                    "status_reason": (
-                        "Complete verified evidence is required before signing"
-                        if error_code == ERR_INCOMPLETE_EVIDENCE_SET
-                        else None
-                    ),
-                    "event_message": f"Evidence set preflight failed: {error_code}",
-                    "event_details_json": _json.dumps(
-                        {"errorCode": error_code},
-                        ensure_ascii=False,
-                    ),
-                }
-
-        # ---- Check for existing successful signature (idempotency within evidence set) ----
-        evidence_set_sha256 = evidence_set.evidence_set_sha256
-        with open_connection(self._db_path) as check_conn:
-            existing = check_conn.execute(
-                """SELECT id, status, verifier_record_id
-                   FROM operation_signature_records
-                   WHERE artifact_id = ?
-                     AND signer_id = ?
-                     AND evidence_set_sha256 = ?
-                     AND status IN ('verified_after_sign', 'already_signed')
-                   ORDER BY updated_at DESC LIMIT 1""",
-                (
-                    artifact_id,
-                    self._config.ops_signing_signer_id,
-                    evidence_set_sha256,
-                ),
-            ).fetchone()
-
-        # ---- 2. Build signer request ----
-        request_body, request_sha256, evidence_manifest_sha256 = build_signer_request(
-            evidence_set,
-        )
-
-        if not evidence_manifest_sha256:
-            return {
-                "status": "failed",
-                "error_code": "evidence_manifest_digest_mismatch",
-                "error_message": "Cannot compute evidence manifest canonical SHA-256",
-            }
-
-        # ---- Write signer_request event and signing_requested record (Transaction B) ----
-        signer_url_origin = self._config.signer_url
-        sign_record_id = _stable_id(
-            "sr",
-            f"{claimed['id']}|{artifact_id}|{evidence_set_sha256}|{request_sha256}",
-        )
-
-        signer_record_status = "signing_requested"
-        signed_at: str | None = None
-
-        with open_connection(self._db_path) as conn:
-            conn.execute("BEGIN IMMEDIATE")
-            try:
-                # Write signer_request event.
-                max_seq = conn.execute(
-                    "SELECT COALESCE(MAX(sequence), 0) as mx "
-                    "FROM operation_events WHERE operation_id = ?",
-                    (claimed["id"],),
-                ).fetchone()["mx"]
-                conn.execute(
-                    """INSERT INTO operation_events
-                       (operation_id, sequence, event_type, status, message,
-                        details_json, created_at)
-                       VALUES (?, ?, 'signer_request', 'running',
-                               'Signer request prepared', ?, ?)""",
-                    (
-                        claimed["id"], max_seq + 1,
-                        _json.dumps({
-                            "evidenceSetSha256": evidence_set_sha256,
-                            "requestSha256": request_sha256,
-                            "signerId": self._config.ops_signing_signer_id,
-                        }, ensure_ascii=False),
-                        now,
-                    ),
-                )
-                # Insert signature record as signing_requested.
-                conn.execute(
-                    """INSERT OR REPLACE INTO operation_signature_records
-                       (id, operation_id, artifact_id, repository_uri,
-                        digest_hex, signer_id, signer_url_origin,
-                        evidence_set_sha256, evidence_manifest_sha256,
-                        request_sha256, status, signed_at,
-                        verifier_record_id, error_code, error_message,
-                        response_summary_json, created_at, updated_at)
-                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-                    (
-                        sign_record_id, claimed["id"], artifact_id,
-                        target_uri, digest_hex,
-                        self._config.ops_signing_signer_id,
-                        signer_url_origin,
-                        evidence_set_sha256, evidence_manifest_sha256,
-                        request_sha256, signer_record_status,
-                        signed_at, None, None, None,
-                        "{}", now, now,
-                    ),
-                )
-                conn.commit()
-            except Exception:
-                conn.rollback()
-                raise
-
-        # ---- Reuse existing signature if already signed with same evidence set ----
-        if existing is not None:
-            # Skip Signer call, but re-verify with Verifier.
-            verifier_client = VerifierClient(
-                verifier_url=self._config.verifier_url,
-                verifier_token=self._config.verifier_token,
-                timeout_seconds=self._config.evidence_verifier_timeout_seconds,
-            )
-            verifier_result = verifier_client.verify(image_ref)
-
-            # Map back.
-            return self._build_sign_evidence_terminal(
-                claimed, artifact_id, target_uri, digest_hex,
-                sign_record_id, signer_url_origin,
-                evidence_set_sha256, evidence_manifest_sha256,
-                request_sha256,
-                {"status": "already_signed",
-                 "error_code": None, "error_message": None,
-                 "response_summary": {"status": "already_signed", "imageRef": image_ref}},
-                verifier_result,
-                is_already_signed=True,
-            )
-
-        # ---- 3. Call Signer (external side-effect, no rollback) ----
-        signer_client = SignerClient(
-            signer_url=self._config.signer_url,
-            signer_token=self._config.signer_token,
-            timeout_seconds=self._config.ops_signing_timeout_seconds,
-            max_request_bytes=self._config.ops_signing_max_request_bytes,
-            max_response_bytes=self._config.ops_signing_max_response_bytes,
-        )
-
-        sign_result = signer_client.sign(
-            image_ref=image_ref,
-            request_body=request_body,
-            request_sha256=request_sha256,
-        )
-
-        # ---- 4. Call Verifier after signer success ----
-        verifier_result: dict[str, Any] | None = None
-        if sign_result["status"] == SIGNER_SIGNED or sign_result["status"] == ALREADY_SIGNED:
-            verifier_client = VerifierClient(
-                verifier_url=self._config.verifier_url,
-                verifier_token=self._config.verifier_token,
-                timeout_seconds=self._config.evidence_verifier_timeout_seconds,
-            )
-            verifier_result = verifier_client.verify(image_ref)
-
-        # ---- 5. Build terminal result (Transaction C happens in _execute) ----
-        return self._build_sign_evidence_terminal(
-            claimed, artifact_id, target_uri, digest_hex,
-            sign_record_id, signer_url_origin,
-            evidence_set_sha256, evidence_manifest_sha256,
-            request_sha256,
-            sign_result,
-            verifier_result,
-            is_already_signed=(existing is not None),
-        )
-
-    # ----------------------------------------------------------------
     # Handler: attest-crl-observation (Phase E)
     # ----------------------------------------------------------------
 
@@ -4785,215 +4398,12 @@ class Worker:
             "verified_at": utcnow() if status == "verified" else None,
         }
 
-    def _build_sign_evidence_terminal(
-        self,
-        claimed: dict[str, Any],
-        artifact_id: str,
-        target_uri: str,
-        digest_hex: str,
-        sign_record_id: str,
-        signer_url_origin: str,
-        evidence_set_sha256: str,
-        evidence_manifest_sha256: str,
-        request_sha256: str,
-        sign_result: dict[str, Any],
-        verifier_result: dict[str, Any] | None,
-        is_already_signed: bool = False,
-    ) -> dict[str, Any]:
-        """Build the terminal result dict for sign-evidence.
-
-        This sets the signature record fields and returns the structure
-        expected by Worker._execute().
-        """
-        from .operations.signer_client import SIGNER_SIGNED, SIGNER_REJECTED, ALREADY_SIGNED
-        from crl.shared import stable_id as _stable_id, utcnow as _utcnow
-        import json as _json
-
-        now = _utcnow()
-        signer_status = sign_result["status"]
-
-        # Determine signature record status.
-        if is_already_signed:
-            # Phase E fix (P1): reuse is only "already_signed" when the
-            # verifier was re-run and re-verified.  A rejected / execution
-            # error on the reuse path must be recorded as a failed
-            # post-sign verification — never as a re-confirmation of a
-            # signature that was never (re-)verified.
-            if verifier_result is not None and verifier_result["status"] == "verified":
-                sig_status = "already_signed"
-            else:
-                sig_status = "verification_failed_after_sign"
-        elif signer_status == SIGNER_SIGNED or signer_status == ALREADY_SIGNED:
-            if verifier_result is None:
-                sig_status = "signed"
-            elif verifier_result["status"] == "verified":
-                sig_status = "verified_after_sign"
-            elif verifier_result["status"] == "rejected":
-                sig_status = "verification_failed_after_sign"
-            else:
-                sig_status = "verification_failed_after_sign"
-        elif signer_status == SIGNER_REJECTED:
-            sig_status = "rejected"
-        else:
-            sig_status = "execution_error"
-
-        # Determine operation status.
-        if is_already_signed:
-            if verifier_result is not None and verifier_result["status"] == "verified":
-                op_status = "succeeded"
-                op_error_code = None
-                op_error_message = None
-            elif verifier_result is not None and verifier_result["status"] == "rejected":
-                op_status = "failed"
-                op_error_code = "signer_verified_rejected"
-                op_error_message = "Signed, but " + self._verifier_rejected_message(
-                    artifact_id,
-                    verifier_result,
-                )
-            else:
-                op_status = "failed"
-                op_error_code = "signer_verifier_execution_error"
-                op_error_message = (
-                    verifier_result.get("error_message")
-                    if verifier_result
-                    else "Signed, but verifier could not execute"
-                )[:1024]
-        elif signer_status == SIGNER_SIGNED or signer_status == ALREADY_SIGNED:
-            if verifier_result is None:
-                op_status = "succeeded"
-                op_error_code = None
-                op_error_message = None
-            elif verifier_result["status"] == "verified":
-                op_status = "succeeded"
-                op_error_code = None
-                op_error_message = None
-            elif verifier_result["status"] == "rejected":
-                op_status = "failed"
-                op_error_code = "signer_verified_rejected"
-                op_error_message = "Signed, but " + self._verifier_rejected_message(
-                    artifact_id,
-                    verifier_result,
-                )
-            else:
-                op_status = "failed"
-                op_error_code = "signer_verifier_execution_error"
-                op_error_message = verifier_result.get("error_message",
-                    "Signed, but verifier could not execute")[:1024]
-        elif signer_status == SIGNER_REJECTED:
-            op_status = "failed"
-            op_error_code = sign_result.get("error_code", "signer_rejected")
-            op_error_message = sign_result.get("error_message",
-                "Rejected by the independent signer")[:1024]
-        else:
-            op_status = "failed"
-            op_error_code = sign_result.get("error_code", "signer_execution_error")
-            op_error_message = sign_result.get("error_message",
-                "Signer could not execute; no trust decision was made")[:1024]
-
-        # Build verifier record if we called it.
-        verifier_record_id: str | None = None
-        ver_record: dict[str, Any] | None = None
-        if verifier_result is not None:
-            verifier_record_id = _stable_id(
-                "vr",
-                f"{artifact_id}|{self._config.verifier_url}|{now}",
-            )
-            ver_record = {
-                "id": verifier_record_id,
-                "artifact_id": artifact_id,
-                "verifier_id": "crl-verifier",
-                "verifier_url_origin": self._config.verifier_url,
-                "trust_policy_digest": verifier_result.get("trust_policy_digest") or "",
-                "status": verifier_result["status"],
-                "verified_at": now,
-                "evidence_id": None,
-                "error_code": verifier_result.get("error_code"),
-                "error_message": verifier_result.get("error_message"),
-                "details_json": _json.dumps(
-                    verifier_result.get("details", {}), ensure_ascii=False,
-                )[:65536],
-            }
-
-        # Build signature record.  On the reuse path (is_already_signed) this
-        # operation performs NO fresh signing, so it must not claim a new
-        # signed_at; only a freshly signed / verified signature records a time.
-        if is_already_signed:
-            signed_at = None
-        else:
-            signed_at = now if sig_status in (
-                "signed", "verified_after_sign", "verification_failed_after_sign",
-            ) else None
-
-        response_summary = _json.dumps(
-            sign_result.get("response_summary", {}), ensure_ascii=False,
-        )[:65536]
-
-        error_code = sign_result.get("error_code") or op_error_code
-        error_message = sign_result.get("error_message") or op_error_message
-
-        signature_record = {
-            "id": sign_record_id,
-            "operation_id": claimed["id"],
-            "artifact_id": artifact_id,
-            "repository_uri": target_uri,
-            "digest_hex": digest_hex,
-            "signer_id": self._config.ops_signing_signer_id,
-            "signer_url_origin": signer_url_origin,
-            "evidence_set_sha256": evidence_set_sha256,
-            "evidence_manifest_sha256": evidence_manifest_sha256,
-            "request_sha256": request_sha256,
-            "status": sig_status,
-            "signed_at": signed_at,
-            "verifier_record_id": verifier_record_id,
-            "error_code": error_code,
-            "error_message": (error_message or "")[:1024],
-            "response_summary_json": response_summary,
-            "created_at": now,
-            "updated_at": now,
+    def _build_sign_evidence_terminal(self, *args: Any, **kwargs: Any) -> dict[str, Any]:
+        return {
+            "status": "blocked",
+            "error_code": "operation_type_retired",
+            "error_message": "operation type is retired; use verify-evidence",
         }
-
-        # Build result JSON.
-        result_json = _json.dumps({
-            "signatureStatus": sig_status,
-            "evidenceSetSha256": evidence_set_sha256,
-            "signerId": self._config.ops_signing_signer_id,
-            "verifierRecordId": verifier_record_id,
-        }, ensure_ascii=False)
-
-        # Build event message.
-        if sig_status == "verified_after_sign":
-            ev_msg = "Signed by the independent signer and verified by the fixed trust policy"
-        elif sig_status == "verification_failed_after_sign" and is_already_signed:
-            ev_msg = "Previously signed evidence was not re-verified by the trust policy"
-        elif sig_status == "verification_failed_after_sign":
-            ev_msg = "Signed, but verifier returned rejection or error"
-        elif sig_status == "already_signed":
-            ev_msg = "Evidence set already signed; verifier re-confirmed"
-        elif sig_status == "rejected":
-            ev_msg = "Rejected by the independent signer"
-        else:
-            ev_msg = "Signer could not execute; no trust decision was made"
-
-        result: dict[str, Any] = {
-            "status": op_status,
-            "error_code": op_error_code,
-            "error_message": (op_error_message or "")[:1024],
-            "result_json": result_json,
-            "event_message": ev_msg,
-            "event_details_json": _json.dumps(
-                {
-                    "signatureStatus": sig_status,
-                    "evidenceSetSha256": evidence_set_sha256,
-                    "signerId": self._config.ops_signing_signer_id,
-                },
-                ensure_ascii=False,
-            ),
-            "signature_record": signature_record,
-        }
-        if ver_record is not None:
-            result["verification_record"] = ver_record
-
-        return result
 
     def _verifier_rejected_message(
         self,
@@ -6332,8 +5742,6 @@ class _V2WorkerConfig:
         Trivy-backed scan types exactly like the verifier/signer tokens gate
         theirs.
         """
-        if operation_type == "verify-artifact":
-            return bool(self.verifier_token)
         if operation_type == "verify-evidence":
             return bool(self.verifier_token)
         if operation_type == "attest-crl-observation":
@@ -6443,7 +5851,6 @@ class _V2WorkerConfig:
                     "generate-artifact-sbom",
                     "scan-artifact-vulnerabilities",
                     "attest-crl-observation",
-                    "verify-artifact",
                 )
             )
         )

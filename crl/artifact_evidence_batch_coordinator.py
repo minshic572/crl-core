@@ -123,7 +123,6 @@ _COUNT_KEYS = {
     "generate-artifact-sbom": "generateArtifactSbom",
     "scan-artifact-vulnerabilities": "scanArtifactVulnerabilities",
     "attest-crl-observation": "attestCrlObservation",
-    "verify-artifact": "verifyArtifact",
 }
 
 _SHA256_FULL_RE = re.compile(r"^[0-9a-f]{64}$")
@@ -1036,8 +1035,6 @@ def _gap_now_satisfied(operation_type: str, eligibility: Any) -> bool:
             gaps["crlObservationAttestation"].get("observationsComplete", False)
             and gaps["crlObservationAttestation"]["status"] == "available"
         )
-    if operation_type == "verify-artifact":
-        return gaps["artifactVerification"]["status"] == "verified"
     return False
 
 
@@ -1115,11 +1112,9 @@ def _current_item_admission(
 
 
 def _deps_for_operation_type(operation_type: str) -> tuple[str, ...]:
-    """Dependency graph for the four child Operation types (design §5)."""
+    """Dependency graph for the three child Operation types (design §5)."""
     if operation_type == "attest-crl-observation":
         return ("generate-artifact-sbom", "scan-artifact-vulnerabilities")
-    if operation_type == "verify-artifact":
-        return ("attest-crl-observation",)
     return ()
 
 
@@ -1623,9 +1618,8 @@ def _reconcile_steps(db_path: str, batch_id: str) -> None:
                     (utcnow(), step_id),
                 )
 
-        # Dependency propagation: attest waits for sbom+vuln, verify waits for
-        # attest.  A dependency that terminated failed/blocked/cancelled
-        # blocks the dependent step.
+        # Dependency propagation: attest waits for sbom+vuln.  A dependency
+        # that terminated failed/blocked/cancelled blocks the dependent step.
         for step in steps:
             if step["operation_type"] != "attest-crl-observation":
                 continue
@@ -1642,31 +1636,6 @@ def _reconcile_steps(db_path: str, batch_id: str) -> None:
                     )
             elif deps and any(
                     d in ("blocked", "failed", "cancelled") for d in deps):
-                if step["step_status"] in ("planned", "waiting_dependency"):
-                    conn.execute(
-                        "UPDATE artifact_evidence_batch_steps "
-                        "SET status = 'blocked', reason_code = "
-                        "'dependency_failed', finished_at = ? "
-                        "WHERE id = ?",
-                        (utcnow(), step["step_id"]),
-                    )
-        # verify depends on attest when an attest is planned in the same item.
-        for step in steps:
-            if step["operation_type"] != "verify-artifact":
-                continue
-            item_id = step["batch_item_id"]
-            attest = _item_step_statuses(conn, item_id, {"attest-crl-observation"})
-            if not attest:
-                continue
-            a = attest[0]
-            if a in ("succeeded", "already_satisfied"):
-                if step["step_status"] == "waiting_dependency":
-                    conn.execute(
-                        "UPDATE artifact_evidence_batch_steps "
-                        "SET status = 'planned' WHERE id = ?",
-                        (step["step_id"],),
-                    )
-            elif a in ("blocked", "failed", "cancelled"):
                 if step["step_status"] in ("planned", "waiting_dependency"):
                     conn.execute(
                         "UPDATE artifact_evidence_batch_steps "

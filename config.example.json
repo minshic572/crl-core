@@ -99,11 +99,9 @@
     "tool_output_max_bytes": 16777216,
     "allow_tool_operations": false,
     "allowed_operation_types": [
-      "verify-artifact",
       "verify-upstream",
       "scan-source",
       "trusted-build",
-      "sign-evidence",
       "generate-artifact-sbom",
       "scan-artifact-vulnerabilities",
       "attest-crl-observation",

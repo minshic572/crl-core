@@ -66,7 +66,7 @@ crl.evidence_target_source crl.github_source_sync crl.http_transport crl.imports
 crl.legacy_022_single_source crl.models crl.normalized_imports
 crl.object_store crl.oci_client crl.oci_manifest_resolution crl.oci_transport
 crl.operation_eligibility crl.operations.crl_observation_manifest
-crl.operations.dispatch_client crl.operations.evidence_set
+crl.operations.dispatch_client
 crl.operations.queue crl.operations.scan_resolver crl.operations.signer_client
 crl.operations.tool_handlers crl.operations.trusted_build_result
 crl.operations.upstream_verifier crl.origin_paths crl.per_evidence_verification

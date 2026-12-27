@@ -297,7 +297,6 @@ _ITEM_STEPS = (
     "generate-artifact-sbom",
     "scan-artifact-vulnerabilities",
     "attest-crl-observation",
-    "verify-artifact",
 )
 
 
@@ -556,12 +555,23 @@ class BatchItemCompletionStatusTests(unittest.TestCase):
         finally:
             conn.close()
 
+    def _all_steps(self, db_path: str, item_id: str) -> list[dict]:
+        conn = database.connect(db_path)
+        try:
+            rows = conn.execute(
+                "SELECT operation_type, status, reason_code "
+                "FROM artifact_evidence_batch_steps WHERE batch_item_id = ?",
+                (item_id,)).fetchall()
+            return [dict(row) for row in rows]
+        finally:
+            conn.close()
+
     def test_completed_item_is_succeeded_not_skipped(self):
         """sbom/scan/attest succeeded + plan recompute already_satisfied."""
         uri = "oci://127.0.0.1:5999/team/completed"
         digest_hex = "e" * 64
         statuses = dict.fromkeys(_ITEM_STEPS, "succeeded")
-        statuses["verify-artifact"] = "waiting_dependency"
+        statuses["attest-crl-observation"] = "waiting_dependency"
         db_path, config, batch_id, item_id, artifact_id = self._seeded(
             uri, digest_hex, statuses)
         plan = _mock_plan(
@@ -573,11 +583,10 @@ class BatchItemCompletionStatusTests(unittest.TestCase):
 
         item = self._item(db_path, item_id)
         self.assertEqual(item["status"], "succeeded")
-        verify = self._step(db_path, item_id, "verify-artifact")
-        self.assertEqual(verify["status"], "already_satisfied")
-        self.assertEqual(verify["reason_code"], "already_satisfied")
-        self.assertNotEqual(verify["reason_code"], "artifact_not_present")
-        # The executed steps keep their real success.
+        attest = self._step(db_path, item_id, "attest-crl-observation")
+        self.assertEqual(attest["status"], "already_satisfied")
+        self.assertEqual(attest["reason_code"], "already_satisfied")
+        self.assertNotEqual(attest["reason_code"], "artifact_not_present")
         for operation_type in _ITEM_STEPS[:-1]:
             step = self._step(db_path, item_id, operation_type)
             self.assertEqual(step["status"], "succeeded")
@@ -598,9 +607,9 @@ class BatchItemCompletionStatusTests(unittest.TestCase):
 
         item = self._item(db_path, item_id)
         self.assertEqual(item["status"], "skipped")
-        verify = self._step(db_path, item_id, "verify-artifact")
-        self.assertEqual(verify["status"], "skipped")
-        self.assertEqual(verify["reason_code"], "artifact_not_present")
+        attest = self._step(db_path, item_id, "attest-crl-observation")
+        self.assertEqual(attest["status"], "skipped")
+        self.assertEqual(attest["reason_code"], "artifact_not_present")
 
     def _seeded_multi(self, items: list[tuple]) -> tuple:
         tmp = tempfile.TemporaryDirectory()
@@ -673,7 +682,6 @@ class BatchItemCompletionStatusTests(unittest.TestCase):
             "generate-artifact-sbom": "succeeded",
             "scan-artifact-vulnerabilities": "succeeded",
             "attest-crl-observation": "running",
-            "verify-artifact": "waiting_dependency",
         }
         db_path, config, _batch_id, seeded = self._seeded_multi(
             [(uri, digest_hex, statuses, "attest-crl-observation")])
@@ -686,9 +694,9 @@ class BatchItemCompletionStatusTests(unittest.TestCase):
         self.assertEqual(
             self._step(db_path, item_id, "attest-crl-observation")["status"],
             "running")
-        self.assertEqual(
-            self._step(db_path, item_id, "verify-artifact")["status"],
-            "already_satisfied")
+        self.assertNotIn(
+            "verify-artifact",
+            {s["operation_type"] for s in self._all_steps(db_path, item_id)})
 
     def test_mixed_counts_completed_absent_running(self):
         """1 completed + 1 absent + 1 running -> succeeded/skipped/running 1 each."""
@@ -697,8 +705,7 @@ class BatchItemCompletionStatusTests(unittest.TestCase):
             {
                 "generate-artifact-sbom": "succeeded",
                 "scan-artifact-vulnerabilities": "succeeded",
-                "attest-crl-observation": "succeeded",
-                "verify-artifact": "waiting_dependency",
+                "attest-crl-observation": "waiting_dependency",
             }, None)
         absent = (
             "oci://127.0.0.1:5999/team/mx-absent", "2" * 64,
@@ -709,7 +716,6 @@ class BatchItemCompletionStatusTests(unittest.TestCase):
                 "generate-artifact-sbom": "succeeded",
                 "scan-artifact-vulnerabilities": "succeeded",
                 "attest-crl-observation": "running",
-                "verify-artifact": "waiting_dependency",
             }, "attest-crl-observation")
         db_path, config, batch_id, seeded = self._seeded_multi(
             [completed, absent, running])

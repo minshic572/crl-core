@@ -108,6 +108,9 @@ def validate_predicate_type(value: str) -> str:
 # Operation type
 # ---------------------------------------------------------------------------
 
+RETIRED_OPERATION_TYPES = frozenset({"verify-artifact", "sign-evidence"})
+ERR_OPERATION_TYPE_RETIRED = "operation_type_retired"
+
 _VALID_OPERATION_TYPES = frozenset(
     {
         "sync-gitea",
@@ -116,8 +119,6 @@ _VALID_OPERATION_TYPES = frozenset(
         "trusted-build",
         "scan-image",
         "generate-image-sbom",
-        "verify-artifact",
-        "sign-evidence",
         "verify-upstream",
         # Phase D — CRL Observation Evidence generation.
         "generate-artifact-sbom",
@@ -133,6 +134,8 @@ _VALID_OPERATION_TYPES = frozenset(
 def validate_operation_type(value: str) -> str:
     if not isinstance(value, str):
         raise ValueError("operation type must be a string")
+    if value in RETIRED_OPERATION_TYPES:
+        raise ValueError(f"{ERR_OPERATION_TYPE_RETIRED}: {value}")
     if value not in _VALID_OPERATION_TYPES:
         raise ValueError(f"unknown operation type: {value}")
     return value

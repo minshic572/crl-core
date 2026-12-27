@@ -65,7 +65,6 @@ def _batch_ops_doc() -> dict:
             "generate-artifact-sbom",
             "scan-artifact-vulnerabilities",
             "attest-crl-observation",
-            "verify-artifact",
             "complete-artifact-evidence-batch",
         ],
         "allow_tool_operations": True,

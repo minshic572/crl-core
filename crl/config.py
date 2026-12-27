@@ -43,6 +43,10 @@ from .spki import (
 from .shared import (
     validate_external_link_href,
 )
+from .validation import (
+    ERR_OPERATION_TYPE_RETIRED as _ERR_OPERATION_TYPE_RETIRED,
+    RETIRED_OPERATION_TYPES as _RETIRED_OPERATION_TYPES,
+)
 from .upstream_config import (
     _SECRET_KEY_PATTERNS,
     resolve_fixed_harbor_origin,
@@ -295,12 +299,10 @@ _MAX_VENDOR_DISPLAY_NAME = 80
 _SHA256_FULL_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
 
 _VALID_OPERATION_TYPES = frozenset({
-    "verify-artifact",
     "scan-source",
     "trusted-build",
     "scan-image",
     "generate-image-sbom",
-    "sign-evidence",
     "verify-upstream",
     # Phase D — CRL Observation Evidence generation.
     "generate-artifact-sbom",
@@ -1807,6 +1809,9 @@ def _validate_operations_config(
         raise ConfigError(
             "operations.allowed_operation_types must be a list"
         )
+    for ot in allowed_operation_types_raw:
+        if isinstance(ot, str) and ot in _RETIRED_OPERATION_TYPES:
+            raise ConfigError(f"{_ERR_OPERATION_TYPE_RETIRED}: {ot}")
     if len(allowed_operation_types_raw) < 1 or len(allowed_operation_types_raw) > 12:
         raise ConfigError(
             "operations.allowed_operation_types must have 1-12 entries"
@@ -1818,6 +1823,8 @@ def _validate_operations_config(
             raise ConfigError(
                 f"operations.allowed_operation_types[{i}] must be a string"
             )
+        if ot in _RETIRED_OPERATION_TYPES:
+            raise ConfigError(f"{_ERR_OPERATION_TYPE_RETIRED}: {ot}")
         if ot not in _VALID_OPERATION_TYPES:
             raise ConfigError(
                 f"operations.allowed_operation_types[{i}]: "
@@ -1946,13 +1953,12 @@ def _validate_operations_config(
                         )
 
     # ---- Signing (Slice 6 / Phase E) ---------------------------------------
-    # Both sign-evidence (Slice 6) and attest-crl-observation (Phase E) call
-    # the independent Signer, so either one being allowed requires the
-    # operations.signing section to be enabled and valid.
+    # attest-crl-observation (Phase E) calls the independent Signer, so it
+    # being allowed requires the operations.signing section to be enabled and
+    # valid.
     signing_raw = operations_raw.get("signing")
     signing_op_allowed = (
-        "sign-evidence" in allowed_operation_types
-        or "attest-crl-observation" in allowed_operation_types
+        "attest-crl-observation" in allowed_operation_types
     )
     signing_cfg = _validate_signing_config(signing_raw, signing_op_allowed)
 
@@ -2037,7 +2043,6 @@ def _validate_artifact_evidence_batches_config(
 # P1-B remediation (audit P2-1): the implementation moved to the
 # Provider-neutral ``crl.shared`` module so importers no longer need the
 # configuration implementation; re-exported here for compatibility.
-from .shared import validate_external_link_href  # noqa: E402  (re-export)
 
 
 def _build_gitea_origin(base_url: str) -> str:
@@ -2502,12 +2507,8 @@ class Config:
         return hashlib.sha256(raw.encode("utf-8")).hexdigest()
 
     def ops_signing_allowed(self) -> bool:
-        """Check if sign-evidence is both allowed and signing is enabled."""
-        if not self.ops_enabled:
-            return False
-        if "sign-evidence" not in self.ops_allowed_operation_types:
-            return False
-        return self.ops_signing_enabled
+        """Retained compatibility query; sign-evidence is retired."""
+        return False
 
     def ops_crl_observation_attestation_allowed(self) -> bool:
         """Check if attest-crl-observation is allowed and signing is enabled.
@@ -2557,7 +2558,6 @@ class Config:
                     "generate-artifact-sbom",
                     "scan-artifact-vulnerabilities",
                     "attest-crl-observation",
-                    "verify-artifact",
                 )
             )
         )

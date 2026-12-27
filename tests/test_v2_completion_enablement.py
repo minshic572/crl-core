@@ -111,7 +111,7 @@ def _tool_ops(**overrides) -> dict:
 
 def _verify_ops(**overrides) -> dict:
     ops = {
-        "allowed_operation_types": ["verify-artifact"],
+        "allowed_operation_types": ["verify-evidence"],
         "verifier": {"verifier_url": "https://verifier.internal:4961/verifier"},
     }
     ops.update(overrides)
@@ -258,7 +258,7 @@ class CE1DefaultOffTests(unittest.TestCase):
             self.assertFalse(config.ops_artifact_evidence_batches_allowed())
             for op in (
                 "generate-artifact-sbom", "scan-artifact-vulnerabilities",
-                "verify-artifact", "attest-crl-observation",
+                "verify-evidence", "attest-crl-observation",
                 "complete-artifact-evidence-batch",
             ):
                 self.assertFalse(config.ops_operation_type_allowed(op))
@@ -675,7 +675,7 @@ class CE10BatchWindowTests(unittest.TestCase):
 class CE11EmbeddedSecretTests(unittest.TestCase):
     def test_secret_like_value_rejected(self):
         raw = _raw_doc({
-            "allowed_operation_types": ["verify-artifact"],
+            "allowed_operation_types": ["verify-evidence"],
             "verifier": {"verifier_url": "https://verifier.internal:4961/v"},
             "signing": {"signer_id": "sk-crl-not-a-real-secret-0123456789"},
         })
@@ -903,7 +903,7 @@ class CE15RemotePlaintextHttpTests(unittest.TestCase):
 class CE16FixedPathEndpointTests(unittest.TestCase):
     def test_fixed_path_accepted_and_canonicalised(self):
         doc = validate_and_build_config_v2(_raw_doc({
-            "allowed_operation_types": ["verify-artifact"],
+            "allowed_operation_types": ["verify-evidence"],
             "verifier": {"verifier_url": "https://verifier.internal:4961/verifier"},
         }))
         self.assertEqual(
@@ -932,7 +932,7 @@ class CE16FixedPathEndpointTests(unittest.TestCase):
             with self.subTest(url=url):
                 with self.assertRaises(ConfigV2Error):
                     validate_and_build_config_v2(_raw_doc({
-                        "allowed_operation_types": ["verify-artifact"],
+                        "allowed_operation_types": ["verify-evidence"],
                         "verifier": {"verifier_url": url},
                     }))
 
@@ -952,7 +952,7 @@ class CE17AdminTokenTests(unittest.TestCase):
             patcher.stop()
         self.assertEqual(config.admin_token, _ADMIN_TOKEN)
         self.assertTrue(config.ops_enabled)
-        self.assertTrue(config.ops_operation_type_allowed("verify-artifact"))
+        self.assertTrue(config.ops_operation_type_allowed("verify-evidence"))
         self.assertNotIn(_ADMIN_TOKEN, repr(config))
         self.assertNotIn(_ADMIN_TOKEN, str(config))
 
@@ -978,7 +978,7 @@ class CE17AdminTokenTests(unittest.TestCase):
         conn.commit()
         conn.close()
         status, body, _ = harness.post_operation(
-            artifact_id, op_type="verify-artifact", tool_token=None)
+            artifact_id, op_type="verify-evidence", tool_token=None)
         self.assertEqual(status, 503)
         self.assertEqual(body["error"]["code"], "admin_token_required")
 
@@ -1039,7 +1039,6 @@ EXPECTED_V2_OPERATION_TYPES = frozenset({
     "generate-artifact-sbom",
     "scan-artifact-vulnerabilities",
     "attest-crl-observation",
-    "verify-artifact",
     "verify-upstream",
     "complete-artifact-evidence-batch",
     "verify-evidence",

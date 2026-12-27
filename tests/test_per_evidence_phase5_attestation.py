@@ -292,7 +292,7 @@ class Phase5AttestationTests(unittest.TestCase):
         config.ops_enabled = True
         config.ops_allowed_operation_types = [
             "generate-artifact-sbom", "scan-artifact-vulnerabilities",
-            "attest-crl-observation", "verify-artifact", "verify-upstream",
+            "attest-crl-observation", "verify-upstream",
             "verify-evidence",
         ]
         config.ops_operation_type_allowed = lambda _t: True

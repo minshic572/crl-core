@@ -1407,12 +1407,14 @@ class FakeVerifier:
         outer = self
         self.status = 200
         self.image_ref_override: str | None = None
+        self.calls = 0
 
         class Handler(BaseHTTPRequestHandler):
             def log_message(self, *args):
                 pass
 
             def do_POST(self):
+                outer.calls += 1
                 length = int(self.headers.get("Content-Length") or 0)
                 raw = self.rfile.read(length) if length else b"{}"
                 try:
@@ -1667,7 +1669,7 @@ class SourceLinkWiringTests(unittest.TestCase):
 
     # -- success ------------------------------------------------------------
 
-    def test_selection_writes_verified_slsa_link(self):
+    def test_selection_writes_unverified_slsa_link(self):
         body = _manifest_body("source-link")
         digest = self.registry.put_manifest(
             REPOSITORY, body, MEDIA_MANIFEST)
@@ -1689,11 +1691,27 @@ class SourceLinkWiringTests(unittest.TestCase):
                              self.registry.origin, REPOSITORY))
         self.assertEqual(link["digest_hex"], digest[7:])
         self.assertEqual(link["link_source"], "slsa-provenance")
-        self.assertEqual(link["link_status"], "verified")
+        self.assertEqual(link["link_status"], "not_verified")
         self.assertIsNone(link["link_reason"])
-        self.assertIsNotNone(link["verification_record_id"])
+        self.assertIsNone(link["verification_record_id"])
+        self.assertIsNone(link["build_run_id"])
         self.assertEqual(link["source_revision_id"],
                          f"rev-{SOURCE_COMMIT[:12]}")
+        self.assertEqual(self.verifier.calls, 0)
+        with open_connection(self.db_path) as conn:
+            self.assertEqual(
+                conn.execute("SELECT COUNT(*) FROM verification_records"
+                             ).fetchone()[0], 0)
+            self.assertEqual(
+                conn.execute("SELECT COUNT(*) FROM build_runs"
+                             ).fetchone()[0], 0)
+            self.assertEqual(
+                conn.execute("SELECT COUNT(*) FROM build_artifacts"
+                             ).fetchone()[0], 0)
+            self.assertEqual(
+                conn.execute("SELECT COUNT(*) FROM artifact_origin_paths "
+                             "WHERE path_type = 'platform-built'"
+                             ).fetchone()[0], 0)
 
     def test_repeat_selection_keeps_one_link(self):
         body = _manifest_body("source-link-idem")
@@ -1709,6 +1727,8 @@ class SourceLinkWiringTests(unittest.TestCase):
         self.assertEqual(
             self._run(self._enqueue(digest, "scl-idem-2")), 0)
         self.assertEqual(len(self._links()), 1)
+        self.assertEqual(self._links()[0]["link_status"], "not_verified")
+        self.assertEqual(self.verifier.calls, 0)
 
     # -- failures -----------------------------------------------------------
 
@@ -1763,7 +1783,7 @@ class SourceLinkWiringTests(unittest.TestCase):
             "slsa-provenance:verified",
             {f"{l['link_source']}:{l['link_status']}" for l in links})
 
-    def test_verifier_rejection_is_not_verified(self):
+    def test_configured_verifier_rejection_is_never_called(self):
         body = _manifest_body("source-link-rejected")
         digest = self.registry.put_manifest(
             REPOSITORY, body, MEDIA_MANIFEST)
@@ -1779,8 +1799,13 @@ class SourceLinkWiringTests(unittest.TestCase):
         self.assertEqual(len(links), 1)
         self.assertEqual(links[0]["link_status"], "not_verified")
         self.assertIsNone(links[0]["link_reason"])
+        self.assertEqual(self.verifier.calls, 0)
+        with open_connection(self.db_path) as conn:
+            self.assertEqual(
+                conn.execute("SELECT COUNT(*) FROM verification_records"
+                             ).fetchone()[0], 0)
 
-    def test_verifier_identity_mismatch_is_not_verified(self):
+    def test_configured_verifier_identity_mismatch_is_never_written(self):
         body = _manifest_body("source-link-mismatch")
         digest = self.registry.put_manifest(
             REPOSITORY, body, MEDIA_MANIFEST)
@@ -1799,12 +1824,11 @@ class SourceLinkWiringTests(unittest.TestCase):
         self.assertNotIn(
             "slsa-provenance:verified",
             {f"{l['link_source']}:{l['link_status']}" for l in links})
+        self.assertEqual(self.verifier.calls, 0)
         with open_connection(self.db_path) as conn:
             row = conn.execute(
-                "SELECT status, error_code FROM verification_records "
-                "ORDER BY verified_at DESC, id DESC LIMIT 1").fetchone()
-        self.assertEqual(row["status"], "execution_error")
-        self.assertEqual(row["error_code"], "verifier_identity_mismatch")
+                "SELECT COUNT(*) AS n FROM verification_records").fetchone()
+        self.assertEqual(row["n"], 0)
 
 
 if __name__ == "__main__":

@@ -86,7 +86,6 @@
       "generate-artifact-sbom",
       "scan-artifact-vulnerabilities",
       "attest-crl-observation",
-      "verify-artifact",
       "verify-upstream"
     ],
     "signing": {

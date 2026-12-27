@@ -22,8 +22,13 @@ from crl.evidence_importer import (
     BUILD_ATTRIBUTION_COMPARED_FIELDS,
     BUILD_ATTRIBUTION_EXCLUDED_FIELDS,
     BUILD_ATTRIBUTION_LOADER_FIELDS,
+    LegacyVerificationRetired,
+    _ensure_verified_build_run,
+    _record_attribution_inconsistent,
     _source_link_id,
+    _upsert_link_row,
     _upsert_source_artifact_links,
+    _write_build_artifact_marker,
     build_attribution_matches,
     build_attribution_relation,
 )
@@ -120,7 +125,7 @@ class BuildAttributionWriteTests(unittest.TestCase):
         conn.commit()
         conn.close()
 
-    def _upsert(self, candidate, *, verification_entry, evidence_id):
+    def _upsert(self, candidate, *, verification_entry=None, evidence_id):
         dq: list[dict] = []
         with open_connection(self.db_path) as conn:
             conn.execute("BEGIN IMMEDIATE")
@@ -143,10 +148,70 @@ class BuildAttributionWriteTests(unittest.TestCase):
                 "SELECT * FROM build_artifacts").fetchall()
         return pending, dq, link, builds, markers
 
+    def _seed_verified_history(self, candidate, evidence_id, dq=None):
+        if dq is None:
+            dq = []
+        with open_connection(self.db_path) as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            repo_row = conn.execute(
+                "SELECT id, provider FROM repositories WHERE canonical_uri = ?",
+                (candidate["source_repository_uri"],),
+            ).fetchone()
+            rev_row = conn.execute(
+                "SELECT id FROM source_revisions "
+                "WHERE repository_id = ? AND commit_sha = ?",
+                (repo_row["id"], candidate["commit_sha"]),
+            ).fetchone()
+            source_revision_id = rev_row["id"] if rev_row else None
+            provider = candidate.get("provider") or repo_row["provider"]
+            build_run_id = None
+            if source_revision_id and candidate.get("attempt") is not None:
+                build_run_id = _ensure_verified_build_run(
+                    conn,
+                    repository_id=repo_row["id"],
+                    provider=provider,
+                    external_run_id=candidate.get("external_run_id"),
+                    attempt=candidate.get("attempt"),
+                    revision_id=source_revision_id,
+                    dq_entries=dq,
+                    dq_target_key="oci:test",
+                )
+            link_id = _upsert_link_row(
+                conn, candidate, "art-1", OCI_REPO, DIGEST_1,
+                source_revision_id=source_revision_id,
+                build_run_id=build_run_id,
+                provider=provider,
+                link_status="verified",
+                link_reason=None,
+                evidence_id=evidence_id,
+                verification_record_id=None,
+                now="2026-01-01T00:00:00Z",
+            )
+            if build_run_id is not None:
+                _write_build_artifact_marker(conn, link_id)
+            _record_attribution_inconsistent(conn, link_id, dq, "oci:test")
+            conn.commit()
+        return link_id, build_run_id, dq
+
     def test_verified_link_creates_unknown_build_run_and_marker(self):
         pending, dq, link, builds, markers = self._upsert(
-            _candidate(), verification_entry=_verified(), evidence_id="ev-1")
-        self.assertEqual(pending, [link["id"]])
+            _candidate(), evidence_id="ev-1")
+        self.assertEqual(pending, [])
+        self.assertEqual(link["link_status"], "not_verified")
+        self.assertEqual(builds, [])
+        self.assertEqual(markers, [])
+        self.assertEqual(dq, [])
+
+        link_id, build_run_id, hist_dq = self._seed_verified_history(
+            _candidate(), "ev-1")
+        self.assertEqual(hist_dq, [])
+        with open_connection(self.db_path) as conn:
+            link = conn.execute(
+                "SELECT * FROM source_artifact_links WHERE id = ?",
+                (link_id,)).fetchone()
+            builds = conn.execute("SELECT * FROM build_runs").fetchall()
+            markers = conn.execute("SELECT * FROM build_artifacts").fetchall()
+        self.assertEqual(pending, [])
         self.assertEqual(len(builds), 1)
         build = builds[0]
         self.assertEqual(build["provider"], "gitea")
@@ -158,22 +223,40 @@ class BuildAttributionWriteTests(unittest.TestCase):
         self.assertIsNone(build["started_at"])
         self.assertIsNone(build["finished_at"])
         self.assertEqual(link["build_run_id"], build["id"])
+        self.assertEqual(link["link_status"], "verified")
         self.assertEqual(len(markers), 1)
         self.assertEqual(markers[0]["build_run_id"], build["id"])
         self.assertEqual(markers[0]["artifact_id"], "art-1")
         self.assertTrue(markers[0]["relation"].startswith("a3:"))
-        self.assertEqual(dq, [])
 
+    def test_legacy_verification_entry_is_rejected_with_zero_write(self):
+        with self.assertRaises(LegacyVerificationRetired) as ctx:
+            self._upsert(_candidate(), verification_entry=_verified(),
+                         evidence_id="ev-1")
+        self.assertEqual(ctx.exception.code, "legacy_verification_retired")
+        with open_connection(self.db_path) as conn:
+            for table in ("source_artifact_links", "build_runs",
+                          "build_artifacts", "verification_records"):
+                self.assertEqual(conn.execute(
+                    f"SELECT COUNT(*) FROM {table}").fetchone()[0], 0)
     def test_missing_attempt_creates_no_build(self):
         pending, dq, link, builds, markers = self._upsert(
-            _candidate(attempt=None), verification_entry=_verified(),
-            evidence_id="ev-1")
-        self.assertEqual(pending, [link["id"]])
+            _candidate(attempt=None), evidence_id="ev-1")
+        self.assertEqual(pending, [])
+        self.assertEqual(link["link_status"], "not_verified")
         self.assertEqual(builds, [])
         self.assertIsNone(link["build_run_id"])
         self.assertEqual(markers, [])
         self.assertEqual(dq, [])
-
+        link_id, build_run_id, hist_dq = self._seed_verified_history(
+            _candidate(attempt=None), "ev-1")
+        self.assertIsNone(build_run_id)
+        self.assertEqual(hist_dq, [])
+        with open_connection(self.db_path) as conn:
+            self.assertEqual(conn.execute(
+                "SELECT COUNT(*) FROM build_runs").fetchone()[0], 0)
+            self.assertEqual(conn.execute(
+                "SELECT COUNT(*) FROM build_artifacts").fetchone()[0], 0)
     def test_existing_build_run_is_reused(self):
         with open_connection(self.db_path) as conn:
             conn.execute(
@@ -182,12 +265,16 @@ class BuildAttributionWriteTests(unittest.TestCase):
                 "VALUES ('br-existing', 'repo-1', 'rev-A', 'gitea', 'run-1', 1, "
                 "'completed')")
             conn.commit()
+        link_id, build_run_id, hist_dq = self._seed_verified_history(
+            _candidate(), "ev-1")
+        self.assertEqual(hist_dq, [])
+        self.assertEqual(build_run_id, "br-existing")
         _, _, link, builds, _ = self._upsert(
-            _candidate(), verification_entry=_verified(), evidence_id="ev-1")
+            _candidate(), evidence_id="ev-1")
         self.assertEqual([b["id"] for b in builds], ["br-existing"])
         self.assertEqual(link["build_run_id"], "br-existing")
+        self.assertEqual(link["link_status"], "verified")
         self.assertEqual(builds[0]["status"], "completed")
-
     def test_ci_first_revision_blocks_attribution_and_records_conflict(self):
         with open_connection(self.db_path) as conn:
             conn.execute(
@@ -196,58 +283,74 @@ class BuildAttributionWriteTests(unittest.TestCase):
                 "VALUES ('br-ci', 'repo-1', 'rev-B', 'gitea', 'run-1', 1, "
                 "'completed')")
             conn.commit()
-        pending, dq, link, builds, markers = self._upsert(
-            _candidate(commit_sha=COMMIT_A), verification_entry=_verified(),
-            evidence_id="ev-1")
+        dq: list[dict] = []
+        link_id, build_run_id, dq = self._seed_verified_history(
+            _candidate(commit_sha=COMMIT_A), "ev-1", dq=dq)
+        with open_connection(self.db_path) as conn:
+            link = conn.execute(
+                "SELECT * FROM source_artifact_links WHERE id = ?",
+                (link_id,)).fetchone()
+            builds = conn.execute("SELECT * FROM build_runs").fetchall()
+            markers = conn.execute("SELECT * FROM build_artifacts").fetchall()
         self.assertEqual(builds[0]["revision_id"], "rev-B")
         self.assertEqual(link["link_status"], "verified")
         self.assertIsNone(link["build_run_id"])
         self.assertEqual(markers, [])
         self.assertIn(
             "build_run_revision_conflict", {d["issue_code"] for d in dq})
-
     def test_unverified_rescan_preserves_attribution_fields(self):
-        _, _, first_link, builds, markers = self._upsert(
-            _candidate(), verification_entry=_verified(), evidence_id="ev-1")
+        self._seed_verified_history(_candidate(), "ev-1")
+        with open_connection(self.db_path) as conn:
+            first_link = conn.execute(
+                "SELECT * FROM source_artifact_links").fetchone()
+            builds_before = conn.execute(
+                "SELECT * FROM build_runs").fetchall()
+            markers_before = conn.execute(
+                "SELECT * FROM build_artifacts").fetchall()
         _, dq, link, builds_after, markers_after = self._upsert(
             _candidate(external_run_id="run-2", attempt=2),
-            verification_entry=None, evidence_id="ev-1")
+            evidence_id="ev-1")
         self.assertEqual(link["link_status"], "verified")
         self.assertEqual(link["build_run_id"], first_link["build_run_id"])
         self.assertEqual(link["provider"], "gitea")
         self.assertEqual(link["external_run_id"], "run-1")
         self.assertEqual(link["attempt"], 1)
-        self.assertEqual(len(builds_after), len(builds))
-        self.assertEqual(len(markers_after), len(markers))
+        self.assertEqual(len(builds_after), len(builds_before))
+        self.assertEqual(len(markers_after), len(markers_before))
         self.assertEqual(dq, [])
-
     def test_new_evidence_binding_does_not_reuse_old_marker(self):
-        _, _, first_link, build_rows, first_markers = self._upsert(
-            _candidate(), verification_entry=_verified(), evidence_id="ev-1")
-        _, _, second_link, build_rows_2, markers_2 = self._upsert(
-            _candidate(), verification_entry=_verified(), evidence_id="ev-2")
-        self.assertEqual(first_link["id"], second_link["id"])
-        self.assertEqual(second_link["evidence_record_id"], "ev-2")
-        self.assertEqual(len(build_rows_2), 1)
+        _first_id, _build_id, _dq = self._seed_verified_history(
+            _candidate(), "ev-1")
+        with open_connection(self.db_path) as conn:
+            first_markers = conn.execute(
+                "SELECT * FROM build_artifacts").fetchall()
+        _second_id, _build_id, _dq = self._seed_verified_history(
+            _candidate(), "ev-2")
+        with open_connection(self.db_path) as conn:
+            link = conn.execute(
+                "SELECT * FROM source_artifact_links").fetchone()
+            builds = conn.execute("SELECT * FROM build_runs").fetchall()
+            markers = conn.execute("SELECT * FROM build_artifacts").fetchall()
+        self.assertEqual(len(builds), 1)
         self.assertEqual(len(first_markers), 1)
-        self.assertEqual(len(markers_2), 2)
-        relations = {m["relation"] for m in markers_2}
+        self.assertEqual(len(markers), 2)
+        self.assertEqual(link["evidence_record_id"], "ev-2")
+        relations = {m["relation"] for m in markers}
         expected = build_attribution_relation(
-            link_id=second_link["id"],
-            link_source=second_link["link_source"],
-            evidence_record_id=second_link["evidence_record_id"],
-            build_run_id=second_link["build_run_id"],
-            provider=second_link["provider"],
-            external_run_id=second_link["external_run_id"],
-            attempt=second_link["attempt"],
-            revision_id=second_link["source_revision_id"],
-            commit_sha=second_link["commit_sha"],
-            artifact_id=second_link["artifact_id"],
-            artifact_repository_uri=second_link["artifact_repository_uri"],
-            digest_hex=second_link["digest_hex"],
+            link_id=link["id"],
+            link_source=link["link_source"],
+            evidence_record_id=link["evidence_record_id"],
+            build_run_id=link["build_run_id"],
+            provider=link["provider"],
+            external_run_id=link["external_run_id"],
+            attempt=link["attempt"],
+            revision_id=link["source_revision_id"],
+            commit_sha=link["commit_sha"],
+            artifact_id=link["artifact_id"],
+            artifact_repository_uri=link["artifact_repository_uri"],
+            digest_hex=link["digest_hex"],
         )
         self.assertIn(expected, relations)
-
     def _build_state(self, build_id):
         harness = _BuildsHarness(self.db_path)
         status, payload = harness.get()
@@ -258,12 +361,17 @@ class BuildAttributionWriteTests(unittest.TestCase):
         self.fail(f"build {build_id} not in payload")
 
     def test_reverify_different_run_preserves_provenance_and_marker(self):
-        _, _, first_link, builds, first_markers = self._upsert(
-            _candidate(), verification_entry=_verified(), evidence_id="ev-1")
+        self._seed_verified_history(_candidate(), "ev-1")
+        with open_connection(self.db_path) as conn:
+            first_link = conn.execute(
+                "SELECT * FROM source_artifact_links").fetchone()
+            builds = conn.execute("SELECT * FROM build_runs").fetchall()
+            first_markers = conn.execute(
+                "SELECT * FROM build_artifacts").fetchall()
         build_id = builds[0]["id"]
         _, dq, link, builds_after, markers_after = self._upsert(
             _candidate(external_run_id="run-2", attempt=2),
-            verification_entry=_verified(), evidence_id="ev-2")
+            evidence_id="ev-2")
         self.assertEqual(link["evidence_record_id"], "ev-1")
         self.assertEqual(link["external_run_id"], "run-1")
         self.assertEqual(link["attempt"], 1)
@@ -271,35 +379,38 @@ class BuildAttributionWriteTests(unittest.TestCase):
         self.assertEqual(len(builds_after), 1)
         self.assertEqual(len(first_markers), 1)
         self.assertEqual(len(markers_after), 1)
-        self.assertIn(
-            "build_run_attribution_conflict",
-            {entry["issue_code"] for entry in dq})
+        self.assertEqual(dq, [])
         build, _ = self._build_state(build_id)
         self.assertEqual(build["artifactState"], "verified")
         self.assertEqual(build["artifactCount"], 1)
-
     def test_reverify_without_attempt_preserves_provenance_and_marker(self):
-        _, _, first_link, builds, first_markers = self._upsert(
-            _candidate(), verification_entry=_verified(), evidence_id="ev-1")
+        self._seed_verified_history(_candidate(), "ev-1")
+        with open_connection(self.db_path) as conn:
+            first_link = conn.execute(
+                "SELECT * FROM source_artifact_links").fetchone()
+            builds = conn.execute("SELECT * FROM build_runs").fetchall()
+            first_markers = conn.execute(
+                "SELECT * FROM build_artifacts").fetchall()
         build_id = builds[0]["id"]
         _, dq, link, builds_after, markers_after = self._upsert(
-            _candidate(attempt=None), verification_entry=_verified(),
-            evidence_id="ev-2")
+            _candidate(attempt=None), evidence_id="ev-2")
         self.assertEqual(link["evidence_record_id"], "ev-1")
         self.assertEqual(link["attempt"], 1)
         self.assertEqual(link["build_run_id"], first_link["build_run_id"])
         self.assertEqual(len(builds_after), 1)
         self.assertEqual(len(first_markers), 1)
         self.assertEqual(len(markers_after), 1)
-        self.assertIn(
-            "build_run_attribution_conflict",
-            {entry["issue_code"] for entry in dq})
+        self.assertEqual(dq, [])
         build, _ = self._build_state(build_id)
         self.assertEqual(build["artifactState"], "verified")
-
     def test_partial_fill_is_not_completed_from_mixed_inputs(self):
-        _, _, first_link, builds, first_markers = self._upsert(
-            _candidate(), verification_entry=_verified(), evidence_id="ev-1")
+        self._seed_verified_history(_candidate(), "ev-1")
+        with open_connection(self.db_path) as conn:
+            first_link = conn.execute(
+                "SELECT * FROM source_artifact_links").fetchone()
+            builds = conn.execute("SELECT * FROM build_runs").fetchall()
+            first_markers = conn.execute(
+                "SELECT * FROM build_artifacts").fetchall()
         build_id = builds[0]["id"]
         with open_connection(self.db_path) as conn:
             conn.execute(
@@ -308,7 +419,7 @@ class BuildAttributionWriteTests(unittest.TestCase):
             conn.commit()
         _, dq, link, builds_after, markers_after = self._upsert(
             _candidate(external_run_id="run-1", attempt=None),
-            verification_entry=_verified(), evidence_id="ev-2")
+            evidence_id="ev-2")
         self.assertEqual(link["evidence_record_id"], "ev-1")
         self.assertIsNone(link["external_run_id"])
         self.assertEqual(link["attempt"], 1)
@@ -317,15 +428,19 @@ class BuildAttributionWriteTests(unittest.TestCase):
         self.assertEqual(len(first_markers), 1)
         self.assertEqual(len(markers_after), 1)
         self.assertIn(
-            "build_run_attribution_conflict",
+            "build_run_attribution_inconsistent",
             {entry["issue_code"] for entry in dq})
         build, _ = self._build_state(build_id)
         self.assertEqual(build["artifactState"], "not_observed")
         self.assertEqual(build["artifactCount"], 0)
-
     def test_legacy_fk_tuple_mismatch_records_inconsistent_dq(self):
-        _, _, first_link, builds, first_markers = self._upsert(
-            _candidate(), verification_entry=_verified(), evidence_id="ev-1")
+        self._seed_verified_history(_candidate(), "ev-1")
+        with open_connection(self.db_path) as conn:
+            first_link = conn.execute(
+                "SELECT * FROM source_artifact_links").fetchone()
+            builds = conn.execute("SELECT * FROM build_runs").fetchall()
+            first_markers = conn.execute(
+                "SELECT * FROM build_artifacts").fetchall()
         build_id = builds[0]["id"]
         with open_connection(self.db_path) as conn:
             conn.execute(
@@ -334,7 +449,7 @@ class BuildAttributionWriteTests(unittest.TestCase):
             conn.commit()
         _, dq, link, builds_after, markers_after = self._upsert(
             _candidate(external_run_id="run-1", attempt=1),
-            verification_entry=_verified(), evidence_id="ev-2")
+            evidence_id="ev-2")
         self.assertEqual(link["evidence_record_id"], "ev-1")
         self.assertEqual(link["attempt"], 5)
         self.assertEqual(link["build_run_id"], first_link["build_run_id"])
@@ -342,7 +457,6 @@ class BuildAttributionWriteTests(unittest.TestCase):
         self.assertEqual(len(first_markers), 1)
         self.assertEqual(len(markers_after), 1)
         codes = {entry["issue_code"] for entry in dq}
-        self.assertIn("build_run_attribution_conflict", codes)
         self.assertIn("build_run_attribution_inconsistent", codes)
         build, payload = self._build_state(build_id)
         self.assertEqual(build["artifactState"], "not_observed")
@@ -364,7 +478,6 @@ class BuildAttributionWriteTests(unittest.TestCase):
         _, payload = self._build_state(build_id)
         self.assertGreaterEqual(
             payload["missingBuilds"]["buildRunAttributionInconsistent"], 1)
-
     def _seed_trusted_scope(self, repository_uri=OCI_REPO):
         with open_connection(self.db_path) as conn:
             conn.execute(
@@ -566,8 +679,15 @@ class BuildAttributionWriteTests(unittest.TestCase):
                 "UPDATE artifacts SET digest_algorithm = 'sha512' "
                 "WHERE id = 'art-1'")
             conn.commit()
-        _, dq, link, builds, markers = self._upsert(
-            _candidate(), verification_entry=_verified(), evidence_id="ev-1")
+        dq: list[dict] = []
+        link_id, build_run_id, dq = self._seed_verified_history(
+            _candidate(), "ev-1", dq=dq)
+        with open_connection(self.db_path) as conn:
+            link = conn.execute(
+                "SELECT * FROM source_artifact_links WHERE id = ?",
+                (link_id,)).fetchone()
+            builds = conn.execute("SELECT * FROM build_runs").fetchall()
+            markers = conn.execute("SELECT * FROM build_artifacts").fetchall()
         self.assertEqual(markers, [])
         self.assertEqual(len(builds), 1)
         self.assertIsNotNone(link["build_run_id"])
@@ -579,10 +699,14 @@ class BuildAttributionWriteTests(unittest.TestCase):
         build = payload["builds"][0]
         self.assertEqual(build["artifactState"], "not_observed")
         self.assertEqual(build["artifactCount"], 0)
-
     def test_revision_repository_mismatch_rejects_write_and_builds(self):
-        _, _, first_link, builds, first_markers = self._upsert(
-            _candidate(), verification_entry=_verified(), evidence_id="ev-1")
+        self._seed_verified_history(_candidate(), "ev-1")
+        with open_connection(self.db_path) as conn:
+            first_link = conn.execute(
+                "SELECT * FROM source_artifact_links").fetchone()
+            builds = conn.execute("SELECT * FROM build_runs").fetchall()
+            first_markers = conn.execute(
+                "SELECT * FROM build_artifacts").fetchall()
         build_id = builds[0]["id"]
         other_uri = "http://gitea.example:3000/admin/other-repo"
         with open_connection(self.db_path) as conn:
@@ -595,7 +719,7 @@ class BuildAttributionWriteTests(unittest.TestCase):
                 "WHERE id = 'rev-A'")
             conn.commit()
         _, dq, link, builds_after, markers_after = self._upsert(
-            _candidate(), verification_entry=_verified(), evidence_id="ev-2")
+            _candidate(), evidence_id="ev-2")
         self.assertEqual(link["evidence_record_id"], "ev-1")
         self.assertEqual(link["build_run_id"], first_link["build_run_id"])
         self.assertEqual(len(builds_after), 1)
@@ -608,7 +732,6 @@ class BuildAttributionWriteTests(unittest.TestCase):
         build = next(b for b in payload["builds"] if b["id"] == build_id)
         self.assertEqual(build["artifactState"], "not_observed")
         self.assertEqual(build["artifactCount"], 0)
-
     def test_trusted_result_legacy_fk_from_other_repository_conflicts(self):
         other_uri = "http://gitea.example:3000/admin/other-repo"
         with open_connection(self.db_path) as conn:
@@ -720,9 +843,10 @@ class BuildAttributionWriteTests(unittest.TestCase):
                 ).fetchone()["n"], 0)
 
     def test_evidence_first_revision_fixed_when_ci_arrives_later(self):
-        _, _, link, builds, _ = self._upsert(
-            _candidate(), verification_entry=_verified(), evidence_id="ev-1")
-        build_id = builds[0]["id"]
+        self._seed_verified_history(_candidate(), "ev-1")
+        with open_connection(self.db_path) as conn:
+            build_id = conn.execute(
+                "SELECT id FROM build_runs").fetchone()["id"]
         ci_run = SimpleNamespace(
             repository_id="repo-1", provider="gitea",
             external_run_id="run-1", attempt=1, head_sha=COMMIT_B,
@@ -758,11 +882,6 @@ class BuildAttributionWriteTests(unittest.TestCase):
         self.assertEqual(build["revision_id"], "rev-A")
         self.assertEqual(build["status"], "completed")
         self.assertEqual(build["conclusion"], "success")
-        self.assertIn(
-            "build_run_revision_conflict", {d["issue_code"] for d in dq})
-        self.assertEqual(link["build_run_id"], build_id)
-
-
 class OriginMarkerTests(unittest.TestCase):
     def setUp(self):
         self._tmp = tempfile.TemporaryDirectory()
@@ -1629,37 +1748,138 @@ class SupportedReconfirmTests(unittest.TestCase):
             links = conn.execute("SELECT * FROM source_artifact_links").fetchall()
             builds = conn.execute("SELECT * FROM build_runs").fetchall()
             markers = conn.execute("SELECT * FROM build_artifacts").fetchall()
+            verifications = conn.execute(
+                "SELECT COUNT(*) AS n FROM verification_records"
+            ).fetchone()["n"]
         self.assertEqual(len(links), 1)
-        self.assertEqual(len(builds), 1)
-        self.assertEqual(len(markers), 1)
+        self.assertEqual(builds, [])
+        self.assertEqual(markers, [])
+        self.assertEqual(verifications, 0)
         link = links[0]
-        build = builds[0]
-        self.assertEqual(link["link_status"], "verified")
-        self.assertEqual(link["build_run_id"], build["id"])
-        self.assertEqual(build["provider"], "gitea")
-        self.assertEqual(build["external_run_id"], "run-1")
-        self.assertEqual(build["attempt"], 1)
-        self.assertEqual(build["revision_id"], link["source_revision_id"])
-        self.assertEqual(build["status"], "unknown")
+        self.assertEqual(link["link_status"], "not_verified")
+        self.assertIsNone(link["build_run_id"])
+        self.assertEqual(link["source_revision_id"], f"rev-{COMMIT_A[:12]}")
+        self.assertEqual(self.verifier.calls, 0)
 
         status, payload = self._builds()
         self.assertEqual(status, 200)
-        build_payload = payload["builds"][0]
-        self.assertEqual(build_payload["artifactState"], "verified")
-        self.assertEqual(build_payload["artifactCount"], 1)
-        self.assertEqual(build_payload["artifacts"][0]["linkSources"],
-                         ["slsa-provenance"])
+        self.assertEqual(payload["builds"], [])
 
         self.assertEqual(
             self._run(self._enqueue(digest, "build-integrity-2")), 0)
         with open_connection(self.db_path) as conn:
             self.assertEqual(
-                conn.execute("SELECT COUNT(*) AS n FROM build_runs").fetchone()["n"], 1)
+                conn.execute("SELECT COUNT(*) AS n FROM build_runs").fetchone()["n"], 0)
             self.assertEqual(
                 conn.execute("SELECT COUNT(*) AS n FROM source_artifact_links").fetchone()["n"], 1)
             self.assertEqual(
-                conn.execute("SELECT COUNT(*) AS n FROM build_artifacts").fetchone()["n"], 1)
+                conn.execute("SELECT COUNT(*) AS n FROM build_artifacts").fetchone()["n"], 0)
 
+    def test_historical_verified_build_and_origin_read_face_preserved(self):
+        from tests.test_selection_sync_worker import _manifest_body
+        from crl.evidence_importer import (
+            _ensure_verified_build_run, _upsert_link_row,
+            _write_build_artifact_marker,
+        )
+        from crl.origin_paths import recompute_current_origin
+
+        body = _manifest_body("build-integrity-history")
+        digest = self.registry.put_manifest(
+            REPOSITORY, body, MEDIA_MANIFEST)
+        self._add_slsa_referrer(digest[7:])
+        self._seed_source()
+        self._seed_scope()
+        self.assertEqual(
+            self._run(self._enqueue(digest, "build-integrity-history-1")), 0)
+        with open_connection(self.db_path) as conn:
+            artifact = conn.execute(
+                "SELECT * FROM artifacts").fetchone()
+            link = conn.execute(
+                "SELECT * FROM source_artifact_links").fetchone()
+            conn.execute("BEGIN IMMEDIATE")
+            conn.execute(
+                "INSERT INTO verification_records "
+                "(id, artifact_id, verifier_id, verifier_url_origin, "
+                " trust_policy_digest, verification_kind, trust_anchor_digest, "
+                " status, verified_at, details_json) VALUES "
+                "('vr-history', ?, 'crl-verifier', 'http://verifier', "
+                " 'sha256:history', 'fixed-policy', 'sha256:history', "
+                " 'verified', '2026-01-01T00:00:00Z', '{}')",
+                (artifact["id"],))
+            build_id = _ensure_verified_build_run(
+                conn, repository_id="repo-source", provider="gitea",
+                external_run_id="run-1", attempt=1,
+                revision_id=f"rev-{COMMIT_A[:12]}",
+                dq_entries=[], dq_target_key="oci:test")
+            _upsert_link_row(
+                conn,
+                {
+                    "source_repository_uri": link["source_repository_uri"],
+                    "commit_sha": link["commit_sha"],
+                    "artifact_repository_uri": link["artifact_repository_uri"],
+                    "digest_hex": link["digest_hex"],
+                    "provider": "gitea", "external_run_id": "run-1",
+                    "attempt": 1, "link_source": "slsa-provenance",
+                },
+                link["artifact_id"], link["artifact_repository_uri"],
+                link["digest_hex"],
+                source_revision_id=f"rev-{COMMIT_A[:12]}",
+                build_run_id=build_id, provider="gitea",
+                link_status="verified", link_reason=None,
+                evidence_id=link["evidence_record_id"],
+                verification_record_id="vr-history",
+                now="2026-01-01T00:00:00Z",
+            )
+            _write_build_artifact_marker(conn, link["id"])
+            recompute_current_origin(conn, artifact["id"])
+            conn.commit()
+            before_link = tuple(conn.execute(
+                "SELECT id, source_repository_uri, commit_sha, "
+                "source_revision_id, artifact_id, artifact_repository_uri, "
+                "digest_hex, build_run_id, provider, external_run_id, attempt, "
+                "link_source, link_status, link_reason, evidence_record_id, "
+                "verification_record_id, observed_at "
+                "FROM source_artifact_links WHERE id = ?",
+                (link["id"],)).fetchone())
+            before_build = tuple(conn.execute(
+                "SELECT * FROM build_runs WHERE id = ?",
+                (build_id,)).fetchone())
+            before_origin = tuple(conn.execute(
+                "SELECT * FROM artifact_origins WHERE artifact_id = ?",
+                (artifact["id"],)).fetchone())
+            before_path = tuple(conn.execute(
+                "SELECT id, artifact_id, path_type, status, source_record_id, "
+                "reference_json, active, first_verified_at, last_verified_at "
+                "FROM artifact_origin_paths "
+                "WHERE artifact_id = ? AND path_type = 'platform-built'",
+                (artifact["id"],)).fetchone())
+        status, payload = self._builds()
+        self.assertEqual(status, 200)
+        self.assertEqual(payload["builds"][0]["artifactState"], "verified")
+        self.assertEqual(
+            self._run(self._enqueue(digest, "build-integrity-history-2")), 0)
+        with open_connection(self.db_path) as conn:
+            self.assertEqual(tuple(conn.execute(
+                "SELECT id, source_repository_uri, commit_sha, "
+                "source_revision_id, artifact_id, artifact_repository_uri, "
+                "digest_hex, build_run_id, provider, external_run_id, attempt, "
+                "link_source, link_status, link_reason, evidence_record_id, "
+                "verification_record_id, observed_at "
+                "FROM source_artifact_links WHERE id = ?",
+                (link["id"],)).fetchone()), before_link)
+            self.assertEqual(tuple(conn.execute(
+                "SELECT * FROM build_runs WHERE id = ?",
+                (build_id,)).fetchone()), before_build)
+            self.assertEqual(tuple(conn.execute(
+                "SELECT * FROM artifact_origins WHERE artifact_id = ?",
+                (artifact["id"],)).fetchone()), before_origin)
+            self.assertEqual(tuple(conn.execute(
+                "SELECT id, artifact_id, path_type, status, source_record_id, "
+                "reference_json, active, first_verified_at, last_verified_at "
+                "FROM artifact_origin_paths "
+                "WHERE artifact_id = ? AND path_type = 'platform-built'",
+                (artifact["id"],)).fetchone()), before_path)
+        self.assertEqual(self.verifier.calls, 0)
     def test_verifier_rejection_writes_no_build_or_marker(self):
         from tests.test_selection_sync_worker import _manifest_body
 
@@ -1679,10 +1899,12 @@ class SupportedReconfirmTests(unittest.TestCase):
                 conn.execute("SELECT COUNT(*) AS n FROM build_runs").fetchone()["n"], 0)
             self.assertEqual(
                 conn.execute("SELECT COUNT(*) AS n FROM build_artifacts").fetchone()["n"], 0)
+            self.assertEqual(
+                conn.execute("SELECT COUNT(*) AS n FROM verification_records").fetchone()["n"], 0)
         self.assertEqual(len(links), 1)
         self.assertEqual(links[0]["link_status"], "not_verified")
         self.assertIsNone(links[0]["build_run_id"])
-
+        self.assertEqual(self.verifier.calls, 0)
     def test_simple_application_selection_writes_attribution(self):
         from tests.test_selection_sync_worker import _manifest_body
 
@@ -1709,15 +1931,11 @@ class SupportedReconfirmTests(unittest.TestCase):
             application = conn.execute(
                 "SELECT slug FROM applications WHERE slug = 'target'"
             ).fetchone()
-        self.assertEqual(len(builds), 1)
+        self.assertEqual(len(builds), 0)
         self.assertEqual(len(links), 1)
-        self.assertEqual(len(markers), 1)
-        self.assertEqual(links[0]["link_status"], "verified")
-        self.assertEqual(links[0]["build_run_id"], builds[0]["id"])
-        self.assertEqual(markers[0]["build_run_id"], builds[0]["id"])
+        self.assertEqual(len(markers), 0)
+        self.assertEqual(links[0]["link_status"], "not_verified")
+        self.assertIsNone(links[0]["build_run_id"])
         self.assertEqual(scope["application"], "target")
         self.assertEqual(application["slug"], "target")
-
-
-if __name__ == "__main__":
-    unittest.main()
+        self.assertEqual(self.verifier.calls, 0)

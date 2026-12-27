@@ -215,7 +215,7 @@ class Legacy022SingleSourcePersistenceAdapter:
         self._store = object_store
         self._target_source = target_source
         self._bindings = dict(bindings_by_adapter_id)
-        self._verifier_client = verifier_client
+        self._verifier_client = None
         self._source_origins = source_origins
 
     # -- fail-closed plan proof ---------------------------------------------
@@ -279,7 +279,7 @@ class Legacy022SingleSourcePersistenceAdapter:
             object_store=self._store,
             target_source=self._target_source,
             adapter_resolver=lambda _subject: adapter_wrapper,
-            verifier_client=self._verifier_client,
+            verifier_client=None,
             vendor_tool_factory=None,
             source_origins=self._source_origins,
         )
