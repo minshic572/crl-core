@@ -25,7 +25,7 @@ MAX_OBJECT_BYTES = 24 * 1024 * 1024
 _ARTIFACT_ID_RE = re.compile(r"^art-[0-9a-f]{64}$")
 _ID_RE = re.compile(r"^[a-z][a-z0-9]*(?:-[a-z0-9]+)*$")
 _SOURCE_KEY_RE = re.compile(
-    r"^(?:unknown-local|[a-z][a-z0-9-]{0,31}:[A-Za-z0-9][A-Za-z0-9._-]{0,63})$"
+    r"^(?:unknown-local|[a-z][a-z0-9-]{0,31}:[A-Za-z0-9][A-Za-z0-9._-]{0,127})(?![\s\S])"
 )
 _TS_RE = re.compile(r"^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}[.][0-9]{3}Z$")
 _STORAGE_TS_RE = re.compile(
@@ -76,7 +76,7 @@ def is_b1_id(value: Any) -> bool:
 
 
 def is_source_key(value: Any) -> bool:
-    return isinstance(value, str) and len(value) <= 97 and bool(_SOURCE_KEY_RE.match(value))
+    return isinstance(value, str) and len(value) <= 161 and bool(_SOURCE_KEY_RE.match(value))
 
 
 def is_timestamp(value: Any) -> bool:

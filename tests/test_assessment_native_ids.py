@@ -201,6 +201,71 @@ class AssessmentNativeIdTests(unittest.TestCase):
                 self.assertIs(facts.is_evidence_id(value), evidence_ok)
                 self.assertIs(facts.is_attempt_id(value), attempt_ok)
 
+    def test_source_key_accepts_native_68_and_128_boundary(self) -> None:
+        max_prefix = "a" + "b" * 31
+        self.assertEqual(len(max_prefix), 32)
+        native = "upstream-mirrored:uod-" + "a" * 64
+        self.assertEqual(len(native.split(":", 1)[1]), 68)
+        self.assertEqual(len(native), 86)
+        accepted = (
+            "unknown-local",
+            native,
+            "upstream:" + "u" * 68,
+            "upstream:" + "u" * 128,
+            max_prefix + ":" + "x" * 128,
+        )
+        rejected = (
+            "upstream:" + "u" * 129,
+            "upstream:" + "u" * 128 + "\n",
+            "upstream-mirrored:uod-" + "a" * 125,
+            max_prefix + ":" + "x" * 129,
+            max_prefix + ":" + "x" * 128 + "\n",
+            "upstream:",
+            "",
+            None,
+            123,
+        )
+        for value in accepted:
+            with self.subTest(value=value):
+                self.assertTrue(facts.is_source_key(value))
+        for value in rejected:
+            with self.subTest(value=value):
+                self.assertFalse(facts.is_source_key(value))
+
+    def test_source_key_schema_accepts_68_and_128_rejects_129(self) -> None:
+        base = self._short_instance()
+        max_prefix = "a" + "b" * 31
+        native = "upstream-mirrored:uod-" + "a" * 64
+
+        def with_key(key: str) -> dict:
+            return self._set(base, ("origins",), {
+                "status": "missing", "groupCount": 1, "truncated": False,
+                "items": [{
+                    "key": key, "status": "missing",
+                    "sourceCategories": ["upstream"], "ref": None,
+                }],
+            })
+
+        for key in (
+            "unknown-local", native, "upstream:" + "u" * 68,
+            "upstream:" + "u" * 128, max_prefix + ":" + "x" * 128,
+        ):
+            with self.subTest(key=key):
+                self._assert_schemas(with_key(key), True)
+        for key in (
+            "upstream:" + "u" * 129,
+            "upstream:" + "u" * 128 + "\n",
+            max_prefix + ":" + "x" * 129,
+            max_prefix + ":" + "x" * 128 + "\n",
+            "upstream-mirrored:uod-" + "a" * 125,
+        ):
+            with self.subTest(key=key):
+                self._assert_schemas(with_key(key), False, field="key")
+        source_key = _schema()["$defs"]["sourceKey"]
+        self.assertEqual(source_key["maxLength"], 161)
+        self.assertIn("{0,127}", source_key["pattern"])
+        self.assertTrue(source_key["pattern"].endswith(r"(?![\s\S])"))
+
     def test_non_target_ids_keep_legacy_bounds(self) -> None:
         base = self._short_instance()
         origin = {

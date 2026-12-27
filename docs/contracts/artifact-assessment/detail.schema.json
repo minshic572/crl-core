@@ -78,8 +78,8 @@
     "sourceKey": {
       "type": "string",
       "description": "Normalized origin source key: unknown-local or <category>:<source-record-id>.",
-      "pattern": "^(?:unknown-local|[a-z][a-z0-9-]{0,31}:[A-Za-z0-9][A-Za-z0-9._-]{0,63})$",
-      "maxLength": 97
+      "pattern": "^(?:unknown-local|[a-z][a-z0-9-]{0,31}:[A-Za-z0-9][A-Za-z0-9._-]{0,127})(?![\\s\\S])",
+      "maxLength": 161
     },
     "predicate": {
       "type": "string",

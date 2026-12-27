@@ -10,6 +10,7 @@ from urllib.parse import urlencode
 
 from crl.api import _load_static_files, create_server
 from crl.assessment import actions, facts
+from crl.operations.upstream_verifier import record_upstream_origin
 from crl.shared import stable_id
 from tests.test_w3_batch import project_summary
 from tests.contracts import test_artifact_assessment_b2_contract as b2
@@ -158,6 +159,76 @@ class AssessmentHTTPTests(unittest.TestCase):
             self.assertEqual(detail()["gaps"]["vendor"]["status"], "missing")
             options.side_effect = RuntimeError("private text")
             self._expect_error(path, 503, "assessment_unavailable", "Assessment is unavailable.")
+
+    def test_upstream_native_declaration_id_origin_assessment_ok(self) -> None:
+        op_id = stable_id("op", "sourcekey-remediation|" + t.ARTIFACT_ID)
+        now = "2026-12-20T12:00:00+00:00"
+        self.case.conn.execute(
+            "INSERT INTO operations (id, operation_type, target_kind, "
+            "target_uri, target_digest, target_id, request_json, requested_by, "
+            "idempotency_key, status, attempt_count, created_at, queued_at, "
+            "started_at, finished_at, updated_at, result_json) "
+            "VALUES (?, 'verify-upstream', 'ociArtifact', ?, ?, ?, ?, 'api', ?, "
+            "'succeeded', 1, ?, ?, ?, ?, ?, ?)",
+            (
+                op_id, t.REPOSITORY, t.DIGEST, t.ARTIFACT_ID,
+                json.dumps({
+                    "operationType": "verify-upstream",
+                    "target": {
+                        "kind": "ociArtifact",
+                        "artifactId": t.ARTIFACT_ID,
+                        "repositoryUri": t.REPOSITORY,
+                        "digest": t.DIGEST,
+                    },
+                }, sort_keys=True),
+                "sourcekey-key-" + op_id, now, now, now, now, now, "{}",
+            ),
+        )
+        snapshot = {
+            "operation_id": op_id,
+            "artifact_id": t.ARTIFACT_ID,
+            "target_digest": t.DIGEST,
+            "upstream_id": "fixture-upstream",
+            "registry": "upstream.example.test",
+            "repository": "team/upstream",
+            "upstream_config_sha256": "b" * 64,
+            "declaration_method": "config-fixed",
+        }
+        outcome = {
+            "status": "verified",
+            "digest_hex": t.DIGEST_HEX,
+            "manifest_sha256": "c" * 64,
+        }
+        written = record_upstream_origin(
+            self.case.conn, operation_id=op_id, snapshot=snapshot,
+            outcome=outcome, dq_entries=[], target_key="", now=now)
+        declaration_id = written["declaration_id"]
+        self.assertRegex(declaration_id, r"^uod-[0-9a-f]{64}$")
+        self.assertEqual(len(declaration_id), 68)
+        path_row = self.case.conn.execute(
+            "SELECT source_record_id FROM artifact_origin_paths "
+            "WHERE artifact_id = ? AND path_type = 'upstream-mirrored'",
+            (t.ARTIFACT_ID,),
+        ).fetchone()
+        self.assertEqual(path_row["source_record_id"], declaration_id)
+        self.case.conn.commit()
+        before = t._db_snapshot(self.case.db_path)
+        status, _, body = self._request(
+            "GET", f"/api/v1/artifacts/{t.ARTIFACT_ID}/assessment")
+        self.assertEqual(status, 200, body[:200])
+        detail = json.loads(body)
+        expected_key = "upstream-mirrored:" + declaration_id
+        self.assertEqual(len(expected_key), 86)
+        origin = next(
+            item for item in detail["origins"]["items"]
+            if item["key"] == expected_key
+        )
+        self.assertEqual(origin["status"], "verified")
+        self.assertEqual(origin["sourceCategories"], ["upstream"])
+        validator = b2.B2ContractTests()
+        validator.setUpClass()
+        self.assertEqual(validator.vdetail(detail), [])
+        self.assertEqual(t._db_snapshot(self.case.db_path), before)
 
     def test_native_evidence_storage(self) -> None:
         config = self.server.RequestHandlerClass.config

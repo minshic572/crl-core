@@ -26,7 +26,7 @@ ACTIONS_SRC = "docs/contracts/artifact-assessment/actions.json"
 BATCH_SRC = "docs/contracts/artifact-assessment/batch.json"
 SEED = "B2-FIXED-20261220"
 SOURCE_HASHES = {
-    B1_DETAIL: "9b220594237d3e401693b39ad3cb4345380f8e266e0ad2433414956e104a0e52",
+    B1_DETAIL: "db66ce2683daaf9bb24fc00ac1fb6c3423cf33898f25b17b95f08b4e8e624af0",
     B1_CONTRACT: "87be59b0e9660cb7ac8f8a55ed2ee8aea820f2ed22038a21b42ba53453283245",
     B1_EXAMPLE: "d9afc95a1f78fe378a539023d6249f6ae5132388a0ff20e7609a70dcf14a6f61",
     B1_ERROR: "5a580a5efb6923e89524caa834225f0835ff703277cebee2b2cff59c39ed1471",
