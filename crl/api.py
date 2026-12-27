@@ -35,7 +35,8 @@ All other paths return 404 JSON.
 Security:
 - Content-Length is validated before reading any body.
 - Non-numeric or negative Content-Length -> 400.
-- Content-Length > max_body_bytes -> 413.
+- Content-Length > max_body_bytes -> 413 (except POST /api/v1/operations,
+  which uses per_evidence_verification.MAX_REQUEST_BYTES before parsing).
 - Unsupported methods (POST/PUT/PATCH/DELETE) -> 405 with Allow header.
 - All responses carry consistent security headers.
 - No Traceback, absolute paths, or secrets in error responses.
@@ -659,6 +660,15 @@ class _Handler(ReadDeadlineHandlerMixin, BaseHTTPRequestHandler):
         if cl < 0:
             raise _HttpError(400, "bad_request",
                              "Content-Length must not be negative")
+
+        path = self.path.split("?", 1)[0].rstrip("/") or "/"
+        if (getattr(self, "command", "") == "POST"
+                and path == "/api/v1/operations"):
+            from .per_evidence_verification import MAX_REQUEST_BYTES
+            if cl > MAX_REQUEST_BYTES:
+                raise _HttpError(413, ERR_REQUEST_TOO_LARGE,
+                                 "request body exceeds the applicable limit")
+            return
 
         if cl > self.config.max_body_bytes:
             raise _HttpError(413, "payload_too_large",

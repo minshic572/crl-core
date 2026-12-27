@@ -2298,6 +2298,116 @@ class MaterialResourceAndZeroSideEffectTests(_MaterialHarness):
                          data)
 
 
+class MaterialVerifyBodyLimitTests(_MaterialHarness):
+    def test_verify_evidence_post_over_1mib_under_24mib_reaches_create_operation(
+            self) -> None:
+        raw, statement, _ = _sized_bundle(2_000_000)
+        self._insert_evidence("ev-large-body", statement=statement, envelope=raw)
+        status, _, material, data = self._get_json("ev-large-body")
+        self.assertEqual(status, 200, data[:200])
+        self.assertTrue(material["available"])
+        body = json.dumps({
+            "operationType": "verify-evidence",
+            "target": material["target"],
+            "request": material["request"],
+        }).encode("utf-8")
+        self.assertGreater(len(body), self.config.max_body_bytes)
+        self.assertLessEqual(len(body), pev.MAX_REQUEST_BYTES)
+        before = self._counts()
+        post_status, posted = self._post_material(
+            material, key="large-verify-body-key")
+        self.assertEqual(post_status, 201, posted)
+        self.assertEqual(posted["operationType"], "verify-evidence")
+        self.assertTrue(posted["id"].startswith("op-"))
+        after = self._counts()
+        self.assertEqual(after[0], before[0] + 1)
+        self.assertEqual(after[1], before[1] + 1)
+        self.assertEqual(after[2:], before[2:])
+
+    def test_verify_evidence_post_over_24mib_returns_413_zero_writes(
+            self) -> None:
+        before_db = self._db_snapshot()
+        before_counts = self._counts()
+        conn = http.client.HTTPConnection(
+            "127.0.0.1", self.port, timeout=10)
+        try:
+            conn.request(
+                "POST", "/api/v1/operations", body=b"",
+                headers={
+                    "Content-Type": "application/json",
+                    "Content-Length": str(pev.MAX_REQUEST_BYTES + 1),
+                    "Idempotency-Key": "too-large-body-key",
+                    "X-CRL-Admin-Token": ADMIN_TOKEN,
+                })
+            response = conn.getresponse()
+            data = response.read()
+            status = response.status
+        finally:
+            conn.close()
+        self.assertEqual(status, 413, data[:200])
+        parsed = json.loads(data)
+        self.assertEqual(set(parsed), {"error"})
+        self.assertEqual(parsed["error"]["code"], "request_too_large")
+        self.assertEqual(
+            parsed["error"]["message"],
+            "request body exceeds the applicable limit")
+        self.assertEqual(self._counts(), before_counts)
+        self.assertEqual(self._db_snapshot(), before_db)
+
+    def test_other_path_still_uses_1mib_payload_too_large_limit(self) -> None:
+        before_db = self._db_snapshot()
+        status, headers, data = self._request(
+            "GET", "/api/v1/healthz",
+            headers={"Content-Length": str(self.config.max_body_bytes + 1)})
+        self.assertEqual(status, 413)
+        parsed = json.loads(data)
+        self.assertEqual(parsed["error"]["code"], "payload_too_large")
+        self.assertEqual(
+            parsed["error"]["message"],
+            f"request body exceeds limit of {self.config.max_body_bytes} bytes")
+        self._assert_security_headers(headers)
+        self.assertEqual(self._db_snapshot(), before_db)
+
+    def test_non_verify_evidence_operation_keeps_64kib_body_limit(self) -> None:
+        before_db = self._db_snapshot()
+        before_counts = self._counts()
+        payload = json.dumps({
+            "operationType": "generate-artifact-sbom",
+            "target": {
+                "kind": "ociArtifact",
+                "artifactId": ARTIFACT_ID,
+                "repositoryUri": REPOSITORY,
+                "digest": "sha256:" + ARTIFACT_DIGEST_HEX,
+            },
+            "pad": "x" * 70000,
+        }).encode("utf-8")
+        self.assertGreater(len(payload), 65536)
+        self.assertLess(len(payload), self.config.max_body_bytes)
+        conn = http.client.HTTPConnection(
+            "127.0.0.1", self.port, timeout=10)
+        try:
+            conn.request(
+                "POST", "/api/v1/operations", body=payload,
+                headers={
+                    "Content-Type": "application/json",
+                    "Idempotency-Key": "non-verify-body-key",
+                    "X-CRL-Admin-Token": ADMIN_TOKEN,
+                })
+            response = conn.getresponse()
+            data = response.read()
+            status = response.status
+        finally:
+            conn.close()
+        self.assertEqual(status, 413, data[:200])
+        parsed = json.loads(data)
+        self.assertEqual(parsed["error"]["code"], "request_too_large")
+        self.assertEqual(
+            parsed["error"]["message"],
+            "request body exceeds the applicable limit")
+        self.assertEqual(self._counts(), before_counts)
+        self.assertEqual(self._db_snapshot(), before_db)
+
+
 class MaterialR2RemediationTests(_MaterialHarness):
     def test_r2_f1_control_char_newline_ids_400_zero_db_object_reads(
             self) -> None:
