@@ -14,15 +14,31 @@ async function exerciseProjection() {
   const html = () => [...elements.values()].map(e => e.innerHTML + "\n" + e.textContent).join("\n");
   const shows = (s, n) => new RegExp("(?:^|[^0-9])" + n + "(?:[^0-9]|$)").test(s);
   const idFor = ch => "art-" + ch.repeat(64);
+  function provBody(d) {
+    return {apiVersion:"crl.dev/slsa-provenance/v1",
+      artifact:{id:d.artifactId,repositoryUri:d.repositoryUri,digest:d.digest},
+      items:[],total:0,limit:50,offset:0,
+      quality:{partial:false,invalidCandidateCount:0,unavailableCandidateCount:0,warnings:[]}};
+  }
+  async function respondProv(d) {
+    assert.equal(pending.length,1);
+    const prov=pending.shift();
+    assert.equal(prov.url,"/api/v1/artifacts/"+d.artifactId+"/provenance?limit=50&offset=0");
+    await respond(prov,provBody(d));
+  }
   await respond(start(), detail);
+  await respondProv(detail);
   const ops = panel("operations").innerHTML;
   for (const a of detail.actions.items) {
-    const line = "<code>" + a.actionType + "</code> — Qualified: " + (a.qualified ? "yes" : "no");
-    assert.equal(ops.split(line).length - 1, 1, line);
+    assert.ok(ops.includes('data-evidence-row="'+a.actionType+'"'), a.actionType);
+    assert.ok(ops.includes(ui.G5_OPERATION_LABELS[a.actionType]), a.actionType);
+    assert.ok(ops.includes(a.qualified ? "Eligible" : "Not eligible"), a.actionType);
+    assert.ok(ops.includes(a.cause), a.actionType);
   }
+  assert.ok(ops.includes('data-evidence-row="sync-evidence"'));
   assert.ok(!ops.includes("verify-artifact"));
-  assert.match(ops, /Set an admin token to submit operations\./);
-  assert.doesNotMatch(ops, /assessment-action-|<button\b/i);
+  assert.ok(ops.includes('data-evidence-op="generate-artifact-sbom"'));
+  assert.ok(ops.includes("disabled"));
   assert.equal(pending.length, 0, "default B2 must be read-only with no token");
   const counts = { execution_error: 101, not_covered: 103, rejected: 107, unknown: 109, unverified: 113, verified: 127 };
   const cid = idFor("c"), xss = '<img src=x onerror="window.__xss=1">', ok = structuredClone(detail);
@@ -35,9 +51,11 @@ async function exerciseProjection() {
   ok.members.items[0].predicate = xss;
   ok.gaps.vendor.status = xss;
   await respond(start(cid), ok);
+  await respondProv(ok);
   const body = html();
+  const renderedHtml = [...elements.values()].map(e => e.innerHTML).join("\n");
   for (const n of Object.values(counts)) assert.ok(shows(body, n), "authoritative count " + n);
-  assert.ok(body.includes("window.__xss=1") && !body.includes("<img src=x"), "xss must be escaped");
+  assert.ok(body.includes("window.__xss=1") && !renderedHtml.includes("<img src=x"), "xss must be escaped");
   assert.equal(pending.length, 0);
   const badId = idFor("d"), marker = "INVALID_COUNT_MUST_NOT_RENDER", bad = structuredClone(detail);
   bad.artifactId = badId;

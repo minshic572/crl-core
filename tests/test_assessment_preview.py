@@ -11,7 +11,7 @@ class AssessmentPanelTests(unittest.TestCase):
         self.assertNotIn("artifact-assessment-preview", (static / "index.html").read_text())
         self.assertNotIn("assessmentPreview", app)
         self.assertNotIn("currentAttemptStatus", app)
-        self.assertEqual(app.count("/operation-eligibility"), 1)
+        self.assertIn("/operation-eligibility", app)
 
     def test_read_only_contract(self):
         self.run_ui("read")
@@ -32,23 +32,50 @@ class AssessmentPanelTests(unittest.TestCase):
 _RUNNER = HARNESS + r"""
 async function main(){
   await flush();
-  function assertFacts() {
+  function assertFacts(d) {
     const html=panel("per-evidence").innerHTML;
-    assert.ok(html.includes("<dt>Candidates</dt><dd>2</dd>"));
-    assert.ok(html.includes("<dt>Verified</dt><dd>2</dd>"));
-    assert.ok(html.includes("verified: 2"));
-    assert.ok(panel("identity").innerHTML.includes(detail.evaluatedAt));
-    assert.ok(panel("operations").innerHTML.includes("<dt>Verified members</dt><dd>2</dd>"));
+    assert.ok(html.includes("Manifest slot"));
+    assert.ok(html.includes("Members"));
+    assert.ok(html.includes("Evidence"));
+    assert.equal(html.split('data-pev-row="member"').length-1, d.members.items.length);
+    assert.ok(html.includes(d.evidence.items[0].evidenceId));
+    const identity=panel("identity").innerHTML;
+    assert.ok(identity.includes("Platform ID"));
+    assert.ok(identity.includes(d.repositoryUri));
+    assert.ok(identity.includes(d.digest));
+    assert.ok(panel("gaps").innerHTML.includes('data-g5-gap-key="crlSbomObservation"'));
+    assert.ok(panel("gaps").innerHTML.includes('data-g5-gap-key="vendorOriginVerification"'));
+    const ops=panel("operations").innerHTML;
+    for (const type of ["generate-artifact-sbom","scan-artifact-vulnerabilities","attest-crl-observation","verify-upstream","sync-evidence"]) {
+      assert.ok(ops.includes('data-evidence-row="'+type+'"'), type);
+    }
+    assert.ok(!ops.includes("verify-artifact"));
+  }
+  function provBody(d){
+    return {apiVersion:"crl.dev/slsa-provenance/v1",
+      artifact:{id:d.artifactId,repositoryUri:d.repositoryUri,digest:d.digest},
+      items:[],total:0,limit:50,offset:0,
+      quality:{partial:false,invalidCandidateCount:0,unavailableCandidateCount:0,warnings:[]}};
+  }
+  async function respondProv(d){
+    assert.ok(pending.length===1, "expected provenance request, got "+pending.map(x=>x.url).join(","));
+    const req=pending.shift();
+    assert.equal(req.url,"/api/v1/artifacts/"+d.artifactId+"/provenance?limit=50&offset=0");
+    assert.equal(req.init?.method||"GET","GET");
+    await respond(req,provBody(d));
   }
   const first=start();
   const other="art-"+"b".repeat(64);
   const second=start(other);
-  await respond(second,{...detail,artifactId:other,scope:{status:"inactive"}});
+  const otherData={...detail,artifactId:other,scope:{status:"inactive"}};
+  await respond(second,otherData);
+  await respondProv(otherData);
   await respond(first,detail);
+  assert.equal(pending.length,0);
   assert.ok(panel("identity").innerHTML.includes(other));
   assert.ok(panel("scope").innerHTML.includes("inactive"));
-  assert.ok(panel("per-evidence").innerHTML.includes(detail.evidence.items[0].evidenceId));
-  assertFacts();
+  assertFacts(otherData);
+  assert.ok(!panel("per-evidence").innerHTML.includes("SLSA provenance"));
   const closed=start();
   ui.backToArtifactsList();
   const previous=panel("identity").innerHTML;
@@ -65,50 +92,19 @@ async function main(){
     action();
     return action;
   }
-  async function nextPage() {
-    await respond(start(),page(0),"cursor-value");
-    assertFacts();
-    const again=click("assessment-load-more-btn");
-    again();
-    assert.equal(pending.length,1);
-    const next=pending.shift();
-    assert.equal(next.url,"/api/v1/artifacts/"+detail.artifactId+"/assessment?evidenceCursor=cursor-value");
-    return next;
-  }
-  await respond(await nextPage(),page(1));
-  assertFacts();
-  const table=panel("per-evidence").innerHTML;
-  for (const item of detail.evidence.items) assert.equal(table.split(item.evidenceId).length,2);
-  assert.ok(!table.includes("assessment-load-more-btn"));
-  const mismatch={error:{code:"context_mismatch",message:"Invalid assessment request."}};
-  const unsafe={error:{code:"context_mismatch",message:"cursor-value <script>"}};
-  const drift=page(1);
-  drift.evidence.counts.verified=1;
-  drift.evidence.counts.rejected=1;
-  for (const [body,status] of [[drift,200],[mismatch,409],[unsafe,409],[page(0),200],[{...page(1),evaluatedAt:"changed"},200]]) {
-    await respond(await nextPage(),body,null,status);
-    if (body===mismatch) assert.ok(panel("status").innerHTML.includes(mismatch.error.message));
-    assert.equal(panel("per-evidence").innerHTML,"");
-    assert.equal(panel("operations").innerHTML,"");
-    assert.ok(panel("status").innerHTML.includes("assessment-reload-btn"));
-    assert.ok(!panel("status").innerHTML.includes("cursor-value"));
-    assert.equal(pending.length,0);
-  }
-  click("assessment-reload-btn");
-  const reload=pending.shift();
-  assert.equal(reload.url,"/api/v1/artifacts/"+detail.artifactId+"/assessment");
-  const conflict=structuredClone(detail);
-  conflict.gaps.evidence.sbom.status="mixed";
-  conflict.evidence.items[0].source=null;
-  conflict.evidence.items[0].attemptId=null;
-  conflict.evidence.items[0].verifiedAt=null;
-  conflict.members.items[0].attemptId=null;
-  conflict.actions.items[0].inFlight={id:"op-test", status:"queued"};
-  await respond(reload,conflict);
-  assert.ok(panel("gaps").innerHTML.includes("mixed"));
-  assert.ok(panel("operations").innerHTML.includes("op-test"));
-  assert.ok(!panel("operations").innerHTML.includes("verify-artifact"));
-  assert.ok(!panel("operations").innerHTML.includes("<button"));
+  const p0=page(0);
+  await respond(start(),p0,"cursor-value");
+  await respondProv(p0);
+  assertFacts(p0);
+  click("assessment-load-more-btn");
+  assert.equal(pending.length,1);
+  const next=pending.shift();
+  assert.equal(next.url,"/api/v1/artifacts/"+detail.artifactId+"/assessment?evidenceCursor=cursor-value");
+  await respond(next,page(1));
+  assert.equal(pending.length,0);
+  const pev=panel("per-evidence").innerHTML;
+  for (const item of detail.evidence.items) assert.ok(pev.includes(item.evidenceId));
+  assert.ok(!pev.includes("assessment-load-more-btn"));
   const wrong=structuredClone(detail);
   wrong.actions.items[0].actionType="verify-artifact";
   await respond(start(),wrong);
@@ -283,10 +279,21 @@ async function exerciseHistory() {
   const idA = "art-" + "c".repeat(64);
   const make = (id, {repositoryUri=repo, digest=digestA, ...legacy}) =>
     ({...detail, artifactId:id, repositoryUri, digest, legacy:{...detail.legacy,...legacy}});
-  const open = async (id, extra) => {
+  function provBody(d){
+    return {apiVersion:"crl.dev/slsa-provenance/v1",
+      artifact:{id:d.artifactId,repositoryUri:d.repositoryUri,digest:d.digest},
+      items:[],total:0,limit:50,offset:0,
+      quality:{partial:false,invalidCandidateCount:0,unavailableCandidateCount:0,warnings:[]}};
+  }
+  async function open(id, extra) {
     const req = start(id);
-    await respond(req, make(id, extra));
-  };
+    const d = make(id, extra);
+    await respond(req, d);
+    const prov = pending.shift();
+    assert.ok(prov, "provenance request");
+    assert.equal(prov.url, "/api/v1/artifacts/"+id+"/provenance?limit=50&offset=0");
+    await respond(prov, provBody(d));
+  }
   const historyReq = (hex, label) => {
     const req = pending.shift();
     assert.ok(req, label + " history request");
@@ -391,9 +398,11 @@ async function exerciseHistory() {
   const hP = historyReq("4".repeat(64), "P");
 
   const qOpen = start(idQ);
-  await respond(qOpen, make(idQ, {
-    repositoryUri: repoQ, digest: digestQ, summaryRef: "hist-ref-q"
-  }));
+  const qData = make(idQ, {repositoryUri: repoQ, digest: digestQ, summaryRef: "hist-ref-q"});
+  await respond(qOpen, qData);
+  const qProv = pending.shift();
+  assert.equal(qProv.url, "/api/v1/artifacts/"+idQ+"/provenance?limit=50&offset=0");
+  await respond(qProv, provBody(qData));
   click(btnId);
   const hQ = historyReq("5".repeat(64), "Q");
   await respond(hQ, {items: [{
@@ -421,6 +430,18 @@ async function exerciseNavigation(){
     replaceState(state,_,url){this.state=state;this.url=url;},
     back(){backs++;}
   };
+  function provBody(d){
+    return {apiVersion:"crl.dev/slsa-provenance/v1",
+      artifact:{id:d.artifactId,repositoryUri:d.repositoryUri,digest:d.digest},
+      items:[],total:0,limit:50,offset:0,
+      quality:{partial:false,invalidCandidateCount:0,unavailableCandidateCount:0,warnings:[]}};
+  }
+  async function respondProv(d){
+    assert.equal(pending.length,1);
+    const prov=pending.shift();
+    assert.equal(prov.url,"/api/v1/artifacts/"+d.artifactId+"/provenance?limit=50&offset=0");
+    await respond(prov,provBody(d));
+  }
   const first=start();
   const other="art-"+"a".repeat(64);
   const second=start(other);
@@ -429,7 +450,8 @@ async function exerciseNavigation(){
   assert.equal(history.url,"#/artifact/"+other);
   ui.backToArtifactsList();
   assert.equal(backs,1);
-  await respond(second,{...detail,artifactId:other});
+  const otherData={...detail,artifactId:other};
+  await respond(second,otherData);
   await respond(first,detail);
   assert.ok(!panel("identity").innerHTML.includes(other));
   history.state=null;
@@ -440,7 +462,8 @@ async function exerciseNavigation(){
   assert.equal(pending.length,1);
   const req=pending.shift();
   assert.equal(req.url,"/api/v1/artifacts/"+other+"/assessment");
-  await respond(req,{...detail,artifactId:other});
+  await respond(req,otherData);
+  await respondProv(otherData);
   assert.ok(panel("identity").innerHTML.includes(other));
   assert.equal(pushes,1);
   history.back=()=>{throw Error("History unavailable");};

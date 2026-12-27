@@ -42,266 +42,274 @@ class VerificationMaterialTests(unittest.TestCase):
 ACTIONS = r"""
 async function exerciseActions() {
   await flush();
-  const timers=[];
-  ctx.setInterval=ctx.setTimeout=(_fn,ms)=>timers.push(ms);
-  ui.setAdminTokenSession("fixture",false);
-  const data=structuredClone(detail);
-  const artifact={id:data.artifactId,repositoryUri:data.repositoryUri,digest:data.digest};
-  const action=data.actions.items[3];
-  assert.equal(action.actionType,"verify-upstream");
-  Object.assign(action,{qualified:true,suggested:false,fillable:false,cause:"up_to_date"});
-  const prompts=[];
-  let confirmed=true;
-  window.confirm=text=>{prompts.push(text);return confirmed;};
-  function click(id) {
-    const listener=el(id).listeners.click?.at(-1);
-    assert.ok(listener,id);
-    listener({preventDefault(){}});
-    return listener;
+  const flushMany = async () => { for (let i=0;i<20;i++) await flush(); };
+  let confirms = 0;
+  window.confirm = () => { confirms += 1; return false; };
+  ui.setAdminTokenSession("fixture", false);
+  const fixtures = JSON.parse(fs.readFileSync("tests/fixtures/per_evidence_phase4_ui_materials.json"));
+  const data = structuredClone(detail);
+  const artifact = {id:data.artifactId, repositoryUri:data.repositoryUri, digest:data.digest};
+  function provBody(d) {
+    return {apiVersion:"crl.dev/slsa-provenance/v1",
+      artifact:{id:d.artifactId,repositoryUri:d.repositoryUri,digest:d.digest},
+      items:[], total:0, limit:50, offset:0,
+      quality:{partial:false,invalidCandidateCount:0,unavailableCandidateCount:0,warnings:[]}};
   }
-  function request(end,method="GET"){
-    assert.equal(pending.length,1,end);
-    const req=pending.shift();
-    assert.ok(req.url.endsWith(end),req.url);
-    assert.equal(req.init?.method||"GET",method);
-    return req;
+  function take(label) {
+    assert.ok(pending.length > 0, "missing request " + label);
+    return pending.shift();
   }
-  async function reply(req,value,status=200) {
-    req.resolve(new Response(JSON.stringify(value),{status}));
-    await flush();
-    await flush();
+  async function reply(req, value, status=200) {
+    req.resolve(new Response(JSON.stringify(value), {status}));
+    await flushMany();
   }
-  function warnsOnLeave() {
-    let warned=false;
-    winEvents.get("beforeunload")({preventDefault(){warned=true;}});
-    return warned;
+  function delegated(containerId, type, t) {
+    const node = el(containerId);
+    const fns = node.listeners[type] || [];
+    assert.ok(fns.length > 0, "missing " + type + " on " + containerId);
+    for (const fn of fns) fn({target:t, preventDefault(){}});
   }
-  assert.equal(warnsOnLeave(),false);
-  async function finish(type) {
-    assert.equal(warnsOnLeave(),true);
-    const req=request("/api/v1/operations","POST");
-    const body=JSON.parse(req.init.body);
-    assert.equal(body.operationType,type);
-    assert.ok(req.init.headers["Idempotency-Key"]);
-    assert.equal(req.init.headers["X-CRL-Admin-Token"],"fixture");
-    await reply(req,{operationType:type,id:"op-"+"c".repeat(64),status:"queued",
-      targetKind:body.target.kind,targetUri:artifact.repositoryUri,targetDigest:body.target.digest},202);
-    assert.equal(warnsOnLeave(),false);
-    await respond(request("/assessment"),data);
-    assert.equal(pending.length,0);
-    return body;
+  function pevTarget(box, index) {
+    return {
+      getAttribute(n){return n === "data-pev-action" ? box + ":" + index : null;},
+      parentNode: el("artifact-evidence-per-evidence")
+    };
   }
-  await respond(start(),data);
-  assert.equal(pending.length,0);
-  click("assessment-action-0");
-  await flush();
-  const held = request("/api/v1/operations", "POST");
-  const heldBody = JSON.parse(held.init.body);
-  assert.ok(held.init.headers["Idempotency-Key"]);
-  assert.equal(warnsOnLeave(), true);
-  ui.backToArtifactsList();
-  await respond(start(), data);
-  const promptCount = prompts.length;
-  click("assessment-action-0");
-  click("assessment-action-0");
-  await flush();
-  assert.equal(pending.length, 0);
-  assert.equal(prompts.length, promptCount);
-  assert.equal(warnsOnLeave(), true);
-  await reply(held, {
-    operationType: heldBody.operationType,
-    id: "op-" + "d".repeat(64),
-    status: "queued",
-    targetKind: heldBody.target.kind,
-    targetUri: artifact.repositoryUri,
-    targetDigest: heldBody.target.digest
-  }, 202);
-  assert.equal(pending.length, 0);
-  assert.equal(warnsOnLeave(), false);
-  confirmed=false;
-  click("assessment-action-0");
-  await flush();
-  assert.ok(prompts.at(-1).includes(artifact.digest));
-  assert.equal(pending.length,0);
-  confirmed=true;
-  click("assessment-action-0");
-  click("assessment-action-0");
-  await flush();
-  const body=await finish("generate-artifact-sbom");
-  assert.equal(body.target.artifactId,artifact.id);
-  const choices=[{id:"fixed",repositoryMode:"fixed",fixedRepositoryPath:"repo/image"},
-    {id:"other",repositoryMode:"user-declared"}];
-  const catalog={artifact,operations:[{operationType:action.actionType,eligible:false,upstreamOptions:choices}]};
-  const beforeChoice=prompts.length;
-  for (const mismatch of [{id:"wrong"}, {repositoryUri:"oci://other/test"}, {digest:"wrong"}]) {
-    click("assessment-action-3");
-    await reply(request("/operation-eligibility"),{...catalog,artifact:{...artifact,...mismatch}});
-    assert.ok(!panel("status").innerHTML.includes("assessment-upstream-select"));
-    assert.equal(prompts.length,beforeChoice);
-    assert.equal(pending.length,0);
+  async function open(d, compat) {
+    const req = start();
+    await reply(req, d);
+    const prov = take("provenance");
+    assert.equal(prov.url, "/api/v1/artifacts/"+d.artifactId+"/provenance?limit=50&offset=0");
+    await reply(prov, provBody(d));
+    if (compat) {
+      const compatReq = take("compat");
+      assert.equal(compatReq.url, "/api/v1/artifacts/"+d.artifactId+"/operation-eligibility");
+      await reply(compatReq, compat);
+    }
   }
-  click("assessment-action-3");
-  await reply(request("/operation-eligibility"),catalog);
-  for (const id of ["fixed","other"]) assert.ok(panel("status").innerHTML.includes('value="'+id+'"'));
-  click("assessment-upstream-continue");
-  await flush();
-  assert.equal(prompts.length,beforeChoice);
-  assert.equal(pending.length,0);
-  click("assessment-upstream-cancel");
-  await flush();
-  async function choose(id){
-    click("assessment-action-3");
-    await reply(request("/operation-eligibility"),catalog);
-    const select=el("assessment-upstream-select");
-    assert.ok(select.innerHTML.includes("fixed")||panel("status").innerHTML.includes("fixed"));
-    select.value=id;
-    select.listeners.change.at(-1)();
-  }
-  await choose("fixed");
-  assert.equal(el("assessment-upstream-path").readOnly,true);
-  click("assessment-upstream-continue");
-  await flush();
-  assert.ok(prompts.at(-1).includes("repo/image"));
-  const fixed=await finish("verify-upstream");
-  assert.equal(fixed.repositoryPath,"repo/image");
-  assert.equal(fixed.upstreamId,"fixed");
-  await choose("other");
-  el("assessment-upstream-path").value="localhost/invalid";
-  click("assessment-upstream-continue");
-  await flush();
-  assert.equal(pending.length,0);
-  await respond(start(),data);
-  await choose("other");
-  el("assessment-upstream-path").value="test/image";
-  click("assessment-upstream-continue");
-  await flush();
-  const manual=await finish("verify-upstream");
-  assert.equal(manual.repositoryPath,"test/image");
-  click("assessment-action-3");
-  const late=request("/operation-eligibility");
-  await respond(start(),data);
-  await reply(late,catalog);
-  assert.equal(pending.length,0);
-  assert.ok(!panel("status").innerHTML.includes("assessment-upstream-select"));
-  const raw=JSON.parse(fs.readFileSync("tests/fixtures/assessment_legacy_http.json"));
-  const material=JSON.parse(raw.find(r=>r[0]==="GET"&&r[1].endsWith("/verification-request")&&r[2]===200)[4]);
-  const item=data.evidence.items[0];
-  Object.assign(material.target,{artifactId:artifact.id,evidenceId:item.evidenceId,repositoryUri:artifact.repositoryUri});
-  Object.assign(material.request.subject,{repositoryUri:artifact.repositoryUri,digest:artifact.digest});
-  async function verify(){
-    click("assessment-verify-0");
-    await reply(request("/"+item.evidenceId+"/verification-request"),material);
-    assert.ok(prompts.at(-1).includes(material.target.digest.slice(7)));
-    return request("/verification-request");
-  }
-  for (const length of ["25165825","bad"]) {
-    const n=prompts.length;
-    click("assessment-verify-0");
-    click("assessment-verify-0");
-    click("assessment-action-0");
-    const read=request("/verification-request");
-    read.resolve(new Response(JSON.stringify(material),{headers:{"Content-Length":length}}));
-    await flush();
-    assert.equal(prompts.length,n);
-    assert.equal(pending.length,0);
-    assert.ok(!panel("status").textContent.includes("fixture"));
-  }
-  const heldCheck=await verify();
-  await reply(heldCheck,material);
-  const heldPost=request("/operations","POST");
-  assert.equal(JSON.parse(heldPost.init.body).operationType,"verify-evidence");
-  ui.backToArtifactsList();
-  await respond(start(),data);
-  const beforeReopen=prompts.length;
-  click("assessment-verify-0");
-  await flush();
-  assert.equal(pending.length,0,"reopened evidence must stay locked while POST is pending");
-  assert.equal(prompts.length,beforeReopen);
-  assert.equal(warnsOnLeave(),true);
-  const currentIdentity=panel("identity").innerHTML;
-  await reply(heldPost,{},503);
-  assert.equal(warnsOnLeave(),false);
-  assert.equal(panel("identity").innerHTML,currentIdentity);
-  assert.equal(pending.length,0);
-  const stale=await verify();
-  const changed=structuredClone(material);
-  changed.request.manifest.sha256="b".repeat(64);
-  await reply(stale,changed);
-  assert.equal(pending.length,0);
-  const fresh=await verify();
-  material.request.requestId="req-"+"b".repeat(32);
-  await reply(fresh,material);
-  const evidence=await finish("verify-evidence");
-  assert.equal(evidence.target.evidenceId,item.evidenceId);
-  const closed=await verify();
-  ui.backToArtifactsList();
-  await reply(closed,material);
-  assert.equal(pending.length,0);
-  await respond(start(),data);
-  const disabled=structuredClone(data);
-  disabled.actions.items[0].qualified=false;
-  const oldClick=el("assessment-action-0").listeners.click.at(-1);
-  await respond(start(),disabled);
-  oldClick();
-  assert.equal(pending.length,0);
-  assert.ok(!panel("operations").innerHTML.includes("assessment-action-0"));
-  await respond(start(),data);
-  for (const options of [[],[choices[0],choices[0]],[{...choices[0],fixedRepositoryPath:"../bad"}]]) {
-    click("assessment-action-3");
-    await reply(request("/operation-eligibility"),{
-      artifact, operations:[{operationType:action.actionType,upstreamOptions:options}]
+  function adaptMaterial(base, evidenceId, predicateType) {
+    const m = structuredClone(base);
+    Object.assign(m.target, {
+      artifactId: artifact.id, evidenceId, repositoryUri: artifact.repositoryUri
     });
-    assert.equal(pending.length,0);
+    Object.assign(m.request.subject, {
+      repositoryUri: artifact.repositoryUri, digest: artifact.digest
+    });
+    if (m.kind === "external-bundle" && predicateType) {
+      m.request.statement.predicateType = predicateType;
+      m.request.statement.sha256 = m.target.digest.slice(7);
+    }
+    return m;
   }
-  const normalConfirm=window.confirm;
-  await choose("other");
-  el("assessment-upstream-path").value="library/example";
-  window.confirm=()=>{el("assessment-upstream-path").value="another/path";return true;};
-  click("assessment-upstream-continue");
-  await flush();
-  assert.equal(pending.length,0);
-  window.confirm=normalConfirm;
-  for (const bad of [{available:false},{...material,target:{...material.target,evidenceId:"ev-other"}}]){
-    click("assessment-verify-0");
-    const before=prompts.length;
-    await reply(request("/verification-request"),bad);
-    assert.equal(prompts.length,before);
-    assert.equal(pending.length,0);
+  function confirmedOp(id, type, targetUri, targetDigest) {
+    return {id, operationType:type, status:"queued", targetKind:"evidence",
+      targetUri, targetDigest, createdAt:"2026-12-22T07:22:47.630048+00:00",
+      updatedAt:"2026-12-22T07:22:47.630048+00:00",
+      links:{self:"/api/v1/operations/"+id}};
   }
-  const original=structuredClone(material);
-  original.kind=original.request.kind="external-bundle";
-  delete original.request.manifest;
-  Object.assign(original.request.object,{encoding:"base64",bytes:"YQ==",sizeBytes:1});
-  original.request.statement={predicateType:"https://cyclonedx.org/bom",sha256:original.target.digest.slice(7)};
-  click("assessment-verify-0");
-  await reply(request("/verification-request"),original);
-  await reply(request("/verification-request"),original);
-  await finish("verify-evidence");
-  click("assessment-action-1");
-  request("/operations","POST").reject(new Error("DO_NOT_ECHO"));
-  await flush();
-  const refresh=request("/assessment");
-  assert.ok(panel("status").textContent.includes("not confirmed"));
-  assert.ok(!panel("status").textContent.includes("DO_NOT_ECHO"));
-  await respond(refresh,data);
-  assert.equal(pending.length,0);
-  const originLate=await verify();
-  ui.openArtifactOriginPaths(artifact.id);
-  const origin=pending.shift();
-  const paths=pending.shift();
-  assert.ok(paths.url.includes("/origin-paths?"));
-  assert.ok(origin.url.includes(artifact.id));
-  await reply(originLate,material);
-  assert.equal(pending.length,0);
-  await respond(start(),data);
-  await respond(origin,{});
-  await respond(paths,{items:[]});
-  const checking=await verify();
-  ui.clearAdminTokenSession();
-  await reply(checking,material);
-  await respond(request("/assessment"),data);
-  assert.equal(pending.length,0);
-  assert.deepEqual(timers,[]);
+  function opDetail(id, type, status, targetUri, targetDigest, error) {
+    return {id, operationType:type, status,
+      target:{kind:"evidence", uri:targetUri, digest:targetDigest},
+      error:error === undefined ? null : error,
+      createdAt:"2026-12-22T07:22:47.630048+00:00",
+      finishedAt:status === "succeeded" ? "2026-12-22T07:22:50.000000+00:00" : null};
+  }
+  await open(data, null);
+  const pev = panel("per-evidence").innerHTML;
+  assert.ok(pev.includes("Manifest slot"));
+  assert.ok(pev.includes("Members"));
+  assert.ok(pev.includes("Evidence"));
+  assert.ok(pev.includes("Re-verify"));
+  assert.equal(pending.length, 0);
+  assert.equal(confirms, 0);
+  // available manifest material, single POST, terminal B2 + provenance reload
+  const item0 = data.evidence.items[0];
+  delegated("artifact-evidence-per-evidence", "click", pevTarget("evidence", 0));
+  delegated("artifact-evidence-per-evidence", "click", pevTarget("evidence", 0));
+  await flushMany();
+  const matReq = take("manifest material");
+  assert.equal(matReq.url, "/api/v1/evidence/"+item0.evidenceId+"/verification-request");
+  assert.equal(pending.length, 0);
+  const mat = adaptMaterial(fixtures.manifest.material, item0.evidenceId, null);
+  await reply(matReq, mat);
+  const post = take("verify post");
+  assert.equal(post.init.method, "POST");
+  assert.equal(post.url, "/api/v1/operations");
+  assert.equal(post.init.headers["X-CRL-Admin-Token"], "fixture");
+  assert.ok(post.init.headers["Idempotency-Key"]);
+  const body = JSON.parse(post.init.body);
+  assert.deepEqual(Object.keys(body).sort(), ["operationType","request","target"]);
+  assert.equal(body.operationType, "verify-evidence");
+  assert.equal(body.target.evidenceId, item0.evidenceId);
+  assert.equal(body.request.kind, "crl-observation-manifest");
+  assert.equal(body.request.statement.predicateType,
+    "https://cyberresilience.local/attestations/crl-observation-manifest/v1");
+  const opId = "op-"+"c".repeat(64);
+  await reply(post, confirmedOp(opId, "verify-evidence", artifact.repositoryUri, mat.target.digest), 201);
+  const opGet = take("manifest operation get");
+  assert.equal(opGet.url, "/api/v1/operations/"+opId);
+  assert.ok(panel("per-evidence").innerHTML.includes(opId));
+  assert.ok(panel("per-evidence").innerHTML.includes("queued"));
+  await reply(opGet, opDetail(opId, "verify-evidence", "succeeded", artifact.repositoryUri, mat.target.digest));
+  const reload = take("assessment reload");
+  assert.equal(reload.url, "/api/v1/artifacts/"+artifact.id+"/assessment");
+  await reply(reload, data);
+  await reply(take("provenance reload"), provBody(data));
+  assert.equal(pending.length, 0);
+  // unavailable material shows old notice and never posts
+  delegated("artifact-evidence-per-evidence", "click", pevTarget("evidence", 0));
+  await flushMany();
+  await reply(take("unavailable material"), {available:false, reasonCode:"manifest_object_missing"});
+  const notice = panel("per-evidence").innerHTML;
+  assert.ok(notice.includes("pev-notice"));
+  assert.ok(notice.includes("Material unavailable: The signed manifest object is missing. (manifest_object_missing)"));
+  assert.equal(pending.length, 0);
+  assert.ok(!panel("per-evidence").innerHTML.includes("Retry original request"));
+  // external material validates predicate/statement and keeps old confirmation position
+  const item1 = data.evidence.items[1];
+  delegated("artifact-evidence-per-evidence", "click", pevTarget("evidence", 1));
+  await flushMany();
+  const extReq = take("external material");
+  assert.equal(extReq.url, "/api/v1/evidence/"+item1.evidenceId+"/verification-request");
+  const extMat = adaptMaterial(fixtures.external.material, item1.evidenceId,
+    "https://cosign.sigstore.dev/attestation/vuln/v1");
+  await reply(extReq, extMat);
+  const extPost = take("external post");
+  const extBody = JSON.parse(extPost.init.body);
+  assert.equal(extBody.request.kind, "external-bundle");
+  assert.equal(extBody.request.statement.predicateType,
+    "https://cosign.sigstore.dev/attestation/vuln/v1");
+  assert.equal(extBody.request.statement.sha256, extMat.target.digest.slice(7));
+  const opId2 = "op-"+"d".repeat(64);
+  await reply(extPost, confirmedOp(opId2, "verify-evidence", artifact.repositoryUri, extMat.target.digest), 201);
+  const extGet = take("external operation get");
+  assert.equal(extGet.url, "/api/v1/operations/"+opId2);
+  await reply(extGet, opDetail(opId2, "verify-evidence", "succeeded", artifact.repositoryUri, extMat.target.digest));
+  await reply(take("assessment reload 2"), data);
+  await reply(take("provenance reload 2"), provBody(data));
+  // uncertain POST -> Retry reuses same key/body, Discard clears
+  delegated("artifact-evidence-per-evidence", "click", pevTarget("evidence", 0));
+  await flushMany();
+  const matReq2 = take("uncertain material");
+  const mat2 = structuredClone(mat);
+  mat2.request.requestId = "req-"+"b".repeat(32);
+  await reply(matReq2, mat2);
+  const post2 = take("uncertain post");
+  const key2 = post2.init.headers["Idempotency-Key"];
+  post2.reject(new Error("network down"));
+  await flushMany();
+  let pendingHtml = panel("per-evidence").innerHTML;
+  assert.ok(pendingHtml.includes('data-pev-pending="uncertain"'));
+  assert.ok(pendingHtml.includes("Retry original request"));
+  assert.ok(pendingHtml.includes("Discard"));
+  const retry = {getAttribute(n){return n==="data-pev-action-retry"?"1":null;},
+    parentNode:el("artifact-evidence-per-evidence")};
+  delegated("artifact-evidence-per-evidence", "click", retry);
+  await flushMany();
+  const retryPost = take("retry post");
+  assert.equal(retryPost.init.headers["Idempotency-Key"], key2);
+  assert.equal(retryPost.init.body, post2.init.body);
+  retryPost.reject(new Error("still down"));
+  await flushMany();
+  const discard = {getAttribute(n){return n==="data-pev-action-discard"?"1":null;},
+    parentNode:el("artifact-evidence-per-evidence")};
+  delegated("artifact-evidence-per-evidence", "click", discard);
+  await flushMany();
+  assert.ok(!panel("per-evidence").innerHTML.includes("Retry original request"));
+  // action without confirmation, upstream form prefill/fixed/read-only, poll identity
+  const data2 = structuredClone(detail);
+  Object.assign(data2.actions.items[0], {qualified:true, suggested:true, cause:"evidence_missing", inFlight:null});
+  Object.assign(data2.actions.items[3], {qualified:true, suggested:false, cause:"up_to_date", inFlight:null});
+  const compat = {
+    artifact: artifact,
+    operations: [{
+      operationType:"verify-upstream", eligible:false, recommended:false,
+      reasonCode:"upstream_not_configured", activeOperation:{id:"op-old-should-not-show", status:"running"},
+      upstreamOptions: [
+        {id:"fixed", repositoryMode:"fixed", fixedRepositoryPath:"repo/image"},
+        {id:"other", repositoryMode:"user-declared"}
+      ],
+      defaultRepositoryPath:"app"
+    }]
+  };
+  await open(data2, compat);
+  const ops = panel("operations").innerHTML;
+  assert.ok(!ops.includes("op-old-should-not-show"));
+  assert.ok(ops.includes("Generate CRL SBOM observation"));
+  assert.ok(ops.includes('value="app"'));
+  assert.ok(ops.includes('data-evidence-upstream="verify-upstream"'));
+  assert.ok(ops.includes('data-evidence-path="verify-upstream"'));
+  assert.ok(ops.includes("Verify upstream origin"));
+  assert.ok(!ops.includes("verify-artifact"));
+  assert.equal(confirms, 0);
+  const genBtn = {getAttribute(n){return n==="data-evidence-op"?"generate-artifact-sbom":null;},
+    parentNode:el("artifact-evidence-operations")};
+  delegated("artifact-evidence-operations", "click", genBtn);
+  await flushMany();
+  const genPost = take("generate post");
+  const genBody = JSON.parse(genPost.init.body);
+  assert.equal(genBody.operationType, "generate-artifact-sbom");
+  assert.equal(genBody.target.artifactId, artifact.id);
+  const genOp = "op-"+"e".repeat(64);
+  await reply(genPost, {id:genOp, operationType:"generate-artifact-sbom",
+    targetKind:"ociArtifact", targetUri:artifact.repositoryUri,
+    targetDigest:artifact.digest, status:"queued",
+    links:{self:"/api/v1/operations/"+genOp}}, 201);
+  const genGet = take("generate operation get");
+  assert.equal(genGet.url, "/api/v1/operations/"+genOp);
+  const doneData = structuredClone(data2);
+  Object.assign(doneData.actions.items[0], {qualified:false, suggested:false, cause:"operation_already_active", inFlight:{id:genOp,status:"succeeded"}});
+  Object.assign(doneData.actions.items[3], {qualified:false, suggested:false, cause:"up_to_date", inFlight:null});
+  await reply(genGet, {id:genOp, operationType:"generate-artifact-sbom", status:"succeeded",
+    error:null, target:{kind:"ociArtifact", uri:artifact.repositoryUri, digest:artifact.digest}});
+  const genReload = take("generate reload");
+  assert.ok(panel("status").innerHTML.includes("Succeeded"));
+  assert.ok(panel("status").innerHTML.includes(genOp));
+  await reply(genReload, doneData);
+  await reply(take("generate provenance"), provBody(doneData));
+  assert.equal(pending.length, 0);
+  await open(data2, compat);
+  function upstreamRow(selectValue, pathValue) {
+    const select = {value:selectValue, getAttribute(n){return n==="data-evidence-upstream"?"verify-upstream":null;}, parentNode:null};
+    const input = {value:pathValue, disabled:false, getAttribute(n){return n==="data-evidence-path"?"verify-upstream":null;}, parentNode:null};
+    const row = {getAttribute(n){return n==="data-evidence-row"?"verify-upstream":null;},
+      parentNode:el("artifact-evidence-operations")};
+    row.querySelector = sel => sel === "[data-evidence-upstream]" ? select : sel === "[data-evidence-path]" ? input : null;
+    select.parentNode = row; input.parentNode = row;
+    return {row, select, input};
+  }
+  const fixedRow = upstreamRow("fixed", "app");
+  delegated("artifact-evidence-operations", "change", fixedRow.select);
+  const fixedHtml = panel("operations").innerHTML;
+  assert.ok(fixedHtml.includes('value="repo/image"'));
+  assert.match(fixedHtml, /data-evidence-path="verify-upstream"[^>]*readonly/);
+  const badRow = upstreamRow("other", "localhost/invalid");
+  delegated("artifact-evidence-operations", "change", badRow.select);
+  delegated("artifact-evidence-operations", "input", badRow.input);
+  const verifyBtn = {getAttribute(n){return n==="data-evidence-op"?"verify-upstream":null;}, parentNode:badRow.row};
+  delegated("artifact-evidence-operations", "click", verifyBtn);
+  await flushMany();
+  assert.equal(pending.length, 0);
+  assert.ok(panel("operations").innerHTML.includes("data-evidence-field-error"));
+  badRow.input.value = "app";
+  delegated("artifact-evidence-operations", "input", badRow.input);
+  delegated("artifact-evidence-operations", "click", verifyBtn);
+  await flushMany();
+  assert.equal(confirms, 0);
+  const upPost = take("upstream post");
+  const upBody = JSON.parse(upPost.init.body);
+  assert.equal(upBody.operationType, "verify-upstream");
+  assert.equal(upBody.upstreamId, "other");
+  assert.equal(upBody.repositoryPath, "app");
+  const upOp = "op-"+"f".repeat(64);
+  await reply(upPost, {id:upOp, operationType:"verify-upstream",
+    targetKind:"ociArtifact", targetUri:artifact.repositoryUri,
+    targetDigest:artifact.digest, status:"succeeded",
+    links:{self:"/api/v1/operations/"+upOp}}, 200);
+  assert.ok(panel("status").innerHTML.includes("Succeeded"));
+  await reply(take("upstream reload"), doneData);
+  await reply(take("upstream provenance"), provBody(doneData));
+  assert.equal(pending.length, 0);
 }
 exerciseActions().catch(e=>{console.error(e);process.exitCode=1;});
 """

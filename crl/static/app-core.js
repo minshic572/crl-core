@@ -164,6 +164,135 @@
   }
 
 
+  var G5_OPERATION_TYPES = [
+    "generate-artifact-sbom",
+    "scan-artifact-vulnerabilities",
+    "attest-crl-observation",
+    "verify-upstream",
+  ];
+
+  var G5_OPERATION_LABELS = {
+    "generate-artifact-sbom": "Generate CRL SBOM observation",
+    "scan-artifact-vulnerabilities": "Scan artifact vulnerabilities (CRL observation)",
+    "attest-crl-observation": "Attest CRL observations",
+    "verify-upstream": "Verify upstream origin",
+  };
+
+  var G5_GAP_LABELS = {
+    crlSbomObservation: "CRL SBOM observation",
+    crlVulnerabilityObservation: "CRL vulnerability observation",
+    crlObservationAttestation: "CRL observation manifest signature",
+    upstreamOriginVerification: "Upstream origin verification",
+    vendorOriginVerification: "Vendor origin verification",
+  };
+
+  var G5_REASON_COPY = {
+    operations_disabled:
+      "Operations are disabled in the server configuration.",
+    operation_type_disabled:
+      "This operation type is not enabled in the server configuration.",
+    target_not_allowed:
+      "The target repository is not in the authoritative scope.",
+    incomplete_crl_observation_evidence:
+      "Both CRL observation objects (SBOM and vulnerability) must be complete " +
+      "before attestation.",
+    upstream_not_configured:
+      "No trusted upstream is configured for verification.",
+    upstream_target_not_allowed:
+      "No trusted upstream selector allows this repository.",
+    upstream_not_applicable:
+      "This artifact's origin does not permit upstream verification.",
+    operation_already_active:
+      "An operation for this artifact is already queued or running.",
+    evidence_missing:
+      "Evidence is missing — completing it is recommended.",
+    up_to_date:
+      "Evidence is present; you may run again or re-verify if needed.",
+    tool_operations_disabled:
+      "Local tool operations are disabled in the server configuration.",
+    signing_disabled:
+      "Evidence signing/attestation is disabled in the server configuration.",
+  };
+
+  function g5ReasonCopy(code) {
+    return G5_REASON_COPY[code] || null;
+  }
+
+  var G5_GAP_STATUSES = [
+    "missing", "available", "verified", "rejected", "execution_error",
+    "not_applicable", "invalid", "stale", "mixed", "unverified",
+    "not_covered", "unknown",
+  ];
+
+  var G5_STATUS_COUNT_KEYS = [
+    "verified", "rejected", "execution_error", "unknown", "not_covered",
+    "unverified",
+  ];
+  var G5_STATUS_COUNT_UNIT =
+    "状态条目计数：external 槽、manifest 槽、当前成员行各计 1（非已验证证据身份数）";
+
+  function g5GapStatusLabel(status) {
+    var copy = {
+      missing: "Missing",
+      available: "Available",
+      verified: "Verified",
+      rejected: "Rejected",
+      execution_error: "Execution error",
+      not_applicable: "Not applicable",
+      invalid: "Invalid",
+      stale: "Stale",
+      mixed: "Mixed",
+      unverified: "Unverified",
+      not_covered: "Not covered",
+      unknown: "Unknown",
+    };
+    return copy[status] || "Unknown";
+  }
+
+  function g5GapStatusBadgeClass(status) {
+    if (status === "verified" || status === "available") return "success";
+    if (status === "rejected") return "danger";
+    if (status === "execution_error" || status === "invalid" ||
+        status === "stale" || status === "unverified" ||
+        status === "mixed") return "warning";
+    return "default";
+  }
+
+  function g5ValidStatusCounts(value) {
+    if (!value || typeof value !== "object" || Array.isArray(value)) {
+      return null;
+    }
+    var keys = Object.keys(value);
+    if (keys.length !== G5_STATUS_COUNT_KEYS.length) return null;
+    var counts = {};
+    var total = 0;
+    for (var i = 0; i < G5_STATUS_COUNT_KEYS.length; i++) {
+      var key = G5_STATUS_COUNT_KEYS[i];
+      if (!Object.prototype.hasOwnProperty.call(value, key)) return null;
+      var count = value[key];
+      if (typeof count !== "number" || !isFinite(count) ||
+          Math.floor(count) !== count || count < 0) {
+        return null;
+      }
+      counts[key] = count;
+      total += count;
+    }
+    return { counts: counts, empty: total === 0 };
+  }
+
+  function g5StatusCountsHtml(counts) {
+    var parts = [];
+    for (var i = 0; i < G5_STATUS_COUNT_KEYS.length; i++) {
+      var key = G5_STATUS_COUNT_KEYS[i];
+      if (counts[key] > 0) parts.push(String(counts[key]) + " " + key);
+    }
+    return '<span class="g5-status-counts" data-g5-status-counts="1">' +
+      escHtml(parts.join(" / ")) + "</span>" +
+      ' <span class="g5-status-counts-unit" ' +
+      'data-g5-status-counts-unit="1">' +
+      escHtml(G5_STATUS_COUNT_UNIT) + "</span>";
+  }
+
   function evidenceLevelClass(level) {
     return { L0: "default", L1: "info", L2: "info", L3: "success" }[level] || "default";
   }
@@ -235,6 +364,32 @@
       "signed": "Manifest signed; precise verification not recorded"
     };
     return copies[status] || status || "Unknown";
+  }
+
+  function g5AttestationReasonCopy(code) {
+    var copies = {
+      "signer_rejected":
+        "Signer rejected the manifest signing request.",
+      "signer_execution_error":
+        "Manifest signing could not execute.",
+      "verifier_rejected":
+        "Precise manifest verification rejected the signature.",
+      "precise_manifest_rejected":
+        "Precise manifest verification rejected the signature.",
+      "verifier_execution_error":
+        "Precise manifest verification could not execute.",
+      "precise_manifest_execution_error":
+        "Precise manifest verification could not execute.",
+      "verifier_basis_unavailable":
+        "Precise verification basis is unavailable.",
+      "attestation_stale":
+        "Manifest signature is stale for the current observations.",
+      "attestation_invalid":
+        "Manifest signature object is invalid.",
+      "manifest_object_mismatch":
+        "Manifest signature object does not match the current record."
+    };
+    return copies[code] || "Manifest signature is not current.";
   }
 
   function crlObservationSummary(crlObservation) {
@@ -682,6 +837,16 @@
     operationStatusBadgeClass: operationStatusBadgeClass,
     operationStatusLabel: operationStatusLabel,
     operationErrorCopy: operationErrorCopy,
+    G5_OPERATION_TYPES: G5_OPERATION_TYPES,
+    G5_OPERATION_LABELS: G5_OPERATION_LABELS,
+    G5_GAP_LABELS: G5_GAP_LABELS,
+    G5_GAP_STATUSES: G5_GAP_STATUSES,
+    g5ReasonCopy: g5ReasonCopy,
+    g5GapStatusLabel: g5GapStatusLabel,
+    g5GapStatusBadgeClass: g5GapStatusBadgeClass,
+    g5ValidStatusCounts: g5ValidStatusCounts,
+    g5StatusCountsHtml: g5StatusCountsHtml,
+    g5AttestationReasonCopy: g5AttestationReasonCopy,
     crlObservationSummary: crlObservationSummary,
     crlObservationAttestationLine: crlObservationAttestationLine,
     crlObservationAttestationCopy: crlObservationAttestationCopy,
