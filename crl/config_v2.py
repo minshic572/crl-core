@@ -80,9 +80,7 @@ from .adapters.v2_capability_matrix import (
 )
 from .application_identity import (
     ApplicationIdentityError,
-    normalize_application_key,
     normalize_application_reference,
-    normalize_display_name,
 )
 from .validation import (
     ERR_OPERATION_TYPE_RETIRED,
@@ -183,12 +181,6 @@ _SECRET_KEY_MARKERS = (
 
 class ConfigV2Error(ValueError):
     """A configuration v2 validation failure (stable, sanitized message)."""
-
-
-def _sanitized(exc: BaseException) -> ConfigV2Error:
-    """Wrap an internal validation error as a stable ConfigV2Error without
-    leaking arbitrary values (only the stable code is surfaced)."""
-    return ConfigV2Error("config_v2_invalid")
 
 
 def _require_str(value: Any, field: str, *, max_length: int, allow_empty: bool = False) -> str:
@@ -942,25 +934,6 @@ def _require_identifier(value: Any, field: str) -> str:
     if not _IDENTIFIER_RE.match(text):
         raise ConfigV2Error(f"config_v2.{field} has invalid characters")
     return text
-
-
-def _parse_application(raw: Any) -> ApplicationV2:
-    if not isinstance(raw, dict):
-        raise ConfigV2Error("config_v2.applications entry must be an object")
-    _validate_no_unknown_keys(raw, ("slug", "display_name"), "applications[]")
-    try:
-        slug = normalize_application_key(raw.get("slug"))
-    except ApplicationIdentityError as exc:
-        raise ConfigV2Error(
-            f"config_v2.applications[].slug {exc.code}") from None
-    try:
-        explicit_display_name = normalize_display_name(
-            raw.get("display_name"))
-    except ApplicationIdentityError as exc:
-        raise ConfigV2Error(
-            f"config_v2.applications[].display_name {exc.code}") from None
-    display_name = explicit_display_name or slug
-    return ApplicationV2(slug=slug, display_name=display_name)
 
 
 def _parse_locator(raw: Any, field: str) -> tuple[str, Any]:

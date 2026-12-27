@@ -127,15 +127,6 @@ def production_vendor_tool_factory(config) -> Callable[[str, frozenset[str]], An
     return _make
 
 
-def _subject_image_ref(subject: AuthorizedArtifactSubject) -> str:
-    """Build the ``<authority>/<repository-path>@sha256:<hex>`` image reference
-    from the canonical subject (no URL, header or credential involved)."""
-    parsed = urlsplit(subject.repository_uri)
-    authority = parsed.netloc
-    repository_path = parsed.path.lstrip("/")
-    return f"{authority}/{repository_path}@sha256:{subject.digest_hex}"
-
-
 def _subject_repository_path(subject: AuthorizedArtifactSubject) -> str:
     parsed = urlsplit(subject.repository_uri)
     return parsed.path.lstrip("/")

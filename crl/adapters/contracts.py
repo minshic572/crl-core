@@ -103,11 +103,6 @@ def _require_str(value, field_name: str, *, max_length: int) -> str:
     return value
 
 
-def _require_safe_text(value, field_name: str, *, max_length: int) -> str:
-    """Require a non-empty, bounded, control-character-free message."""
-    return _require_str(value, field_name, max_length=max_length)
-
-
 # Leak canaries for adapter-produced messages.  These never prove a message
 # is safe — they fail closed on the known shapes of credential/header/body/
 # local-path material so an adapter cannot smuggle raw exception text,

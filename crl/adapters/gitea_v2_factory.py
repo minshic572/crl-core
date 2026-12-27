@@ -69,36 +69,6 @@ def _resolve_secret(
     return value
 
 
-def _resolve_gitea_target(
-    doc: ValidatedConfigDocument, target_key: str,
-) -> tuple[TargetV2, AdapterV2]:
-    """Resolve the configured source-repository target on builtin.gitea.v1.
-
-    Raises :class:`GiteaV2AssemblyError` before any side effect.
-    """
-    if not isinstance(doc, ValidatedConfigDocument):
-        raise GiteaV2AssemblyError(
-            "gitea source sync requires a ValidatedConfigDocument")
-    if not isinstance(target_key, str) or not target_key:
-        raise GiteaV2AssemblyError("target_key must be a non-empty string")
-    target = doc.target_by_key.get(target_key)
-    if target is None:
-        raise GiteaV2AssemblyError("target key is not configured")
-    if target.kind != "source_repository" or target.source_locator is None:
-        raise GiteaV2AssemblyError(
-            "Gitea bindings require a source_repository target")
-    adapter_v2 = doc.adapter_by_id.get(target.adapter)
-    if adapter_v2 is None:
-        raise GiteaV2AssemblyError("target adapter is not configured")
-    if adapter_v2.kind != "gitea" \
-            or adapter_v2.implementation != GITEA_IMPLEMENTATION:
-        raise GiteaV2AssemblyError(
-            "target is not owned by a builtin.gitea.v1 adapter")
-    if target.adapter != adapter_v2.id:
-        raise GiteaV2AssemblyError("target adapter binding mismatch")
-    return target, adapter_v2
-
-
 def build_gitea_binding(
     doc: ValidatedConfigDocument,
     adapter_v2: AdapterV2,

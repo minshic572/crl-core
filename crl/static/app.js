@@ -5135,21 +5135,6 @@
     return null;
   }
 
-  // Phase G4 R6: stale-response identity guard.  Every panel open increments
-  // the UI generation and captures its stable target ID; every async callback
-  // that writes the global draft/DOM re-checks both before mutating, so a slow
-  // response for panel A can never overwrite panel B.
-  var _uiGeneration = 0;
-
-  function nextUiGeneration() {
-    _uiGeneration += 1;
-    return _uiGeneration;
-  }
-
-  function isCurrentGeneration(gen) {
-    return gen === _uiGeneration;
-  }
-
   // ---- Phase G4 event bindings ------------------------------------------
 
   if (adminTokenSetButton && adminTokenSetButton.addEventListener) {
@@ -5503,41 +5488,6 @@
 
   // ---- Phase G4: management / profile / override editor flows -----------
 
-  // Track an Operation: render its status immediately, then poll its fixed
-  // self link with a single bounded timer.  Returns a stop() function.
-  function trackOperation(operation, statusEl, handlers) {
-    handlers = handlers || {};
-    if (!operation || !statusEl) {
-      if (operation && handlers.onDone) handlers.onDone(operation);
-      return { stop: function () {} };
-    }
-    if (isOperationTerminal(operation.status)) {
-      statusEl.innerHTML = renderOperationStatus(operation);
-      if (handlers.onDone) handlers.onDone(operation);
-      return { stop: function () {} };
-    }
-    statusEl.innerHTML = renderOperationStatus(operation);
-    return startOperationPolling(operation.links && operation.links.self, {
-      onUpdate: function (op) {
-        statusEl.innerHTML = renderOperationStatus(op);
-      },
-      onDone: function (op) {
-        statusEl.innerHTML = renderOperationStatus(op);
-        if (handlers.onDone) handlers.onDone(op);
-      },
-      onTimeout: function () {
-        statusEl.innerHTML = renderOperationStatusUnknown(operation);
-        if (handlers.onTimeout) handlers.onTimeout();
-      },
-      onInvalid: function () {
-        // The self link is malformed — the outcome is unknown.  Surface it
-        // instead of silently stopping at queued (R8).
-        statusEl.innerHTML = renderOperationStatusUnknown(operation);
-        if (handlers.onInvalid) handlers.onInvalid();
-      },
-    });
-  }
-
   function renderOperationStatusUnknown(op) {
     var html = '<div class="operation-status"><div class="detail-card">';
     html += "<h3>Operation status unknown</h3>";
@@ -5597,28 +5547,6 @@
 
 
   var _overridePolling = null;
-
-
-
-
-
-
-  function renderRuleList(prefix, rules) {
-    if (!rules || !rules.length) {
-      return '<p class="obs-note">No rules.</p>';
-    }
-    var html = "";
-    rules.forEach(function (r) {
-      html += '<p class="mono-block break-all"><code>' + escHtml(r.id) + "</code> " +
-        badge(r.kind, "info") + " " + escHtml(r.predicateType || r.originClass || "") + "</p>";
-    });
-    return html;
-  }
-
-
-
-
-
 
   // Structured client validation for the Override form.  render and submit
   // reuse the SAME result; any error blocks submission (R9).  Additional rule

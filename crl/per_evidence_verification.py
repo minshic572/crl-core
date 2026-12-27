@@ -2084,11 +2084,6 @@ def _latest_member_record(
     return conn.execute(sql, tuple(params)).fetchone()
 
 
-def _member_identity_for_row(row: sqlite3.Row) -> str:
-    return member_identity(
-        row["producer_id"], row["predicate_type"], row["statement_sha256"])
-
-
 def _latest_evidence_record(
     conn: sqlite3.Connection, evidence_id: str,
 ) -> sqlite3.Row | None:

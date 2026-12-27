@@ -882,15 +882,6 @@ def _assign_state_matches(
     return bad_evidence is None
 
 
-def _application_slug_for_id(
-    conn: sqlite3.Connection, application_id: str,
-) -> str | None:
-    row = conn.execute(
-        "SELECT slug FROM applications WHERE id = ?", (application_id,),
-    ).fetchone()
-    return None if row is None else row["slug"]
-
-
 def _resolve_management_create(
     conn: sqlite3.Connection, target: dict[str, Any],
 ) -> tuple[dict[str, Any], str]:

@@ -1071,21 +1071,6 @@ def _write_build_artifact_marker(
     return True
 
 
-def _identity_complete(
-    provider: Any,
-    external_run_id: Any,
-    attempt: Any,
-    revision_id: Any,
-) -> bool:
-    return (
-        isinstance(provider, str) and bool(provider)
-        and isinstance(external_run_id, str) and bool(external_run_id)
-        and isinstance(attempt, int) and not isinstance(attempt, bool)
-        and attempt >= 1
-        and isinstance(revision_id, str) and bool(revision_id)
-    )
-
-
 def _record_attribution_inconsistent(
     conn: sqlite3.Connection,
     link_id: str,

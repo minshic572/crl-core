@@ -507,10 +507,6 @@ def is_sha256_hex(value: Any) -> bool:
     return isinstance(value, str) and bool(_SHA256_HEX_RE.fullmatch(value))
 
 
-def _verify_evidence_declared() -> None:
-    """Marker kept for import-closure tests."""
-
-
 # ---------------------------------------------------------------------------
 # Image ref validation
 # ---------------------------------------------------------------------------
