@@ -31,7 +31,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from .config import Config, ConfigError, load_config
+from .config import Config, ConfigError, load_startup_config
 from .config_facade import (
     BATCH_FAMILY_CONFIG_ATTRS,
     VERIFY_UPSTREAM_WORKER_CONFIG_ATTRS,
@@ -5527,56 +5527,6 @@ class Worker:
 # ---------------------------------------------------------------------------
 
 
-_MAX_STARTUP_CONFIG_BYTES = 134217728
-
-
-def _load_startup_config(path: str | None) -> tuple[Any, str, dict[str, Any]]:
-    """Read the config file exactly once, bounded, and classify it.
-
-    Returns ``(config, raw_config_sha256, raw_document)`` where ``config`` is
-    either the legacy :class:`~crl.config.Config` or an immutable
-    :class:`~crl.config_v2.ValidatedConfigDocument`, and ``raw_document`` is
-    the same parsed JSON object the classification consumed.  Every consumer
-    (API, Worker, mounted ``/scope`` console) shares this one read; none
-    re-reads or re-validates.  The SHA-256 is over exactly the bytes read and
-    is the DSR-2 bootstrap raw-config witness for configuration v2 documents.
-    """
-    from .config_v2 import (
-        ConfigV2Error,
-        detect_config_version,
-        validate_and_build_config_v2,
-    )
-
-    if path is None:
-        path = os.environ.get("CRL_CONFIG", "config.json")
-    try:
-        with open(path, "rb") as fh:
-            data = fh.read(_MAX_STARTUP_CONFIG_BYTES + 1)
-    except OSError:
-        raise ConfigError("config file not found or unreadable") from None
-    if len(data) > _MAX_STARTUP_CONFIG_BYTES:
-        raise ConfigError("config file exceeds the startup size bound")
-    raw_sha = hashlib.sha256(data).hexdigest()
-    try:
-        text = data.decode("utf-8")
-        raw = json.loads(text)
-    except (UnicodeDecodeError, ValueError):
-        raise ConfigError("config is not valid UTF-8 JSON") from None
-    try:
-        kind = detect_config_version(raw)
-    except ConfigV2Error as exc:
-        raise ConfigError(str(exc)) from None
-    if kind == "v2":
-        try:
-            doc = validate_and_build_config_v2(raw)
-        except ConfigV2Error as exc:
-            raise ConfigError(str(exc)) from None
-        return doc, raw_sha, raw
-    from .config import Config
-
-    return Config.from_raw_document(path, raw), raw_sha, raw
-
-
 class _V2WorkerConfig:
     """crl-core v2 Worker runtime facade.
 
@@ -5929,7 +5879,7 @@ def main() -> None:
 
     # Load config with the shared single-read auto-classification seam.
     try:
-        loaded, raw_sha, raw_document = _load_startup_config(args.config)
+        loaded, raw_sha, raw_document = load_startup_config(args.config)
     except ConfigError as exc:
         print(json.dumps({"error": "config_error",
                           "message": str(exc)}), file=sys.stderr)

@@ -65,7 +65,7 @@ from urllib.parse import parse_qs
 from urllib.parse import unquote
 from urllib.parse import urlsplit
 
-from .config import Config, ConfigError, load_config
+from .config import Config, ConfigError, load_startup_config
 from .config_facade import (
     ConfigFacadeIncomplete,
     READ_ONLY_BATCH_CONFIG_ATTRS,
@@ -5930,8 +5930,7 @@ def main() -> None:
     args = parser.parse_args()
 
     try:
-        from .worker import _load_startup_config
-        loaded, _raw_sha, raw_document = _load_startup_config(args.config)
+        loaded, _raw_sha, raw_document = load_startup_config(args.config)
     except (ConfigError, ConfigV2Error) as exc:
         print(f"CONFIG ERROR: {exc}", file=sys.stderr)
         sys.exit(1)

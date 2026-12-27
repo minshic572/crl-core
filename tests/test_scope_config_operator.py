@@ -3049,7 +3049,7 @@ class ScopeConfigOnceTests(unittest.TestCase):
     """SCOPE-CE-CONFIG-ONCE: the console uses the startup raw document."""
 
     def test_console_uses_startup_raw_document_after_file_replacement(self):
-        from crl.worker import _load_startup_config
+        from crl.config import load_startup_config
         from crl.api import _load_static_files, create_server
         from tests.test_api import TestConfig
 
@@ -3061,7 +3061,7 @@ class ScopeConfigOnceTests(unittest.TestCase):
             **dict(raw_a.get("runtime", {})), "data_dir": tmp.name}
         with open(path, "w", encoding="utf-8") as handle:
             _jsonmod.dump(raw_a, handle)
-        doc_a, _sha, raw_loaded = _load_startup_config(path)
+        doc_a, _sha, raw_loaded = load_startup_config(path)
         runtime = build_runtime(
             doc=doc_a, base_raw=raw_loaded,
             resolver=DictSecretResolver({}),

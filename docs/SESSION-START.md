@@ -39,6 +39,7 @@ crl-core 是 CyberResilienceLaboratory（CRL）的**最小核心**实现：多�
 
 | 任务 | 追加阅读 |
 | --- | --- |
+| 跨模块变更或并行开发 | [架构与代码归属](ARCHITECTURE.md#41-四个模块与代码归属)、§4.2 合同与协作 |
 | 改产品范围或公共 API | `PRODUCT-SCOPE.md`、`CORE-DOMAIN-MODEL.md` |
 | 改 Provider、网络、Adapter/Capability | `README.md` 的配置与运行身份、相关 Provider 设计 |
 | 改 Migration/Worker/高风险闭环 | 当前详细合同、`AGENTS.md` 的测试规则 |

@@ -220,13 +220,11 @@ def _deps(path: str, repo_root: str = _REPO_ROOT) -> set[str]:
                 # candidate so a newly reachable submodule cannot escape the
                 # closure; ``_resolve`` truncates to the longest real prefix.
                 for alias in node.names:
-                    if alias.name != "*":
-                        out.add(".".join(prefix + [alias.name]))
+                    out.add(".".join(prefix + [alias.name]))
             elif node.module and node.module.startswith("crl"):
                 out.add(node.module)
                 for alias in node.names:
-                    if alias.name != "*":
-                        out.add(node.module + "." + alias.name)
+                    out.add(node.module + "." + alias.name)
         elif isinstance(node, ast.Import):
             for alias in node.names:
                 if alias.name.startswith("crl"):
@@ -266,6 +264,86 @@ def _closure_from(
 
 def compute_closure() -> set[str]:
     return _closure_from(_module_index(), _ROOTS)
+
+
+_API_MODULES = frozenset({
+    "crl.assessment.http",
+    "crl.scope_config_operator",
+    "crl.scope_config_inventory",
+    "crl.scope_config_pages",
+    "crl.scope_config_render",
+})
+_WORKER_MODULES = frozenset({
+    "crl.github_source_sync",
+    "crl.operations.dispatch_client",
+    "crl.operations.signer_client",
+    "crl.operations.tool_handlers",
+    "crl.operations.trusted_build_result",
+    "crl.operations.upstream_verifier",
+})
+
+
+def _owner(module: str) -> str:
+    root = module.split(".", 2)[:2]
+    name = ".".join(root)
+    if name == "crl.api" or name.startswith("crl.api_") or module in _API_MODULES:
+        return "API"
+    if name == "crl.worker" or name.startswith("crl.worker_") or module in _WORKER_MODULES:
+        return "Worker"
+    return "Core"
+
+
+def _boundary_violations(
+    mods: dict[str, str], repo_root: str = _REPO_ROOT,
+) -> set[tuple[str, str]]:
+    violations = set()
+    for source, path in mods.items():
+        for dependency in _deps(path, repo_root):
+            if dependency.startswith("crl.") and dependency.endswith(".*"):
+                violations.add((source, dependency))
+                continue
+            target = _resolve(dependency, mods)
+            if target and _owner(target) not in ("Core", _owner(source)):
+                violations.add((source, target))
+    return violations
+
+
+class ModuleBoundaryTests(unittest.TestCase):
+    def test_production_dependencies(self) -> None:
+        self.assertEqual(_boundary_violations(_module_index()), set())
+
+    def test_boundary_controls(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = os.path.join(tmp, "crl")
+            os.makedirs(os.path.join(root, "assessment"))
+            os.makedirs(os.path.join(root, "operations"))
+            for name, code in {
+                "__init__.py": "",
+                "api.py": "def start():\n    from .worker import run\n",
+                "worker.py": "from crl import api_validation as helpers\n",
+                "api_validation.py": "from . import config\n",
+                "api_star.py": "from crl import *\n",
+                "worker_star.py": "from . import *\n",
+                "operations/__init__.py": '__all__ = ["tool_handlers"]\n',
+                "operations/tool_handlers.py": "",
+                "api_tools.py": "from .operations import *\n",
+                "config.py": "import crl.worker_runtime as runtime\n",
+                "worker_runtime.py": "import crl.config\n",
+                "assessment/__init__.py": "",
+                "assessment/http.py": "from .. import api_validation\n",
+                "assessment/state.py": "from . import http\n",
+            }.items():
+                with open(os.path.join(root, name), "w", encoding="utf-8") as handle:
+                    handle.write(code)
+            self.assertEqual(_boundary_violations(_module_index(root), tmp), {
+                ("crl.api", "crl.worker"),
+                ("crl.api_star", "crl.*"),
+                ("crl.worker_star", "crl.*"),
+                ("crl.api_tools", "crl.operations.*"),
+                ("crl.worker", "crl.api_validation"),
+                ("crl.config", "crl.worker_runtime"),
+                ("crl.assessment.state", "crl.assessment.http"),
+            })
 
 
 class ImportClosureTests(unittest.TestCase):

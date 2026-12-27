@@ -33,7 +33,7 @@ Evidence（原始内容对象 + EvidenceRecord 索引）
 受控补全（Tier 2：显式 Operation，由 Worker 执行 Syft/Trivy/Signer/Verifier）
         │
         ▼
-只读 API / UI（以及未来的只读 Assessment 投影）
+ArtifactAssessment 只读投影 → API → Web UI / 下游消费者
 ```
 
 ## 3. 核心不变量
@@ -70,7 +70,8 @@ Evidence（原始内容对象 + EvidenceRecord 索引）
 | `crl/worker_results.py` | Worker 纯结果/失败载荷清洗与有界编码辅助（自 `worker.py` 提取） |
 | `crl/worker_runtime.py` | Worker Origin 权威、环境 Secret 解析与文件锁辅助（自 `worker.py` 提取） |
 | `crl/worker_terminal.py` | Worker 终态事务内记录写入辅助（自 `_execute` 提取，保持顺序与 SQL） |
-| `crl/operations/` | 队列、资格/计划、CRL Observation Manifest、Signer/Verifier 客户端等 |
+| `crl/operations/` | 队列、CRL Observation Manifest、Signer/Verifier 客户端等 |
+| `crl/assessment/` | ArtifactAssessment 只读投影、补全建议、批量摘要与 HTTP 接入 |
 | `crl/collectors/` | Gitea/Harbor/OCI 的采集、解析与命名解析 |
 | `crl/adapters/` | Adapter/Capability 合同与装配 |
 | `crl/evidence_importer.py`、`crl/normalized_imports.py` | 证据与源码/构建投影导入、关联写入 |
@@ -80,6 +81,38 @@ Evidence（原始内容对象 + EvidenceRecord 索引）
 | `migrations/` | 顺序、带校验和的 SQLite 基线 Migration |
 | `trust-services/` | 本地/示例 Signer 与 Verifier 服务（不是核心正确性的隐式依赖） |
 | `tests/` | 脱敏 Fixture、假 HTTP/OCI 服务与回归测试 |
+
+### 4.1 四个模块与代码归属
+
+按职责划分，沿用现有目录和进程。下表按路径匹配，路径相对于 `crl/`。归属表示修改时由哪一侧牵头，不授予运行权限。
+
+| 模块 | 负责的文件 | 责任与依赖 |
+| --- | --- | --- |
+| Web UI | `static/` | 展示、导航、确认及请求生命周期。通过 HTTP 消费 API，不能据展示状态自行授权 |
+| API | `api.py`、`api_*.py`、`assessment/http.py`、`scope_config_{operator,inventory,pages,render}.py` | 路由、身份与输入校验、只读查询、入队和静态资源发布。可导入 Core |
+| Worker | `worker.py`、`worker_*.py`、`github_source_sync.py`、`operations/{dispatch_client,signer_client,tool_handlers,trusted_build_result,upstream_verifier}.py` | 认领、租约、执行、执行前复核和终态事务。可导入 Core |
+| Core | 其余生产 Python 模块及仓库根目录的 `migrations/` | 领域规则及共享基础设施，包括配置、存储、队列、适配器和读模型。不能反向导入 API 或 Worker |
+
+API 与 Worker 不互相导入，跨进程通过 Operation 和持久化事实协作。Core 是代码归属，不是独立服务。按调用点区分以下共享能力。
+
+- `assessment/` 只有 `http.py` 属于 API。证据判定、动作资格、批量摘要和分页都由 Core 维护。Web UI 与下游消费者共用 B2 合同。
+- `operations/queue.py` 和批量协调器由两端使用。API 创建请求、读取状态和受理取消，Worker 执行调度与终态写入。共用模块不表示 API 可以执行任务。
+- `scope_config_session.py` 的会话类型也由采集器使用。`/scope` 的服务端页面归 API，受限的只读 Provider 请求沿用 §3。范围写入只由 Worker 完成。
+- v1 兼容路径仍由 API 进程启动后台同步线程。它独立于 HTTP 请求处理，不能据此扩展 v2 请求线程的能力。
+
+### 4.2 跨模块合同与协作
+
+| 变更面 | 权威来源与实现入口 | 需一起核对 |
+| --- | --- | --- |
+| HTTP 与展示 | [Assessment API](ARTIFACT-ASSESSMENT-API.md)、[B2 合同](contracts/artifact-assessment/b2-final-contract.json)、`api.py` 路由与静态资源清单 | API 与 Web UI 核对字段、错误、分页、兼容性和资源路径 |
+| Operation | `operations/queue.py` 的 `create_operation`、`claim_next`、`finish_operation` 及 `worker.py` 执行分派 | API、Core 与 Worker 核对类型、目标、幂等、租约及终态 |
+| 补全 | `assessment/actions.py`、`operation_eligibility.py`、`artifact_evidence_batch_planner.py` | 区分单制品建议、兼容参数和批量计划。变更共同规则时用同一场景检查各自语义，保留执行时校验 |
+| 配置 | `config.load_startup_config`、`config_v2.py`、`config_facade.py` | 两个进程各在启动时读取一次。修改配置字段要检查两端配置视图和消费清单 |
+| 数据与身份 | [领域模型](../CORE-DOMAIN-MODEL.md)、`migrations/`、`database.py`、`scope_repositories.py` | Core 与读写双方核对稳定身份、授权、事务及历史兼容 |
+
+并行开发时按表分配文件。涉及共享文件或合同，先在任务中列明变更字段、调用方与回归用例，由一人合并共享改动，消费方分别验证。模块内重构无需协调无关模块。新增跨边界调用使用明确的公共入口，避免直接依赖其他模块的私有实现。
+
+运行 `python3.11 -m unittest tests.test_import_closure.ModuleBoundaryTests` 可检查 Python 静态导入，包括函数内导入。项目内部禁止通配符导入，避免隐藏跨模块依赖。新增模块先确定归属，更新本表和测试中相应的路径规则。动态导入、运行时副作用与浏览器行为不在此检查范围内，分别通过评审、行为测试和 HTTP 合同测试验证。
 
 ## 5. 验证与信任模型
 
