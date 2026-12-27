@@ -69,10 +69,18 @@ HTTP 仅允许字面 loopback（`127.0.0.1` / `::1`），固定服务 path 前�
 示例：`config.v2.developer-alpha.example.json` 给出 `operations` 的**关闭态**，
 `config.v2.operations.example.json` 给出**开启态**（工具/端点/verifier）。
 
-`verify-artifact` 属 legacy 固定策略路径：API/Worker/planner 仍保留兼容与历史
-`verification_records`（`fixed-policy`）读取，但 Evidence completion UI 已不展示该入口，
-Trust 页面仅把 `fixed-policy` 记录标注为 legacy 历史；当前证据可信判断使用逐证据
+**配置断代（legacy fixed-policy 退役，2026-12-27）**：v1 与 v2 配置格式继续支持，但两版
+`allowed_operation_types` 均不再接受 `verify-artifact` 与 `sign-evidence`；旧配置若仍
+包含任一退役类型，加载时 fail-closed，返回稳定错误 `operation_type_retired`（仅固定
+类型名，不回显 Secret/路径/配置），不做 parse-ignore。迁移时从旧配置删除这两个类型
+（v1 仅含退役类型时可移除整个 `operations` 块）。`verify-evidence`、`attest-crl-observation`、
+`verify-upstream` 与 vendor-signature 路径不变；`verify-artifact`/`sign-evidence` 请求现在
+返回 `410 operation_type_retired`，不执行、不落库、不重放历史幂等键。历史 fixed-policy
+验证/签名/Link/Build/Origin/Operation/Event/Batch 只读保留；当前逐证据可信判断使用
 `verify-evidence`（见 `docs/PER-EVIDENCE-READ-MODEL-PROVENANCE.md` 与 Artifacts 面板）。
+Policy UI 与 `/api/v1/policy/decisions` 调用已移除；旧 `/api/v1/policy/*` 保持 404/405。
+兼容与切流前置细节见 `docs/COMPATIBILITY.md`、`docs/LEGACY-COMPATIBILITY.md`、
+`docs/LEGACY-RETIREMENT.md` 与 `docs/TIER2-COMPLETION-LOCAL-RUNBOOK.md`。
 
 #### `applications`（Application 逻辑分组）
 
@@ -132,8 +140,10 @@ scope 内**的 Artifact 可选，但上游配置**不是**授权条件——授�
 - `PRODUCT-SCOPE.md` / `CORE-DOMAIN-MODEL.md`：产品与领域合同。
 - `docs/ARCHITECTURE.md`：公开架构概览与核心不变量。
 - `docs/TERMINOLOGY.md`：公开术语表与读面口径说明。
-- `docs/LEGACY-COMPATIBILITY.md`：当前主路径与 legacy 兼容面的边界。
+- `docs/LEGACY-COMPATIBILITY.md`：当前主路径与 legacy 兼容面的边界（已链接正式退役记录）。
+- `docs/LEGACY-RETIREMENT.md`：legacy `verify-artifact` / fixed-policy 正式退役记录（Phase 2 实现已按冻结合同落地）。
 - `docs/COMPATIBILITY.md`：Schema、API、配置、Capability 与错误码的版本兼容规则。
+- `docs/ARTIFACT-ASSESSMENT-API.md`：ArtifactAssessment 稳定、版本化只读下游消费接口。
 - `docs/RELEASE.md`：发布制品 SBOM、Provenance、签名与可复核 Digest 流程。
 - `PER-EVIDENCE-READ-MODEL-PROVENANCE.md`：逐证据读模型字段归属与 golden 基线。
 - `docs/TIER2-COMPLETION-LOCAL-RUNBOOK.md`：本地 Tier 2 补全运行手册。

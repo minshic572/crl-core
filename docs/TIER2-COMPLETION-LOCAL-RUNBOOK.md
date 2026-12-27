@@ -22,9 +22,18 @@ Signer、Verifier 服务。配置 v2 的 `operations` 块默认全关；因此�
 | `generate-artifact-sbom` | `syft` CLI（Worker 主机） |
 | `scan-artifact-vulnerabilities` | `trivy` CLI + Trivy Server（`operations.tool.trivy_server_url`） |
 | `attest-crl-observation` | Signer 服务（`operations.signing.signer_url`，需 `signing.enabled=true`） |
-| `verify-artifact` | Verifier 服务（`operations.verifier.verifier_url`）；legacy 固定策略兼容，UI 已不展示，新流程使用 `verify-evidence` |
+| `verify-evidence` | Verifier 服务（`operations.verifier.verifier_url`；逐证据 external bundle / signed manifest 验证） |
 | `verify-upstream` | ≥1 条 `operations.trusted_upstreams`（无本地服务） |
 | `complete-artifact-evidence-batch` | `artifact_evidence_batches.enabled=true` + 上述子操作可用 |
+
+> Legacy 退役（2026-12-27，Phase 2）：`verify-artifact` 与 `sign-evidence` 已从有效类型集合
+> 移除；旧配置含它们会 fail-closed（`operation_type_retired`）。API 对这两个类型返回
+> `410 operation_type_retired`，Worker/queue/planner/CLI/importer 不再写 fixed-policy。
+> legacy discovery 只做原始发现/导入（新 Evidence 为 `discovered_unverified`）；CLI
+> `--verify-only` 以 `evidence_verify_only_retired` 非零退出且零副作用；含旧验证声明的
+> importer 载荷整包 `legacy_verification_retired` 零写；历史记录只读保留。旧 Verifier
+> `/v1/verify` 兼容窗口内冻结但产品调用为零；逐证据验证与 attest 仍走 Verifier
+> `/v1/verify-evidence`。
 
 ## 2. 组件与端点（本地默认）
 
@@ -90,7 +99,7 @@ image-vulnerability / evidence-manifest 四件套。
 "operations": {
   "allowed_operation_types": [
     "generate-artifact-sbom", "scan-artifact-vulnerabilities",
-    "attest-crl-observation", "verify-artifact", "verify-upstream",
+    "attest-crl-observation", "verify-evidence", "verify-upstream",
     "complete-artifact-evidence-batch"
   ],
   "allow_tool_operations": true,
@@ -147,13 +156,39 @@ trivy/syft 子进程会被错误地送入代理。
    - `generate-artifact-sbom` / `scan-artifact-vulnerabilities` →
      `crlSbomObservation` / `crlVulnerabilityObservation` 变 `available`；
    - `attest-crl-observation` → 签名并推送 CRL 观测清单 attestation；
-   - `verify-artifact`（legacy 固定策略）→ `artifactVerification` 变 `verified`；UI 已不再
-     展示该入口，当前流程使用逐证据 `verify-evidence`；
+   - `verify-evidence` → 显式逐证据验证（external bundle 或 signed
+     `crl-observation-manifest`），结果写入 `evidence_verification_records`，是当前逐证据
+     验证权威；legacy `verify-artifact`/`sign-evidence` 请求返回 `410 operation_type_retired`；
    - `verify-upstream`（POST 必须显式提交非空 `repositoryPath`）→
      `upstreamOriginVerification` 变 `verified`，`originClass` 变 `upstream-mirrored`。
 4. 批量：`POST /api/v1/artifact-evidence-batches/preview` 取 `planDigest`，
    再 `POST /api/v1/artifact-evidence-batches`（`Idempotency-Key`），
-   批状态应收敛到 `succeeded`。
+   批状态应收敛到 `succeeded`。新 planner schema v2 只生成受支持子步骤（SBOM/漏洞扫描/
+   attest，refresh 为三段）；不再生成 `verify-artifact` step/key；携带旧 plan digest 的新建
+   请求返回 `409 batch_plan_changed` 零写；历史终态 Batch 只读/同键读保持。
+
+## 8.1 切流前置（legacy fixed-policy 退役）
+
+切流前先**停止并隔离全部旧 API/Worker/CLI/后台写者**（确认无进程仍在写队列/Operation/
+Batch），然后只对数据库做**只读**检查；任一计数非零则不切流，先按旧版本/明确运维流程处理
+并重新检查，隔离保持到切流完成：
+
+```sql
+-- 1) 退役 Operation 必须零 queued/running
+SELECT COUNT(*) FROM operations
+WHERE operation_type IN ('verify-artifact', 'sign-evidence')
+  AND status IN ('queued', 'running');
+
+-- 2) legacy Batch 必须零活跃/可继续/未物化（含零 Step 父 Batch）；
+--    终态历史 Batch（succeeded/completed_with_failures/blocked/cancelled/failed）允许保留
+SELECT COUNT(*) FROM artifact_evidence_batches
+WHERE status IN ('queued', 'planning', 'running', 'cancelling');
+```
+
+检查通过后再重写 v1/v2 配置（删除 `verify-artifact`/`sign-evidence`，否则加载 fail-closed
+`operation_type_retired`）并部署新版本。新版本不提供退役 Operation/Batch 的 drain、sweep、
+cancel、stale 或活动 Batch 重算机制。Policy UI 已移除；旧 `/api/v1/policy/*` 保持 404/405；
+历史 fixed-policy/签名/Operation/Event/Batch 只读保留。
 
 ## 9. 约束与注意
 

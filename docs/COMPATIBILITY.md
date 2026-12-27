@@ -32,11 +32,32 @@
   由 Worker 完成（`/scope` 的只读 Provider inventory/resolve 为具名有界例外）。
 - 已退役或未接线的遗留路由返回稳定的 404/405，不得被解释为新接口成功（见
   `docs/LEGACY-COMPATIBILITY.md`）。
+- **Operation 生命周期退役例外（同一 `/api/v1` 前缀）**：`verify-artifact` 与
+  `sign-evidence` 已退役。`POST /api/v1/operations` 在认证、Content-Type、大小限制、
+  JSON 对象与 `operationType` 基础格式校验通过后，对这两个类型在 v1/v2 与全局 operations
+  开启/关闭态一律返回 `410`，错误码固定为 `operation_type_retired`、message 固定指向
+  `verify-evidence`，不回显输入、不读取 target/scope/业务配置/幂等存储，不创建
+  Operation/Event/Verification/对象，不重放历史幂等响应。非退役类型在全局 operations
+  关闭时仍为 `503 operations_disabled`；v2 管理 Operation 独立豁免保持；未知/畸形后续
+  target 字段按既有后置校验返回 `400`。历史终态 legacy Operation/Event 只读保留，内部
+  队列创建入口独立拒绝退役类型并零写入。
+- **v1 关闭态 gate 顺序变化（具名兼容差异）**：v1 下 `POST /api/v1/operations` 不再在
+  请求框架校验之前提前返回 `503 operations_disabled`；缺少/错误 Admin Token、错误
+  Content-Type、超大请求体、坏 JSON 与基础 `operationType` 格式错误现在保持框架原码
+  （401/403/415/413/400），合法非退役请求才落 `503 operations_disabled`，合法退役请求
+  一律先落 `410 operation_type_retired`。
 
 ## 4. 配置（v1 与 v2）
 
 - `config_version: 2` 是主路径；无 `config_version` 的 v1 文档保留既有兼容语义，不新增
   能力。
+- **v1/v2 配置断代（2026-12-27）**：两版配置格式继续支持，但有效 Operation 类型集合均
+  移除 `verify-artifact` 与 `sign-evidence`；任一旧配置仍列出这两个类型时 fail-closed，
+  稳定错误 `operation_type_retired`（固定类型名，无 Secret/路径/配置回显），不做
+  parse-ignore。迁移须从旧配置删除退役类型（v1 仅含退役类型时移除对应项或整个
+  `operations` 块）。合法配置保留原有依赖校验：如 `verify-evidence` 仍需
+  `verifier.verifier_url`，`attest-crl-observation` 仍需 `signing.enabled=true`；不再仅
+  因退役类型要求 verifier/signer token 或 URL。示例配置与测试夹具已同步重写。
 - v2 文档校验是严格白名单校验：未知键、非法 Origin/URL/枚举/凭据形态 fail-closed；
   `operations` 缺省时 Tier 2 能力默认关闭。
 - 配置文档只承载非秘密结构；凭据通过 `bearer_env` / `basic_env` / `none` 与固定环境选择器
@@ -59,4 +80,25 @@
   伪装为成功或“零发现”。
 - 下游只依赖 `/api/v1` 只读 API/稳定文档，不读取 SQLite 或对象存储内部布局。
 - legacy `verify-artifact`/fixed-policy、v1 配置/同步、`.att`/`.sig` fallback 等兼容面的
-  退役条件与边界见 `docs/LEGACY-COMPATIBILITY.md`；在明确的新版本边界前保持可读兼容。
+  退役条件与边界见 `docs/LEGACY-COMPATIBILITY.md` 与 `docs/LEGACY-RETIREMENT.md`；在明确
+  的新版本边界前保持可读兼容。Phase 2 已停止 `verify-artifact`/`sign-evidence` 新请求与
+  全部 fixed-policy 新写入：新原始 Evidence 为 `discovered_unverified`，含旧验证声明的
+  importer 包在任何首次副作用前以 `legacy_verification_retired` 整包拒绝，历史
+  fixed-policy/签名/Link/Build/Origin 记录只读保留，`verify-evidence` 仍是当前逐证据
+  权威；planner schema v2 不再产生 legacy step，新创建携带旧 plan digest 返回
+  `409 batch_plan_changed`，历史终态 Batch 只读。
+
+## 7. ArtifactAssessment 版本化只读接口
+
+- `b1-artifact-assessment-v1` 保持有效；`b2-artifact-assessment-v1` 是当前稳定下游消费
+  合同（声明兼容扩展：`actions.items`、证据分页与批量摘要）。版本关系与消费边界见
+  `docs/ARTIFACT-ASSESSMENT-API.md`。
+- Assessment 只读：`GET|HEAD /api/v1/artifacts/{artifactId}/assessment` 与
+  `/api/v1/artifact-assessment-summaries` 不创建 Operation、不触发扫描/签名/验证/补全，
+  不承担部署放行责任。
+- 同版本内响应键集/枚举/排序/分页/错误语义封闭稳定；新增字段、动作或改变语义须声明新的
+  命名合同版本并保留旧版本读取断言；破坏性传输变更另升 API 前缀。
+- Assessment **不包含 Policy/Trust 结论或 `policyDigest`**（2026-12-27 用户决议）；下游
+  不得从 `gaps`/`actions`/`legacy` 推断 Policy 接受或部署授权。
+- 历史 `fixed-policy` / `verify-artifact` 记录只读保留并标注 legacy，不作为当前逐证据
+  信任依据；Phase 2 退役实现与阶段见 `docs/LEGACY-RETIREMENT.md`。

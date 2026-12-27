@@ -1,0 +1,98 @@
+# ArtifactAssessment 只读下游消费接口
+
+状态：P1 §3.3 收口文档（2026-12-27）；当前稳定合同版本 `b2-artifact-assessment-v1`，基于
+`b1-artifact-assessment-v1` 的声明兼容扩展。实现与资产边界以
+`docs/contracts/artifact-assessment/` 与 `docs/COMPATIBILITY.md` 为准。
+
+## 1. 定位与责任边界
+
+ArtifactAssessment 是面向单制品的**只读派生投影**，用于下游系统、CLI 与 UI 消费统一的事实、
+缺口、来源与动作建议：
+
+- 只读：`GET`/`HEAD`，不创建 Operation，不触发扫描、签名、验证、补全或外部网络调用；
+- 不承担部署放行、Admission、Promotion 或 Registry Enforcement 职责；
+- 不产生新的证据或验证权威；逐证据验证事实仍只来自 `verify-evidence` 记录；
+- 不输出单一“可信评分”或 Policy/Trust 结论（见 §3）。
+
+## 2. 稳定端点
+
+| 端点 | 方法 | 用途 |
+| --- | --- | --- |
+| `/api/v1/artifacts/{artifactId}/assessment` | `GET`、`HEAD` | 单制品 Assessment 详情；证据集合按页返回 |
+| `/api/v1/artifact-assessment-summaries` | `GET`、`HEAD` | 1–20 个制品的批量只读摘要 |
+
+详情查询参数与分页：
+
+- 仅接受 `evidenceLimit`（规范十进制 1–100，默认 50）与 `evidenceCursor`；
+- 后续游标只经响应头 `X-Assessment-Evidence-Next-Cursor` 返回；最后一页不发该响应头，
+  游标不进入响应体；
+- 客户端不得构造、解析或持久化游标；仅将其原样用于同源详情 `GET` 的 `evidenceCursor`
+  查询参数；不得放入页面地址、深链、history、DOM、存储、日志或错误输出；
+- 下游应把 `evidence.items` 视为有界页，把 `candidateCount`、六类 `counts` 与
+  `evidence.truncated` 视为逻辑全集/计数，不以分页切片改写计数；
+- 批量端点只接受 `artifactId` 原始参数 1–20 次；去重后按 ID 升序返回可用项与不可用项的
+  封闭联合，不按 `scope` 过滤。
+
+错误响应固定为 `{"error":{"code","message","requestId"}}`，稳定错误码、状态与消息映射以
+`docs/contracts/artifact-assessment/b2-final-contract.json`、`error.json` 与 B2 集成为准；
+失败不返回部分 Assessment 或部分分页。
+
+## 3. Policy / Trust 边界（已接受）
+
+用户已于 2026-12-27 明确接受：**Assessment 不包含 Policy/Trust 结论，也不把 `policyDigest`
+作为 Assessment 字段或独立维度**。
+
+- `policyDecision`、`policyResult`、`trustDecision`、`trusted`、`policyDigest` 等不得被
+  消费方从 Assessment 推断，也不得要求 API 追加为 B2 字段；
+- `gaps`/`manifest`/`legacy`/`actions` 只表达可观察证据/缺口/历史标记与动作资格，不是
+  Policy 接受或部署授权；
+- 需要 Policy/Trust 结论的下游必须使用各自独立、显式合同的 Policy/Trust 读取面；
+- 历史 fixed-policy Trust 记录只读保留并在 `legacy` 边界下作为历史事实，不能被当作当前
+  逐证据验证结论；其退役流程见 `docs/LEGACY-RETIREMENT.md`。
+
+## 4. 投影维度
+
+当前合同以以下独立维度表达事实，不合并为单一分数：
+
+- `artifactId`、`repositoryUri`、`digest`、`evaluatedAt`、`scope`：身份、范围与评估时间；
+- `evidence`：逐证据状态、来源、计数与时间；`unknown` ≠ `absent`；
+- `manifest`、`members`：CRL 观测 Manifest/成员状态；Manifest 签名有效不自动推导成员验证；
+- `observations`：CRL SBOM/漏洞观测可用性；
+- `gaps`：evidence(sbom/vuln)、manifest、upstream、vendor 缺口；
+- `origins`：来源组状态与可追溯引用；
+- `legacy`：历史标记，不进入当前状态/计数/动作；
+- `actions`：B2/C 固定四动作 `generate-artifact-sbom`、
+  `scan-artifact-vulnerabilities`、`attest-crl-observation`、`verify-upstream`，字段闭集
+  `actionType/qualified/suggested/fillable/cause/inFlight`；动作只是建议/资格投影，实际
+  写入仍由 Tier 2 显式 Operation 门控。`verify-artifact` 不进入新动作。
+
+## 5. 合同版本与兼容规则
+
+| 合同版本 | 状态 | 说明 |
+| --- | --- | --- |
+| `b1-artifact-assessment-v1` | 保持有效 | 基础详情合同；不与 `b2` 静默互相重解释 |
+| `b2-artifact-assessment-v1` | **当前稳定消费版本** | 声明兼容扩展：`actions.items`、证据分页、批量摘要（引用 C/D 合同） |
+
+- 下游必须按命名合同版本消费，并以 `docs/contracts/artifact-assessment/` 下冻结 schema/
+  示例/错误资产作为形状校验来源；
+- 在同一命名版本内，响应键集、枚举、排序、计数口径、分页头与错误语义保持封闭稳定；
+  不允许静默新增字段、改变历史字段含义或放宽拒绝规则；
+- 兼容扩展必须声明新的命名合同版本（例如后续 `b3-artifact-assessment-v1`），明确继承
+  关系、旧版本读取断言不回归，并以新增而非重解释的方式发布；本版新增不改变 `/api/v1`
+  前缀；
+- 破坏性传输/路径变更需新 API 前缀或独立版本边界，并保留历史读取能力；
+- 旧版本合同资产、旧 HTTP 基线、旧 golden 与历史数据不因新版本发布而删除或改写；
+- 弃用必须先在公开文档中给出替代合同版本与迁移说明，并保留兼容窗口；不得静默移除；
+- `/api/v1` 其余端点与 Operation 兼容规则见 `docs/COMPATIBILITY.md`；legacy 退役不改变
+  Assessment 的只读与不承担放行责任的边界。
+
+## 6. 验收与下游使用建议
+
+下游可依赖本文件、B2 冻结合同资产和 `docs/COMPATIBILITY.md`；不应读取 SQLite、对象存储
+布局或前端派生状态作为接口。验收至少覆盖：
+
+- 详情/批量端点只读零写入、分页游标仅经同源续页查询参数传输、越界/409/非法游标错误稳定；
+- 逐证据/成员/Manifest/缺口/来源状态与 `evaluatedAt` 直接来自 B2 投影，客户端不重算；
+- 四动作闭集、旧 `verify-artifact` 不出现、`legacy` 不改变当前计数；
+- 同版本封闭 schema 正反例及新版本兼容扩展保留旧版本断言的回归；
+- 不将 gaps/actions/legacy 解释为 Policy/部署授权。
