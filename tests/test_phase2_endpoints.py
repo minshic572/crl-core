@@ -494,7 +494,7 @@ class ExtractVulnerabilitiesTestCase(unittest.TestCase):
     """Unit-test _extract_vulnerabilities directly (no server)."""
 
     def _extract(self, statement: dict) -> list[dict]:
-        from crl.api import _extract_vulnerabilities
+        from crl.api_presentation import _extract_vulnerabilities
         return _extract_vulnerabilities(
             statement,
             producer_id="crl/trivy",
@@ -714,7 +714,7 @@ class ExtractVulnerabilitiesTestCase(unittest.TestCase):
                 ]},
             ],
         }
-        from crl.api import _extract_vulnerabilities
+        from crl.api_presentation import _extract_vulnerabilities
         vulns = _extract_vulnerabilities(
             raw, "crl-observation", "trivy", "0.72.0",
             "2026-08-02T00:00:00Z", discovery_method="crl_observation",
@@ -729,7 +729,7 @@ class ExtractVulnerabilitiesTestCase(unittest.TestCase):
 
     def test_crl_observation_raw_trivy_json_empty(self):
         """Empty raw Trivy results return an empty list, not an error."""
-        from crl.api import _extract_vulnerabilities
+        from crl.api_presentation import _extract_vulnerabilities
         vulns = _extract_vulnerabilities(
             {"SchemaVersion": 2, "Results": []},
             "crl-observation", "trivy", "0.72.0",
@@ -751,7 +751,7 @@ class ExtractSbomComponentsTestCase(unittest.TestCase):
                  "purl": "pkg:generic/openssl@3", "bom-ref": "ref-1"},
             ]},
         }
-        from crl.api import _extract_sbom_components
+        from crl.api_presentation import _extract_sbom_components
         comps = _extract_sbom_components(
             stmt, "crl/syft", "syft", "1.49.0",
             "2026-07-27T13:55:38Z",
@@ -773,7 +773,7 @@ class ExtractSbomComponentsTestCase(unittest.TestCase):
                  "purl": "pkg:generic/zlib@1", "bom-ref": "ref-2"},
             ],
         }
-        from crl.api import _extract_sbom_components
+        from crl.api_presentation import _extract_sbom_components
         comps = _extract_sbom_components(
             raw, "crl-observation", "syft", "1.48.0",
             "2026-08-02T00:00:00Z", discovery_method="crl_observation",
@@ -784,7 +784,7 @@ class ExtractSbomComponentsTestCase(unittest.TestCase):
 
     def test_crl_observation_raw_cyclonedx_empty(self):
         """Raw CycloneDX without components returns an empty list."""
-        from crl.api import _extract_sbom_components
+        from crl.api_presentation import _extract_sbom_components
         comps = _extract_sbom_components(
             {"bomFormat": "CycloneDX", "components": []},
             "crl-observation", "syft", "1.48.0",

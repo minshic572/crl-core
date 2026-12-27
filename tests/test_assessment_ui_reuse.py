@@ -82,7 +82,7 @@ const ctx = vm.createContext({
   TextEncoder, TextDecoder, Uint8Array, ArrayBuffer,
   validateProfileClient(){}, setInterval(){return 0;}, clearInterval(){}, setTimeout, clearTimeout
 });
-for (const file of ["app-core.js","app.js"]) {
+for (const [,file] of fs.readFileSync("crl/static/index.html","utf8").matchAll(/<script src="\/([^"]+)"><\/script>/g)) {
   vm.runInContext(fs.readFileSync("crl/static/"+file,"utf8"),ctx,{filename:file});
 }
 const ui = window.__crlInternals;

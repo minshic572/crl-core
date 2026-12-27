@@ -172,6 +172,8 @@ _BATCH_CONSUMER_MODULES = (
 # The consumers served by the read-only API facade (API handlers plus the
 # preview-path planner/eligibility); the coordinator is Worker-side only.
 _READ_ONLY_CONSUMER_MODULES = (
+    "api_operations.py",
+    "api_queries.py",
     "api.py",
     "assessment/actions.py",
     "assessment/http.py",
@@ -216,21 +218,25 @@ EXPECTED_CONFIG_CONSUMER_ATTRS_BY_MODULE: dict[str, tuple[str, ...]] = {
         "sync_retry_max_seconds",
     ),
     "api.py": (
-        "admin_token",
-        "configured_source_origins",
         "data_dir",
         "db_path",
+        "listen_host",
+        "listen_port",
+        "objects_dir",
+        "sync_interval_seconds",
+    ),
+    "api_operations.py": (
+        "admin_token",
+        "ops_allow_tool_operations",
+        "ops_artifact_evidence_batches_allowed",
+        "ops_enabled",
+    ),
+    "api_queries.py": (
+        "configured_source_origins",
         "expected_precise_policy_digest",
         "expected_public_key_sha256",
         "expected_signer_id",
         "expected_trust_anchor_digest",
-        "listen_host",
-        "listen_port",
-        "objects_dir",
-        "ops_allow_tool_operations",
-        "ops_artifact_evidence_batches_allowed",
-        "ops_enabled",
-        "sync_interval_seconds",
         "trusted_vendors",
     ),
     "artifact_evidence_batch_coordinator.py": (
@@ -411,16 +417,20 @@ EXPECTED_CONFIG_RECEIVER_FUNCTIONS_BY_MODULE: dict[str, tuple[str, ...]] = {
         "build_oci_evidence_adapter",
     ),
     "api.py": (
-        "_derive_attestation_snapshot",
+        "_run_background_sync_loop",
+        "create_server",
+    ),
+    "api_operations.py": (
         "_enforce_tool_operation_gate",
-        "_expected_basis_for_attestation",
         "_ops_check_batches_enabled",
         "_ops_enabled",
+    ),
+    "api_queries.py": (
+        "_derive_attestation_snapshot",
+        "_expected_basis_for_attestation",
         "_provider_origins",
-        "_run_background_sync_loop",
         "_trusted_vendor_display_names",
         "_trusted_vendors_list",
-        "create_server",
     ),
     "artifact_evidence_batch_coordinator.py": (
         "_adapter_credential_env_names",

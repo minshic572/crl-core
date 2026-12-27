@@ -8,6 +8,7 @@ import contextlib
 import io
 import json
 import os
+import re
 import socket
 import sqlite3
 import sys
@@ -19,6 +20,12 @@ import unittest.mock
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
+
+_UI_SCRIPTS = (
+    "/app-core.js", "/app-catalog.js", "/app-artifacts.js", "/app-completion.js",
+    "/app-origins.js", "/app-batch.js", "/app-reports.js", "/app.js",
+)
 
 
 class TestConfig:
@@ -195,7 +202,7 @@ class APITestCase(unittest.TestCase):
         self.assertIn("text/css", hdrs.get("Content-Type", ""))
 
     def test_static_js(self):
-        for path in ("/app-core.js", "/app.js"):
+        for path in _UI_SCRIPTS:
             with self.subTest(path=path):
                 status, _, raw, hdrs = self._request("GET", path)
                 self.assertEqual(status, 200)
@@ -216,8 +223,9 @@ class APITestCase(unittest.TestCase):
         static = Path(__file__).resolve().parent.parent / "crl" / "static"
         with open(static / "index.html", encoding="utf-8") as handle:
             index_html = handle.read()
-        with open(static / "app.js", encoding="utf-8") as handle:
-            app_js = handle.read()
+        app_js = "\n".join(
+            (static / name[1:]).read_text(encoding="utf-8") for name in _UI_SCRIPTS
+        )
         self.assertIn('id="artifact-hide-absent"', index_html)
         self.assertIn('id="artifact-hide-absent" checked', index_html)
         self.assertIn('art.registryPresence === "absent"', app_js)
@@ -402,11 +410,13 @@ class APITestCase(unittest.TestCase):
     def test_static_html_escapes_script_tag(self):
         _, _, raw, _ = self._request("GET", "/")
         html_str = raw.decode("utf-8", errors="replace")
-        script_count = html_str.count("<script")
-        self.assertLessEqual(script_count, 2)
+        scripts = re.findall(r'<script src="([^"]+)"></script>', html_str)
+        self.assertEqual(tuple(scripts), _UI_SCRIPTS)
+        self.assertEqual(html_str.lower().count("<script"), len(_UI_SCRIPTS))
 
 
-_API_PY = Path(__file__).resolve().parent.parent / "crl" / "api.py"
+_API_ROOT = Path(__file__).resolve().parent.parent / "crl"
+_API_PY = _API_ROOT / "api_operations.py"
 
 # Frozen token-protected handler set, derived mechanically from the actual
 # ``_ops_check_admin_token(self)`` call points (design §6.1).
@@ -499,10 +509,22 @@ class AdminTokenRouteSetTests(unittest.TestCase):
             conn.close()
         return ops, scope
 
+    def _assert_token_handlers(self, paths):
+        found = {}
+        for path in paths:
+            handlers = derive_admin_token_handlers(path.read_text(encoding="utf-8"))
+            if handlers:
+                found[path] = handlers
+        self.assertEqual(found, {_API_PY: FROZEN_TOKEN_HANDLERS})
+
     def test_derived_call_points_equal_frozen_expected(self):
-        source = _API_PY.read_text(encoding="utf-8")
-        self.assertEqual(
-            derive_admin_token_handlers(source), FROZEN_TOKEN_HANDLERS)
+        self._assert_token_handlers(_API_ROOT.glob("api*.py"))
+
+    def test_omitting_operation_module_fails_token_check(self):
+        with self.assertRaises(AssertionError):
+            self._assert_token_handlers(
+                p for p in _API_ROOT.glob("api*.py") if p != _API_PY
+            )
 
     def test_removal_control_changes_the_derivation(self):
         source = _API_PY.read_text(encoding="utf-8")

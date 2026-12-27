@@ -60,7 +60,12 @@ ArtifactAssessment 只读投影 → API → Web UI / 下游消费者
 
 | 路径 | 职责 |
 | --- | --- |
-| `crl/api.py` | 只读 API 与静态 UI 服务；v2 下同时挂载 `/scope` 选择台；HTTP 写面只入队 Operation |
+| `crl/api.py` | 启动、路由与请求处理器装配、响应与时限、验证材料下载、静态资源、v2 选择台挂载 |
+| `crl/api_catalog.py` | 应用、仓库、修订、制品与构建列表，同步状态和数据质量 |
+| `crl/api_artifacts.py` | 制品详情、来源、关联、组件、漏洞、操作资格与范围查询 |
+| `crl/api_evidence.py`、`crl/api_provenance.py` | 证据列表与详情、Provenance 查询及原文读取 |
+| `crl/api_operations.py` | Operation 创建、批量预览与创建、取消、令牌和入队时限校验 |
+| `crl/api_config.py`、`crl/api_queries.py` | API 的 v2 配置视图、共享只读查询辅助函数 |
 | `crl/api_presentation.py` | API 纯只读展示/投影构造辅助（自 `api.py` 提取，不做授权、写库或读取配置） |
 | `crl/api_validation.py` | API 请求校验、规范查询与错误原语（自 `api.py` 提取） |
 | `crl/api_read_handlers.py` | API 只读 handler（operations、worker status、artifact evidence batches，自 `api.py` 提取） |
@@ -77,10 +82,17 @@ ArtifactAssessment 只读投影 → API → Web UI / 下游消费者
 | `crl/evidence_importer.py`、`crl/normalized_imports.py` | 证据与源码/构建投影导入、关联写入 |
 | `crl/per_evidence_verification.py` | 逐证据验证读模型（external bundle、manifest、成员、gap 投影） |
 | `crl/scope_repositories.py` | `scope_repositories` 唯一写入器（仅 Worker 成功事务内调用） |
-| `crl/static/` | 静态单页 UI（`index.html`、`app-core.js`、`app.js`、`styles.css`） |
+| `crl/static/app.js`、`app-core.js` | 页面装配、导航、会话和请求，通用格式化与校验 |
+| `crl/static/app-catalog.js`、`app-artifacts.js` | 应用与仓库管理、修订与构建，制品列表和摘要 |
+| `crl/static/app-completion.js`、`app-batch.js` | 单制品证据补全与验证，批量选择、预览和轮询 |
+| `crl/static/app-origins.js`、`app-reports.js` | 来源路径、可信供应商，同步状态、数据质量、证据、信任和源码关联 |
 | `migrations/` | 顺序、带校验和的 SQLite 基线 Migration |
 | `trust-services/` | 本地/示例 Signer 与 Verifier 服务（不是核心正确性的隐式依赖） |
 | `tests/` | 脱敏 Fixture、假 HTTP/OCI 服务与回归测试 |
+
+增加端点时，在对应的 `api_*.py` 里实现处理逻辑，由 `api.py` 注册路由及允许的方法。新模块同步更新导入闭包和语义扫描。移动鉴权或配置读取时，故障注入测试要指向实际执行模块。
+
+页面脚本按 `index.html` 顺序加载。各模块通过工厂接收依赖，状态保留在各自闭包内。跨页面调用通过 `app.js` 装配的 `pages` 接口完成。新增脚本需同步更新 HTML、API 静态资源清单和路由、`test_api.py` 与 `test_semantic_residue.py`。前端测试按 HTML 的实际顺序加载脚本。
 
 ### 4.1 四个模块与代码归属
 

@@ -3237,10 +3237,10 @@ class NavigationEntryTests(unittest.TestCase):
         self.assertIn('class="nav-scope"', html)
 
     def test_app_js_does_not_spa_wire_the_scope_entry(self):
-        with open(os.path.join(self._STATIC, "app.js"),
-                  encoding="utf-8") as handle:
-            script = handle.read()
-        self.assertNotIn("nav-scope", script)
+        for name in os.listdir(self._STATIC):
+            if name.endswith(".js"):
+                with open(os.path.join(self._STATIC, name), encoding="utf-8") as handle:
+                    self.assertNotIn("nav-scope", handle.read(), name)
 
 
 if __name__ == "__main__":

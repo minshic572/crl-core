@@ -279,14 +279,14 @@ class ApplicationOperationTests(_Harness):
             normalize_application_reference("127.0.0.1:5200/team\n")
 
     def test_one_simple_slug_validator_is_shared(self) -> None:
-        import crl.api
+        import crl.api_catalog
         import crl.application_identity
         import crl.operations.queue
         import crl.worker
         import crl.worker_management
         import inspect
         modules = (
-            crl.api, crl.operations.queue, crl.worker,
+            crl.api, crl.api_catalog, crl.operations.queue, crl.worker,
             crl.worker_management, crl.application_identity,
         )
         for module in modules:
@@ -297,7 +297,7 @@ class ApplicationOperationTests(_Harness):
                     r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$",
                     inspect.getsource(module))
         self.assertIn("is_simple_application_slug",
-                      inspect.getsource(crl.api))
+                      inspect.getsource(crl.api_catalog))
         self.assertIn("normalize_simple_application_slug",
                       inspect.getsource(crl.operations.queue))
         self.assertIn("is_simple_application_slug",
@@ -1044,7 +1044,7 @@ class ApiManagementTests(_Harness):
             conn.commit()
         before = self._operation_counts()
         with unittest.mock.patch(
-                "crl.api._reject_inactive_target", lambda *_a, **_k: None):
+                "crl.api_operations._reject_inactive_target", lambda *_a, **_k: None):
             status, body = self._post({
                 "operationType": "generate-artifact-sbom",
                 "target": {"kind": "ociArtifact", "artifactId": artifact_id,

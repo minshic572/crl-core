@@ -1941,7 +1941,7 @@ class PolicyUiRetirementTests(unittest.TestCase):
     def test_policy_ui_and_legacy_routes(self):
         root = Path(__file__).resolve().parent.parent / "crl" / "static"
         index = (root / "index.html").read_text(encoding="utf-8")
-        app = (root / "app.js").read_text(encoding="utf-8")
+        app = "\n".join(p.read_text(encoding="utf-8") for p in sorted(root.glob("app*.js")))
         self.assertNotIn("nav-policy", index)
         self.assertNotIn("view-policy", index)
         self.assertNotIn("policy-meta", index)
@@ -1981,6 +1981,7 @@ class HistoryAndPreconditionTests(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         db_path = os.path.join(tmp.name, "crl.db")
         conn = connect(db_path)
+        self.addCleanup(conn.close)
         migrate(conn)
         _seed_scope_artifact(db_path)
         parent_id = stable_id("op", "zero-step-parent")
@@ -2062,6 +2063,7 @@ class HistoryAndPreconditionTests(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         db_path = os.path.join(tmp.name, "crl.db")
         conn = connect(db_path)
+        self.addCleanup(conn.close)
         migrate(conn)
         _seed_scope_artifact(db_path)
         conn.execute(

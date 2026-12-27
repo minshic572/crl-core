@@ -7,7 +7,7 @@ from tests.assessment_ui import HARNESS, run_ui
 class AssessmentPanelTests(unittest.TestCase):
     def test_assessment_is_default(self):
         static = Path(__file__).resolve().parents[1] / "crl/static"
-        app = (static / "app.js").read_text()
+        app = "\n".join(p.read_text() for p in sorted(static.glob("app*.js")))
         self.assertNotIn("artifact-assessment-preview", (static / "index.html").read_text())
         self.assertNotIn("assessmentPreview", app)
         self.assertNotIn("currentAttemptStatus", app)

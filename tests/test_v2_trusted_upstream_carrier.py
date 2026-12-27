@@ -27,7 +27,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import crl
-import crl.api as api_module
+from crl import api_artifacts, api_operations
 import crl.artifact_evidence_batch_coordinator as coordinator_module
 import crl.config_facade as config_facade
 import crl.worker as worker_module
@@ -127,12 +127,12 @@ EXPECTED_VERIFY_UPSTREAM_READ_ONLY_ATTRS = frozenset({
 # and the create path; the read-only contract is the union over eligibility and
 # the create path only.
 _VERIFY_UPSTREAM_WORKER_CONSUMERS = {
-    "api.py": ("_create_operation",),
+    "api_operations.py": ("_create_operation",),
     "operation_eligibility.py": ("_verify_upstream", "_trusted_upstream_options"),
     "worker.py": ("_handle_verify_upstream", "_upstream_execution_snapshot"),
 }
 _VERIFY_UPSTREAM_READ_ONLY_CONSUMERS = {
-    "api.py": ("_create_operation",),
+    "api_operations.py": ("_create_operation",),
     "operation_eligibility.py": ("_verify_upstream", "_trusted_upstream_options"),
 }
 
@@ -239,7 +239,7 @@ def _reconcile_verify_upstream_facade_contract() -> None:
       consumers == the frozen Worker / read-only expected sets;
     - the create-path non-specific residual == the frozen declared set.
     """
-    api_derived = _consumer_config_attrs("api.py", ("_create_operation",))
+    api_derived = _consumer_config_attrs("api_operations.py", ("_create_operation",))
     elig_derived = _consumer_config_attrs(
         "operation_eligibility.py", ("_verify_upstream", "_trusted_upstream_options"))
     worker_derived = _consumer_config_attrs(
@@ -289,19 +289,19 @@ def _reconcile_verify_upstream_facade_contract() -> None:
 # ---------------------------------------------------------------------------
 
 _STABLE_MAPPING_MODULES = (
-    "api.py",
+    *sorted(p.name for p in Path(crl.__file__).resolve().parent.glob("api*.py")),
     "worker.py",
     "artifact_evidence_batch_coordinator.py",
 )
 
 EXPECTED_STABLE_CODE_MAPPING_SITES = frozenset({
-    ("api.py", "_artifact_operation_eligibility", 0),
-    ("api.py", "_create_operation", 0),
-    ("api.py", "_create_operation", 1),
-    ("api.py", "_artifact_evidence_batches_preview", 0),
-    ("api.py", "_artifact_evidence_batches_preview", 1),
-    ("api.py", "_artifact_evidence_batches_create", 0),
-    ("api.py", "_artifact_evidence_batches_create", 1),
+    ("api_artifacts.py", "_artifact_operation_eligibility", 0),
+    ("api_operations.py", "_create_operation", 0),
+    ("api_operations.py", "_create_operation", 1),
+    ("api_operations.py", "_artifact_evidence_batches_preview", 0),
+    ("api_operations.py", "_artifact_evidence_batches_preview", 1),
+    ("api_operations.py", "_artifact_evidence_batches_create", 0),
+    ("api_operations.py", "_artifact_evidence_batches_create", 1),
     ("worker.py", "__init__", 0),
     ("worker.py", "_execute", 0),
     ("worker.py", "_handle_complete_artifact_evidence_batch", 0),
@@ -309,13 +309,13 @@ EXPECTED_STABLE_CODE_MAPPING_SITES = frozenset({
 })
 
 _STABLE_MAPPING_SITE_LABELS = {
-    ("api.py", "_artifact_operation_eligibility", 0): "eligibility",
-    ("api.py", "_create_operation", 0): "create_early",
-    ("api.py", "_create_operation", 1): "create_depth",
-    ("api.py", "_artifact_evidence_batches_preview", 0): "batch_preview_early",
-    ("api.py", "_artifact_evidence_batches_preview", 1): "batch_preview_compute",
-    ("api.py", "_artifact_evidence_batches_create", 0): "batch_create_early",
-    ("api.py", "_artifact_evidence_batches_create", 1): "batch_create_compute",
+    ("api_artifacts.py", "_artifact_operation_eligibility", 0): "eligibility",
+    ("api_operations.py", "_create_operation", 0): "create_early",
+    ("api_operations.py", "_create_operation", 1): "create_depth",
+    ("api_operations.py", "_artifact_evidence_batches_preview", 0): "batch_preview_early",
+    ("api_operations.py", "_artifact_evidence_batches_preview", 1): "batch_preview_compute",
+    ("api_operations.py", "_artifact_evidence_batches_create", 0): "batch_create_early",
+    ("api_operations.py", "_artifact_evidence_batches_create", 1): "batch_create_compute",
     ("worker.py", "__init__", 0): "worker_startup",
     ("worker.py", "_execute", 0): "worker_execute",
     ("worker.py", "_handle_complete_artifact_evidence_batch", 0): "worker_batch_parent",
@@ -1197,7 +1197,7 @@ class VerifyUpstreamFacadeContractTests(unittest.TestCase):
         """F1-R2: attack the binding ``crl.api`` actually reads.
 
         The early gate is (illegally) bypassed by shrinking
-        ``crl.api.VERIFY_UPSTREAM_READ_ONLY_CONFIG_ATTRS`` and hiding the
+        ``crl.api_operations.VERIFY_UPSTREAM_READ_ONLY_CONFIG_ATTRS`` and hiding the
         attribute; the later direct ``ops_config`` read must still converge to
         the stable ``config_facade_incomplete`` 500 via the depth mapping, and
         the test proves the early gate could not have produced it.
@@ -1205,11 +1205,11 @@ class VerifyUpstreamFacadeContractTests(unittest.TestCase):
         registry, harness, api, artifact_id, uri, digest_hex = self._post_setup()
         _hide_attr(api.config, "user_declared_upstreams_enabled")
         shrunk = frozenset(
-            api_module.VERIFY_UPSTREAM_READ_ONLY_CONFIG_ATTRS
+            api_operations.VERIFY_UPSTREAM_READ_ONLY_CONFIG_ATTRS
             - {"user_declared_upstreams_enabled"})
         self.assertNotIn("user_declared_upstreams_enabled", shrunk)
         gate_calls: list[frozenset[str]] = []
-        real_require = api_module.require_config_facade
+        real_require = api_operations.require_config_facade
 
         def recording_require(*args, **kwargs):
             if len(args) >= 2:
@@ -1219,16 +1219,16 @@ class VerifyUpstreamFacadeContractTests(unittest.TestCase):
             return real_require(*args, **kwargs)
 
         with unittest.mock.patch.object(
-                api_module, "VERIFY_UPSTREAM_READ_ONLY_CONFIG_ATTRS", shrunk), \
+                api_operations, "VERIFY_UPSTREAM_READ_ONLY_CONFIG_ATTRS", shrunk), \
                 unittest.mock.patch.object(
-                    api_module, "require_config_facade", recording_require):
+                    api_operations, "require_config_facade", recording_require):
             status, parsed = api.post_operation(_post_body(
                 artifact_id, uri, f"sha256:{digest_hex}",
                 upstreamId=_UPSTREAM_ID, repositoryPath="app"))
 
         # Every gate invocation used a required set without the hidden attr, so
         # no gate could have caught it: the stable rejection came from the
-        # later direct read through the depth mapping at crl/api.py:4565-4567.
+        # later direct read through the depth mapping at crl/api_operations.py.
         self.assertTrue(gate_calls)
         self.assertTrue(
             all("user_declared_upstreams_enabled" not in required
@@ -1252,19 +1252,19 @@ class VerifyUpstreamFacadeContractTests(unittest.TestCase):
         registry, harness, api, artifact_id, uri, digest_hex = self._post_setup()
         _hide_attr(api.config, "user_declared_upstreams_enabled")
         shrunk = frozenset(
-            api_module.VERIFY_UPSTREAM_READ_ONLY_CONFIG_ATTRS
+            api_operations.VERIFY_UPSTREAM_READ_ONLY_CONFIG_ATTRS
             - {"user_declared_upstreams_enabled"})
-        real_incomplete = api_module.ConfigFacadeIncomplete
+        real_incomplete = api_operations.ConfigFacadeIncomplete
 
         def _raise_real_config_facade_incomplete(_self, name):
             raise real_incomplete(name)
 
         with unittest.mock.patch.object(
-                api_module, "VERIFY_UPSTREAM_READ_ONLY_CONFIG_ATTRS", shrunk), \
+                api_operations, "VERIFY_UPSTREAM_READ_ONLY_CONFIG_ATTRS", shrunk), \
                 unittest.mock.patch.object(
-                    api_module, "ConfigFacadeIncomplete", RuntimeError), \
+                    api_operations, "ConfigFacadeIncomplete", RuntimeError), \
                 unittest.mock.patch.object(
-                    api_module._V2ReadOnlyConfig, "__getattr__",
+                    _V2ReadOnlyConfig, "__getattr__",
                     _raise_real_config_facade_incomplete):
             status, parsed = api.post_operation(_post_body(
                 artifact_id, uri, f"sha256:{digest_hex}",
@@ -1435,7 +1435,7 @@ class FacadeStableMappingEnumerationTests(unittest.TestCase):
     def test_enumeration_gate_fails_on_removed_site(self):
         """A removed/added mapping site changes the AST set (self-check)."""
         shrunk = frozenset(EXPECTED_STABLE_CODE_MAPPING_SITES - {
-            ("api.py", "_artifact_operation_eligibility", 0)})
+            ("api_artifacts.py", "_artifact_operation_eligibility", 0)})
         self.assertNotEqual(_enumerate_stable_code_mapping_sites(), shrunk)
 
     # -- O1: read-only facade declaration reconciled to the runtime gates ----
@@ -1490,7 +1490,7 @@ class FacadeStableMappingEnumerationTests(unittest.TestCase):
         registry, harness, api, artifact_id, uri, digest_hex = _verify_api_setup(self)
         _hide_attr(api.config, "user_declared_upstreams_enabled")
         with unittest.mock.patch.object(
-                api_module, "require_config_facade",
+                api_operations, "require_config_facade",
                 lambda *args, **kwargs: None):
             status, parsed = api.post_operation(_post_body(
                 artifact_id, uri, f"sha256:{digest_hex}",
@@ -1517,10 +1517,10 @@ class FacadeStableMappingEnumerationTests(unittest.TestCase):
         registry, harness, api, artifact_id, uri, digest_hex = _verify_api_setup(self)
         _hide_attr(api.config, "local_registry_origin_for_repository")
         shrunk = frozenset(
-            api_module.VERIFY_UPSTREAM_READ_ONLY_CONFIG_ATTRS
+            api_artifacts.VERIFY_UPSTREAM_READ_ONLY_CONFIG_ATTRS
             - {"local_registry_origin_for_repository"})
         gate_calls: list[frozenset[str]] = []
-        real_require = api_module.require_config_facade
+        real_require = api_artifacts.require_config_facade
 
         def recording_require(*args, **kwargs):
             if len(args) >= 2:
@@ -1528,9 +1528,9 @@ class FacadeStableMappingEnumerationTests(unittest.TestCase):
             return real_require(*args, **kwargs)
 
         with unittest.mock.patch.object(
-                api_module, "VERIFY_UPSTREAM_READ_ONLY_CONFIG_ATTRS", shrunk), \
+                api_artifacts, "VERIFY_UPSTREAM_READ_ONLY_CONFIG_ATTRS", shrunk), \
                 unittest.mock.patch.object(
-                    api_module, "require_config_facade", recording_require):
+                    api_artifacts, "require_config_facade", recording_require):
             status, parsed = api.request(
                 "GET",
                 f"/api/v1/artifacts/{artifact_id}/operation-eligibility")
@@ -1546,12 +1546,12 @@ class FacadeStableMappingEnumerationTests(unittest.TestCase):
         registry, harness, api, artifact_id, uri, digest_hex = _verify_api_setup(self)
         _hide_attr(api.config, "local_registry_origin_for_repository")
         shrunk = frozenset(
-            api_module.VERIFY_UPSTREAM_READ_ONLY_CONFIG_ATTRS
+            api_artifacts.VERIFY_UPSTREAM_READ_ONLY_CONFIG_ATTRS
             - {"local_registry_origin_for_repository"})
         stack, _real = _counterfactual_disable_mapping(
-            api_module, api_module._V2ReadOnlyConfig)
+            api_artifacts, _V2ReadOnlyConfig)
         with stack, unittest.mock.patch.object(
-                api_module, "VERIFY_UPSTREAM_READ_ONLY_CONFIG_ATTRS", shrunk):
+                api_artifacts, "VERIFY_UPSTREAM_READ_ONLY_CONFIG_ATTRS", shrunk):
             status, parsed = api.request(
                 "GET",
                 f"/api/v1/artifacts/{artifact_id}/operation-eligibility")
@@ -1572,7 +1572,7 @@ class FacadeStableMappingEnumerationTests(unittest.TestCase):
         registry, harness, api, artifact_id, uri, digest_hex = _verify_api_setup(self)
         _hide_attr(api.config, "user_declared_upstreams_enabled")
         stack, _real = _counterfactual_disable_mapping(
-            api_module, api_module._V2ReadOnlyConfig)
+            api_operations, _V2ReadOnlyConfig)
         with stack:
             status, parsed = api.post_operation(_post_body(
                 artifact_id, uri, f"sha256:{digest_hex}",
@@ -1584,10 +1584,10 @@ class FacadeStableMappingEnumerationTests(unittest.TestCase):
         registry, harness, api, artifact_id, uri, digest_hex = _verify_api_setup(self)
         _hide_attr(api.config, "user_declared_upstreams_enabled")
         shrunk = frozenset(
-            api_module.VERIFY_UPSTREAM_READ_ONLY_CONFIG_ATTRS
+            api_operations.VERIFY_UPSTREAM_READ_ONLY_CONFIG_ATTRS
             - {"user_declared_upstreams_enabled"})
         with unittest.mock.patch.object(
-                api_module, "VERIFY_UPSTREAM_READ_ONLY_CONFIG_ATTRS", shrunk):
+                api_operations, "VERIFY_UPSTREAM_READ_ONLY_CONFIG_ATTRS", shrunk):
             status, parsed = api.post_operation(_post_body(
                 artifact_id, uri, f"sha256:{digest_hex}",
                 upstreamId=_UPSTREAM_ID, repositoryPath="app"))
@@ -1598,12 +1598,12 @@ class FacadeStableMappingEnumerationTests(unittest.TestCase):
         registry, harness, api, artifact_id, uri, digest_hex = _verify_api_setup(self)
         _hide_attr(api.config, "user_declared_upstreams_enabled")
         shrunk = frozenset(
-            api_module.VERIFY_UPSTREAM_READ_ONLY_CONFIG_ATTRS
+            api_operations.VERIFY_UPSTREAM_READ_ONLY_CONFIG_ATTRS
             - {"user_declared_upstreams_enabled"})
         stack, _real = _counterfactual_disable_mapping(
-            api_module, api_module._V2ReadOnlyConfig)
+            api_operations, _V2ReadOnlyConfig)
         with stack, unittest.mock.patch.object(
-                api_module, "VERIFY_UPSTREAM_READ_ONLY_CONFIG_ATTRS", shrunk):
+                api_operations, "VERIFY_UPSTREAM_READ_ONLY_CONFIG_ATTRS", shrunk):
             status, parsed = api.post_operation(_post_body(
                 artifact_id, uri, f"sha256:{digest_hex}",
                 upstreamId=_UPSTREAM_ID, repositoryPath="app"))
@@ -1614,9 +1614,9 @@ class FacadeStableMappingEnumerationTests(unittest.TestCase):
         harness, api, artifact_id = _batch_api_setup(self)
         _hide_attr(api.config, "ops_enabled")
         shrunk = frozenset(
-            api_module.READ_ONLY_BATCH_CONFIG_ATTRS - {"ops_enabled"})
+            api_operations.READ_ONLY_BATCH_CONFIG_ATTRS - {"ops_enabled"})
         with unittest.mock.patch.object(
-                api_module, "READ_ONLY_BATCH_CONFIG_ATTRS", shrunk):
+                api_operations, "READ_ONLY_BATCH_CONFIG_ATTRS", shrunk):
             status, parsed = api.request(
                 "POST", "/api/v1/artifact-evidence-batches/preview",
                 {"mode": "fill-gaps", "artifactIds": [artifact_id]})
@@ -1626,11 +1626,11 @@ class FacadeStableMappingEnumerationTests(unittest.TestCase):
         harness, api, artifact_id = _batch_api_setup(self)
         _hide_attr(api.config, "ops_enabled")
         shrunk = frozenset(
-            api_module.READ_ONLY_BATCH_CONFIG_ATTRS - {"ops_enabled"})
+            api_operations.READ_ONLY_BATCH_CONFIG_ATTRS - {"ops_enabled"})
         stack, _real = _counterfactual_disable_mapping(
-            api_module, api_module._V2ReadOnlyConfig)
+            api_operations, _V2ReadOnlyConfig)
         with stack, unittest.mock.patch.object(
-                api_module, "READ_ONLY_BATCH_CONFIG_ATTRS", shrunk):
+                api_operations, "READ_ONLY_BATCH_CONFIG_ATTRS", shrunk):
             status, parsed = api.request(
                 "POST", "/api/v1/artifact-evidence-batches/preview",
                 {"mode": "fill-gaps", "artifactIds": [artifact_id]})
@@ -1640,9 +1640,9 @@ class FacadeStableMappingEnumerationTests(unittest.TestCase):
         harness, api, artifact_id = _batch_api_setup(self)
         _hide_attr(api.config, "trusted_upstreams")
         shrunk = frozenset(
-            api_module.READ_ONLY_BATCH_CONFIG_ATTRS - {"trusted_upstreams"})
+            api_operations.READ_ONLY_BATCH_CONFIG_ATTRS - {"trusted_upstreams"})
         with unittest.mock.patch.object(
-                api_module, "READ_ONLY_BATCH_CONFIG_ATTRS", shrunk):
+                api_operations, "READ_ONLY_BATCH_CONFIG_ATTRS", shrunk):
             status, parsed = api.request(
                 "POST", "/api/v1/artifact-evidence-batches/preview",
                 {"mode": "fill-gaps", "artifactIds": [artifact_id]})
@@ -1652,11 +1652,11 @@ class FacadeStableMappingEnumerationTests(unittest.TestCase):
         harness, api, artifact_id = _batch_api_setup(self)
         _hide_attr(api.config, "trusted_upstreams")
         shrunk = frozenset(
-            api_module.READ_ONLY_BATCH_CONFIG_ATTRS - {"trusted_upstreams"})
+            api_operations.READ_ONLY_BATCH_CONFIG_ATTRS - {"trusted_upstreams"})
         stack, _real = _counterfactual_disable_mapping(
-            api_module, api_module._V2ReadOnlyConfig)
+            api_operations, _V2ReadOnlyConfig)
         with stack, unittest.mock.patch.object(
-                api_module, "READ_ONLY_BATCH_CONFIG_ATTRS", shrunk):
+                api_operations, "READ_ONLY_BATCH_CONFIG_ATTRS", shrunk):
             status, parsed = api.request(
                 "POST", "/api/v1/artifact-evidence-batches/preview",
                 {"mode": "fill-gaps", "artifactIds": [artifact_id]})
@@ -1666,9 +1666,9 @@ class FacadeStableMappingEnumerationTests(unittest.TestCase):
         harness, api, artifact_id = _batch_api_setup(self)
         _hide_attr(api.config, "ops_enabled")
         shrunk = frozenset(
-            api_module.READ_ONLY_BATCH_CONFIG_ATTRS - {"ops_enabled"})
+            api_operations.READ_ONLY_BATCH_CONFIG_ATTRS - {"ops_enabled"})
         with unittest.mock.patch.object(
-                api_module, "READ_ONLY_BATCH_CONFIG_ATTRS", shrunk):
+                api_operations, "READ_ONLY_BATCH_CONFIG_ATTRS", shrunk):
             status, parsed = api.request(
                 "POST", "/api/v1/artifact-evidence-batches",
                 {"mode": "fill-gaps", "artifactIds": [artifact_id],
@@ -1681,11 +1681,11 @@ class FacadeStableMappingEnumerationTests(unittest.TestCase):
         harness, api, artifact_id = _batch_api_setup(self)
         _hide_attr(api.config, "ops_enabled")
         shrunk = frozenset(
-            api_module.READ_ONLY_BATCH_CONFIG_ATTRS - {"ops_enabled"})
+            api_operations.READ_ONLY_BATCH_CONFIG_ATTRS - {"ops_enabled"})
         stack, _real = _counterfactual_disable_mapping(
-            api_module, api_module._V2ReadOnlyConfig)
+            api_operations, _V2ReadOnlyConfig)
         with stack, unittest.mock.patch.object(
-                api_module, "READ_ONLY_BATCH_CONFIG_ATTRS", shrunk):
+                api_operations, "READ_ONLY_BATCH_CONFIG_ATTRS", shrunk):
             status, parsed = api.request(
                 "POST", "/api/v1/artifact-evidence-batches",
                 {"mode": "fill-gaps", "artifactIds": [artifact_id],
@@ -1698,9 +1698,9 @@ class FacadeStableMappingEnumerationTests(unittest.TestCase):
         harness, api, artifact_id = _batch_api_setup(self)
         _hide_attr(api.config, "trusted_upstreams")
         shrunk = frozenset(
-            api_module.READ_ONLY_BATCH_CONFIG_ATTRS - {"trusted_upstreams"})
+            api_operations.READ_ONLY_BATCH_CONFIG_ATTRS - {"trusted_upstreams"})
         with unittest.mock.patch.object(
-                api_module, "READ_ONLY_BATCH_CONFIG_ATTRS", shrunk):
+                api_operations, "READ_ONLY_BATCH_CONFIG_ATTRS", shrunk):
             status, parsed = api.request(
                 "POST", "/api/v1/artifact-evidence-batches",
                 {"mode": "fill-gaps", "artifactIds": [artifact_id],
@@ -1713,11 +1713,11 @@ class FacadeStableMappingEnumerationTests(unittest.TestCase):
         harness, api, artifact_id = _batch_api_setup(self)
         _hide_attr(api.config, "trusted_upstreams")
         shrunk = frozenset(
-            api_module.READ_ONLY_BATCH_CONFIG_ATTRS - {"trusted_upstreams"})
+            api_operations.READ_ONLY_BATCH_CONFIG_ATTRS - {"trusted_upstreams"})
         stack, _real = _counterfactual_disable_mapping(
-            api_module, api_module._V2ReadOnlyConfig)
+            api_operations, _V2ReadOnlyConfig)
         with stack, unittest.mock.patch.object(
-                api_module, "READ_ONLY_BATCH_CONFIG_ATTRS", shrunk):
+                api_operations, "READ_ONLY_BATCH_CONFIG_ATTRS", shrunk):
             status, parsed = api.request(
                 "POST", "/api/v1/artifact-evidence-batches",
                 {"mode": "fill-gaps", "artifactIds": [artifact_id],

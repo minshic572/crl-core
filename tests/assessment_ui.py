@@ -36,7 +36,7 @@ function fetch(url, init) {
   return new Promise((resolve,reject)=>pending.push({url,init,resolve,reject}));
 }
 const ctx = vm.createContext({window,document,fetch,console,validateProfileClient(){},setInterval(){},clearInterval(){},setTimeout,clearTimeout});
-for (const file of ["app-core.js","app.js"]) {
+for (const [,file] of fs.readFileSync("crl/static/index.html","utf8").matchAll(/<script src="\/([^"]+)"><\/script>/g)) {
   vm.runInContext(fs.readFileSync("crl/static/"+file,"utf8"),ctx,{filename:file});
 }
 const panel = name=>el("artifact-evidence-"+name);

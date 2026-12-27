@@ -374,9 +374,9 @@ class CE3ToolGateTests(unittest.TestCase):
         artifact_id = _seed_artifact(conn)
         conn.commit()
         conn.close()
-        import crl.api as api_module
+        from crl import api_operations
         with unittest.mock.patch.object(
-                api_module, "_enforce_tool_operation_gate",
+                api_operations, "_enforce_tool_operation_gate",
                 lambda config, operation_type: None):
             status, _, _ = harness.post_operation(
                 artifact_id, op_type="generate-artifact-sbom")

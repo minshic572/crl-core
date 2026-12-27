@@ -48,6 +48,8 @@ crl.adapters.repository_inventory crl.adapters.v2_capability_matrix crl.api
 crl.assessment crl.assessment.actions crl.assessment.aggregate crl.assessment.b1
 crl.assessment.batch crl.assessment.facts crl.assessment.http
 crl.assessment.pagination crl.assessment.state
+crl.api_artifacts crl.api_catalog crl.api_config crl.api_evidence
+crl.api_operations crl.api_provenance crl.api_queries
 crl.api_management
 crl.api_presentation
 crl.api_read_handlers
@@ -86,6 +88,12 @@ crl.worker_terminal
 
 EXPECTED_STATIC_RELPATHS: tuple[str, ...] = (
     "crl/static/app-core.js",
+    "crl/static/app-catalog.js",
+    "crl/static/app-artifacts.js",
+    "crl/static/app-completion.js",
+    "crl/static/app-origins.js",
+    "crl/static/app-batch.js",
+    "crl/static/app-reports.js",
     "crl/static/app.js",
     "crl/static/index.html",
     "crl/static/styles.css",
@@ -465,12 +473,7 @@ class SemanticResidueTests(unittest.TestCase):
         routes intact) at the source-parse layer.
         """
         original = globals()["_api_source"]
-        patched = _read(_API_PY).replace(
-            '_STATIC_PRELOAD: tuple[str, ...] = (\n'
-            '    "index.html", "styles.css", "app-core.js", "app.js")',
-            '_STATIC_PRELOAD: tuple[str, ...] = (\n'
-            '    "index.html", "styles.css", "app-core.js")',
-        )
+        patched = _read(_API_PY).replace('    "app.js",\n', "", 1)
         self.assertNotEqual(patched, _read(_API_PY),
                             "preload patch did not apply")
         globals()["_api_source"] = lambda: patched

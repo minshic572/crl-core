@@ -13,6 +13,8 @@ import tempfile
 import threading
 import time
 import unittest
+
+from crl import api_operations
 import urllib.error
 from pathlib import Path
 from types import SimpleNamespace
@@ -2325,7 +2327,7 @@ class ApiEnqueueTests(unittest.TestCase):
         from contextlib import contextmanager
         from crl import api
         before = self._counts()
-        real_commit = api._commit_enqueue_transaction
+        real_commit = api_operations._commit_enqueue_transaction
         real_open = api.database.open_connection
         rollbacks: list[int] = []
 
@@ -2349,9 +2351,9 @@ class ApiEnqueueTests(unittest.TestCase):
             time.sleep(0.6)
             return real_commit(conn, deadline_at, created)
 
-        with mock.patch.object(api, "ENQUEUE_TOTAL_DEADLINE_SECONDS", 0.4), \
+        with mock.patch.object(api_operations, "ENQUEUE_TOTAL_DEADLINE_SECONDS", 0.4), \
                 mock.patch.object(
-                    api, "_commit_enqueue_transaction", _delayed_commit), \
+                    api_operations, "_commit_enqueue_transaction", _delayed_commit), \
                 mock.patch.object(
                     api.database, "open_connection", _tracked_open):
             with self.assertRaises(http.client.RemoteDisconnected):
@@ -2390,7 +2392,7 @@ class ApiEnqueueTests(unittest.TestCase):
             with real_open(path) as connection:
                 yield _SlowCommit(connection)
 
-        with mock.patch.object(api, "ENQUEUE_TOTAL_DEADLINE_SECONDS", 0.4), \
+        with mock.patch.object(api_operations, "ENQUEUE_TOTAL_DEADLINE_SECONDS", 0.4), \
                 mock.patch.object(api.database, "open_connection", _slow_open):
             with self.assertRaises(http.client.RemoteDisconnected):
                 self._post({
@@ -2420,7 +2422,7 @@ class ApiEnqueueTests(unittest.TestCase):
             f"X-CRL-Admin-Token: {self.config.admin_token}\r\n"
             "Idempotency-Key: accept-anchor\r\n\r\n"
         ).encode()
-        with mock.patch.object(api, "ENQUEUE_TOTAL_DEADLINE_SECONDS", 0.4):
+        with mock.patch.object(api_operations, "ENQUEUE_TOTAL_DEADLINE_SECONDS", 0.4):
             sock = socket.create_connection(
                 (self.config.listen_host, self.server.server_address[1]),
                 timeout=5)
@@ -2442,7 +2444,7 @@ class ApiEnqueueTests(unittest.TestCase):
             real_end_headers(handler)
             time.sleep(0.6)
 
-        with mock.patch.object(api, "ENQUEUE_TOTAL_DEADLINE_SECONDS", 0.4), \
+        with mock.patch.object(api_operations, "ENQUEUE_TOTAL_DEADLINE_SECONDS", 0.4), \
                 mock.patch.object(
                     api._Handler, "end_headers", _delayed_end_headers):
             with self.assertRaises((
@@ -2469,7 +2471,7 @@ class ApiEnqueueTests(unittest.TestCase):
             time.sleep(0.6)
             return result
 
-        with mock.patch.object(api, "ENQUEUE_TOTAL_DEADLINE_SECONDS", 0.4), \
+        with mock.patch.object(api_operations, "ENQUEUE_TOTAL_DEADLINE_SECONDS", 0.4), \
                 mock.patch.object(
                     api._Handler, "send_response", _delayed_send_response):
             with self.assertRaises(http.client.RemoteDisconnected):
@@ -2515,15 +2517,15 @@ class ApiEnqueueTests(unittest.TestCase):
         self.assertEqual(first[0], 201)
         after_first = self._counts()
         self.assertEqual(after_first[0], before[0] + 1)
-        real_commit = api._commit_enqueue_transaction
+        real_commit = api_operations._commit_enqueue_transaction
 
         def _delayed_commit(conn, deadline_at, created):
             time.sleep(0.6)
             return real_commit(conn, deadline_at, created)
 
-        with mock.patch.object(api, "ENQUEUE_TOTAL_DEADLINE_SECONDS", 0.4), \
+        with mock.patch.object(api_operations, "ENQUEUE_TOTAL_DEADLINE_SECONDS", 0.4), \
                 mock.patch.object(
-                    api, "_commit_enqueue_transaction", _delayed_commit):
+                    api_operations, "_commit_enqueue_transaction", _delayed_commit):
             with self.assertRaises(http.client.RemoteDisconnected):
                 self._post({
                     "operationType": "verify-evidence",
@@ -2621,7 +2623,7 @@ class ApiEnqueueTests(unittest.TestCase):
             f"X-CRL-Admin-Token: {self.config.admin_token}\r\n"
             "Idempotency-Key: late-headers\r\n\r\n"
         ).encode()
-        with mock.patch.object(api, "ENQUEUE_TOTAL_DEADLINE_SECONDS", 0.4):
+        with mock.patch.object(api_operations, "ENQUEUE_TOTAL_DEADLINE_SECONDS", 0.4):
             sock = socket.create_connection(
                 (self.config.listen_host, self.server.server_address[1]),
                 timeout=5)
@@ -2657,7 +2659,7 @@ class ApiEnqueueTests(unittest.TestCase):
             with real_open(path) as connection:
                 yield _SlowCommit(connection)
 
-        with mock.patch.object(api, "ENQUEUE_TOTAL_DEADLINE_SECONDS", 0.4), \
+        with mock.patch.object(api_operations, "ENQUEUE_TOTAL_DEADLINE_SECONDS", 0.4), \
                 mock.patch.object(api.database, "open_connection", _slow_open):
             with self.assertRaises(http.client.RemoteDisconnected):
                 self._post({
@@ -2679,7 +2681,7 @@ class ApiEnqueueTests(unittest.TestCase):
             time.sleep(0.6)
             return real_response(self, status, obj, body, **kwargs)
 
-        with mock.patch.object(api, "ENQUEUE_TOTAL_DEADLINE_SECONDS", 0.4), \
+        with mock.patch.object(api_operations, "ENQUEUE_TOTAL_DEADLINE_SECONDS", 0.4), \
                 mock.patch.object(api._Handler, "_json_response", _delayed):
             with self.assertRaises(http.client.RemoteDisconnected):
                 self._post({
@@ -2701,7 +2703,7 @@ class ApiEnqueueTests(unittest.TestCase):
             "target": self._target(),
             "request": self.request,
         }
-        with mock.patch.object(api, "ENQUEUE_TOTAL_DEADLINE_SECONDS", 0.5):
+        with mock.patch.object(api_operations, "ENQUEUE_TOTAL_DEADLINE_SECONDS", 0.5):
             first = self._post(payload, key="real-late-replay")
             self.assertEqual(first[0], 201)
             after_first = self._counts()
