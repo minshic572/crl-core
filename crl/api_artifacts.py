@@ -844,7 +844,9 @@ class ArtifactEndpoints:
 
                 display_names = _trusted_vendor_display_names(self.config)
                 snapshot = compute_evidence_snapshot(
-                    conn, artifact_id, display_names=display_names)
+                    conn, artifact_id, display_names=display_names,
+                    basis=_expected_basis_for_attestation(self.config),
+                    store=_get_object_store(self))
 
                 origin_row = conn.execute(
                     "SELECT artifact_id, origin_class, origin_reference_json, "

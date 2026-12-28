@@ -143,6 +143,16 @@ API 与 Worker 不互相导入，跨进程通过 Operation 和持久化事实协
 legacy artifact 级 `fixed-policy` 验证记录、旧 batch 投影等兼容面保留为历史事实，
 不再作为当前逐证据可信依据；详见 `docs/LEGACY-COMPATIBILITY.md`。
 
+Artifact 列表/详情中的 Evidence Level 是只读展示分类，不是 Policy 结论，也不授予放行。
+L0–L2 保持原语义；L3 要求存在当前 active verified `platform-built` 路径，并且当前
+Assessment 事实满足：CRL 观测完整、Manifest 为当前且 verified、当前成员非空且全部经当前
+逐证据验证为 verified。历史 fixed-policy 记录与旧 batch 结果不满足 L3。
+
+读取等级时，平台路径须关联同一制品的已验证 Source Link 和成功的来源操作。
+SLSA 路径还须匹配当前验证配置下最新的验证操作，并可读取摘要、声明与镜像主体均匹配的原件。
+独立有效的 trusted-build-result 路径不依赖 SLSA 原件。路径不满足条件时按其余有效路径和证据
+计算等级。该检查不改写历史或持久化的来源状态。
+
 ### SLSA Provenance 与构建关联
 
 发现阶段只写入候选 Source Link。Worker 在 `verify-evidence` 终态事务中调用

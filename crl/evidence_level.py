@@ -16,8 +16,9 @@ L1    CRL Observation or standard Evidence exists, but no verified origin
 L2    at least one active ``vendor-signed/verified`` or
       ``upstream-mirrored/verified`` path — an external trusted source was
       verified by cryptographic identity or content addressing
-L3    an active ``platform-built/verified`` path AND the latest standard
-      fixed Trust Policy verification is ``verified``
+L3    an active ``platform-built/verified`` path AND current complete CRL
+      observations, current ``verified`` Manifest, and every current Manifest
+      member verified by the current per-evidence chain
 ====  =====================================================================
 
 Rules:
@@ -26,13 +27,23 @@ Rules:
 - rejected / execution_error / inactive / expired keys never contribute;
 - a vendor signature alone reaches L2 but never marks any DSSE predicate as
   standard Trust Policy verified and never satisfies ``requiredAttestations``;
+- legacy fixed-policy records, historical manifest objects and unlinked
+  Evidence never satisfy L3; L3 reads the current Assessment facts/state;
 - the level is a rebuildable display classification, not a Policy Allow.
 """
 
 from __future__ import annotations
 
 import json
+from collections.abc import Mapping
 from typing import Any
+
+from .assessment import evidence_level_l3_satisfied
+from .dsse_parser import SLSA_PREDICATE
+from .per_evidence_verification import (
+    MAX_OBJECT_BYTES, complete_basis, compute_external_currentness,
+    sha256_hex, validate_external_bundle_binding,
+)
 
 # Deterministic main-class priority (design §8.5): platform-built >
 # vendor-signed > upstream-mirrored > definitive rejected > unknown-local.
@@ -68,25 +79,71 @@ def _has_active_verified_path(
     return row is not None
 
 
-def latest_fixed_policy_status(
-    conn: Any,
-    artifact_id: str,
-) -> str | None:
-    """Return the status of the LATEST standard fixed-policy verification.
+def _readable_provenance(row: Any, store: Any) -> bool:
+    digest = row["envelope_sha256"]
+    try:
+        bounded = getattr(store, "read_bounded", None)
+        if callable(bounded):
+            raw = bounded(digest, max_bytes=MAX_OBJECT_BYTES,
+                          declared_size=row["envelope_size_bytes"])
+        else:
+            raw = store.get(digest)
+        if (not isinstance(raw, bytes) or len(raw) > MAX_OBJECT_BYTES
+                or len(raw) != row["envelope_size_bytes"] or sha256_hex(raw) != digest):
+            return False
+        return validate_external_bundle_binding(
+            raw, repository_uri=row["repository_uri"], artifact_digest_hex=row["digest_hex"],
+            predicate_type=SLSA_PREDICATE, statement_sha256=row["statement_sha256"],
+        ) is None
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        return False
 
-    Ordering is resolved on the same row (``verified_at DESC, id DESC``) —
-    never by stitching ``MAX(verified_at)`` with ``MAX(id)``.  Vendor rows are
-    excluded by ``verification_kind='fixed-policy'`` so a vendor-verified
-    result can never masquerade as a standard Trust Policy verification
-    (design §8.3).
-    """
-    row = conn.execute(
-        "SELECT status FROM verification_records "
-        "WHERE artifact_id = ? AND verification_kind = 'fixed-policy' "
-        "ORDER BY verified_at DESC, id DESC LIMIT 1",
-        (artifact_id,),
-    ).fetchone()
-    return row["status"] if row is not None else None
+
+def _current_platform_path(
+    conn: Any, artifact_id: str, basis: Mapping[str, Any], store: Any,
+) -> bool:
+    paths = conn.execute("""
+        SELECT l.link_source, l.evidence_record_id, o.id AS operation_id,
+               a.repository_uri, a.digest_hex, e.envelope_sha256,
+               e.envelope_size_bytes, e.statement_sha256
+        FROM artifact_origin_paths p
+        JOIN source_artifact_links l ON l.id=p.source_record_id AND l.artifact_id=p.artifact_id
+        JOIN artifacts a ON a.id=l.artifact_id AND a.repository_uri=l.artifact_repository_uri
+            AND a.digest_algorithm='sha256' AND a.digest_hex=l.digest_hex
+        JOIN operations o ON o.id=l.created_by_operation_id AND o.status='succeeded'
+        LEFT JOIN evidence_records e ON e.id=l.evidence_record_id AND e.artifact_id=a.id
+            AND e.subject_uri=a.repository_uri AND e.subject_digest_hex=a.digest_hex
+            AND e.subject_digest_algorithm='sha256' AND e.predicate_type=?
+        WHERE p.artifact_id=? AND p.path_type='platform-built' AND p.active=1
+            AND p.status='verified' AND l.link_status='verified'
+            AND l.verification_record_id IS NULL
+            AND ((l.link_source='trusted-build-result' AND o.operation_type='trusted-build')
+              OR (l.link_source='slsa-provenance' AND o.operation_type='verify-evidence'
+                  AND o.target_kind='evidence' AND o.target_id=a.id AND e.id IS NOT NULL
+                  AND EXISTS (
+                      SELECT 1 FROM evidence_verification_records v
+                      WHERE v.operation_id=o.id AND v.artifact_id=a.id AND v.evidence_id=e.id
+                        AND v.kind='external-bundle' AND v.attempt_scope='single'
+                        AND v.status='verified' AND v.verified_at IS NOT NULL)))
+    """, (SLSA_PREDICATE, artifact_id)).fetchall()
+    if not paths:
+        return False
+    if any(row["link_source"] == "trusted-build-result" for row in paths):
+        return True
+
+    # Resolve latest attempts once, then read only the bundles backing these paths.
+    current = compute_external_currentness(conn, artifact_id, basis=complete_basis(basis))
+    proofs = {
+        (item["evidenceId"], item["currentAttemptId"])
+        for item in current["items"]
+        if item["status"] == "verified" and item["verifiedAt"]
+        and item["kind"] == "external-bundle" and item["predicateType"] == SLSA_PREDICATE
+    }
+    return any(
+        (row["evidence_record_id"], row["operation_id"]) in proofs
+        and _readable_provenance(row, store)
+        for row in paths
+    )
 
 
 def _has_any_evidence(conn: Any, artifact_id: str) -> bool:
@@ -97,14 +154,23 @@ def _has_any_evidence(conn: Any, artifact_id: str) -> bool:
     return row is not None
 
 
-def compute_evidence_level(conn: Any, artifact_id: str) -> str:
+def compute_evidence_level(
+    conn: Any,
+    artifact_id: str,
+    *,
+    basis: Mapping[str, Any] | None = None,
+    store: Any = None,
+) -> str:
     """Return the Evidence Level for one artifact (design §9.2).
 
     This is the single server-side calculator shared by the Artifact API,
-    detail and UI.  It reads only the rebuildable SQLite projection.
+    detail and UI.  It reads only the rebuildable SQLite projection and the
+    current Assessment state.  L3 requires a current platform-built path plus
+    the current complete observation/manifest/per-evidence-verification chain.
     """
-    if (_has_active_verified_path(conn, artifact_id, "platform-built")
-            and latest_fixed_policy_status(conn, artifact_id) == "verified"):
+    if (store is not None and basis is not None
+            and _current_platform_path(conn, artifact_id, basis, store)
+            and evidence_level_l3_satisfied(conn, store, artifact_id, basis=basis)):
         return "L3"
     if (_has_active_verified_path(conn, artifact_id, "vendor-signed")
             or _has_active_verified_path(conn, artifact_id, "upstream-mirrored")):
@@ -311,6 +377,8 @@ def compute_evidence_snapshot(
     artifact_id: str,
     *,
     display_names: dict[str, str] | None = None,
+    basis: Mapping[str, Any] | None = None,
+    store: Any = None,
 ) -> dict[str, Any]:
     """Return the full Phase 6 display snapshot for one artifact.
 
@@ -325,7 +393,9 @@ def compute_evidence_snapshot(
     verified_paths = load_active_verified_paths(conn, artifact_id)
     verified_count = count_active_verified_paths(conn, artifact_id)
     return {
-        "evidenceLevel": compute_evidence_level(conn, artifact_id),
+        "evidenceLevel": compute_evidence_level(
+            conn, artifact_id, basis=basis, store=store
+        ),
         "verifiedOriginPaths": verified_paths,
         "verifiedPathCount": verified_count,
         "verifiedPathsTruncated": verified_count > len(verified_paths),

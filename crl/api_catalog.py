@@ -346,10 +346,13 @@ class CatalogEndpoints:
                     # re-derived in the browser.
                     from .evidence_level import compute_evidence_snapshot
                     display_names = _trusted_vendor_display_names(self.config)
+                    level_basis = _expected_basis_for_attestation(self.config)
+                    level_store = _get_object_store(self)
                     evidence_snapshot_map: dict[str, dict[str, Any]] = {}
                     for _art_id in art_ids:
                         evidence_snapshot_map[_art_id] = compute_evidence_snapshot(
-                            conn, _art_id, display_names=display_names)
+                            conn, _art_id, display_names=display_names,
+                            basis=level_basis, store=level_store)
 
                     # External-Origin Phase 3: latest append-only upstream
                     # declaration + total history count per artifact (design

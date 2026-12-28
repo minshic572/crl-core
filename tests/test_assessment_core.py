@@ -949,7 +949,12 @@ class AssessmentCoreTests(unittest.TestCase):
                 name for name in _imports_of(path, package_name)
                 if name == "crl.assessment" or name.startswith("crl.assessment.")
             }
-            expected = {"crl.assessment.http.dispatch"} if rel == Path("api.py") else set()
+            if rel == Path("api.py"):
+                expected = {"crl.assessment.http.dispatch"}
+            elif rel == Path("evidence_level.py"):
+                expected = {"crl.assessment.evidence_level_l3_satisfied"}
+            else:
+                expected = set()
             self.assertEqual(imports, expected, str(path))
 
 if __name__ == "__main__":

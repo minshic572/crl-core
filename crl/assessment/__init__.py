@@ -74,4 +74,52 @@ def assess(
         raise AssessmentError("request_failed") from None
 
 
-__all__ = ["assess", "AssessmentError"]
+def evidence_level_l3_satisfied(
+    conn: Any,
+    store: Any,
+    artifact_id: str,
+    *,
+    basis: Mapping[str, Any] | None = None,
+) -> bool:
+    """Return whether current assessment facts satisfy the L3 display gate.
+
+    The derivation is display-only and read-only: it uses the same unidirectional
+    Assessment facts/state as the ArtifactAssessment and is never a Policy
+    decision. Any unavailable basis, projection or object store fails closed.
+    """
+    try:
+        clean_basis = _request_basis(basis)
+        loaded = facts.load_facts(
+            "",
+            store,
+            artifact_id,
+            clean_basis,
+            False,
+            False,
+            False,
+            connection=conn,
+        )
+        if loaded.artifact is None:
+            return False
+        evaluated = state.evaluate(loaded)
+    except Exception:
+        return False
+    manifest = evaluated.get("manifest")
+    observations = evaluated.get("observations")
+    members = evaluated.get("members")
+    return (
+        isinstance(manifest, dict)
+        and manifest.get("status") == "verified"
+        and manifest.get("currentness") == "current"
+        and isinstance(observations, dict)
+        and observations.get("complete") is True
+        and isinstance(members, list)
+        and len(members) > 0
+        and all(
+            isinstance(member, dict) and member.get("status") == "verified"
+            for member in members
+        )
+    )
+
+
+__all__ = ["assess", "AssessmentError", "evidence_level_l3_satisfied"]
