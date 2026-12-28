@@ -1206,6 +1206,8 @@ class Worker:
                     # previously ghosted declaration cannot collide on its
                     # UNIQUE constraint.
                     raise _LeaseLostRollback()
+                if op_type == "verify-evidence" and result.get("status") in ("succeeded", "failed"):
+                    self._reconcile_provenance(conn, claimed)
                 conn.commit()
             except Exception:
                 conn.rollback()
@@ -2446,6 +2448,25 @@ class Worker:
             except ValueError:
                 return None, None, None, None, "verify_evidence_invalid_request_payload"
         return target, request, basis, snapshot, None
+
+    def _reconcile_provenance(self, conn: Any, claimed: dict[str, Any]) -> None:
+        from .object_store import ObjectStore
+        from .per_evidence_verification import complete_basis
+        from .precise_source_links import reconcile_provenance
+
+        target, _, _, _, error = self._parse_verify_evidence_request(claimed, conn)
+        if error or not target or self._managed_scope_recheck_in_tx(
+                conn, claimed, "verify-evidence") is not None:
+            return
+        basis = complete_basis(self._precise_expected_basis())
+        doc = getattr(self._config, "_doc", None)
+        origins = [a.ui_origin for a in getattr(doc, "adapters", ())
+                   if a.kind == "gitea" and a.ui_origin]
+        if doc is None and getattr(self._config, "gitea_origin", None):
+            origins.append(self._config.gitea_origin)
+        reconcile_provenance(
+            conn, target["artifactId"], target["evidenceId"], basis,
+            ObjectStore(self._config.objects_dir), origins)
 
     def _precise_expected_basis(self) -> dict[str, str] | None:
         values = {

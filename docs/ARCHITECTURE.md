@@ -143,6 +143,18 @@ API 与 Worker 不互相导入，跨进程通过 Operation 和持久化事实协
 legacy artifact 级 `fixed-policy` 验证记录、旧 batch 投影等兼容面保留为历史事实，
 不再作为当前逐证据可信依据；详见 `docs/LEGACY-COMPATIBILITY.md`。
 
+### SLSA Provenance 与构建关联
+
+发现阶段只写入候选 Source Link。Worker 在 `verify-evidence` 终态事务中调用
+`crl/precise_source_links.py`，按当前验证配置和原始签名对象，核对该条证据的仓库、
+完整 Commit、镜像摘要及构建身份。仅已解析到 Revision 的候选可提升为 verified。
+新版证明通过 `created_by_operation_id`、Evidence ID 和 Artifact ID 关联逐证据验证记录，
+旧表外键 `verification_record_id` 留空。其他证据不会继承验证结果。
+
+完整构建身份可生成 BuildRun 并关联制品。没有 CI 执行信息时，构建状态保留为
+`unknown`。再次验证失去有效证明时，撤销该条当前关联及对应来源路径，保留历史。
+既有候选或后补的 Revision 需要重新验证对应 Provenance 才能触发关联更新。
+
 ## 6. 当前能力边界
 
 已具备：Scope 纳管与 `/scope` 读取/确认、Gitea/GitHub 源码与构建同步、Harbor/OCI

@@ -71,7 +71,7 @@ crl.operation_eligibility crl.operations.crl_observation_manifest
 crl.operations.dispatch_client
 crl.operations.queue crl.operations.scan_resolver crl.operations.signer_client
 crl.operations.tool_handlers crl.operations.trusted_build_result
-crl.operations.upstream_verifier crl.origin_paths crl.per_evidence_verification
+crl.operations.upstream_verifier crl.origin_paths crl.per_evidence_verification crl.precise_source_links
 crl.policy
 crl.policy_validation crl.project_scope crl.provenance crl.registry_presence
 crl.sbom_validator crl.scope_config_inventory crl.scope_config_operator

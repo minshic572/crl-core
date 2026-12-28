@@ -1141,7 +1141,7 @@ def _upsert_link_row(
             # re-verification only refreshes the observation time.
             conn.execute(
                 "UPDATE source_artifact_links SET last_seen_at = ?, "
-                "created_by_operation_id = ? WHERE id = ?",
+                "created_by_operation_id = COALESCE(?, created_by_operation_id) WHERE id = ?",
                 (now, created_by_operation_id, link_id),
             )
         else:

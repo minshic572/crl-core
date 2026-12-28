@@ -180,6 +180,25 @@ def _upsert_path(
 # Platform-built paths — backed by verified source_artifact_links
 # ---------------------------------------------------------------------------
 
+def precise_provenance_time(
+    conn: Any, operation_id: str, artifact_id: str, evidence_id: str,
+) -> str | None:
+    from .dsse_parser import SLSA_PREDICATE
+
+    proof = conn.execute(
+        """SELECT v.status, v.verified_at FROM evidence_verification_records v
+           JOIN operations o ON o.id=v.operation_id
+           JOIN evidence_records e ON e.id=v.evidence_id AND e.artifact_id=v.artifact_id
+           WHERE o.id=? AND o.operation_type='verify-evidence'
+             AND o.status='succeeded' AND o.target_kind='evidence' AND o.target_id=v.artifact_id
+             AND v.artifact_id=? AND v.evidence_id=? AND e.predicate_type=?
+             AND v.kind='external-bundle' AND v.attempt_scope='single'
+           ORDER BY v.created_at DESC, v.id DESC LIMIT 1""",
+        (operation_id, artifact_id, evidence_id, SLSA_PREDICATE),
+    ).fetchone()
+    return proof["verified_at"] if proof and proof["status"] == "verified" else None
+
+
 def sync_platform_built_paths(
     conn: Any,
     artifact_id: str,
@@ -207,6 +226,7 @@ def sync_platform_built_paths(
       Link-D Operation and carry no verification record; their authoritative
       write event is the link's ``observed_at`` (the explicit Link-D
       exception);
+    - precise SLSA links bind their verification Operation and Evidence;
     - any other *verified* evidence link WITHOUT a verification record, or with
       a record that fails the binding checks, fails closed: no verified path is
       created and a stable, bounded, idempotent DQ is recorded — distinguishable
@@ -242,7 +262,7 @@ def sync_platform_built_paths(
         f"l.digest_hex AS art_digest_hex, l.artifact_repository_uri, "
         f"l.build_run_id, l.provider, l.external_run_id, l.attempt, "
         f"l.link_source, l.link_status, l.link_reason, l.evidence_record_id, "
-        f"l.verification_record_id, l.observed_at, l.last_seen_at, "
+        f"l.verification_record_id, l.created_by_operation_id, l.observed_at, l.last_seen_at, "
         f"vr.status AS vr_status, "
         f"vr.verification_kind AS vr_kind, "
         f"vr.artifact_id AS vr_artifact_id, "
@@ -264,6 +284,11 @@ def sync_platform_built_paths(
                 # Managed Link-D write created the link verified; its observed_at
                 # is the authoritative write event (explicit Link-D exception).
                 verification_time = link["observed_at"]
+            elif link_source == "slsa-provenance" and link["created_by_operation_id"]:
+                verification_time = precise_provenance_time(
+                    conn, link["created_by_operation_id"], artifact_id, link["evidence_record_id"])
+                if not verification_time:
+                    dq_code = "platform_link_verification_record_invalid"
             else:
                 dq_code = "platform_link_verification_record_missing"
         else:
