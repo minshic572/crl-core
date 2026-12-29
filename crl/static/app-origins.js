@@ -8,8 +8,8 @@ window.createOriginsPage = function (pages, deps) {
   } = deps;
 
   const {
-    badge, escHtml, evidenceLevelClass, linkSourceLabel, linkStatusBadgeClass,
-    pathStatusClass, shortDigest
+    badge, escHtml, evidenceLevelClass, extLink, linkSourceLabel,
+    linkStatusBadgeClass, pathStatusClass, safeExternalUrl, shortDigest
   } = window.CRLAppCore;
 
   // ---- External-Origin Phase 6: Evidence Level / vendor signer display ----
@@ -238,6 +238,44 @@ window.createOriginsPage = function (pages, deps) {
 
   // ---- origin rendering (Phase A) -----------------------------------------
 
+  function originReference(origin) {
+    var ref = origin && origin.originReference;
+    return (ref && typeof ref === "object" && !Array.isArray(ref)) ? ref : {};
+  }
+
+  function upstreamLocation(origin) {
+    var ref = originReference(origin);
+    var registry = typeof ref.source_registry === "string"
+      ? ref.source_registry.trim() : "";
+    var repository = typeof ref.source_repository === "string"
+      ? ref.source_repository.trim() : "";
+    var upstreamId = typeof ref.trusted_source_policy === "string"
+      ? ref.trusted_source_policy : "";
+    if ((!registry || !repository) && origin && Array.isArray(origin.verifiedPaths)) {
+      for (var i = 0; i < origin.verifiedPaths.length; i++) {
+        var path = origin.verifiedPaths[i];
+        if (!path || path.type !== "upstream-mirrored") continue;
+        if (!registry && typeof path.sourceRegistry === "string") {
+          registry = path.sourceRegistry.trim();
+        }
+        if (!repository && typeof path.sourceRepository === "string") {
+          repository = path.sourceRepository.trim();
+        }
+        if (!upstreamId && typeof path.upstreamId === "string") {
+          upstreamId = path.upstreamId;
+        }
+        if (registry && repository) break;
+      }
+    }
+    if (!registry || !repository) return null;
+    if (/[\s<>"']/.test(registry + repository)) return null;
+    var base = /^https?:\/\//i.test(registry) ? registry : "https://" + registry;
+    var url = safeExternalUrl(base.replace(/\/+$/, "") + "/" +
+      repository.replace(/^\/+/, ""));
+    if (!url) return null;
+    return { url: url, upstreamId: upstreamId };
+  }
+
   function renderOrigin(origin) {
     if (!origin) return "";
     var html = "<dt>Origin</dt><dd>";
@@ -259,50 +297,90 @@ window.createOriginsPage = function (pages, deps) {
         not_verified: "default",
         not_applicable: "default",
       };
-      html += " " + badge(origin.originVerification.status, vMap[origin.originVerification.status] || "default");
-      if (origin.originVerification.reason) {
+      var status = origin.originVerification.status;
+      html += " " + badge(status, vMap[status] || "default");
+      var hideReason = status === "verified" &&
+        (origin.originClass === "platform-built" ||
+         origin.originClass === "upstream-mirrored");
+      if (!hideReason && origin.originVerification.reason) {
         html += " " + escHtml(origin.originVerification.reason);
       }
     }
-    // Link-C: verified source-link summary (only ever shown for a platform-built
-    // origin backed by a trusted, verified source_artifact_links row).
-    if (origin.sourceLink && origin.originClass === "platform-built") {
-      var sl = origin.sourceLink;
-      if (sl.linkStatus === "verified") {
-        html += "<br><span class='obs-note'>Verified source:</span>";
-      } else {
-        // A non-verified link is only ever a hint/observation, never a
-        // trusted conclusion (design §5.3).
-        html += "<br><span class='obs-note'>Source (not verified):</span>";
-      }
-      if (sl.sourceRepositoryUri) {
-        html += "<br><code class='mono-block' style='font-size:0.85em'>" + escHtml(sl.sourceRepositoryUri) + "</code>";
-      }
-      if (sl.commitSha) {
-        html += "<br><code class='break-all' style='font-size:0.85em'>commit " + escHtml(sl.commitSha) + "</code>";
-      }
-      if (sl.linkSource) {
-        html += "<br>" + badge(linkSourceLabel(sl.linkSource), "info");
-      }
-      // The source link status must match the trusted predicate: only
-      // 'verified' is styled as success; anything else is a hint, never a
-      // trusted conclusion (design §5.3).
-      if (sl.linkStatus) {
-        html += " " + badge(sl.linkStatus, linkStatusBadgeClass(sl.linkStatus));
-      }
-      if (sl.evidenceRecordId) {
-        html += "<br><span class='obs-note'>Evidence:</span> <code>" + escHtml(sl.evidenceRecordId) + "</code>";
-      }
-      if (sl.verificationRecordId) {
-        html += "<br><span class='obs-note'>Verification:</span> <code>" + escHtml(sl.verificationRecordId) + "</code>";
+    if (origin.originClass === "upstream-mirrored") {
+      var up = upstreamLocation(origin);
+      if (up) {
+        html += "<br><span class='obs-note'>Upstream repository:</span> ";
+        if (up.upstreamId) {
+          html += "<span class='obs-note'>" + escHtml(up.upstreamId) + "</span> ";
+        }
+        html += "<code class='break-all'>" + escHtml(up.url) + "</code>" +
+          extLink(up.url);
       }
     }
-    // Reference summary.
-    if (origin.referenceSummary) {
-      html += "<br><code class='mono-block' style='font-size:0.85em'>" + escHtml(origin.referenceSummary) + "</code>";
+    // Link-C: platform-built source-link details.
+    if (origin.originClass === "platform-built") {
+      var ref = originReference(origin);
+      var sl = origin.sourceLink;
+      if (!sl && (ref.source_repository_uri || ref.commit_sha)) {
+        sl = {
+          sourceRepositoryUri: ref.source_repository_uri,
+          commitSha: ref.commit_sha,
+          linkSource: ref.link_source,
+          linkStatus: ref.link_status,
+          buildRunId: ref.build_run_id,
+          evidenceRecordId: ref.evidence_record_id,
+          verificationRecordId: ref.verification_record_id,
+        };
+      }
+      if (sl) {
+        if (sl.sourceRepositoryUri) {
+          html += "<br><span class='obs-note'>Source repository:</span> " +
+            "<code class='break-all'>" + escHtml(sl.sourceRepositoryUri) + "</code>";
+        }
+        if (sl.commitSha) {
+          html += "<br><span class='obs-note'>Commit:</span> " +
+            "<code class='break-all'>" + escHtml(sl.commitSha) + "</code>";
+        }
+        if (sl.buildRunId || ref.build_run_num) {
+          html += "<br><span class='obs-note'>Build run:</span> ";
+          if (ref.build_run_num) {
+            html += "#" + escHtml(String(ref.build_run_num));
+          }
+          if (sl.buildRunId) {
+            html += (ref.build_run_num ? " " : "") +
+              "<code class='break-all'>" + escHtml(sl.buildRunId) + "</code>";
+          }
+        }
+        if (sl.linkSource || sl.linkStatus) {
+          html += "<br><span class='obs-note'>Source link:</span>";
+          if (sl.linkSource) {
+            html += " " + badge(linkSourceLabel(sl.linkSource), "info");
+          }
+          if (sl.linkStatus) {
+            html += " " + badge(sl.linkStatus,
+              linkStatusBadgeClass(sl.linkStatus));
+          }
+        }
+        var evidenceId = sl.evidenceRecordId || ref.evidence_record_id || null;
+        if (evidenceId) {
+          html += "<br><span class='obs-note'>Evidence ID:</span> <code>" +
+            escHtml(evidenceId) + "</code>";
+        }
+        if (sl.verificationRecordId) {
+          html += "<br><span class='obs-note'>Verification ID:</span> <code>" +
+            escHtml(sl.verificationRecordId) + "</code>";
+        }
+      }
+    }
+    // Reference summary (structured classes above render their own details).
+    if (origin.referenceSummary && origin.originClass !== "platform-built" &&
+        origin.originClass !== "upstream-mirrored") {
+      html += "<br><code class='mono-block'>" +
+        escHtml(origin.referenceSummary) + "</code>";
     }
     if (origin.observedAt) {
-      html += "<br><small class='obs-note'>Observed: " + escHtml(origin.observedAt) + "</small>";
+      html += "<br><small class='obs-note'>Observed: " +
+        escHtml(origin.observedAt) + "</small>";
     }
     html += "</dd>";
     return html;

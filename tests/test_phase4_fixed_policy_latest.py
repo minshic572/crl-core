@@ -254,26 +254,14 @@ class FixedPolicyLatestApiTests(unittest.TestCase):
         finally:
             conn.close()
 
-    def test_status_filter_never_double_matches(self):
-        status, body = self._get("/api/v1/trust/artifacts?status=verified")
-        self.assertEqual(status, 200)
-        ids = {item["artifactId"] for item in body["items"]}
-        self.assertNotIn("art-x", ids, "art-x latest is rejected")
-        self.assertIn("art-y", ids)
-
-        status, body = self._get("/api/v1/trust/artifacts?status=rejected")
-        self.assertEqual(status, 200)
-        ids = {item["artifactId"] for item in body["items"]}
-        self.assertIn("art-x", ids)
-        self.assertNotIn("art-y", ids)
-
-    def test_list_latest_verification_single_row(self):
-        status, body = self._get("/api/v1/trust/artifacts")
-        self.assertEqual(status, 200)
-        by_id = {item["artifactId"]: item["latestVerification"]
-                 for item in body["items"]}
-        self.assertEqual(by_id["art-x"]["status"], "rejected")
-        self.assertEqual(by_id["art-y"]["status"], "verified")
+    def test_trust_artifacts_endpoint_removed(self):
+        for path in (
+            "/api/v1/trust/artifacts",
+            "/api/v1/trust/artifacts?status=verified",
+        ):
+            status, body = self._get(path)
+            self.assertEqual(status, 404)
+            self.assertEqual(body["error"]["code"], "not_found")
 
     def test_evidence_list_latest_is_rejected(self):
         status, body = self._get("/api/v1/evidence")

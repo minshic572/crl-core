@@ -4,7 +4,7 @@ window.createCompletionPage = function (pages, deps) {
   const {
     adminFetchJSON, adminTokenHas, adminTokenStore, artifactEvidenceGaps,
     artifactEvidenceIdentity, artifactEvidenceOperations, artifactEvidencePanel,
-    artifactEvidencePerEvidence, artifactEvidenceScope, artifactEvidenceStatus,
+    artifactEvidencePerEvidence, artifactEvidenceStatus,
     artifactEvidenceTitle, artifactOriginPathsPanel, artifactsList, drillDownClosest,
     fetchJSON, generateIdempotencyKey, renderOperationStatusUnknown, submitOperation
   } = deps;
@@ -12,7 +12,7 @@ window.createCompletionPage = function (pages, deps) {
   const {
     G5_GAP_LABELS, G5_GAP_STATUSES, G5_OPERATION_LABELS, G5_OPERATION_TYPES, badge,
     escHtml, g5AttestationReasonCopy, g5GapStatusBadgeClass, g5GapStatusLabel,
-    g5ReasonCopy, g5StatusCountsHtml, g5ValidStatusCounts, isOperationTerminal,
+    g5ReasonCopy, isOperationTerminal,
     isValidArtifactId, operationErrorCopy, operationStatusBadgeClass,
     operationStatusLabel, validateOperationSelfLink
   } = window.CRLAppCore;
@@ -263,7 +263,7 @@ window.createCompletionPage = function (pages, deps) {
       assessmentView.generation === state.gen;
   }
   function assessmentClear() {
-    [artifactEvidenceIdentity, artifactEvidenceScope, artifactEvidenceGaps,
+    [artifactEvidenceIdentity, artifactEvidenceGaps,
      artifactEvidencePerEvidence, artifactEvidenceOperations, artifactEvidenceStatus]
       .forEach(function (el) { if (el) el.innerHTML = ""; });
   }
@@ -555,29 +555,20 @@ window.createCompletionPage = function (pages, deps) {
   }
   function renderEvidenceIdentity(snap) {
     if (!artifactEvidenceIdentity) return;
+    var status = assessmentObj(snap.scope) && typeof snap.scope.status === "string"
+      ? snap.scope.status : "unknown";
     var html = "<h3>Artifact identity</h3><dl>";
-    html += "<dt>Platform ID</dt><dd><code>" + escHtml(snap.artifactId) + "</code></dd>";
     html += "<dt>Repository</dt><dd><code class='break-all'>" +
       escHtml(snap.repositoryUri) + "</code></dd>";
     html += "<dt>Digest</dt><dd><code class='break-all'>" +
       escHtml(snap.digest) + "</code></dd>";
+    html += "<dt>Status</dt><dd>" +
+      badge(status, status === "active" ? "success" : "warning") + "</dd>";
     html += "</dl>";
-    artifactEvidenceIdentity.innerHTML = html;
-  }
-  function renderEvidenceScope(scope) {
-    if (!artifactEvidenceScope) return;
-    if (!assessmentObj(scope) || typeof scope.status !== "string") {
-      artifactEvidenceScope.innerHTML =
-        '<div class="error-state"><p>Scope data is invalid.</p></div>';
-      return;
-    }
-    var html = "<h3>Scope</h3><dl><dt>Status</dt><dd>" +
-      badge(scope.status, scope.status === "active" ? "success" : "warning") +
-      "</dd></dl>";
-    if (scope.status !== "active") {
+    if (status !== "active") {
       html += '<p class="obs-note">Scope is not active; sync external evidence is disabled.</p>';
     }
-    artifactEvidenceScope.innerHTML = html;
+    artifactEvidenceIdentity.innerHTML = html;
   }
   function renderEvidenceGaps(gaps) {
     if (!artifactEvidenceGaps) return;
@@ -588,7 +579,7 @@ window.createCompletionPage = function (pages, deps) {
         '<div class="error-state"><p>Gap data is invalid.</p></div>';
       return;
     }
-    function entry(key, label, gap, kind) {
+    function entry(key, label, gap) {
       var rawStatus = (gap && typeof gap.status === "string") ? gap.status : "unknown";
       var recognized = G5_GAP_STATUSES.indexOf(rawStatus) !== -1;
       var status = recognized ? rawStatus : "unknown";
@@ -603,11 +594,8 @@ window.createCompletionPage = function (pages, deps) {
         out += ' <span class="g5-gap-warning" data-g5-gap-warning="1">' +
           "Verified and non-verified evidence coexist.</span>";
       }
-      if (kind === "evidence") {
-        var parsed = g5ValidStatusCounts(gap && gap.counts);
-        if (parsed) out += " " + g5StatusCountsHtml(parsed.counts);
-      }
-      if (gap && typeof gap.reason === "string" && gap.reason) {
+      if (key !== "upstreamOriginVerification" &&
+          gap && typeof gap.reason === "string" && gap.reason) {
         out += ' <small class="obs-note" data-g5-gap-reason="' +
           escHtml(gap.reason) + '">Reason: <code>' + escHtml(gap.reason) + "</code></small>";
       }
@@ -621,81 +609,13 @@ window.createCompletionPage = function (pages, deps) {
       return out;
     }
     var html = "<dl>";
-    html += entry("crlSbomObservation", G5_GAP_LABELS.crlSbomObservation, gaps.evidence.sbom, "evidence");
-    html += entry("crlVulnerabilityObservation", G5_GAP_LABELS.crlVulnerabilityObservation, gaps.evidence.vuln, "evidence");
-    html += entry("crlObservationAttestation", G5_GAP_LABELS.crlObservationAttestation, gaps.manifest, "manifest");
-    html += entry("upstreamOriginVerification", G5_GAP_LABELS.upstreamOriginVerification, gaps.upstream, "upstream");
-    html += entry("vendorOriginVerification", G5_GAP_LABELS.vendorOriginVerification, gaps.vendor, "vendor");
+    html += entry("crlSbomObservation", G5_GAP_LABELS.crlSbomObservation, gaps.evidence.sbom);
+    html += entry("crlVulnerabilityObservation", G5_GAP_LABELS.crlVulnerabilityObservation, gaps.evidence.vuln);
+    html += entry("crlObservationAttestation", G5_GAP_LABELS.crlObservationAttestation, gaps.manifest);
+    html += entry("upstreamOriginVerification", G5_GAP_LABELS.upstreamOriginVerification, gaps.upstream);
+    html += entry("vendorOriginVerification", G5_GAP_LABELS.vendorOriginVerification, gaps.vendor);
     html += "</dl>";
     artifactEvidenceGaps.innerHTML = html;
-  }
-  function renderAssessmentHistory(state, d) {
-    if (!artifactEvidenceIdentity || !d) return;
-    var host = artifactEvidenceIdentity;
-    var legacy = d.legacy || {};
-    var ref = legacy.summaryRef;
-    var canView = typeof ref === "string" && ref.length >= 3 && ref.length <= 64 &&
-      /^[a-z][a-z0-9]*(?:-[a-z0-9]+)*$/.test(ref) &&
-      !/[\r\n\u2028\u2029]/.test(ref);
-    if (!(legacy.legacyHistoryOnly === "legacy_history_only" || legacy.fixedPolicyPresent === true ||
-          legacy.batchPresent === true || canView)) return;
-    var html = "<div class='assessment-history' id='artifact-history'>" +
-      "<p id='artifact-history-marker'>Legacy history only. This is not a current trust decision.</p>";
-    if (canView) {
-      html += "<button type='button' id='artifact-history-button'>View legacy fixed-policy history</button>" +
-        "<div id='artifact-history-result' role='status'></div>";
-    }
-    host.innerHTML += html + "</div>";
-    if (!canView) return;
-    var button = document.getElementById("artifact-history-button");
-    var resultNode = document.getElementById("artifact-history-result");
-    if (!button || !resultNode) return;
-    resultNode.innerHTML = "";
-    var busy = false;
-    var dm = /^sha256:([0-9a-f]{64})$/.exec(d.digest);
-    var LOADING = "Loading legacy fixed-policy history...";
-    var NONE = "<p>No matching legacy fixed-policy history in this response.</p>";
-    var FAILED = "<p>Legacy fixed-policy history could not be loaded.</p>";
-    function current() {
-      return assessmentCurrent(state) &&
-        resultNode === document.getElementById("artifact-history-result");
-    }
-    button.addEventListener("click", function () {
-      if (busy || !current()) return;
-      busy = true;
-      button.disabled = true;
-      if (!dm) {
-        resultNode.innerHTML = FAILED;
-        return;
-      }
-      resultNode.innerHTML = LOADING;
-      fetchJSON("/api/v1/trust/artifacts?digest=" + dm[1] + "&limit=200").then(function (data) {
-        if (!current()) return;
-        var items = data && Array.isArray(data.items) ? data.items : null;
-        if (!items) {
-          resultNode.innerHTML = FAILED;
-          return;
-        }
-        var matches = items.filter(function (item) {
-          return item && item.artifactId === d.artifactId &&
-            item.repositoryUri === d.repositoryUri && item.digest === d.digest;
-        });
-        if (matches.length !== 1 || !matches[0].latestVerification) {
-          resultNode.innerHTML = NONE;
-          return;
-        }
-        var v = matches[0].latestVerification;
-        resultNode.innerHTML = "<h4>Legacy fixed-policy history (read-only)</h4><dl>" +
-          "<dt>Status</dt><dd>" + assessmentText(v.status) + "</dd>" +
-          "<dt>Verified at</dt><dd>" + assessmentText(v.verifiedAt) + "</dd>" +
-          "<dt>Trust policy digest</dt><dd><code class='break-all'>" +
-          assessmentText(v.trustPolicyDigest) + "</code></dd></dl>";
-      }, function () {
-        if (!current()) return;
-        resultNode.innerHTML = FAILED;
-        busy = button.disabled = false;
-      });
-    });
   }
   function resolveVerifyUpstreamSelected(options, draft) {
     var selId = draft && draft.selectedId ? draft.selectedId : "";
@@ -944,12 +864,19 @@ window.createCompletionPage = function (pages, deps) {
   }
   function pevText(value, nullText) {
     if (value === null || value === undefined || value === "") {
-      return '<span class="pev-null">' + escHtml(nullText || "未提供") + "</span>";
+      return '<span class="pev-null">' + escHtml(nullText || "Not provided") + "</span>";
     }
     if (typeof value === "number") return escHtml(String(value));
     if (typeof value === "boolean") return value ? "true" : "false";
     if (typeof value === "string") return escHtml(value);
     return '<span class="pev-invalid-value">invalid</span>';
+  }
+  function pevManifestSourceLabel(source) {
+    if (source === "single") return "verify-evidence manifest";
+    if (source === "precise") return "CRL observation attestation";
+    if (source === "object_only") return "stored manifest only";
+    if (source === "none") return "none";
+    return source;
   }
   function pevStatusClass(status) {
     if (status === "verified") return "success";
@@ -978,6 +905,19 @@ window.createCompletionPage = function (pages, deps) {
   function pevField(label, field, valueHtml) {
     return "<dt>" + escHtml(label) + '</dt><dd data-pev-field="' +
       escHtml(field) + '">' + valueHtml + "</dd>";
+  }
+  function pevEvidenceSourceHtml(source) {
+    var kind = "unknown";
+    var label = "Unknown";
+    if (source === "member" || source === "crl") {
+      kind = "crl";
+      label = "CRL evidence";
+    } else if (source === "external") {
+      kind = "external";
+      label = "External evidence";
+    }
+    return '<span data-pev-evidence-source="' + kind + '">' +
+      escHtml(label) + "</span>";
   }
   function assessmentEvidenceRows(state) {
     var rows = [], seen = Object.create(null);
@@ -1082,26 +1022,11 @@ window.createCompletionPage = function (pages, deps) {
       escHtml(pevNotice.kind || "info") + '">' +
       escHtml(pevNotice.message) + "</div>";
   }
-  function pevConfirmationsHtml() {
-    var current = pevCurrentArtifactId();
-    var rows = "";
-    pevConfirmations.forEach(function (entry) {
-      if (!current || entry.artifactId !== current) return;
-      rows += '<div class="pev-confirmation" ' +
-        'data-pev-confirmation-evidence="' + escHtml(entry.evidenceId) +
-        '" data-pev-confirmation-id="' + escHtml(entry.id) +
-        '" data-pev-confirmation-status="' + escHtml(entry.status) + '">' +
-        "Operation <code>" + escHtml(entry.id) + "</code> &mdash; " +
-        escHtml(entry.status) + "</div>";
-    });
-    if (!rows) return "";
-    return '<div class="pev-confirmations" data-pev-confirmations="1">' +
-      '<h5>Confirmed verification operations</h5>' + rows + "</div>";
-  }
   function pevStatusAreaHtml() {
-    var html = pevNoticeHtml() + pevPendingHtml() + pevConfirmationsHtml();
+    var html = pevNoticeHtml() + pevPendingHtml();
     html += '<p class="obs-note pev-static-hint" data-pev-static-hint="1">' +
-      "未完成验证不会跨刷新恢复，如刚中断请先检查操作记录</p>";
+      "Incomplete verification is not restored across page refreshes. " +
+      "If a request was interrupted, check the operation records first.</p>";
     return html;
   }
   function refreshPevActionState() {
@@ -1732,34 +1657,12 @@ window.createCompletionPage = function (pages, deps) {
     html += pevField("status", "manifest.status", pevStatusHtml(d.manifest.status));
     html += pevField("currentness", "manifest.currentness", pevText(d.manifest.currentness));
     html += pevField("reason", "manifest.reason", pevText(d.manifest.reason));
-    html += pevField("source", "manifest.source", pevText(d.manifest.source));
-    html += pevField("attemptId", "manifest.attemptId", pevText(d.manifest.attemptId, "未关联"));
+    html += pevField("source", "manifest.source",
+      pevText(pevManifestSourceLabel(d.manifest.source)));
     html += pevField("verifiedAt", "manifest.verifiedAt", pevText(d.manifest.verifiedAt));
     html += '<dt>Members verified</dt><dd data-pev-members-verified="1">' +
       pevText(d.members.verifiedCount) + " / " + pevText(d.members.memberCount) + "</dd>";
     html += "</dl>";
-    html += '<h5>Members</h5><dl data-pev-group="members-summary">';
-    html += pevField("memberCount", "members.memberCount", pevText(d.members.memberCount));
-    html += pevField("verifiedCount", "members.verifiedCount", pevText(d.members.verifiedCount));
-    html += "</dl>";
-    if (d.members.items.length === 0) {
-      html += '<p class="pev-empty" data-pev-empty="members">空集合：members.items 为空（共 ' +
-        pevText(d.members.memberCount) + " 个成员）</p>";
-    } else {
-      d.members.items.forEach(function (item, index) {
-        var prefix = "members.items[" + index + "].";
-        html += '<details class="pev-row" open data-pev-row="member" ' +
-          'data-pev-row-index="' + index + '"><summary>Member ' + (index + 1) +
-          "</summary><dl>";
-        html += pevField("status", prefix + "status", pevStatusHtml(item.status));
-        html += pevField("predicate", prefix + "predicate", pevText(item.predicate));
-        html += pevField("observedAt", prefix + "observedAt", pevText(item.observedAt));
-        html += pevField("attemptId", prefix + "attemptId", pevText(item.attemptId, "未关联"));
-        html += pevField("evidenceId", prefix + "evidenceId", pevText(item.evidenceId, "未关联"));
-        html += "</dl></details>";
-        html += pevActionBlockHtml("member", index, item, state, {source: "b2"});
-      });
-    }
     html += "<h5>Evidence</h5>";
     if (state.provenanceNotice === "partial") {
       html += '<p class="obs-note" data-provenance-notice="partial">' +
@@ -1769,8 +1672,8 @@ window.createCompletionPage = function (pages, deps) {
         "SLSA provenance could not be loaded.</p>";
     }
     if (rows.length === 0) {
-      html += '<p class="pev-empty" data-pev-empty="evidence">空集合：evidence.items 为空（共 ' +
-        pevText(d.evidence.candidateCount) + " 个候选）</p>";
+      html += '<p class="pev-empty" data-pev-empty="evidence">Empty set: evidence.items is empty (candidateCount: ' +
+        pevText(d.evidence.candidateCount) + ").</p>";
     } else {
       rows.forEach(function (row, index) {
         var item = row.item;
@@ -1781,6 +1684,8 @@ window.createCompletionPage = function (pages, deps) {
         if (row.source === "slsa") {
           html += pevField("evidenceId", "evidence.items[" + index + "].evidenceId",
             pevText(item.evidenceId));
+          html += pevField("Evidence source", "evidence.items[" + index + "].source",
+            pevEvidenceSourceHtml("external"));
           html += pevField("predicateType", "evidence.items[" + index + "].predicateType",
             pevText(item.predicateType));
           html += pevField("producer.id", "evidence.items[" + index + "].producer.id",
@@ -1792,16 +1697,14 @@ window.createCompletionPage = function (pages, deps) {
         } else {
           html += pevField("status", "evidence.items[" + index + "].status",
             pevStatusHtml(item.status));
+          html += pevField("Evidence source", "evidence.items[" + index + "].source",
+            pevEvidenceSourceHtml(item.source));
           html += pevField("predicate", "evidence.items[" + index + "].predicate",
             pevText(item.predicate));
-          html += pevField("source", "evidence.items[" + index + "].source",
-            pevText(item.source));
           html += pevField("observedAt", "evidence.items[" + index + "].observedAt",
             pevText(item.observedAt));
           html += pevField("verifiedAt", "evidence.items[" + index + "].verifiedAt",
             pevText(item.verifiedAt));
-          html += pevField("attemptId", "evidence.items[" + index + "].attemptId",
-            pevText(item.attemptId, "未关联"));
           html += pevField("evidenceId", "evidence.items[" + index + "].evidenceId",
             pevText(item.evidenceId));
         }
@@ -1850,8 +1753,6 @@ window.createCompletionPage = function (pages, deps) {
       artifactEvidenceTitle.textContent = "Evidence completion — " + d.repositoryUri;
     }
     renderEvidenceIdentity(d);
-    renderAssessmentHistory(state, d);
-    renderEvidenceScope(d.scope);
     renderEvidenceGaps(d.gaps);
     renderEvidenceOperations(state);
   }
@@ -2208,9 +2109,6 @@ window.createCompletionPage = function (pages, deps) {
     }
     if (artifactEvidenceIdentity) {
       artifactEvidenceIdentity.innerHTML = '<div class="empty-state"><p>Loading&hellip;</p></div>';
-    }
-    if (artifactEvidenceScope) {
-      artifactEvidenceScope.innerHTML = '<div class="empty-state"><p>Loading&hellip;</p></div>';
     }
     if (artifactEvidenceGaps) artifactEvidenceGaps.innerHTML = "";
     if (artifactEvidencePerEvidence) {
@@ -2817,7 +2715,7 @@ window.createCompletionPage = function (pages, deps) {
     invalidateAssessment, leaveEvidenceView, openArtifactEvidenceCompletion,
     pevDebugState, pevErrorNoticeText, pevMaterialUnavailableText,
     refreshEvidenceAdminState, renderEvidenceGaps, renderEvidenceIdentity,
-    renderEvidenceOperationAction, renderEvidenceOperations, renderEvidenceScope,
+    renderEvidenceOperationAction, renderEvidenceOperations,
     renderPerEvidenceVerification, renderSyncEvidenceAction,
     submitEvidenceCompletionOperation, submitSyncEvidence
   };

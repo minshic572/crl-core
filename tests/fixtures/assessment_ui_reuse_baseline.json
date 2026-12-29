@@ -132,7 +132,7 @@
     ".pev-static-hint",
     ".operation-status"
   ],
-  "panel_div": "<div id=\"artifact-evidence-panel\" class=\"hidden\">\n      <button type=\"button\" id=\"artifact-evidence-back\" class=\"btn\">&#8592; Back to Artifacts</button>\n      <h3 class=\"page-title\" id=\"artifact-evidence-title\"></h3>\n      <div id=\"artifact-evidence-identity\" class=\"detail-card\"></div>\n      <div id=\"artifact-evidence-scope\" class=\"detail-card\"></div>\n      <h4 class=\"subheading\">Evidence gaps</h4>\n      <div id=\"artifact-evidence-gaps\" class=\"detail-card\"></div>\n      <h4 class=\"subheading\">Per-evidence verification</h4>\n      <div id=\"artifact-evidence-per-evidence\" class=\"detail-card\"></div>\n      <h4 class=\"subheading\">Evidence completion operations</h4>\n      <div id=\"artifact-evidence-operations\" class=\"detail-card\"></div>\n      <div id=\"artifact-evidence-status\"></div>\n    </div>\n",
+  "panel_div": "<div id=\"artifact-evidence-panel\" class=\"hidden\">\n      <button type=\"button\" id=\"artifact-evidence-back\" class=\"btn\">&#8592; Back to Artifacts</button>\n      <h3 class=\"page-title\" id=\"artifact-evidence-title\"></h3>\n      <div id=\"artifact-evidence-identity\" class=\"detail-card\"></div>\n      <h4 class=\"subheading\">Evidence gaps</h4>\n      <div id=\"artifact-evidence-gaps\" class=\"detail-card\"></div>\n      <h4 class=\"subheading\">Per-evidence verification</h4>\n      <div id=\"artifact-evidence-per-evidence\" class=\"detail-card\"></div>\n      <h4 class=\"subheading\">Evidence completion operations</h4>\n      <div id=\"artifact-evidence-operations\" class=\"detail-card\"></div>\n      <div id=\"artifact-evidence-status\"></div>\n    </div>\n",
   "schema_version": 1,
   "source_commit": "1c72896ed19b1918c925ebb386ba5af32e9df515",
   "sources": {
@@ -146,10 +146,10 @@
       "sha256": "d5fe4a5ead96137d7f60ffccf196968ff9eec4d59dc5a8e04597724dc27bb7e8"
     },
     "crl/static/styles.css": {
-      "sha256": "c28cddad50b7f05b747154a731354cf247431f31b26cd00a84130c5c83e34412"
+      "sha256": "993f18ee175efbf2e23d6930747722fbd28cf1a890f825dc8d006b90dccf831e"
     }
   },
-  "styles_sha256": "c28cddad50b7f05b747154a731354cf247431f31b26cd00a84130c5c83e34412",
+  "styles_sha256": "993f18ee175efbf2e23d6930747722fbd28cf1a890f825dc8d006b90dccf831e",
   "sync_evidence_markup": {
     "button_attr": "data-sync-evidence=\"1\"",
     "button_label": "Sync evidence",

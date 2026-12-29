@@ -282,13 +282,13 @@ BODY_RENDER = r"""
   assert.equal(pending.length, 0);
   assert.ok(panel("title").textContent.includes(detail.repositoryUri));
   const identity = panel("identity").innerHTML;
-  assert.ok(identity.includes("Platform ID"));
-  assert.ok(identity.includes(detail.artifactId));
+  assert.ok(!identity.includes("Platform ID"));
+  assert.ok(!identity.includes(detail.artifactId));
   assert.ok(identity.includes(detail.repositoryUri));
   assert.ok(identity.includes(detail.digest));
-  const scope = panel("scope").innerHTML;
-  assert.ok(scope.includes("Scope"));
-  assert.ok(scope.includes("active"));
+  assert.ok(identity.includes("<dt>Status</dt>"));
+  assert.ok(identity.includes("active"));
+  assert.equal(panel("scope").innerHTML, "");
   const gaps = panel("gaps").innerHTML;
   for (const [key,label] of [
     ["crlSbomObservation","CRL SBOM observation"],
@@ -301,15 +301,19 @@ BODY_RENDER = r"""
   }
   const pev = panel("per-evidence").innerHTML;
   assert.ok(pev.includes("Manifest slot"));
-  assert.ok(pev.includes("Members"));
+  assert.ok(pev.includes("Members verified"));
   assert.ok(pev.includes("Evidence"));
   assert.ok(pev.includes("pev-block"));
-  assert.ok(pev.includes('data-pev-row="member"'));
+  assert.ok(!pev.includes('data-pev-row="member"'));
+  assert.ok(!pev.includes('data-pev-group="members-summary"'));
   assert.ok(pev.includes('data-pev-row="evidence"'));
-  assert.equal(pev.split('data-pev-row="member"').length-1, 2);
   assert.equal(pev.split('data-pev-row="evidence"').length-1, 3);
+  assert.equal(pev.split('data-pev-evidence-source="crl"').length-1, 2);
+  assert.equal(pev.split('data-pev-evidence-source="external"').length-1, 1);
+  assert.ok(pev.includes("CRL evidence"));
+  assert.ok(pev.includes("External evidence"));
   for (const item of detail.evidence.items) {
-    assert.equal(pev.split(item.evidenceId).length-1 >= 3, true, "dual view "+item.evidenceId);
+    assert.ok(pev.split(item.evidenceId).length-1 >= 2, "evidence row "+item.evidenceId);
   }
   assert.ok(pev.includes("ev-slsa-render"));
   assert.ok(pev.includes("https://slsa.dev/provenance/v1"));
@@ -578,8 +582,9 @@ BODY_SLSA_MATERIAL = r"""
   await respond(post, opResponse({id:opId, type:"verify-evidence", status:"queued", targetKind:"evidence", targetUri:data.repositoryUri, targetDigest:material.target.digest}), 201);
   const opGet = take("slsa operation get");
   assert.equal(opGet.url, "/api/v1/operations/"+opId);
-  assert.ok(panel("per-evidence").innerHTML.includes(opId));
-  assert.ok(panel("per-evidence").innerHTML.includes("queued"));
+  assert.ok(panel("status").innerHTML.includes(opId));
+  assert.ok(panel("status").innerHTML.includes("Queued"));
+  assert.ok(!panel("per-evidence").innerHTML.includes("data-pev-confirmations"));
   await respond(opGet, opDetail({id:opId, type:"verify-evidence", status:"succeeded", targetUri:data.repositoryUri, targetDigest:material.target.digest}));
   const reload = take("assessment reload");
   assert.equal(reload.url, "/api/v1/artifacts/"+detail.artifactId+"/assessment");
@@ -618,8 +623,9 @@ BODY_MATERIAL = r"""
   const b2 = openPanel();
   await respond(b2, data);
   await respond(take("provenance"), provPage(data, []));
-  const memberTarget = {getAttribute(n){return n==="data-pev-action"?"member:0":null;}, parentNode:el("artifact-evidence-per-evidence")};
-  triggerDelegated("artifact-evidence-per-evidence", "click", memberTarget);
+  const evidenceId = data.evidence.items[0].evidenceId;
+  const evidenceTarget = {getAttribute(n){return n==="data-pev-action"?"evidence:0":null;}, parentNode:el("artifact-evidence-per-evidence")};
+  triggerDelegated("artifact-evidence-per-evidence", "click", evidenceTarget);
   await flush();
   const req = take("material unavailable");
   await respond(req, {available:false, reasonCode:"manifest_object_missing"});
@@ -627,22 +633,20 @@ BODY_MATERIAL = r"""
   assert.ok(pev.includes("pev-notice"));
   assert.ok(pev.includes("Material unavailable: The signed manifest object is missing. (manifest_object_missing)"));
   assert.equal(requests.filter(r=>r.method==="POST").length, 0);
-  triggerDelegated("artifact-evidence-per-evidence", "click", memberTarget);
+  triggerDelegated("artifact-evidence-per-evidence", "click", evidenceTarget);
   await flush();
   await respond(take("material unknown"), {available:false, reasonCode:"UNKNOWN_CANARY_MARKER"});
   pev = panel("per-evidence").innerHTML;
   assert.ok(pev.includes("Material unavailable: the reason is not available."));
   assert.ok(!pev.includes("UNKNOWN_CANARY_MARKER"));
   assert.equal(requests.filter(r=>r.method==="POST").length, 0);
-  triggerDelegated("artifact-evidence-per-evidence", "click", memberTarget);
+  triggerDelegated("artifact-evidence-per-evidence", "click", evidenceTarget);
   await flush();
   await respond(take("material missing reason"), {available:false});
   pev = panel("per-evidence").innerHTML;
   assert.ok(pev.includes("Material unavailable: the reason is not available."));
   assert.equal(requests.filter(r=>r.method==="POST").length, 0);
   // available manifest material: double click -> one GET, one POST
-  const evidenceId = data.evidence.items[0].evidenceId;
-  const evidenceTarget = {getAttribute(n){return n==="data-pev-action"?"evidence:0":null;}, parentNode:el("artifact-evidence-per-evidence")};
   triggerDelegated("artifact-evidence-per-evidence", "click", evidenceTarget);
   triggerDelegated("artifact-evidence-per-evidence", "click", evidenceTarget);
   await flush();
@@ -916,13 +920,13 @@ BODY_VERIFY_QUEUED_SUCCESS = r"""
   data.evidence.items.forEach(item => { item.status = "unknown"; });
   data.evidence.verifiedCount = 0;
   data.evidence.counts = {verified:0,rejected:0,execution_error:0,unknown:2,not_covered:0,unverified:0};
-  const member = data.members.items[0];
+  const member = data.evidence.items[0];
   const b2 = openPanel();
   await respond(b2, data);
   await respond(take("provenance"), provPage(data, []));
   assert.ok(panel("per-evidence").innerHTML.includes("unknown"));
   assert.ok(!panel("per-evidence").innerHTML.includes("Re-verify"));
-  const clickTarget = {getAttribute(n){return n==="data-pev-action"?"member:0":null;}, parentNode:el("artifact-evidence-per-evidence")};
+  const clickTarget = {getAttribute(n){return n==="data-pev-action"?"evidence:0":null;}, parentNode:el("artifact-evidence-per-evidence")};
   triggerDelegated("artifact-evidence-per-evidence", "click", clickTarget);
   await flush();
   const matReq = take("member material");
@@ -939,8 +943,9 @@ BODY_VERIFY_QUEUED_SUCCESS = r"""
   assert.equal(firstGet.url, "/api/v1/operations/"+opId);
   assert.equal(requests.filter(r=>r.method==="POST").length, 1, "one verify-evidence POST only");
   assert.equal(requests.filter(r=>r.url === "/api/v1/artifacts/"+detail.artifactId+"/assessment").length, assessmentCountBefore, "no B2 reload while queued");
-  assert.ok(panel("per-evidence").innerHTML.includes(opId));
-  assert.ok(panel("per-evidence").innerHTML.includes("queued"));
+  assert.ok(panel("status").innerHTML.includes(opId));
+  assert.ok(panel("status").innerHTML.includes("Queued"));
+  assert.ok(!panel("per-evidence").innerHTML.includes("data-pev-confirmations"));
   triggerDelegated("artifact-evidence-per-evidence", "click", clickTarget);
   await flush();
   assert.equal(pending.length, 0, "no duplicate material GET while polling");
@@ -960,9 +965,9 @@ BODY_VERIFY_QUEUED_SUCCESS = r"""
   await respond(take("provenance reload"), provPage(second, []));
   assert.equal(pending.length, 0);
   const pev = panel("per-evidence").innerHTML;
-  assert.match(pev, /data-pev-field="members\.items\[0\]\.status">.*?verified/s);
+  assert.match(pev, /data-pev-field="evidence\.items\[0\]\.status">.*?verified/s);
   assert.ok(pev.includes("Re-verify"));
-  assert.ok(pev.includes("succeeded"));
+  assert.ok(!pev.includes("Confirmed verification operations"));
   assert.equal(requests.filter(r=>r.method==="POST").length, 1, "no duplicate POST after terminal refresh");
   assert.equal(requests.filter(r=>r.url === "/api/v1/artifacts/"+detail.artifactId+"/assessment").length, 2, "initial + terminal refresh only");
 })().catch(e=>{console.error(e);process.exitCode=1;});
@@ -1191,15 +1196,17 @@ BODY_VERIFY_POLL_LATE = r"""
   const a = await start(dataA, dataA.artifactId);
   const otherId = "art-"+"2".repeat(64);
   const dataB = structuredClone(detail);
+  const otherRepo = "oci://registry.example.test/team/other-artifact";
   dataB.artifactId = otherId;
+  dataB.repositoryUri = otherRepo;
   const b2b = openPanel(otherId);
   await respond(b2b, dataB);
   await respond(take("provenance b"), provPage(dataB, []));
   const assessmentCount = requests.filter(r=>r.url === "/api/v1/artifacts/"+dataA.artifactId+"/assessment" || r.url === "/api/v1/artifacts/"+otherId+"/assessment").length;
   await respond(a.get, opDetail({id:a.opId, type:"verify-evidence", status:"succeeded"}));
   assert.equal(pending.length, 0, "late response must not trigger refresh");
-  assert.ok(panel("identity").innerHTML.includes(otherId));
-  assert.ok(!panel("identity").innerHTML.includes(dataA.artifactId));
+  assert.ok(panel("identity").innerHTML.includes(otherRepo));
+  assert.ok(!panel("identity").innerHTML.includes(dataA.repositoryUri));
   assert.ok(!panel("status").innerHTML.includes(a.opId));
   assert.equal(requests.filter(r=>r.url === "/api/v1/artifacts/"+dataA.artifactId+"/assessment" || r.url === "/api/v1/artifacts/"+otherId+"/assessment").length, assessmentCount);
   // token change invalidates in-flight poll binding; late terminal response ignored

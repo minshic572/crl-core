@@ -117,7 +117,8 @@ async function exerciseActions() {
   await open(data, null);
   const pev = panel("per-evidence").innerHTML;
   assert.ok(pev.includes("Manifest slot"));
-  assert.ok(pev.includes("Members"));
+  assert.ok(pev.includes("Members verified"));
+  assert.ok(!pev.includes('data-pev-row="member"'));
   assert.ok(pev.includes("Evidence"));
   assert.ok(pev.includes("Re-verify"));
   assert.equal(pending.length, 0);
@@ -148,8 +149,9 @@ async function exerciseActions() {
   await reply(post, confirmedOp(opId, "verify-evidence", artifact.repositoryUri, mat.target.digest), 201);
   const opGet = take("manifest operation get");
   assert.equal(opGet.url, "/api/v1/operations/"+opId);
-  assert.ok(panel("per-evidence").innerHTML.includes(opId));
-  assert.ok(panel("per-evidence").innerHTML.includes("queued"));
+  assert.ok(panel("status").innerHTML.includes(opId));
+  assert.ok(panel("status").innerHTML.includes("Queued"));
+  assert.ok(!panel("per-evidence").innerHTML.includes("data-pev-confirmations"));
   await reply(opGet, opDetail(opId, "verify-evidence", "succeeded", artifact.repositoryUri, mat.target.digest));
   const reload = take("assessment reload");
   assert.equal(reload.url, "/api/v1/artifacts/"+artifact.id+"/assessment");

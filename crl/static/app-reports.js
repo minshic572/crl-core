@@ -2,14 +2,12 @@ window.createReportsPage = function (pages, deps) {
   "use strict";
 
   const {
-    dqIssuesList, evidenceList, fetchJSON, sourceLinksList, syncStatusList,
-    trustList
+    dqIssuesList, evidenceList, fetchJSON, sourceLinksList, syncStatusList
   } = deps;
 
   const {
-    _predicateLabel, badge, crlObservationSummary, escHtml, linkSourceLabel,
-    linkStatusBadgeClass, signatureBadge, statusBadgeClassEvidence,
-    statusBadgeClassTrust
+    badge, crlObservationSummary, escHtml, linkSourceLabel,
+    linkStatusBadgeClass, signatureBadge, statusBadgeClassEvidence
   } = window.CRLAppCore;
 
   // ---- sync status page -------------------------------------------------
@@ -185,81 +183,6 @@ window.createReportsPage = function (pages, deps) {
     evidenceList.innerHTML = html;
   }
 
-  // ---- trust page (Slice 4) ----------------------------------------------
-
-  function loadTrust(query) {
-    var url = "/api/v1/trust/artifacts";
-    if (query) {
-      if (query.length === 64 && /^[0-9a-f]{64}$/.test(query)) {
-        url += "?digest=" + encodeURIComponent(query);
-      } else {
-        url += "?repository=" + encodeURIComponent(query);
-      }
-    }
-    if (trustList) {
-      trustList.innerHTML = '<div class="empty-state"><p>Loading&hellip;</p></div>';
-    }
-    fetchJSON(url)
-      .then(function (data) { renderTrust(data.items || []); })
-      .catch(function (err) {
-        if (trustList) {
-          trustList.innerHTML =
-            '<div class="error-state"><p>Failed to load: ' + escHtml(err.message) + "</p></div>";
-        }
-      });
-  }
-
-  function renderTrust(items) {
-    if (!trustList) return;
-    if (!items.length) {
-      trustList.innerHTML =
-        '<div class="empty-state"><h3>No Trust Records</h3>' +
-        "<p>Legacy artifact-level fixed-policy verification history appears " +
-        "here; per-evidence verification is shown in an Artifact&rsquo;s " +
-        "Evidence completion panel.</p></div>";
-      return;
-    }
-
-    var html = "";
-    items.forEach(function (t) {
-      html += '<div class="detail-card">';
-      html += '<h3><code class="mono-block">' + escHtml(t.digest.substring(0, 19) + "...") + "</code></h3>";
-      html += "<dl>";
-      html += "<dt>Repository</dt><dd><code>" + escHtml(t.repositoryUri) + "</code></dd>";
-      html += "<dt>Evidence State</dt><dd>" + badge(t.evidenceState, statusBadgeClassTrust(t.evidenceState)) + "</dd>";
-      html += "<dt>Referrers</dt><dd>" + escHtml(t.referrersCapability) + "</dd>";
-      html += "<dt>Legacy Fallback</dt><dd>" + escHtml(t.legacyFallbackState) + "</dd>";
-      if (t.latestVerification) {
-        html += "<dt>Legacy verification (fixed-policy)</dt>" +
-          '<dd data-trust-legacy-verification="1">' +
-          badge(t.latestVerification.status, statusBadgeClassEvidence(t.latestVerification.status)) + "</dd>";
-        if (t.latestVerification.trustPolicyDigest) {
-          html += "<dt>Legacy trust policy</dt><dd><code>" + escHtml(t.latestVerification.trustPolicyDigest) + "</code></dd>";
-        }
-        html += "<dt>Legacy verified at</dt><dd>" + escHtml(t.latestVerification.verifiedAt) + "</dd>";
-      } else {
-        html += "<dt>Legacy verification (fixed-policy)</dt>" +
-          "<dd><span class='obs-note'>No legacy artifact-level verification</span></dd>";
-      }
-      if (t.predicateCounts && Object.keys(t.predicateCounts).length > 0) {
-        html += "<dt>Evidence</dt><dd>";
-        Object.keys(t.predicateCounts).forEach(function (pt) {
-          html += badge(_predicateLabel(pt) + ": " + t.predicateCounts[pt], "info") + " ";
-        });
-        html += "</dd>";
-      }
-      if (t.activeIssueCount > 0) {
-        html += "<dt>Issues</dt><dd>" + badge(String(t.activeIssueCount), "warning") + "</dd>";
-      }
-      // Origin (Phase A).
-      html += pages.origins.renderOrigin(t.origin);
-      html += "</dl>";
-      html += "</div>";
-    });
-
-    trustList.innerHTML = html;
-  }
-
   // ---- source links page (Link-B) ----------------------------------------
 
   function loadSourceLinks(query) {
@@ -372,8 +295,7 @@ window.createReportsPage = function (pages, deps) {
   }
 
   return {
-    loadDataQuality, loadEvidence, loadSourceLinks, loadSyncStatus, loadTrust,
-    renderDataQuality, renderEvidence, renderSourceLinks, renderSyncStatus,
-    renderTrust
+    loadDataQuality, loadEvidence, loadSourceLinks, loadSyncStatus,
+    renderDataQuality, renderEvidence, renderSourceLinks, renderSyncStatus
   };
 };

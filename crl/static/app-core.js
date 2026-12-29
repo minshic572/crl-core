@@ -224,13 +224,6 @@
     "not_covered", "unknown",
   ];
 
-  var G5_STATUS_COUNT_KEYS = [
-    "verified", "rejected", "execution_error", "unknown", "not_covered",
-    "unverified",
-  ];
-  var G5_STATUS_COUNT_UNIT =
-    "状态条目计数：external 槽、manifest 槽、当前成员行各计 1（非已验证证据身份数）";
-
   function g5GapStatusLabel(status) {
     var copy = {
       missing: "Missing",
@@ -256,41 +249,6 @@
         status === "stale" || status === "unverified" ||
         status === "mixed") return "warning";
     return "default";
-  }
-
-  function g5ValidStatusCounts(value) {
-    if (!value || typeof value !== "object" || Array.isArray(value)) {
-      return null;
-    }
-    var keys = Object.keys(value);
-    if (keys.length !== G5_STATUS_COUNT_KEYS.length) return null;
-    var counts = {};
-    var total = 0;
-    for (var i = 0; i < G5_STATUS_COUNT_KEYS.length; i++) {
-      var key = G5_STATUS_COUNT_KEYS[i];
-      if (!Object.prototype.hasOwnProperty.call(value, key)) return null;
-      var count = value[key];
-      if (typeof count !== "number" || !isFinite(count) ||
-          Math.floor(count) !== count || count < 0) {
-        return null;
-      }
-      counts[key] = count;
-      total += count;
-    }
-    return { counts: counts, empty: total === 0 };
-  }
-
-  function g5StatusCountsHtml(counts) {
-    var parts = [];
-    for (var i = 0; i < G5_STATUS_COUNT_KEYS.length; i++) {
-      var key = G5_STATUS_COUNT_KEYS[i];
-      if (counts[key] > 0) parts.push(String(counts[key]) + " " + key);
-    }
-    return '<span class="g5-status-counts" data-g5-status-counts="1">' +
-      escHtml(parts.join(" / ")) + "</span>" +
-      ' <span class="g5-status-counts-unit" ' +
-      'data-g5-status-counts-unit="1">' +
-      escHtml(G5_STATUS_COUNT_UNIT) + "</span>";
   }
 
   function evidenceLevelClass(level) {
@@ -427,23 +385,6 @@
     if (status === "rejected") return "danger";
     if (status === "execution_error") return "warning";
     return "default";
-  }
-
-  function statusBadgeClassTrust(state) {
-    if (state === "has_evidence") return "success";
-    if (state === "no_evidence") return "default";
-    if (state === "capability_missing") return "warning";
-    return "default";
-  }
-
-  function _predicateLabel(uri) {
-    var labels = {
-      "https://cyclonedx.org/bom": "SBOM",
-      "https://slsa.dev/provenance/v1": "SLSA",
-      "https://cosign.sigstore.dev/attestation/vuln/v1": "Vuln",
-      "https://cyberresilience.local/attestations/evidence-manifest/v1": "Manifest",
-    };
-    return labels[uri] || uri.substring(0, 30);
   }
 
   function linkStatusBadgeClass(status) {
@@ -825,8 +766,6 @@
     g5ReasonCopy: g5ReasonCopy,
     g5GapStatusLabel: g5GapStatusLabel,
     g5GapStatusBadgeClass: g5GapStatusBadgeClass,
-    g5ValidStatusCounts: g5ValidStatusCounts,
-    g5StatusCountsHtml: g5StatusCountsHtml,
     g5AttestationReasonCopy: g5AttestationReasonCopy,
     crlObservationSummary: crlObservationSummary,
     crlObservationAttestationLine: crlObservationAttestationLine,
@@ -834,8 +773,6 @@
     evidenceLevelClass: evidenceLevelClass,
     pathStatusClass: pathStatusClass,
     statusBadgeClassEvidence: statusBadgeClassEvidence,
-    statusBadgeClassTrust: statusBadgeClassTrust,
-    _predicateLabel: _predicateLabel,
     linkStatusBadgeClass: linkStatusBadgeClass,
     linkSourceLabel: linkSourceLabel,
     shortDigest: shortDigest,

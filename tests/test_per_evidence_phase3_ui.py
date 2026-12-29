@@ -54,7 +54,8 @@ async function exerciseProjection() {
   await respondProv(ok);
   const body = html();
   const renderedHtml = [...elements.values()].map(e => e.innerHTML).join("\n");
-  for (const n of Object.values(counts)) assert.ok(shows(body, n), "authoritative count " + n);
+  assert.ok(!body.includes("Status item count"));
+  assert.ok(!body.includes("data-g5-status-counts"));
   assert.ok(body.includes("window.__xss=1") && !renderedHtml.includes("<img src=x"), "xss must be escaped");
   assert.equal(pending.length, 0);
   const badId = idFor("d"), marker = "INVALID_COUNT_MUST_NOT_RENDER", bad = structuredClone(detail);
@@ -68,17 +69,8 @@ async function exerciseProjection() {
   assert.ok(!html().includes(marker), "invalid counts must fail closed");
   assert.equal(pending.length, 0);
   assert.ok(panel("status").innerHTML.includes("assessment-reload-btn"));
-  const record = {digest:detail.digest, repositoryUri:detail.repositoryUri,
-    evidenceState:"verified", referrersCapability:"supported",legacyFallbackState:"not_attempted"};
-  ui.renderTrust([{...record, latestVerification:{status:"verified",
-    trustPolicyDigest:"old-policy",verifiedAt:"old-time"}}, {...record,latestVerification:null}]);
-  const history=el("trust-list").innerHTML;
-  for (const text of ["Legacy verification (fixed-policy)", "Legacy trust policy", "old-policy",
-                      "Legacy verified at", "old-time", "No legacy artifact-level verification",
-                      'data-trust-legacy-verification="1"']) assert.ok(history.includes(text),text);
-  assert.ok(!history.includes("Not verified yet"));
-  ui.renderTrust([]);
-  assert.ok(el("trust-list").innerHTML.includes("No Trust Records"));
+  assert.equal(ui.renderTrust, undefined);
+  assert.equal(ui.loadTrust, undefined);
   assert.equal(pending.length,0);
 }
 exerciseProjection().catch(e=>{console.error(e);process.exitCode=1;});

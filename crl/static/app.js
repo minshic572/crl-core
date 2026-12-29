@@ -38,8 +38,6 @@
   var evidenceLevelClass = crlCore.evidenceLevelClass;
   var pathStatusClass = crlCore.pathStatusClass;
   var statusBadgeClassEvidence = crlCore.statusBadgeClassEvidence;
-  var statusBadgeClassTrust = crlCore.statusBadgeClassTrust;
-  var _predicateLabel = crlCore._predicateLabel;
   var linkStatusBadgeClass = crlCore.linkStatusBadgeClass;
   var linkSourceLabel = crlCore.linkSourceLabel;
   var shortDigest = crlCore.shortDigest;
@@ -81,7 +79,6 @@
   var viewSyncStatus = document.getElementById("view-sync-status");
   var viewDataQuality = document.getElementById("view-data-quality");
   var viewEvidence = document.getElementById("view-evidence");
-  var viewTrust = document.getElementById("view-trust");
   var viewSourceLinks = document.getElementById("view-source-links");
   var viewTrustedVendors = document.getElementById("view-trusted-vendors");
 
@@ -109,7 +106,6 @@
   var syncStatusList = document.getElementById("sync-status-list");
   var dqIssuesList = document.getElementById("dq-issues-list");
   var evidenceList = document.getElementById("evidence-list");
-  var trustList = document.getElementById("trust-list");
   var sourceLinksList = document.getElementById("source-links-list");
   var trustedVendorsList = document.getElementById("trusted-vendors-list");
 
@@ -117,7 +113,6 @@
   var artifactEvidenceBack = document.getElementById("artifact-evidence-back");
   var artifactEvidenceTitle = document.getElementById("artifact-evidence-title");
   var artifactEvidenceIdentity = document.getElementById("artifact-evidence-identity");
-  var artifactEvidenceScope = document.getElementById("artifact-evidence-scope");
   var artifactEvidenceGaps = document.getElementById("artifact-evidence-gaps");
   var artifactEvidencePerEvidence = document.getElementById("artifact-evidence-per-evidence");
   var artifactEvidenceOperations = document.getElementById("artifact-evidence-operations");
@@ -136,7 +131,6 @@
   var buildSearch = document.getElementById("build-search");
   var dqSearch = document.getElementById("dq-search");
   var evidenceSearch = document.getElementById("evidence-search");
-  var trustSearch = document.getElementById("trust-search");
   var sourceLinksSearch = document.getElementById("source-links-search");
 
   // Phase G4: admin token bar + management panels.
@@ -386,7 +380,7 @@
         var ok = data.status === "ok";
         healthIndicator.className = "status-indicator " + (ok ? "ok" : "error");
         healthText.textContent = ok
-          ? "Platform healthy (" + (data.version || "unknown") + ")"
+          ? "Platform healthy"
           : "Platform degraded — check database";
         hideError();
       })
@@ -453,7 +447,6 @@
     syncStatus: document.querySelector(".nav-sync-status"),
     dataQuality: document.querySelector(".nav-data-quality"),
     evidence: document.querySelector(".nav-evidence"),
-    trust: document.querySelector(".nav-trust"),
     sourceLinks: document.querySelector(".nav-source-links"),
     trustedVendors: document.querySelector(".nav-trusted-vendors"),
   };
@@ -477,7 +470,6 @@
     if (vid === "view-sync-status" && navLinks.syncStatus) navLinks.syncStatus.classList.add("active");
     if (vid === "view-data-quality" && navLinks.dataQuality) navLinks.dataQuality.classList.add("active");
     if (vid === "view-evidence" && navLinks.evidence) navLinks.evidence.classList.add("active");
-    if (vid === "view-trust" && navLinks.trust) navLinks.trust.classList.add("active");
     if (vid === "view-source-links" && navLinks.sourceLinks) navLinks.sourceLinks.classList.add("active");
     if (vid === "view-trusted-vendors" && navLinks.trustedVendors) navLinks.trustedVendors.classList.add("active");
 
@@ -541,11 +533,6 @@
       e.preventDefault(); showView(viewEvidence); pages.reports.loadEvidence();
     });
   }
-  if (navLinks.trust) {
-    navLinks.trust.addEventListener("click", function (e) {
-      e.preventDefault(); showView(viewTrust); pages.reports.loadTrust();
-    });
-  }
   if (navLinks.sourceLinks) {
     navLinks.sourceLinks.addEventListener("click", function (e) {
       e.preventDefault(); showView(viewSourceLinks); pages.reports.loadSourceLinks();
@@ -574,7 +561,7 @@
   pages.completion = window.createCompletionPage(pages, {
     adminFetchJSON, adminTokenHas, adminTokenStore, artifactEvidenceGaps,
     artifactEvidenceIdentity, artifactEvidenceOperations, artifactEvidencePanel,
-    artifactEvidencePerEvidence, artifactEvidenceScope, artifactEvidenceStatus,
+    artifactEvidencePerEvidence, artifactEvidenceStatus,
     artifactEvidenceTitle, artifactOriginPathsPanel, artifactsList, drillDownClosest,
     fetchJSON, generateIdempotencyKey, renderOperationStatusUnknown, submitOperation
   });
@@ -588,8 +575,7 @@
     fetchJSON, generateIdempotencyKey
   });
   pages.reports = window.createReportsPage(pages, {
-    dqIssuesList, evidenceList, fetchJSON, sourceLinksList, syncStatusList,
-    trustList
+    dqIssuesList, evidenceList, fetchJSON, sourceLinksList, syncStatusList
   });
 
   if (artifactEvidenceBack && artifactEvidenceBack.addEventListener) {
@@ -627,8 +613,7 @@
   }
   // ---- search handlers --------------------------------------------------
 
-  var revisionTimer, buildTimer, dqTimer, evidenceTimer, trustTimer;
-  var sourceLinksTimer;
+  var revisionTimer, buildTimer, dqTimer, evidenceTimer, sourceLinksTimer;
   if (revisionSearch) {
     revisionSearch.addEventListener("input", function () {
       clearTimeout(revisionTimer);
@@ -659,14 +644,6 @@
       clearTimeout(evidenceTimer);
       evidenceTimer = setTimeout(function () {
         pages.reports.loadEvidence(evidenceSearch.value.trim() || null);
-      }, 300);
-    });
-  }
-  if (trustSearch) {
-    trustSearch.addEventListener("input", function () {
-      clearTimeout(trustTimer);
-      trustTimer = setTimeout(function () {
-        pages.reports.loadTrust(trustSearch.value.trim() || null);
       }, 300);
     });
   }
@@ -873,8 +850,6 @@
       formatBytes: formatBytes,
       statusBadgeClass: pages.catalog.statusBadgeClass,
       statusBadgeClassEvidence: statusBadgeClassEvidence,
-      statusBadgeClassTrust: statusBadgeClassTrust,
-      _predicateLabel: _predicateLabel,
       renderSyncStatus: pages.reports.renderSyncStatus,
       renderDataQuality: pages.reports.renderDataQuality,
       renderApplications: pages.catalog.renderApplications,
@@ -886,7 +861,6 @@
       renderArtifacts: pages.artifacts.renderArtifacts,
       registryPresenceBadge: pages.artifacts.registryPresenceBadge,
       renderEvidence: pages.reports.renderEvidence,
-      renderTrust: pages.reports.renderTrust,
       renderOrigin: pages.origins.renderOrigin,
       renderSourceLinks: pages.reports.renderSourceLinks,
       linkStatusBadgeClass: linkStatusBadgeClass,
@@ -937,7 +911,6 @@
       g5GapStatusLabel: g5GapStatusLabel,
       g5GapStatusBadgeClass: g5GapStatusBadgeClass,
       renderEvidenceIdentity: pages.completion.renderEvidenceIdentity,
-      renderEvidenceScope: pages.completion.renderEvidenceScope,
       renderEvidenceGaps: pages.completion.renderEvidenceGaps,
       renderPerEvidenceVerification: pages.completion.renderPerEvidenceVerification,
       pevDebugState: pages.completion.pevDebugState,

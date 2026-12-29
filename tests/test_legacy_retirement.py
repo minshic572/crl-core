@@ -1948,8 +1948,12 @@ class PolicyUiRetirementTests(unittest.TestCase):
         self.assertNotIn("/api/v1/policy/decisions", app)
         self.assertNotIn("loadPolicy", app)
         self.assertNotIn("renderPolicy", app)
-        self.assertIn('data-trust-legacy-note="1"', index)
-        self.assertIn("Legacy fixed-policy history", app)
+        self.assertNotIn('class="nav-trust"', index)
+        self.assertNotIn('id="view-trust"', index)
+        self.assertNotIn("/api/v1/trust/artifacts", app)
+        self.assertNotIn("loadTrust(", app)
+        self.assertNotIn("renderTrust(", app)
+        self.assertNotIn("Legacy fixed-policy history", app)
 
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
@@ -1964,7 +1968,8 @@ class PolicyUiRetirementTests(unittest.TestCase):
         for method, expected in (("GET", 404), ("HEAD", 404),
                                  ("POST", 405)):
             for path in ("/api/v1/policy/decisions",
-                         "/api/v1/policy/bundle"):
+                         "/api/v1/policy/bundle",
+                         "/api/v1/trust/artifacts"):
                 with self.subTest(method=method, path=path):
                     status, _body, _raw, _hdrs = server.request(
                         method, path)

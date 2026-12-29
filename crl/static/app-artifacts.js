@@ -47,6 +47,19 @@ window.createArtifactsPage = function (pages, deps) {
     return { status: "available", summary: s };
   }
 
+  function artifactStatusBadge(art) {
+    var entry = assessmentSummaryEntries[art.id];
+    if (!entry || entry.status === "loading") return badge("Loading", "default");
+    if (entry.status !== "available" || !entry.summary ||
+        !entry.summary.scope || typeof entry.summary.scope.status !== "string" ||
+        entry.summary.digest !== art.digest ||
+        entry.summary.repositoryUri !== art.repositoryUri) {
+      return badge("Unknown", "default");
+    }
+    var status = entry.summary.scope.status;
+    return badge(status, status === "active" ? "success" : "warning");
+  }
+
   function assessmentSummaryLine(art) {
     var entry = assessmentSummaryEntries[art.id];
     if (!entry) return "<dt>Assessment</dt><dd>Assessment unavailable</dd>";
@@ -63,7 +76,6 @@ window.createArtifactsPage = function (pages, deps) {
       html += "<div>Latest observed: " + pages.completion.assessmentText(e.latestObservedAt) + "</div>";
       html += "<div>Latest verified observation: " + pages.completion.assessmentText(e.latestVerifiedObservedAt) + "</div>";
       html += "<div>Evaluated at: " + pages.completion.assessmentText(s.evaluatedAt) + "</div>";
-      html += '<br><small class="obs-note">Read-only assessment summary</small>';
     }
     return html + "</dd>";
   }
@@ -176,18 +188,21 @@ window.createArtifactsPage = function (pages, deps) {
         '<input type="checkbox" class="aeb-select-checkbox" data-aeb-check="' +
         escHtml(art.id) + '"' + (selected ? " checked" : "") + '> ' +
         "Select for batch</label></div>";
-      var digestShort = art.digest ? art.digest.substring(0, 19) + "..." : "unknown";
-      html += '<h3><code class="mono-block">' + escHtml(digestShort) + "</code>";
-      if (art.registryPresence) {
-        html += " " + registryPresenceBadge(art.registryPresence);
-      }
-      html += "</h3>";
       html += "<dl>";
       html += "<dt>Repository</dt><dd><code>" + escHtml(art.repositoryUri) + "</code></dd>";
       html += '<dt>Digest</dt><dd><code class="break-all">' + escHtml(art.digest) + "</code></dd>";
+      html += "<dt>Status</dt><dd>" + artifactStatusBadge(art) + "</dd>";
       html += "<dt>Kind</dt><dd>" + escHtml(art.artifactKind) + "</dd>";
-      if (art.sourceProvider) {
-        html += "<dt>Source</dt><dd>" + badge(art.sourceProvider, art.sourceProvider) + "</dd>";
+      if (art.sourceProvider || art.registryPresence) {
+        html += "<dt>Source</dt><dd>";
+        if (art.sourceProvider) {
+          html += badge(art.sourceProvider, art.sourceProvider);
+        }
+        if (art.registryPresence) {
+          html += (art.sourceProvider ? " " : "") +
+            registryPresenceBadge(art.registryPresence);
+        }
+        html += "</dd>";
       }
       if (art.mediaType) html += "<dt>Media Type</dt><dd><code>" + escHtml(art.mediaType) + "</code></dd>";
       if (art.platformOs || art.platformArch) {
@@ -248,7 +263,6 @@ window.createArtifactsPage = function (pages, deps) {
 
       html += assessmentSummaryLine(art);
 
-      html += "<dt>Platform ID</dt><dd><code>" + escHtml(art.id) + "</code></dd>";
       html += "</dl>";
       html += '<div class="form-actions">';
       html += '<button type="button" class="btn" data-evidence-completion-id="' +

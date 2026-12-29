@@ -17,7 +17,6 @@ Implements::
     GET  /api/v1/provenance/{id}           — single structured Provenance detail
     GET  /api/v1/provenance/{id}/statement — raw in-toto Statement bytes
     GET  /api/v1/artifacts/{artifactId}/provenance — Provenance by Artifact ID
-    GET  /api/v1/trust/artifacts            — includes origin (Phase A)
     GET  /api/v1/source-artifact-links      — Link-B Commit ↔ Digest query
     GET  /api/v1/operations
     GET  /api/v1/operations/{id}
@@ -184,7 +183,6 @@ _ALLOWED_METHODS: dict[str, frozenset[str]] = {
     "/api/v1/data-quality-issues": frozenset({"GET", "HEAD"}),
     "/api/v1/evidence": frozenset({"GET", "HEAD"}),
     "/api/v1/provenance": frozenset({"GET", "HEAD"}),
-    "/api/v1/trust/artifacts": frozenset({"GET", "HEAD"}),
     "/api/v1/source-artifact-links": frozenset({"GET", "HEAD"}),
     "/api/v1/operations": frozenset({"GET", "POST", "HEAD"}),
     "/api/v1/worker-status": frozenset({"GET", "HEAD"}),
@@ -537,8 +535,6 @@ class _Handler(
             self._evidence_list(body)
         elif path == "/api/v1/provenance":
             self._provenance_list(body)
-        elif path == "/api/v1/trust/artifacts":
-            self._trust_artifacts(body)
         elif path == "/api/v1/source-artifact-links":
             self._source_artifact_links(body)
         elif path == "/api/v1/operations":

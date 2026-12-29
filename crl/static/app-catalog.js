@@ -313,9 +313,11 @@ window.createCatalogPage = function (deps) {
       html += '<td><code class="break-all">' + escHtml(repo.uri) + "</code></td>";
       html += "<td><code>" + escHtml(repo.path) + "</code></td>";
       html += "<td>" + repositoryApplicationSelect(repo) + "</td>";
-      html += "<td>" + repositoryStatusBadge(repo.status);
-      html += '<div class="repo-actions">';
-      html += '<button type="button" class="btn repository-status-toggle" data-uri="' +
+      html += '<td><div class="repo-actions" style="display:inline-flex;' +
+        'align-items:center;flex-wrap:nowrap;margin-top:0;white-space:nowrap">' +
+        repositoryStatusBadge(repo.status);
+      html += '<button type="button" class="btn repository-status-toggle" ' +
+        'style="white-space:nowrap;flex:none" data-uri="' +
         escHtml(repo.uri) + '" data-status="' + escHtml(repo.status) + '">' +
         (inactive ? "Activate" : "Deactivate") + "</button>";
       html += "</div></td>";

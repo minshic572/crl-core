@@ -43,14 +43,12 @@ def _seed(case):
 
 def _requests():
     artifacts = "/api/v1/artifacts"
-    trust = "/api/v1/trust/artifacts"
     artifact = artifacts + "/" + fixture.ARTIFACT_ID
     eligibility = artifact + "/operation-eligibility"
     material = "/api/v1/evidence/evd-sbom-0001/verification-request"
     for path in (
         artifacts, artifacts + "?" + urlencode({"digest": fixture.DIGEST}),
         artifacts + "?repository=missing", artifacts + "?digest=bad",
-        trust, trust + "?limit=1", trust + "?limit=bad", trust + "?digest=bad",
         eligibility, eligibility + "?repository=other&digest=bad",
         artifacts + "/art-" + "f" * 64 + "/operation-eligibility",
         artifacts + "/../operation-eligibility", artifact + "/origin-paths",
@@ -124,7 +122,7 @@ class LegacyHttpBaselineTests(unittest.TestCase):
     def test_legacy_http(self):
         root = Path(__file__).parent / "fixtures"
         raw = (root / "assessment_legacy_http.json").read_bytes()
-        self.assertEqual(hashlib.sha256(raw).hexdigest(), "52a79d1983e422646b9f201f8cc3a81fdcb53880040d11aaa2f44a1be21dae65")
+        self.assertEqual(hashlib.sha256(raw).hexdigest(), "4daf8eb66cb8694bd0c5d28242ed4e3d5fd431084d88b5c9db5af58a07b6a06e")
         golden = (root / "per_evidence_read_model_golden.json").read_bytes()
         self.assertEqual(hashlib.sha256(golden).hexdigest(), "32a080eed21b6970eba67ad522c9932b0f7453b4a3502b563bcd331b13ee2034")
         case = fixture.AssessmentCoreTests()

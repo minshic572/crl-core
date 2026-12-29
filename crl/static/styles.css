@@ -57,6 +57,16 @@ header h1 {
   white-space: nowrap;
 }
 
+.header-status {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  margin-left: auto;
+  font-size: 0.8rem;
+  color: var(--color-muted);
+  white-space: nowrap;
+}
+
 nav {
   display: flex;
   gap: 0.25rem;
@@ -75,6 +85,14 @@ nav a {
 nav a:hover,
 nav a.active {
   background: var(--color-accent);
+  color: #fff;
+}
+
+nav a.nav-scope,
+nav a.nav-scope:hover,
+nav a.nav-scope:focus {
+  margin-left: 1.5rem;
+  background: var(--color-success);
   color: #fff;
 }
 

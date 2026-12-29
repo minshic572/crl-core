@@ -19,11 +19,14 @@ class AssessmentPanelTests(unittest.TestCase):
     def test_batch_list(self):
         self.run_ui("list")
 
-    def test_legacy_history(self):
-        self.run_ui("history")
+    def test_legacy_trust_history_removed(self):
+        self.run_ui("history_removed")
 
     def test_history_navigation(self):
         self.run_ui("navigation")
+
+    def test_artifact_origin_display(self):
+        self.run_ui("origins")
 
     def run_ui(self, mode: str):
         run_ui(_RUNNER, mode)
@@ -35,12 +38,15 @@ async function main(){
   function assertFacts(d) {
     const html=panel("per-evidence").innerHTML;
     assert.ok(html.includes("Manifest slot"));
-    assert.ok(html.includes("Members"));
+    assert.ok(html.includes("Members verified"));
     assert.ok(html.includes("Evidence"));
-    assert.equal(html.split('data-pev-row="member"').length-1, d.members.items.length);
+    assert.ok(!html.includes('data-pev-row="member"'));
+    assert.ok(!html.includes('data-pev-group="members-summary"'));
+    assert.ok(html.includes('data-pev-evidence-source="crl"'));
+    assert.ok(html.includes("CRL evidence"));
     assert.ok(html.includes(d.evidence.items[0].evidenceId));
     const identity=panel("identity").innerHTML;
-    assert.ok(identity.includes("Platform ID"));
+    assert.ok(!identity.includes("Platform ID"));
     assert.ok(identity.includes(d.repositoryUri));
     assert.ok(identity.includes(d.digest));
     assert.ok(panel("gaps").innerHTML.includes('data-g5-gap-key="crlSbomObservation"'));
@@ -72,8 +78,8 @@ async function main(){
   await respondProv(otherData);
   await respond(first,detail);
   assert.equal(pending.length,0);
-  assert.ok(panel("identity").innerHTML.includes(other));
-  assert.ok(panel("scope").innerHTML.includes("inactive"));
+  assert.ok(panel("identity").innerHTML.includes("inactive"));
+  assert.ok(panel("identity").innerHTML.includes("<dt>Status</dt>"));
   assertFacts(otherData);
   assert.ok(!panel("per-evidence").innerHTML.includes("SLSA provenance"));
   const closed=start();
@@ -175,7 +181,11 @@ async function exerciseBatchList() {
     const block=card(item.artifactId);
     assert.ok(block.includes(b2.evaluatedAt));
     assert.ok(block.includes(item.summary.manifest.status));
+    assert.ok(block.includes("<dt>Status</dt>"));
+    assert.ok(block.includes("active"));
   }
+  assert.ok(card(bad).includes("<dt>Status</dt>"));
+  assert.ok(card(bad).includes("Unknown"));
   toggle("artifact-hide-absent",true);
   assert.ok(!list.innerHTML.includes(rows[16].id));
   toggle("artifact-hide-absent",false);
@@ -268,158 +278,41 @@ async function exerciseBatchList() {
     ctx.clearTimeout = savedClearTimeout;
   }
 }
-async function exerciseHistory() {
+async function exerciseLegacyHistoryRemoved() {
   await flush();
-  const click = id => el(id).listeners.click.at(-1)();
-  const digestA = "sha256:" + "1".repeat(64);
-  const hexA = "1".repeat(64);
-  const repo = "repo.example/team/app";
-  const btnId = "artifact-history-button";
-  const resId = "artifact-history-result";
-  const idA = "art-" + "c".repeat(64);
-  const make = (id, {repositoryUri=repo, digest=digestA, ...legacy}) =>
-    ({...detail, artifactId:id, repositoryUri, digest, legacy:{...detail.legacy,...legacy}});
-  function provBody(d){
-    return {apiVersion:"crl.dev/slsa-provenance/v1",
-      artifact:{id:d.artifactId,repositoryUri:d.repositoryUri,digest:d.digest},
-      items:[],total:0,limit:50,offset:0,
-      quality:{partial:false,invalidCandidateCount:0,unavailableCandidateCount:0,warnings:[]}};
-  }
-  async function open(id, extra) {
-    const req = start(id);
-    const d = make(id, extra);
-    await respond(req, d);
-    const prov = pending.shift();
-    assert.ok(prov, "provenance request");
-    assert.equal(prov.url, "/api/v1/artifacts/"+id+"/provenance?limit=50&offset=0");
-    await respond(prov, provBody(d));
-  }
-  const historyReq = (hex, label) => {
-    const req = pending.shift();
-    assert.ok(req, label + " history request");
-    assert.equal(req.url, "/api/v1/trust/artifacts?digest=" + hex + "&limit=200");
-    assert.equal(req.init?.method || "GET", "GET");
-    return req;
+  const id = "art-" + "c".repeat(64);
+  const repositoryUri = "repo.example/team/app";
+  const digest = "sha256:" + "1".repeat(64);
+  const data = {
+    ...detail,
+    artifactId: id,
+    repositoryUri,
+    digest,
+    legacy: {
+      ...detail.legacy,
+      legacyHistoryOnly: "legacy_history_only",
+      fixedPolicyPresent: true,
+      batchPresent: true,
+      summaryRef: "hist-ref-ok",
+    },
   };
-
-  const refA = "hist-ref-ok";
-  await open(idA, { legacyHistoryOnly: "legacy_history_only", summaryRef: refA });
-  let html = panel("identity").innerHTML;
-  assert.match(html, /Legacy history only/);
-  assert.ok(html.includes(btnId));
-  assert.ok(!html.includes(refA));
+  await respond(start(id), data);
+  assert.equal(pending.length, 1, "provenance request");
+  const prov = pending.shift();
+  assert.equal(prov.url, "/api/v1/artifacts/" + id + "/provenance?limit=50&offset=0");
+  await respond(prov, {
+    apiVersion: "crl.dev/slsa-provenance/v1",
+    artifact: {id, repositoryUri, digest},
+    items: [], total: 0, limit: 50, offset: 0,
+    quality: {partial: false, invalidCandidateCount: 0, unavailableCandidateCount: 0, warnings: []},
+  });
   assert.equal(pending.length, 0);
-  assert.ok(el(btnId).listeners.click?.length);
-
-  click(btnId);
-  const hA = historyReq(hexA, "A");
-  click(btnId);
-  assert.equal(pending.length, 0);
-
-  await respond(hA, {items: [
-    {artifactId: idA, repositoryUri: repo + "-other", digest: digestA,
-      latestVerification: {status: "WRONG_REPO", verifiedAt: "x", trustPolicyDigest: "x"}},
-    {artifactId: idA, repositoryUri: repo, digest: "sha256:" + "2".repeat(64),
-      latestVerification: {status: "WRONG_DIGEST", verifiedAt: "x", trustPolicyDigest: "x"}},
-    {artifactId: idA, repositoryUri: repo, digest: digestA,
-      latestVerification: {status: "ver<ified>", verifiedAt: "at&now", trustPolicyDigest: "sha256:<bad>&"}}
-  ]});
-  let result = el(resId).innerHTML;
-  assert.match(result, /Legacy fixed-policy history/);
-  assert.ok(result.includes("ver&lt;ified&gt;"));
-  assert.ok(result.includes("at&amp;now"));
-  assert.ok(result.includes("sha256:&lt;bad&gt;&amp;"));
-  assert.ok(!result.includes("WRONG_REPO") && !result.includes("WRONG_DIGEST"));
-  assert.ok(!result.includes(refA));
-
-  const idB = "art-" + "d".repeat(64);
-  await open(idB, { batchPresent: true, summaryRef: "" });
-  html = panel("identity").innerHTML;
-  assert.match(html, /Legacy history only/);
-  assert.ok(!html.includes(btnId) && !html.includes("<button"));
-  assert.equal(pending.length, 0);
-
-  for (const bad of ["Bad_Ref", "ab", "a".repeat(65), "ab--cd"]) {
-    await open(idB, { fixedPolicyPresent: true, summaryRef: bad });
-    html = panel("identity").innerHTML;
-    assert.match(html, /Legacy history only/);
-    assert.ok(!html.includes(btnId) && !html.includes("<button"));
-    assert.ok(!html.includes(bad));
-    assert.equal(pending.length, 0);
-  }
-
-  await open(idB, {});
-  html = panel("identity").innerHTML;
-  assert.ok(!html.includes("Legacy history only"));
-
-  const idC = "art-" + "e".repeat(64);
-  await open(idC, { summaryRef: "hist-ref-match" });
-  assert.match(panel("identity").innerHTML, /Legacy history only/);
-  click(btnId);
-  const hC = historyReq(hexA, "C");
-  await respond(hC, {items: [
-    {artifactId: idC, repositoryUri: repo + "-nope", digest: digestA,
-      latestVerification: {status: "BAD_REPO", verifiedAt: "x", trustPolicyDigest: "x"}},
-    {artifactId: idC, repositoryUri: repo, digest: "sha256:" + "3".repeat(64),
-      latestVerification: {status: "BAD_DIGEST", verifiedAt: "x", trustPolicyDigest: "x"}}
-  ]});
-  result = el(resId).innerHTML;
-  assert.match(result, /No matching legacy fixed-policy history/);
-  assert.ok(!result.includes("BAD_REPO") && !result.includes("BAD_DIGEST"));
-
-  const idDup = "art-" + "9".repeat(64);
-  await open(idDup, { summaryRef: "hist-ref-dup" });
-  click(btnId);
-  const hDup = historyReq(hexA, "dup");
-  const dupItem = {artifactId: idDup, repositoryUri: repo, digest: digestA,
-    latestVerification: {status: "DUP_BAD", verifiedAt: "x", trustPolicyDigest: "x"}};
-  await respond(hDup, {items: [dupItem, structuredClone(dupItem)]});
-  result = el(resId).innerHTML;
-  assert.match(result, /No matching legacy fixed-policy history/);
-  assert.ok(!result.includes("DUP_BAD"));
-
-  await open(idDup, { summaryRef: "hist-ref-fail" });
-  click(btnId);
-  const hFail = historyReq(hexA, "fail");
-  await respond(hFail, {error: "SECRET_FAILURE"}, null, 500);
-  result = el(resId).innerHTML;
-  assert.match(result, /could not be loaded/);
-  assert.ok(!result.includes("SECRET_FAILURE"));
-
-  const idP = "art-" + "7".repeat(64);
-  const digestP = "sha256:" + "4".repeat(64);
-  const repoP = "repo.example/p";
-  const idQ = "art-" + "8".repeat(64);
-  const digestQ = "sha256:" + "5".repeat(64);
-  const repoQ = "repo.example/q";
-
-  await open(idP, { repositoryUri: repoP, digest: digestP, summaryRef: "hist-ref-p" });
-  click(btnId);
-  const hP = historyReq("4".repeat(64), "P");
-
-  const qOpen = start(idQ);
-  const qData = make(idQ, {repositoryUri: repoQ, digest: digestQ, summaryRef: "hist-ref-q"});
-  await respond(qOpen, qData);
-  const qProv = pending.shift();
-  assert.equal(qProv.url, "/api/v1/artifacts/"+idQ+"/provenance?limit=50&offset=0");
-  await respond(qProv, provBody(qData));
-  click(btnId);
-  const hQ = historyReq("5".repeat(64), "Q");
-  await respond(hQ, {items: [{
-    artifactId: idQ, repositoryUri: repoQ, digest: digestQ,
-    latestVerification: {status: "Q_SAFE", verifiedAt: "q-at", trustPolicyDigest: "q-policy"}
-  }]});
-  assert.ok(el(resId).innerHTML.includes("Q_SAFE"));
-
-  await respond(hP, {items: [{
-    artifactId: idP, repositoryUri: repoP, digest: digestP,
-    latestVerification: {status: "P_LATE", verifiedAt: "p-at", trustPolicyDigest: "p-policy"}
-  }]});
-  result = el(resId).innerHTML;
-  assert.ok(result.includes("Q_SAFE"));
-  assert.ok(!result.includes("P_LATE"));
-  assert.ok(!panel("identity").innerHTML.includes("P_LATE"));
-  assert.equal(pending.length, 0);
+  const identity = panel("identity").innerHTML;
+  assert.ok(!identity.includes("artifact-history"));
+  assert.ok(!identity.includes("Legacy fixed-policy history"));
+  assert.ok(!identity.includes("Legacy history only"));
+  assert.ok(!identity.includes("trust/artifacts"));
+  assert.ok(![...elements.values()].some(e => e.innerHTML.includes("trust/artifacts")));
 }
 async function exerciseNavigation(){
   await flush();
@@ -450,10 +343,11 @@ async function exerciseNavigation(){
   assert.equal(history.url,"#/artifact/"+other);
   ui.backToArtifactsList();
   assert.equal(backs,1);
-  const otherData={...detail,artifactId:other};
+  const otherRepo="oci://registry.example.test/team/other-artifact";
+  const otherData={...detail,artifactId:other,repositoryUri:otherRepo};
   await respond(second,otherData);
   await respond(first,detail);
-  assert.ok(!panel("identity").innerHTML.includes(other));
+  assert.ok(!panel("identity").innerHTML.includes(otherRepo));
   history.state=null;
   winEvents.get("popstate")({state:null});
   assert.equal(panel("panel").className,"hidden");
@@ -464,12 +358,115 @@ async function exerciseNavigation(){
   assert.equal(req.url,"/api/v1/artifacts/"+other+"/assessment");
   await respond(req,otherData);
   await respondProv(otherData);
-  assert.ok(panel("identity").innerHTML.includes(other));
+  assert.ok(panel("identity").innerHTML.includes(otherRepo));
   assert.equal(pushes,1);
   history.back=()=>{throw Error("History unavailable");};
   ui.backToArtifactsList();
   assert.equal(panel("panel").className,"hidden");
   assert.equal(pending.length,0);
 }
-(process.argv[1]==="navigation"?exerciseNavigation():process.argv[1]==="history"?exerciseHistory():process.argv[1]==="list"?exerciseBatchList():main()).catch(e=>{console.error(e);process.exitCode=1;});
+async function exerciseOriginDisplay(){
+  await flush();
+  const digest = "sha256:" + "a".repeat(64);
+  const upstream = {
+    id: "art-" + "1".repeat(64), digest, repositoryUri: "oci://harbor.example/team/upstream",
+    artifactKind: "image", sourceProvider: "harbor", registryPresence: "present",
+    origin: {
+      originClass: "upstream-mirrored",
+      originVerification: {
+        status: "verified", reason: "verified upstream registry digest presence",
+      },
+      originReference: {
+        origin_verification_method: "registry-digest-presence",
+        source_registry: "registry-1.docker.io",
+        source_repository: "library/docker",
+        trusted_source_policy: "dockerhub",
+      },
+      referenceSummary: "{\"origin_verification_method\": \"registry-digest-presence\"}",
+    },
+  };
+  const platform = {
+    id: "art-" + "2".repeat(64), digest, repositoryUri: "oci://harbor.example/team/platform",
+    artifactKind: "image", sourceProvider: "harbor", registryPresence: "present",
+    origin: {
+      originClass: "platform-built",
+      originVerification: {status: "verified", reason: "verified platform source link"},
+      originReference: {
+        source_repository_uri: "http://gitea.example/admin/target",
+        commit_sha: "fe4cfb0caf71f8e78e60e1cef185e616f22787f6",
+        build_run_id: "build-e0baff8168165f0d70c4c204ab4a5487ea58163e57b4046ff98b59cf672b3a20",
+        build_run_num: "164",
+        evidence_record_id: "ev-7939c6ca3ed042114da57a91f9c0336f046cab345a9951ec501a7e8de8c4def9",
+      },
+      sourceLink: {
+        sourceRepositoryUri: "http://gitea.example/admin/target",
+        commitSha: "fe4cfb0caf71f8e78e60e1cef185e616f22787f6",
+        buildRunId: "build-e0baff8168165f0d70c4c204ab4a5487ea58163e57b4046ff98b59cf672b3a20",
+        linkSource: "slsa-provenance", linkStatus: "verified",
+        evidenceRecordId: "ev-7939c6ca3ed042114da57a91f9c0336f046cab345a9951ec501a7e8de8c4def9",
+      },
+      referenceSummary: "http://gitea.example/admin/target · fe4cfb0caf71… · run #build-e0baff",
+    },
+  };
+  ui.renderArtifacts([upstream, platform]);
+  const html = el("artifacts-list").innerHTML;
+  assert.ok(!html.includes("Platform ID"));
+  assert.ok(!html.includes("Read-only assessment summary"));
+  assert.ok(!html.includes(digest.substring(0, 19) + "..."));
+  function card(id) {
+    const rest = html.split('data-artifact-card-id="' + id + '"')[1];
+    assert.ok(rest, id);
+    return rest.split("data-artifact-card-id=")[0];
+  }
+  const up = card(upstream.id);
+  const sourceRow = up.split("<dt>Source</dt><dd>")[1].split("</dd>")[0];
+  assert.ok(sourceRow.includes("badge-harbor"));
+  assert.ok(sourceRow.includes("In registry"));
+  assert.ok(!up.includes("<h3>"));
+  assert.ok(!up.includes("verified upstream registry digest presence"));
+  assert.ok(!up.includes("origin_verification_method"));
+  assert.ok(!up.includes("source_registry"));
+  assert.ok(up.includes("Upstream repository"));
+  assert.ok(up.includes("dockerhub"));
+  assert.ok(up.includes("https://registry-1.docker.io/library/docker"));
+  const plat = card(platform.id);
+  assert.ok(!plat.includes("verified platform source link"));
+  assert.ok(!plat.includes("run #build-e0baff"));
+  assert.ok(plat.includes("Source repository"));
+  assert.ok(plat.includes("http://gitea.example/admin/target"));
+  assert.ok(plat.includes("Commit"));
+  assert.ok(plat.includes("fe4cfb0caf71f8e78e60e1cef185e616f22787f6"));
+  assert.ok(plat.includes("Build run"));
+  assert.ok(plat.includes("#164"));
+  assert.ok(plat.includes("SLSA Provenance"));
+  assert.ok(plat.includes("Evidence ID"));
+  assert.ok(plat.includes("ev-7939c6ca3ed042114da57a91f9c0336f046cab345a9951ec501a7e8de8c4def9"));
+  const noUpstream = ui.renderOrigin({
+    originClass: "upstream-mirrored",
+    originVerification: {status: "verified", reason: "verified upstream registry digest presence"},
+    originReference: {}, referenceSummary: "RAW_REF_JSON",
+  });
+  assert.ok(!noUpstream.includes("Upstream repository"));
+  assert.ok(!noUpstream.includes("RAW_REF_JSON"));
+  assert.ok(!noUpstream.includes("verified upstream registry digest presence"));
+  const rejected = ui.renderOrigin({
+    originClass: "platform-built",
+    originVerification: {status: "rejected", reason: "digest mismatch"},
+  });
+  assert.ok(rejected.includes("digest mismatch"));
+  const refOnly = ui.renderOrigin({
+    originClass: "platform-built",
+    originVerification: {status: "verified", reason: "verified platform source link"},
+    originReference: {
+      source_repository_uri: "http://gitea.example/admin/target",
+      commit_sha: "b".repeat(40), build_run_id: "build-only-ref",
+      evidence_record_id: "ev-ref-only",
+    },
+    referenceSummary: "RAW_PLATFORM_SUMMARY",
+  });
+  assert.ok(refOnly.includes("ev-ref-only"));
+  assert.ok(!refOnly.includes("RAW_PLATFORM_SUMMARY"));
+  assert.ok(!refOnly.includes("verified platform source link"));
+}
+(process.argv[1]==="navigation"?exerciseNavigation():process.argv[1]==="history_removed"?exerciseLegacyHistoryRemoved():process.argv[1]==="origins"?exerciseOriginDisplay():process.argv[1]==="list"?exerciseBatchList():main()).catch(e=>{console.error(e);process.exitCode=1;});
 """
