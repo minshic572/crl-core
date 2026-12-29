@@ -342,6 +342,7 @@ class Phase2EndpointsTestCase(unittest.TestCase):
         )
         self.assertEqual(status, 200)
         self.assertIn("items", body)
+        self.assertEqual(body["evidenceId"], "ev-vuln-0001")
         items = body["items"]
         self.assertIsInstance(items, list)
         self.assertEqual(len(items), 3)
@@ -411,6 +412,7 @@ class Phase2EndpointsTestCase(unittest.TestCase):
         )
         self.assertEqual(status, 200)
         self.assertIn("items", body)
+        self.assertEqual(body["evidenceId"], "ev-sbom-0001")
         items = body["items"]
         self.assertIsInstance(items, list)
         self.assertEqual(len(items), 3)

@@ -14,7 +14,7 @@
   --color-info: #0dcaf0;
   --radius: 6px;
   --shadow: 0 1px 3px rgba(0, 0, 0, 0.08);
-  --max-width: 960px;
+  --max-width: 1400px;
 }
 
 *, *::before, *::after {
@@ -143,7 +143,7 @@ main {
 
 .summary-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(140px, 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(140px, 1fr));
   gap: 0.75rem;
   margin-bottom: 1.5rem;
 }
@@ -349,6 +349,53 @@ main {
   display: block;
   color: var(--color-muted);
   font-size: 0.75rem;
+}
+
+.evidence-table {
+  min-width: 76rem;
+}
+
+.evidence-table th:nth-child(1),
+.evidence-table td:nth-child(1) {
+  min-width: 11rem;
+}
+
+.evidence-table th:nth-child(3),
+.evidence-table td:nth-child(3) {
+  min-width: 16rem;
+}
+
+.evidence-table td:nth-child(1) strong {
+  white-space: nowrap;
+}
+
+.evidence-detail-toggle {
+  background: none;
+  border: 0;
+  padding: 0;
+  margin-right: 0.3rem;
+  color: var(--color-accent);
+  cursor: pointer;
+  font: inherit;
+  line-height: 1;
+}
+
+.evidence-detail-row td {
+  background: #f8f9fa;
+  padding: 0.6rem 0.75rem;
+}
+
+.evidence-detail dl {
+  margin: 0;
+}
+
+.evidence-table th:nth-child(5),
+.evidence-table td:nth-child(5) {
+  min-width: 8rem;
+}
+
+.evidence-table .provider-badge {
+  white-space: nowrap;
 }
 
 /* ---- provider badge ---- */

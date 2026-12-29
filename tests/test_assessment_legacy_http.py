@@ -122,7 +122,7 @@ class LegacyHttpBaselineTests(unittest.TestCase):
     def test_legacy_http(self):
         root = Path(__file__).parent / "fixtures"
         raw = (root / "assessment_legacy_http.json").read_bytes()
-        self.assertEqual(hashlib.sha256(raw).hexdigest(), "4daf8eb66cb8694bd0c5d28242ed4e3d5fd431084d88b5c9db5af58a07b6a06e")
+        self.assertEqual(hashlib.sha256(raw).hexdigest(), "3d29e983f24645efa5de3d8d82ad73f4b58fae76ef62e0268652b9e9f6a371fd")
         golden = (root / "per_evidence_read_model_golden.json").read_bytes()
         self.assertEqual(hashlib.sha256(golden).hexdigest(), "32a080eed21b6970eba67ad522c9932b0f7453b4a3502b563bcd331b13ee2034")
         case = fixture.AssessmentCoreTests()

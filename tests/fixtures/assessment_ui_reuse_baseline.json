@@ -146,10 +146,10 @@
       "sha256": "d5fe4a5ead96137d7f60ffccf196968ff9eec4d59dc5a8e04597724dc27bb7e8"
     },
     "crl/static/styles.css": {
-      "sha256": "993f18ee175efbf2e23d6930747722fbd28cf1a890f825dc8d006b90dccf831e"
+      "sha256": "53ef439bb086827b4feb09077672077d7c2c09b6d741845d968115a09d9701f8"
     }
   },
-  "styles_sha256": "993f18ee175efbf2e23d6930747722fbd28cf1a890f825dc8d006b90dccf831e",
+  "styles_sha256": "53ef439bb086827b4feb09077672077d7c2c09b6d741845d968115a09d9701f8",
   "sync_evidence_markup": {
     "button_attr": "data-sync-evidence=\"1\"",
     "button_label": "Sync evidence",

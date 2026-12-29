@@ -670,7 +670,7 @@
       ],
       [
         "content-length",
-        "62"
+        "95"
       ],
       [
         "content-security-policy",
@@ -689,7 +689,7 @@
         "nosniff"
       ]
     ],
-    "{\n  \"items\": [],\n  \"limit\": 100,\n  \"offset\": 0,\n  \"total\": 0\n}",
+    "{\n  \"items\": [],\n  \"limit\": 100,\n  \"offset\": 0,\n  \"total\": 0,\n  \"evidenceId\": \"evd-vuln-0001\"\n}",
     false
   ],
   [
@@ -703,7 +703,7 @@
       ],
       [
         "content-length",
-        "62"
+        "95"
       ],
       [
         "content-security-policy",
@@ -736,7 +736,7 @@
       ],
       [
         "content-length",
-        "62"
+        "95"
       ],
       [
         "content-security-policy",
@@ -755,7 +755,7 @@
         "nosniff"
       ]
     ],
-    "{\n  \"items\": [],\n  \"limit\": 100,\n  \"offset\": 0,\n  \"total\": 0\n}",
+    "{\n  \"items\": [],\n  \"limit\": 100,\n  \"offset\": 0,\n  \"total\": 0,\n  \"evidenceId\": \"evd-sbom-0001\"\n}",
     false
   ],
   [
@@ -769,7 +769,7 @@
       ],
       [
         "content-length",
-        "62"
+        "95"
       ],
       [
         "content-security-policy",

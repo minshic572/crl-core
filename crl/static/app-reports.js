@@ -6,7 +6,7 @@ window.createReportsPage = function (pages, deps) {
   } = deps;
 
   const {
-    badge, crlObservationSummary, escHtml, linkSourceLabel,
+    badge, escHtml, formatBytes, linkSourceLabel,
     linkStatusBadgeClass, signatureBadge, statusBadgeClassEvidence
   } = window.CRLAppCore;
 
@@ -108,6 +108,7 @@ window.createReportsPage = function (pages, deps) {
         url += "?artifactId=" + encodeURIComponent(query);
       }
     }
+    evidenceContentCache = Object.create(null);
     if (evidenceList) {
       evidenceList.innerHTML = '<div class="empty-state"><p>Loading&hellip;</p></div>';
     }
@@ -121,6 +122,368 @@ window.createReportsPage = function (pages, deps) {
       });
   }
 
+  var evidenceContentCache = Object.create(null);
+  var EVIDENCE_CONTENT_PAGE_SIZE = 25;
+
+  var EVIDENCE_PREDICATE = {
+    SBOM: "https://cyclonedx.org/bom",
+    VULN: "https://cosign.sigstore.dev/attestation/vuln/v1",
+    SLSA: "https://slsa.dev/provenance/v1",
+    MANIFEST: "https://cyberresilience.local/attestations/evidence-manifest/v1",
+  };
+
+  function evidenceCount(value) {
+    return typeof value === "number" && isFinite(value) &&
+      Math.floor(value) === value && value >= 0;
+  }
+
+  function evidenceSource(ev) {
+    var method = ev && typeof ev.discoveryMethod === "string"
+      ? ev.discoveryMethod : "";
+    var producerId = ev && ev.producer && typeof ev.producer.id === "string"
+      ? ev.producer.id : "";
+    var crl = method === "crl_observation" || producerId === "crl-observation";
+    return {
+      kind: crl ? "crl" : "external",
+      label: crl ? "CRL" : "External",
+    };
+  }
+
+  function evidenceDiscoveryLabel(status) {
+    var labels = {
+      discovered_unverified: "Discovered",
+      verified: "Verified",
+      rejected: "Rejected",
+      execution_error: "Execution error",
+    };
+    return labels[status] || status || "Unknown";
+  }
+
+  function evidenceVerificationHtml(ev) {
+    var record = ev && ev.verificationRecord;
+    if (!record || typeof record !== "object" || typeof record.status !== "string") {
+      return badge("Not verified", "default");
+    }
+    var labels = {
+      verified: "Verified",
+      rejected: "Rejected",
+      execution_error: "Execution error",
+    };
+    var kindLabels = {
+      "crl-observation-manifest": "CRL manifest",
+      "external-bundle": "External bundle",
+    };
+    var html = badge(labels[record.status] || record.status,
+      statusBadgeClassEvidence(record.status));
+    if (record.status === "verified") return html;
+    var parts = [];
+    if (kindLabels[record.kind]) parts.push(kindLabels[record.kind]);
+    if (typeof record.verifiedAt === "string" && record.verifiedAt) {
+      parts.push(record.verifiedAt);
+    }
+    if (typeof record.errorCode === "string" && record.errorCode) {
+      parts.push(record.errorCode);
+    }
+    if (parts.length) {
+      html += '<span class="matrix-sub">' + escHtml(parts.join(" · ")) + "</span>";
+    }
+    return html;
+  }
+
+  function evidenceBuildTypeLabel(value) {
+    if (typeof value !== "string" || !value) return "";
+    var parts = value.replace(/\/+$/, "").split("/").filter(Boolean);
+    if (parts.length >= 2 && parts[parts.length - 1] === "v1") {
+      return parts[parts.length - 2];
+    }
+    return parts[parts.length - 1] || value;
+  }
+
+  function evidenceSummaryHtml(ev) {
+    var s = ev && ev.summary && typeof ev.summary === "object" &&
+      !Array.isArray(ev.summary) ? ev.summary : {};
+    var predicate = ev && ev.predicateType || "";
+    var facts = [];
+    function add(text) { facts.push(text); }
+    function textFact(label, value) {
+      if (typeof value === "string" && value) {
+        add(escHtml(label + value));
+      }
+    }
+    if (predicate === EVIDENCE_PREDICATE.VULN) {
+      var severityKeys = ["critical", "high", "medium", "low", "unknown"];
+      var severityParts = [];
+      var hasSeverity = false;
+      severityKeys.forEach(function (key) {
+        if (evidenceCount(s[key])) {
+          hasSeverity = true;
+          if (s[key] > 0) severityParts.push(escHtml(s[key] + " " + key));
+        }
+      });
+      if (hasSeverity) {
+        add(severityParts.length ? severityParts.join(" · ") : "0 vulnerabilities");
+      } else if (evidenceCount(s.resultCount)) {
+        add(escHtml(s.resultCount + " results"));
+      }
+      if (typeof s.scannerName === "string" && s.scannerName) {
+        var scanner = s.scannerName;
+        if (typeof s.scannerVersion === "string" && s.scannerVersion) {
+          scanner += " " + s.scannerVersion;
+        }
+        add(escHtml("Scanner " + scanner));
+      }
+    } else if (predicate === EVIDENCE_PREDICATE.SBOM) {
+      if (evidenceCount(s.totalComponents)) {
+        add(escHtml(s.totalComponents + " components"));
+      } else if (evidenceCount(s.componentCount)) {
+        add(escHtml(s.componentCount + " components"));
+      }
+      if (s.componentTypes && typeof s.componentTypes === "object" &&
+          !Array.isArray(s.componentTypes)) {
+        var typeParts = Object.keys(s.componentTypes).filter(function (key) {
+          return evidenceCount(s.componentTypes[key]);
+        }).sort(function (a, b) {
+          return s.componentTypes[b] - s.componentTypes[a] || a.localeCompare(b);
+        }).slice(0, 4).map(function (key) {
+          return escHtml(key + " " + s.componentTypes[key]);
+        });
+        if (typeParts.length) add(typeParts.join(" · "));
+      }
+    } else if (predicate === EVIDENCE_PREDICATE.SLSA) {
+      textFact("Builder ", s.builderId);
+      textFact("Build type ", evidenceBuildTypeLabel(s.buildType));
+    } else if (predicate === EVIDENCE_PREDICATE.MANIFEST) {
+      if (evidenceCount(s.artifactCount)) {
+        add(escHtml(s.artifactCount + " artifacts"));
+      }
+      textFact("", s.schemaVersion);
+    }
+    textFact("Platform ", typeof s.platform === "string" ? s.platform : null);
+    if (!facts.length) return '<span class="obs-note">—</span>';
+    return '<span class="mono-small">' + facts.join(" · ") + "</span>";
+  }
+
+  function evidenceProducerSignatureHtml(ev) {
+    var p = ev && ev.producer ? ev.producer : {};
+    var obs = ev && ev.crlObservation;
+    var toolVersion = obs && typeof obs.toolVersion === "string"
+      ? obs.toolVersion : "";
+    var producerVersion = typeof p.version === "string" ? p.version : "";
+    var showVersion = !!producerVersion && producerVersion !== toolVersion;
+    var producer = typeof p.id === "string" && p.id && p.id !== "unknown"
+      ? p.id : "Unknown producer";
+    var html = "<div>" + escHtml(producer) + "</div>";
+    if (typeof p.name === "string" && p.name && p.name !== producer) {
+      var name = p.name;
+      if (showVersion) name += " " + producerVersion;
+      html += '<span class="matrix-sub">' + escHtml(name) + "</span>";
+    } else if (showVersion) {
+      html += '<span class="matrix-sub">version ' + escHtml(producerVersion) + "</span>";
+    }
+    if (obs && (obs.toolName || obs.toolVersion)) {
+      var tool = obs.toolName || "Unknown tool";
+      if (obs.toolVersion) tool += " " + obs.toolVersion;
+      html += '<span class="matrix-sub">Tool: ' + escHtml(tool) + "</span>";
+    }
+    html += "<div>" + signatureBadge(ev && ev.signatureProfile) + "</div>";
+    if (ev && typeof ev.signatureIdentity === "string" && ev.signatureIdentity) {
+      html += '<span class="matrix-sub"><code class="mono-small">' +
+        escHtml(ev.signatureIdentity) + "</code></span>";
+    }
+    return html;
+  }
+
+  function evidenceObservedHtml(ev) {
+    var html = escHtml(ev && ev.observedAt ? ev.observedAt : "—");
+    if (ev && ev.lastSeenAt && ev.lastSeenAt !== ev.observedAt) {
+      html += '<span class="matrix-sub">Last seen ' + escHtml(ev.lastSeenAt) + "</span>";
+    }
+    return html;
+  }
+
+  function evidenceContentUrl(kind, artifactId, offset) {
+    var base = "/api/v1/artifacts/" + encodeURIComponent(artifactId);
+    base += kind === "sbom" ? "/sbom/components" : "/vulnerabilities";
+    return base + "?limit=" + EVIDENCE_CONTENT_PAGE_SIZE + "&offset=" + offset;
+  }
+
+  function evidenceSeverityBadgeClass(severity) {
+    var value = typeof severity === "string" ? severity.toLowerCase() : "";
+    if (value === "critical") return "danger";
+    if (value === "high") return "warning";
+    if (value === "medium") return "info";
+    return "default";
+  }
+
+  function evidenceContentHtml(id, state) {
+    var html = '<div class="evidence-content">';
+    var kindLabel = state.kind === "sbom" ? "components" : "vulnerabilities";
+    html += '<p class="obs-note">Showing ' + state.items.length + " of " +
+      state.total + " " + kindLabel + "</p>";
+    if (!state.items.length) {
+      html += '<p class="obs-note">No ' + kindLabel + " found in this evidence.</p>";
+    } else if (state.kind === "sbom") {
+      html += '<div class="table-scroll"><table class="matrix-table evidence-content-table">';
+      html += "<thead><tr><th>Component</th><th>Version</th><th>Type</th>" +
+        "<th>Licenses</th><th>PURL</th></tr></thead><tbody>";
+      state.items.forEach(function (component) {
+        html += "<tr>";
+        html += "<td><strong>" + escHtml(component.name || "—") + "</strong>";
+        if (component.supplier) {
+          html += '<span class="matrix-sub">' + escHtml(component.supplier) + "</span>";
+        }
+        html += "</td>";
+        html += "<td>" + escHtml(component.version || "—") + "</td>";
+        html += "<td>" + escHtml(component.type || "—") + "</td>";
+        var licenses = Array.isArray(component.licenses) && component.licenses.length
+          ? component.licenses.map(function (license) { return escHtml(license); }).join(", ")
+          : '<span class="obs-note">—</span>';
+        html += "<td>" + licenses + "</td>";
+        html += "<td>" + (component.purl
+          ? '<code class="break-all">' + escHtml(component.purl) + "</code>"
+          : '<span class="obs-note">—</span>') + "</td>";
+        html += "</tr>";
+      });
+      html += "</tbody></table></div>";
+    } else {
+      html += '<div class="table-scroll"><table class="matrix-table evidence-content-table">';
+      html += "<thead><tr><th>CVE</th><th>Severity</th><th>Package</th>" +
+        "<th>Installed</th><th>Fixed</th><th>Fixable</th><th>Ecosystem</th></tr></thead><tbody>";
+      state.items.forEach(function (vuln) {
+        html += "<tr>";
+        html += '<td><code class="mono-small">' + escHtml(vuln.id || "—") + "</code></td>";
+        html += "<td>" + badge(vuln.severity || "Unknown",
+          evidenceSeverityBadgeClass(vuln.severity)) + "</td>";
+        html += "<td><strong>" + escHtml(vuln.packageName || "—") + "</strong></td>";
+        html += "<td>" + escHtml(vuln.installedVersion || "—") + "</td>";
+        html += "<td>" + escHtml(vuln.fixedVersion || "—") + "</td>";
+        html += "<td>" + (vuln.fixable ? "Yes" : "No") + "</td>";
+        html += "<td>" + escHtml(vuln.ecosystem || "—") + "</td>";
+        html += "</tr>";
+      });
+      html += "</tbody></table></div>";
+    }
+    if (state.items.length < state.total) {
+      if (state.loadingMore) {
+        html += '<p class="obs-note">Loading more&hellip;</p>';
+      } else {
+        html += '<p><button type="button" class="btn evidence-content-more" ' +
+          'data-evidence-content-more="' + escHtml(id) + '">Load more</button></p>';
+      }
+    }
+    if (state.error) {
+      html += '<p class="obs-note">' + escHtml(state.error) + "</p>";
+    }
+    html += "</div>";
+    return html;
+  }
+
+  function evidenceContentCell(id) {
+    if (typeof document === "undefined" || !document.getElementById) return null;
+    return document.getElementById("evidence-detail-" + encodeURIComponent(id));
+  }
+
+  function fetchEvidenceContentPage(id, kind, artifactId, offset) {
+    return fetchJSON(evidenceContentUrl(kind, artifactId, offset)).then(function (data) {
+      if (!data || typeof data !== "object" || !Array.isArray(data.items) ||
+          typeof data.total !== "number" || data.total < 0 ||
+          typeof data.evidenceId !== "string" || !data.evidenceId) {
+        throw new Error("invalid");
+      }
+      if (data.evidenceId !== id) {
+        var err = new Error("mismatch");
+        err.mismatch = true;
+        throw err;
+      }
+      return data;
+    });
+  }
+
+  function loadMoreEvidenceContent(id) {
+    var state = evidenceContentCache[id];
+    var cell = evidenceContentCell(id);
+    if (!state || !cell || state.loadingMore || state.items.length >= state.total) return;
+    state.loadingMore = true;
+    state.error = null;
+    cell.innerHTML = evidenceContentHtml(id, state);
+    fetchEvidenceContentPage(id, state.kind, state.artifactId, state.nextOffset).then(function (data) {
+      state.items = state.items.concat(data.items);
+      state.total = data.total;
+      state.nextOffset += data.items.length;
+      state.loadingMore = false;
+      cell.innerHTML = evidenceContentHtml(id, state);
+    }).catch(function (err) {
+      state.loadingMore = false;
+      state.error = err && err.mismatch
+        ? "Content is available only for the latest valid evidence of this type."
+        : "Failed to load more evidence content.";
+      cell.innerHTML = evidenceContentHtml(id, state);
+    });
+  }
+
+  function evidenceTargetByAttr(target, attr) {
+    var el = target;
+    while (el && el !== evidenceList) {
+      if (el.getAttribute) {
+        var value = el.getAttribute(attr);
+        if (value) return el;
+      }
+      el = el.parentNode;
+    }
+    return null;
+  }
+
+  function toggleEvidenceDetail(btn, id) {
+    var cell = evidenceContentCell(id);
+    if (!cell) return;
+    var hidden = cell.classList.contains("hidden");
+    if (!hidden) {
+      cell.classList.add("hidden");
+      btn.setAttribute("aria-expanded", "false");
+      btn.setAttribute("aria-label", "Show evidence content");
+      btn.innerHTML = "&#9656;";
+      return;
+    }
+    cell.classList.remove("hidden");
+    btn.setAttribute("aria-expanded", "true");
+    btn.setAttribute("aria-label", "Hide evidence content");
+    btn.innerHTML = "&#9662;";
+    if (evidenceContentCache[id]) {
+      cell.innerHTML = evidenceContentHtml(id, evidenceContentCache[id]);
+      return;
+    }
+    if (cell.getAttribute && cell.getAttribute("data-evidence-loading") === "1") {
+      return;
+    }
+    var kind = btn.getAttribute("data-evidence-content-kind");
+    var artifactId = btn.getAttribute("data-evidence-content-artifact");
+    if ((kind !== "sbom" && kind !== "vuln") || !artifactId) {
+      cell.innerHTML = '<p class="obs-note">Content is not available for this evidence type.</p>';
+      return;
+    }
+    if (cell.setAttribute) cell.setAttribute("data-evidence-loading", "1");
+    cell.innerHTML = '<p class="obs-note">Loading evidence content&hellip;</p>';
+    fetchEvidenceContentPage(id, kind, artifactId, 0).then(function (data) {
+      var state = {
+        kind: kind,
+        artifactId: artifactId,
+        items: data.items.slice(),
+        total: data.total,
+        nextOffset: data.items.length,
+        loadingMore: false,
+        error: null,
+      };
+      evidenceContentCache[id] = state;
+      if (cell.setAttribute) cell.setAttribute("data-evidence-loading", "0");
+      cell.innerHTML = evidenceContentHtml(id, state);
+    }).catch(function (err) {
+      if (cell.setAttribute) cell.setAttribute("data-evidence-loading", "0");
+      cell.innerHTML = '<p class="obs-note">' + (err && err.mismatch
+        ? "Content is available only for the latest valid evidence of this type."
+        : "Failed to load evidence content.") + "</p>";
+    });
+  }
+
   function renderEvidence(items) {
     if (!evidenceList) return;
     if (!items.length) {
@@ -129,52 +492,119 @@ window.createReportsPage = function (pages, deps) {
       return;
     }
 
-    // Group by predicate so that different producers and signature profiles
-    // (crl-signed vs upstream-signed) appear side by side within the same
-    // predicate (Phase C exit criterion).
-    var groups = {};
-    var order = [];
+    var groups = [];
+    var byKey = Object.create(null);
     items.forEach(function (ev) {
-      var key = ev.predicateType || "_legacy";
-      if (!groups[key]) {
-        groups[key] = [];
-        order.push(key);
+      if (!ev || typeof ev !== "object") return;
+      var subject = ev.subject && typeof ev.subject === "object" ? ev.subject : {};
+      var digest = subject.digest && typeof subject.digest.sha256 === "string"
+        ? subject.digest.sha256 : "";
+      var uri = typeof subject.uri === "string" ? subject.uri : "";
+      var artifactId = typeof ev.artifactId === "string" ? ev.artifactId : "";
+      var key = artifactId || (uri + "|" + digest);
+      if (!byKey[key]) {
+        byKey[key] = {
+          key: key, artifactId: artifactId, uri: uri,
+          digest: digest, items: [],
+        };
+        groups.push(byKey[key]);
       }
-      groups[key].push(ev);
+      byKey[key].items.push(ev);
     });
+    if (!groups.length) {
+      evidenceList.innerHTML =
+        '<div class="empty-state"><h3>No Evidence</h3><p>Run evidence discovery to populate this page.</p></div>';
+      return;
+    }
 
-    var html = "";
-    order.forEach(function (key) {
-      var group = groups[key];
-      var title = group[0].predicateName || key;
-      html += '<div class="detail-card">';
-      html += '<h3>' + escHtml(title) + "</h3>";
-      html += '<div class="table-scroll"><table class="matrix-table">';
+    var html = '<p class="obs-note evidence-overview" data-evidence-overview="1">' +
+      escHtml(groups.length + (groups.length === 1 ? " artifact" : " artifacts") +
+        " · " + items.length + (items.length === 1 ? " evidence item" : " evidence items")) +
+      "</p>" +
+      '<p class="obs-note" data-evidence-signature-note="1">CRL raw observations are ' +
+      "unsigned and verified through the CRL manifest; " +
+      "external evidence keeps its upstream signature.</p>";
+    groups.forEach(function (group) {
+      var crlCount = 0;
+      var externalCount = 0;
+      var latestByKind = { sbom: null, vuln: null };
+      group.items.forEach(function (ev) {
+        if (evidenceSource(ev).kind === "crl") crlCount += 1;
+        else externalCount += 1;
+        if (typeof ev.id === "string" && ev.id) {
+          if (ev.predicateType === EVIDENCE_PREDICATE.SBOM && !latestByKind.sbom) {
+            latestByKind.sbom = ev.id;
+          } else if (ev.predicateType === EVIDENCE_PREDICATE.VULN && !latestByKind.vuln) {
+            latestByKind.vuln = ev.id;
+          }
+        }
+      });
+      html += '<div class="detail-card evidence-artifact-card" data-evidence-artifact-id="' +
+        escHtml(group.artifactId) + '">';
+      html += '<h3><code class="mono-block">' +
+        escHtml(group.uri || "Unknown repository") + "</code></h3>";
+      html += "<dl>";
+      html += '<dt>Digest</dt><dd><code class="break-all">' +
+        escHtml(group.digest ? "sha256:" + group.digest : "Unknown digest") +
+        "</code></dd>";
+      html += "<dt>Evidence</dt><dd>" + group.items.length +
+        (group.items.length === 1 ? " item" : " items");
+      if (crlCount) html += " " + badge(crlCount + " CRL", "info");
+      if (externalCount) {
+        html += " " + badge(externalCount + " external", "default");
+      }
+      html += "</dd></dl>";
+      html += '<div class="table-scroll"><table class="matrix-table evidence-table">';
       html += "<thead><tr>";
-      html += "<th>Producer</th><th>Signature</th><th>Signature Identity</th>";
-      html += "<th>CRL Observation</th><th>Status</th><th>Observed</th>";
+      html += "<th>Evidence</th><th>Source</th><th>Key facts</th>";
+      html += "<th>Producer / signature</th><th>Discovery</th>";
+      html += "<th>Verification</th><th>Observed</th>";
       html += "</tr></thead><tbody>";
-      group.forEach(function (ev) {
-        html += "<tr>";
-        html += "<td>" + escHtml(ev.producer.id);
-        if (ev.producer.name) {
-          html += '<span class="matrix-sub">' + escHtml(ev.producer.name);
-          if (ev.producer.version) html += " " + escHtml(ev.producer.version);
-          html += "</span>";
+      group.items.forEach(function (ev) {
+        var src = evidenceSource(ev);
+        var evidenceId = typeof ev.id === "string" ? ev.id : "";
+        var contentKind = null;
+        if (evidenceId && group.artifactId) {
+          if (ev.predicateType === EVIDENCE_PREDICATE.SBOM &&
+              evidenceId === latestByKind.sbom) {
+            contentKind = "sbom";
+          } else if (ev.predicateType === EVIDENCE_PREDICATE.VULN &&
+                     evidenceId === latestByKind.vuln) {
+            contentKind = "vuln";
+          }
         }
-        html += "</td>";
-        html += "<td>" + signatureBadge(ev.signatureProfile) + "</td>";
+        html += '<tr data-evidence-id="' + escHtml(evidenceId) + '">';
         html += "<td>";
-        if (ev.signatureIdentity) {
-          html += '<code class="mono-small">' + escHtml(ev.signatureIdentity) + "</code>";
-        } else {
-          html += '<span class="obs-note">—</span>';
+        if (contentKind) {
+          html += '<button type="button" class="evidence-detail-toggle" ' +
+            'data-evidence-toggle="' + escHtml(evidenceId) + '" ' +
+            'data-evidence-content-kind="' + contentKind + '" ' +
+            'data-evidence-content-artifact="' + escHtml(group.artifactId) + '" ' +
+            'aria-expanded="false" aria-label="Show evidence content">&#9656;</button>';
+        }
+        html += "<strong>" +
+          escHtml(ev.predicateName || ev.predicateType || "Unknown evidence") +
+          "</strong>";
+        if (ev.statement && evidenceCount(ev.statement.sizeBytes)) {
+          html += '<span class="matrix-sub">Statement ' +
+            escHtml(formatBytes(ev.statement.sizeBytes)) + "</span>";
         }
         html += "</td>";
-        html += "<td>" + crlObservationSummary(ev.crlObservation) + "</td>";
-        html += "<td>" + badge(ev.status, statusBadgeClassEvidence(ev.status)) + "</td>";
-        html += "<td>" + escHtml(ev.observedAt) + "</td>";
+        html += "<td>" + badge(src.label, src.kind === "crl" ? "info" : "default") +
+          "</td>";
+        html += "<td>" + evidenceSummaryHtml(ev) + "</td>";
+        html += "<td>" + evidenceProducerSignatureHtml(ev) + "</td>";
+        html += "<td>" +
+          badge(evidenceDiscoveryLabel(ev.status), statusBadgeClassEvidence(ev.status)) +
+          "</td>";
+        html += "<td>" + evidenceVerificationHtml(ev) + "</td>";
+        html += "<td>" + evidenceObservedHtml(ev) + "</td>";
         html += "</tr>";
+        if (contentKind) {
+          html += '<tr class="evidence-detail-row"><td class="hidden" colspan="7" ' +
+            'id="evidence-detail-' + escHtml(encodeURIComponent(evidenceId)) +
+            '"></td></tr>';
+        }
       });
       html += "</tbody></table></div>";
       html += "</div>";
@@ -292,6 +722,23 @@ window.createReportsPage = function (pages, deps) {
     });
 
     sourceLinksList.innerHTML = html;
+  }
+
+  if (evidenceList && typeof evidenceList.addEventListener === "function") {
+    evidenceList.addEventListener("click", function (e) {
+      var more = evidenceTargetByAttr(e && e.target, "data-evidence-content-more");
+      if (more) {
+        if (e.preventDefault) e.preventDefault();
+        var moreId = more.getAttribute("data-evidence-content-more");
+        if (typeof moreId === "string" && moreId) loadMoreEvidenceContent(moreId);
+        return;
+      }
+      var btn = evidenceTargetByAttr(e && e.target, "data-evidence-toggle");
+      if (!btn) return;
+      if (e.preventDefault) e.preventDefault();
+      var id = btn.getAttribute("data-evidence-toggle");
+      if (typeof id === "string" && id) toggleEvidenceDetail(btn, id);
+    });
   }
 
   return {

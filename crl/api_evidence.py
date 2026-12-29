@@ -1,8 +1,75 @@
 from __future__ import annotations
 
+import json
+from typing import Any
+
 from . import database
 from .api_presentation import _build_crl_observation, _predicate_short_name
 from .api_validation import _HttpError
+
+
+_EVIDENCE_SUMMARY_TEXT_KEYS = (
+    "bomFormat", "componentName", "componentVersion", "tool", "platform",
+    "buildType", "builderId", "schemaVersion", "scannerName", "scannerVersion",
+)
+_EVIDENCE_SUMMARY_COUNT_KEYS = (
+    "componentCount", "totalComponents", "critical", "high", "medium", "low",
+    "unknown", "artifactCount", "resultCount",
+)
+_EVIDENCE_SUMMARY_MAX_RAW = 4096
+_EVIDENCE_SUMMARY_MAX_TEXT = 512
+_EVIDENCE_SUMMARY_MAX_COUNT = 1_000_000_000
+
+
+def _summary_text(value: Any) -> str | None:
+    if not isinstance(value, str):
+        return None
+    text = value.strip()
+    if not text or len(text) > _EVIDENCE_SUMMARY_MAX_TEXT:
+        return None
+    if any(ord(ch) < 0x20 for ch in text):
+        return None
+    return text
+
+
+def _summary_count(value: Any) -> int | None:
+    if isinstance(value, bool) or not isinstance(value, int):
+        return None
+    if value < 0 or value > _EVIDENCE_SUMMARY_MAX_COUNT:
+        return None
+    return value
+
+
+def _build_evidence_summary(raw: Any) -> dict[str, Any]:
+    if not isinstance(raw, str) or not raw or len(raw) > _EVIDENCE_SUMMARY_MAX_RAW:
+        return {}
+    try:
+        payload = json.loads(raw)
+    except Exception:
+        return {}
+    if not isinstance(payload, dict):
+        return {}
+    out: dict[str, Any] = {}
+    for key in _EVIDENCE_SUMMARY_TEXT_KEYS:
+        text = _summary_text(payload.get(key))
+        if text is not None:
+            out[key] = text
+    for key in _EVIDENCE_SUMMARY_COUNT_KEYS:
+        count = _summary_count(payload.get(key))
+        if count is not None:
+            out[key] = count
+    component_types = payload.get("componentTypes")
+    if isinstance(component_types, dict) and len(component_types) <= 32:
+        clean_types: dict[str, int] = {}
+        for key, value in component_types.items():
+            key_text = _summary_text(key)
+            count = _summary_count(value)
+            if key_text is None or len(key_text) > 64 or count is None:
+                continue
+            clean_types[key_text] = count
+        if clean_types:
+            out["componentTypes"] = clean_types
+    return out
 
 
 class EvidenceEndpoints:
@@ -41,7 +108,7 @@ class EvidenceEndpoints:
                     "er.signature_profile, er.signature_identity, "
                     "er.crl_tool_name, er.crl_tool_version, er.crl_vuln_db_version, "
                     "er.crl_scan_db_ref, er.crl_config_digest, "
-                    "er.crl_started_at, er.crl_finished_at "
+                    "er.crl_started_at, er.crl_finished_at, er.summary_json "
                     "FROM evidence_records er "
                 )
                 params: list[str] = []
@@ -75,6 +142,7 @@ class EvidenceEndpoints:
                 # Fetch latest verifications for all returned artifacts
                 # inside the connection block before it closes.
                 latest_ver_map: dict[str, dict[str, str]] = {}
+                latest_ev_ver_map: dict[str, dict[str, Any]] = {}
                 if rows:
                     art_ids = [r["artifact_id"] for r in rows]
                     placeholders = ",".join("?" for _ in art_ids)
@@ -101,6 +169,32 @@ class EvidenceEndpoints:
                                 "trustPolicyDigest": vr["trust_policy_digest"],
                                 "verifiedAt": vr["verified_at"],
                             }
+                    ev_ids = [r["id"] for r in rows]
+                    ev_placeholders = ",".join("?" for _ in ev_ids)
+                    ev_ver_rows = conn.execute(
+                        "SELECT evidence_id, status, kind, verified_at, "
+                        "       error_code, created_at FROM ("
+                        "  SELECT r.evidence_id, r.status, r.kind, "
+                        "         r.verified_at, r.error_code, r.created_at, "
+                        "         ROW_NUMBER() OVER ("
+                        "           PARTITION BY r.evidence_id "
+                        "           ORDER BY o.created_at DESC, o.id DESC, "
+                        "                    r.created_at DESC, r.id DESC"
+                        "         ) AS rn "
+                        "  FROM evidence_verification_records r "
+                        "  LEFT JOIN operations o ON o.id = r.operation_id "
+                        f"  WHERE r.evidence_id IN ({ev_placeholders})"
+                        ") WHERE rn = 1",
+                        ev_ids,
+                    ).fetchall()
+                    for vr in ev_ver_rows:
+                        latest_ev_ver_map[vr["evidence_id"]] = {
+                            "status": vr["status"],
+                            "kind": vr["kind"],
+                            "verifiedAt": vr["verified_at"],
+                            "errorCode": vr["error_code"],
+                            "recordedAt": vr["created_at"],
+                        }
 
         except _HttpError:
             raise
@@ -137,8 +231,10 @@ class EvidenceEndpoints:
                 "lastSeenAt": row["last_seen_at"],
                 "signatureProfile": row["signature_profile"],
                 "signatureIdentity": row["signature_identity"],
+                "summary": _build_evidence_summary(row["summary_json"]),
                 "crlObservation": _build_crl_observation(row),
                 "latestVerification": latest_ver,
+                "verificationRecord": latest_ev_ver_map.get(row["id"]),
             })
 
         result = {"items": items, "limit": limit}
@@ -185,6 +281,16 @@ class EvidenceEndpoints:
                     ),
                     object_store=ObjectStore(self.objects_dir),
                 )
+                ev_ver_row = conn.execute(
+                    "SELECT r.status, r.kind, r.verified_at, r.error_code, "
+                    "       r.created_at "
+                    "FROM evidence_verification_records r "
+                    "LEFT JOIN operations o ON o.id = r.operation_id "
+                    "WHERE r.evidence_id = ? "
+                    "ORDER BY o.created_at DESC, o.id DESC, "
+                    "         r.created_at DESC, r.id DESC LIMIT 1",
+                    (evidence_id,),
+                ).fetchone()
 
         except _HttpError:
             raise
@@ -217,12 +323,22 @@ class EvidenceEndpoints:
             "lastSeenAt": row["last_seen_at"],
             "signatureProfile": row["signature_profile"],
             "signatureIdentity": row["signature_identity"],
+            "summary": _build_evidence_summary(row["summary_json"]),
             "crlObservation": _build_crl_observation(row),
             "referrer": {
                 "digest": row["referrer_digest"],
                 "mediaType": row["referrer_media_type"],
                 "discoveryMethod": row["discovery_method"],
             },
+            "verificationRecord": (
+                None if ev_ver_row is None else {
+                    "status": ev_ver_row["status"],
+                    "kind": ev_ver_row["kind"],
+                    "verifiedAt": ev_ver_row["verified_at"],
+                    "errorCode": ev_ver_row["error_code"],
+                    "recordedAt": ev_ver_row["created_at"],
+                }
+            ),
             "verificationHistory": [
                 {"status": vr["status"], "trustPolicyDigest": vr["trust_policy_digest"],
                  "verifiedAt": vr["verified_at"], "errorCode": vr["error_code"]}

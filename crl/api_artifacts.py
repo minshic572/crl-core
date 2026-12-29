@@ -241,6 +241,7 @@ class ArtifactEndpoints:
             "limit": limit,
             "offset": offset,
             "total": total,
+            "evidenceId": ev["id"],
         }
         # Add origin if available (Phase A).
         if origin_row:
@@ -367,6 +368,7 @@ class ArtifactEndpoints:
             "limit": limit,
             "offset": offset,
             "total": total,
+            "evidenceId": ev["id"],
         }
         # Add origin if available (Phase A).
         if origin_row:
