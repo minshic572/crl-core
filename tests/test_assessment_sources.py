@@ -678,9 +678,9 @@ class AssessmentSourceTests(unittest.TestCase):
         self.assertEqual(result["gaps"]["manifest"], {
             "status": "stale", "reason": None})
 
-    def test_legacy_attestation_is_history_only_and_never_current(self) -> None:
+    def test_legacy_snapshot_does_not_populate_assessment(self) -> None:
         self._attest(
-            "att-legacy-0001", result={"manifestStatus": "verified"},
+            "att-legacy-0001", result={"manifestStatus": "verified", "batch": True},
             legacy=True)
         result = self._assess(basis=BASIS)
         self.assertEqual(result["manifest"], {
@@ -692,7 +692,7 @@ class AssessmentSourceTests(unittest.TestCase):
             "status": "missing", "reason": "manifest_missing"})
         self.assertEqual(result["legacy"], {
             "fixedPolicyPresent": False, "batchPresent": False,
-            "legacyHistoryOnly": "legacy_history_only", "summaryRef": None,
+            "legacyHistoryOnly": None, "summaryRef": None,
         })
         self.assertEqual(result["evidence"]["counts"], self._counts())
 

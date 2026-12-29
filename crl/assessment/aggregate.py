@@ -137,13 +137,8 @@ def _vendor_gap(facts: Facts) -> dict[str, Any]:
 
 def _legacy_info(facts: Facts) -> dict[str, Any]:
     fixed = False
-    batch = False
     summary_ref: str | None = None
     seen_legacy = False
-    for record in facts.records:
-        if record.get("attempt_scope") == "batch":
-            batch = True
-            seen_legacy = True
     for op in facts.operations:
         for column in ("request_json", "result_json"):
             raw = op.get(column)
@@ -154,16 +149,8 @@ def _legacy_info(facts: Facts) -> dict[str, Any]:
             except (ValueError, TypeError, RecursionError):
                 continue
             if isinstance(value, dict):
-                target = value.get("target")
-                if "manifestSnapshot" in value or (
-                    isinstance(target, dict) and "manifestSnapshot" in target
-                ):
-                    seen_legacy = True
                 if value.get("fixedPolicy") or value.get("fixed_policy"):
                     fixed = True
-                    seen_legacy = True
-                if value.get("batch") or value.get("batchPresent"):
-                    batch = True
                     seen_legacy = True
                 for key in ("summaryRef", "summary_ref", "legacySummaryRef"):
                     candidate = value.get(key)
@@ -185,9 +172,6 @@ def _legacy_info(facts: Facts) -> dict[str, Any]:
         )):
             fixed = True
             seen_legacy = True
-        if any(value.get(k) for k in ("batch", "batchPresent", "legacyBatch")):
-            batch = True
-            seen_legacy = True
         if any(value.get(k) for k in (
             "legacyHistoryOnly", "legacy_history_only", "legacy",
         )):
@@ -198,7 +182,7 @@ def _legacy_info(facts: Facts) -> dict[str, Any]:
                 summary_ref = candidate
     return {
         "fixedPolicyPresent": bool(fixed),
-        "batchPresent": bool(batch),
+        "batchPresent": False,
         "legacyHistoryOnly": "legacy_history_only" if seen_legacy else None,
         "summaryRef": summary_ref,
     }

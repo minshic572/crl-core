@@ -51,8 +51,6 @@ import os
 import select
 import socket
 import sys
-import threading
-import time
 import traceback
 import uuid
 from http.server import BaseHTTPRequestHandler, HTTPServer
@@ -92,7 +90,7 @@ from .api_validation import (
     _HttpError,
     _validate_material_evidence_id,
 )
-from .config import Config, ConfigError, load_startup_config
+from .config import ConfigError, load_startup_config
 from .config_v2 import ConfigV2Error, ValidatedConfigDocument
 from .database import connect, migrate
 from .models import Summary
@@ -258,13 +256,6 @@ _HARBOR_REPOSITORIES_PREFIX_LEN = len(_HARBOR_REPOSITORIES_PREFIX)
 _HARBOR_SELF_PREFIX = "/api/v1/harbor/"
 _HARBOR_SELF_PREFIX_LEN = len(_HARBOR_SELF_PREFIX)
 
-# Phase G3 policy sub-route suffixes.
-_POLICY_SUFFIX = "/policy"
-_REPOSITORIES_SUFFIX = "/repositories"
-
-# Phase G4: Project Override dependency read API suffix.
-_OVERRIDE_DEPENDENCIES_SUFFIX = "/policy/override-dependencies"
-
 # Artifact Evidence Batch Completion routes.
 _ARTIFACT_EVIDENCE_BATCHES_PATH = "/api/v1/artifact-evidence-batches"
 _ARTIFACT_EVIDENCE_BATCHES_PREFIX = "/api/v1/artifact-evidence-batches/"
@@ -306,13 +297,13 @@ class _Handler(
 ):
     """Request handler with security headers, body limits, and safe errors."""
 
-    config: Config = None       # type: ignore[assignment]
+    config: _V2ReadOnlyConfig = None       # type: ignore[assignment]
     db_path: str = ""            # type: ignore[assignment]
     objects_dir: str = ""        # type: ignore[assignment]
 
     # Mounted scope-console runtime (set by ``create_server`` when the API is
     # started from a configuration v2 document).  ``None`` keeps ``/scope``
-    # unmounted for the legacy v1 config path and for read-only test servers.
+    # unmounted for read-only test servers.
     scope_runtime: Any = None
 
     # Inbound request-read total deadline D, frozen for the whole 8090 process
@@ -1523,25 +1514,6 @@ def _prepare_material_snapshot(
     }
 
 
-# ---------------- GET /api/v1/policy/bundle ------------------------
-
-_RULE_API_FIELDS = (
-    ("id", "id"),
-    ("description", "description"),
-    ("kind", "kind"),
-    ("predicate_type", "predicateType"),
-    ("status", "status"),
-    ("producer_id", "producerId"),
-    ("signature_profile", "signatureProfile"),
-    ("discovery_method", "discoveryMethod"),
-    ("origin_class", "originClass"),
-    ("origin_verification_status", "originVerificationStatus"),
-    ("on_missing", "onMissing"),
-)
-
-
-# ---------------- GET /api/v1/policy/decisions ---------------------
-
 # ---------------------------------------------------------------------------
 # Server factory
 # ---------------------------------------------------------------------------
@@ -1567,7 +1539,7 @@ class _EnqueueHTTPServer(HTTPServer):
 
 
 def create_server(
-    config: Config, db_path: str, scope_runtime: Any = None,
+    config: _V2ReadOnlyConfig, db_path: str, scope_runtime: Any = None,
 ) -> HTTPServer:
     """Create an HTTPServer bound to ``config.listen_host:config.listen_port``.
 
@@ -1592,119 +1564,6 @@ def create_server(
 # ---------------------------------------------------------------------------
 # Background sync daemon
 # ---------------------------------------------------------------------------
-
-def _run_background_sync_loop(config: Config, db_path: str) -> None:
-    """Daemon thread: run initial sync + evidence, then loop periodically.
-
-    Runs until the process exits (daemon=True thread).  All failures are
-    logged; none crash the API server.
-    """
-    # Lazy imports inside thread to avoid startup import ordering issues.
-    from crl.sync import run_programmatic_sync
-    from crl.evidence import run_programmatic_evidence_discovery
-
-    # Give the container time for Docker networks to be attached
-    # before the background thread fires its initial sync cycle.
-    # The deploy script connects additional networks after `docker run`,
-    # and Gitea/Harbor may not be routable until those networks are up.
-    time.sleep(30)
-
-    # --- Startup: initial sync ---
-    print("[background-sync] Running initial sync cycle...", flush=True)
-    try:
-        sync_results = run_programmatic_sync(config)
-        ok = sum(
-            1 for r in sync_results
-            if r.get("status") in ("succeeded", "succeeded_with_warnings")
-        )
-        fail = sum(1 for r in sync_results if r.get("status") == "failed")
-        print(
-            f"[background-sync] Initial sync: {ok} ok, {fail} failed",
-            flush=True,
-        )
-        if fail > 0:
-            for r in sync_results:
-                if r.get("status") == "failed":
-                    print(
-                        f"[background-sync]   FAILED"
-                        f" {r.get('collector')}:{r.get('targetKey')}"
-                        f" -> {r.get('errorCode')}",
-                        file=sys.stderr,
-                        flush=True,
-                    )
-    except Exception:
-        traceback.print_exc(file=sys.stderr)
-
-    # --- Startup: initial evidence discovery ---
-    print("[background-sync] Running initial evidence discovery...", flush=True)
-    try:
-        ev_results = run_programmatic_evidence_discovery(config)
-        ok = sum(
-            1 for r in ev_results
-            if r.get("status") in ("succeeded", "succeeded_with_warnings")
-        )
-        fail = sum(1 for r in ev_results if r.get("status") == "failed")
-        print(
-            f"[background-sync] Initial evidence: {ok} ok, {fail} failed",
-            flush=True,
-        )
-    except Exception:
-        traceback.print_exc(file=sys.stderr)
-
-    # --- Periodic loop ---
-    while True:
-        time.sleep(config.sync_interval_seconds)
-
-        print("[background-sync] Running periodic sync cycle...", flush=True)
-        try:
-            sync_results = run_programmatic_sync(config)
-            ok = sum(
-                1 for r in sync_results
-                if r.get("status") in ("succeeded", "succeeded_with_warnings")
-            )
-            fail = sum(1 for r in sync_results if r.get("status") == "failed")
-            print(
-                f"[background-sync] Periodic sync: {ok} ok, {fail} failed",
-                flush=True,
-            )
-        except Exception:
-            traceback.print_exc(file=sys.stderr)
-
-        print(
-            "[background-sync] Running periodic evidence discovery...",
-            flush=True,
-        )
-        try:
-            ev_results = run_programmatic_evidence_discovery(config)
-            ok = sum(
-                1 for r in ev_results
-                if r.get("status") in ("succeeded", "succeeded_with_warnings")
-            )
-            fail = sum(1 for r in ev_results if r.get("status") == "failed")
-            print(
-                f"[background-sync] Periodic evidence: {ok} ok, {fail} failed",
-                flush=True,
-            )
-        except Exception:
-            traceback.print_exc(file=sys.stderr)
-
-
-# ---------------------------------------------------------------------------
-# Main entry point
-# ---------------------------------------------------------------------------
-
-# ---------------------------------------------------------------------------
-# Configuration v2 read-only Web runtime (P2-F Developer Alpha)
-# ---------------------------------------------------------------------------
-#
-# The P2-F quickstart runs the batch one-shots from ONE configuration v2 JSON
-# and then queries the SQLite/object projection with a loopback host Web.
-# Configuration v2 has no legacy v1 provider/operations sections; the Web
-# role resolves ZERO provider/Verifier/Signer/Worker secrets (P2 §5.5), so
-# the host Web serves only the read-only API over the batch-produced data and
-# never starts the background sync/evidence loops.  The facade below exposes
-# the minimal, safe attribute surface the read-only handlers require and
-# supplies fail-closed defaults for every write/ops path.
 
 _LOOPBACK_BINDS = frozenset({"127.0.0.1", "::1"})
 
@@ -1804,48 +1663,7 @@ def main() -> None:
         print(f"CONFIG ERROR: {exc}", file=sys.stderr)
         sys.exit(1)
 
-    if isinstance(loaded, ValidatedConfigDocument):
-        _main_v2(loaded, raw_document, _raw_sha)
-        return
-
-    config = loaded
-
-    _load_static_files()
-
-    # Run migrations at startup with a dedicated connection.
-    db_conn = connect(config.db_path)
-    try:
-        applied = migrate(db_conn)
-        if applied:
-            print(f"Migrations applied: {applied}")
-    except Exception:
-        db_conn.close()
-        raise
-    finally:
-        db_conn.close()
-
-    server = create_server(config, config.db_path)
-    print(f"Control Plane {config.listen_host}:{config.listen_port}")
-    print(f"Data directory: {config.data_dir}")
-
-    # Start background sync daemon thread.
-    sync_thread = threading.Thread(
-        target=_run_background_sync_loop,
-        args=(config, config.db_path),
-        daemon=True,
-    )
-    sync_thread.start()
-    print(
-        f"[main] Background sync thread started"
-        f" (interval={config.sync_interval_seconds}s)",
-        flush=True,
-    )
-
-    try:
-        server.serve_forever()
-    except KeyboardInterrupt:
-        print("\nShutting down.")
-        server.server_close()
+    _main_v2(loaded, raw_document, _raw_sha)
 
 
 if __name__ == "__main__":

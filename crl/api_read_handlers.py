@@ -226,36 +226,6 @@ def _operation_detail(self, operation_id: str, body: bool) -> None:  # type: ign
             "createdAt": ro["created_at"],
         })
 
-    # Slice 6: include signature record for any operation that has one.
-    # Must be outside the for-ro loop so it runs even with no result objects.
-    if operation_id:
-        with database.open_connection(self.db_path) as sig_conn:
-            sig_row = sig_conn.execute(
-                """SELECT id, status, signer_id, signer_url_origin,
-                   evidence_set_sha256, evidence_manifest_sha256,
-                   signed_at, verifier_record_id, error_code, error_message
-                   FROM operation_signature_records
-                   WHERE operation_id = ?""",
-                (operation_id,),
-            ).fetchone()
-            if sig_row:
-                sig_data: dict[str, Any] = {
-                    "status": sig_row["status"],
-                    "signerId": sig_row["signer_id"],
-                    "signerUrlOrigin": sig_row["signer_url_origin"],
-                    "evidenceSetSha256": sig_row["evidence_set_sha256"],
-                    "evidenceManifestSha256": sig_row["evidence_manifest_sha256"],
-                    "signedAt": sig_row["signed_at"],
-                    "verifierRecordId": sig_row["verifier_record_id"],
-                    "error": None,
-                }
-                if sig_row["error_code"]:
-                    sig_data["error"] = {
-                        "code": sig_row["error_code"],
-                        "message": sig_row["error_message"],
-                    }
-                detail["signature"] = sig_data
-
     # External-Origin Phase 3: append-only upstream declaration audit for a
     # verify-upstream operation (design §9.5).
     if operation_id:

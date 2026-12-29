@@ -3,8 +3,10 @@ import hashlib
 import json
 import sqlite3
 import unittest
+from unittest.mock import patch
 
 from crl.database import migrate
+from crl.evidence_level import compute_evidence_level
 from crl.dsse_parser import SLSA_PREDICATE, SIGSTORE_BUNDLE_MEDIA_TYPE
 from crl.evidence_importer import _upsert_source_artifact_links
 from crl.per_evidence_verification import append_verification_record
@@ -121,3 +123,66 @@ class PreciseSourceLinks(unittest.TestCase):
         self.store.clear()
         self.assertIsNone(self.refresh()["build_run_id"])
         self.assertEqual(self.q("SELECT count(*) FROM build_runs").fetchone()[0], 1)
+
+    def level(self):
+        basis = dict(zip(("precisePolicyDigest", "signerId", "publicKeySha256",
+                          "trustAnchorDigest"), self.basis))
+        with patch("crl.evidence_level.evidence_level_l3_satisfied", return_value=True):
+            return compute_evidence_level(self.db, "art-1", basis=basis, store=self.store)
+
+    def test_l3_rechecks_provenance_without_mutating_history(self):
+        self.attempt("op1")
+        self.refresh()
+        before = self.db.total_changes
+        self.assertEqual(self.level(), "L3")
+        sha = next(iter(self.store))
+        self.store.clear()
+        self.assertEqual(self.level(), "L1")
+        self.store[sha] = b"corrupt"
+        self.assertEqual(self.level(), "L1")
+        self.store[sha] = self.raw
+        self.assertEqual(self.level(), "L3")
+        self.assertEqual(self.db.total_changes, before)
+        self.attempt("op2", "rejected")
+        self.assertEqual(self.level(), "L1")
+
+    def test_l3_path_must_match_current_basis_and_operation(self):
+        self.attempt("op1")
+        self.refresh()
+        original = self.basis
+        self.basis = ("d"*64, *original[1:])
+        self.assertEqual(self.level(), "L1")
+        self.basis = original
+        self.attempt("op2")
+        self.assertEqual(self.level(), "L1")
+        self.refresh()
+        self.assertEqual(self.level(), "L3")
+        self.q("UPDATE source_artifact_links SET digest_hex=?", ("f"*64,))
+        self.assertEqual(self.level(), "L1")
+
+    def test_other_independent_paths_survive_missing_provenance(self):
+        self.attempt("op1")
+        self.refresh()
+        self.store.clear()
+        self.q("INSERT INTO artifact_origin_paths "
+               "(id, artifact_id, path_type, status, source_record_id, reference_json, "
+               "active, first_verified_at, last_verified_at, last_seen_at) VALUES "
+               "('up','art-1','upstream-mirrored','verified','u','{}',1,'t','t','t')")
+        self.assertEqual(self.level(), "L2")
+        self.q("INSERT INTO operations (id,operation_type,target_kind,target_uri,request_json,"
+               "requested_by,idempotency_key,status,created_at,queued_at,updated_at) VALUES "
+               "('build','trusted-build','sourceRevision',?,'{}','test','key','succeeded','t','t','t')",
+               (SOURCE_URI,))
+        self.q("INSERT INTO source_artifact_links "
+               "(id, source_repository_uri, commit_sha, artifact_id, artifact_repository_uri, "
+               "digest_hex, link_source, link_status, created_by_operation_id, observed_at, "
+               "last_seen_at) VALUES ('independent',?,?,'art-1',?,?,"
+               "'trusted-build-result','verified','build','t','t')",
+               (SOURCE_URI, COMMIT_A, OCI_REPO, DIGEST_1))
+        self.q("INSERT INTO artifact_origin_paths "
+               "(id, artifact_id, path_type, status, source_record_id, reference_json, "
+               "active, first_verified_at, last_verified_at, last_seen_at) VALUES "
+               "('other','art-1','platform-built','verified','independent','{}',1,'t','t','t')")
+        self.assertEqual(self.level(), "L3")
+        self.q("UPDATE operations SET status='failed' WHERE id='build'")
+        self.assertEqual(self.level(), "L2")

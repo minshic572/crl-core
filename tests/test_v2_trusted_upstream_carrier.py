@@ -33,7 +33,7 @@ import crl.config_facade as config_facade
 import crl.worker as worker_module
 
 from crl.api import _V2ReadOnlyConfig, create_server
-from crl.config import Config, ConfigError
+from crl.config import ConfigError
 from crl.config_facade import (
     ConfigFacadeIncomplete,
     VERIFY_UPSTREAM_READ_ONLY_CONFIG_ATTRS,
@@ -59,7 +59,6 @@ from crl.operations.upstream_verifier import (
 from crl.shared import stable_id
 from crl.upstream_config import (
     origin_authority,
-    resolve_fixed_harbor_origin,
     resolve_local_registry_origin,
 )
 from crl.worker import Worker, _V2WorkerConfig
@@ -1880,35 +1879,6 @@ class FacadeStableMappingEnumerationTests(unittest.TestCase):
             with self.assertRaises(real):
                 coordinator_module.coordinator_tick(
                     harness.db_path, config, harness.objects_dir)
-
-
-# ---------------------------------------------------------------------------
-# v1 parity (CE7)
-# ---------------------------------------------------------------------------
-
-class V1ParityTests(unittest.TestCase):
-    def test_v1_resolver_is_authority_equivalent(self):
-        origin = "http://harbor.example:5080"
-        self.assertEqual(
-            resolve_fixed_harbor_origin(
-                "oci://harbor.example:5080/proj/repo", origin), origin)
-        self.assertIsNone(
-            resolve_fixed_harbor_origin(
-                "oci://other.example:5080/proj/repo", origin))
-        self.assertIsNone(
-            resolve_fixed_harbor_origin(
-                "oci://harbor.example:5081/proj/repo", origin))
-
-    def test_v1_normalization_shape_preserved_by_parity_suite(self):
-        # The byte-for-byte v1 normalization/option/inference parity anchors
-        # live in tests.test_vendor_config::TrustedUpstreamTwoModeTests, which
-        # this carrier's required command set runs alongside this module.
-        self.assertTrue(hasattr(Config, "trusted_upstreams_for_repository"))
-
-    def test_v1_carrier_loader_and_methods_exist(self):
-        # The v1 facade must satisfy the shared read-only consumer contract so
-        # the added create-path gate never changes v1 behavior.
-        self.assertTrue(hasattr(Config, "local_registry_origin_for_repository"))
 
 
 # ---------------------------------------------------------------------------

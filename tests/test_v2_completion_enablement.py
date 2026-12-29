@@ -693,7 +693,7 @@ class CE11EmbeddedSecretTests(unittest.TestCase):
 # ---------------------------------------------------------------------------
 
 class CE12V1RoutingTests(unittest.TestCase):
-    def test_operations_key_without_config_version_is_v1(self):
+    def test_operations_without_version_rejected(self):
         raw = {
             "operations": {
                 "enabled": True, "worker_id": "w", "lease_seconds": 300,
@@ -705,7 +705,8 @@ class CE12V1RoutingTests(unittest.TestCase):
                 "allow_tool_operations": False, "allowed_operation_types": [],
             },
         }
-        self.assertEqual(detect_config_version(raw), "v1")
+        with self.assertRaises(ConfigV2Error):
+            detect_config_version(raw)
 
     def test_v2_with_operations_is_v2(self):
         self.assertEqual(
@@ -1036,6 +1037,7 @@ class CE18VerifyUpstreamTests(unittest.TestCase):
 # ---------------------------------------------------------------------------
 
 EXPECTED_V2_OPERATION_TYPES = frozenset({
+    "scan-source", "trusted-build",
     "generate-artifact-sbom",
     "scan-artifact-vulnerabilities",
     "attest-crl-observation",
@@ -1045,7 +1047,7 @@ EXPECTED_V2_OPERATION_TYPES = frozenset({
 })
 EXPECTED_OPERATIONS_KEYS = frozenset({
     "allowed_operation_types", "allow_tool_operations", "tool", "verifier",
-    "signing", "artifact_evidence_batches", "trusted_upstreams",
+    "signing", "artifact_evidence_batches", "trusted_upstreams", "gitea_dispatch", "trusted_vendors",
 })
 
 

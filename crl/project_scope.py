@@ -34,10 +34,6 @@ ERR_TARGET_NOT_ALLOWED = "target_not_allowed"
 
 # Legacy artifact-ownership conflict code (data consistency, not authorization).
 ERR_MANAGED_PROJECT_APPLICATION_CONFLICT = "managed_project_application_conflict"
-ERR_DYNAMIC_TARGET_LIMIT_EXCEEDED = "dynamic_target_limit_exceeded"
-
-# Upper bound for a single dynamic target build query.
-_DEFAULT_MAX_DYNAMIC_TARGETS = 5000
 
 
 def _repository_path(repository_uri: str) -> str:
@@ -145,68 +141,3 @@ def managed_scope_block_reason(
     """
     del conn, repository_uri, artifact_application_id, harbor_origin
     return None
-
-
-def _target_from_scope_row(row: Any) -> dict[str, Any]:
-    repository_uri = row["repository_uri"]
-    try:
-        path = _repository_path(repository_uri)
-    except ValueError:
-        path = ""
-    project_name, _slash, repository_path = path.partition("/")
-    return {
-        "target_key": f"harbor:managed:{repository_uri}",
-        "project": project_name,
-        "repository": repository_path or path,
-        "app_slug": row["application"],
-        "app_display_name": row["application"],
-        "web_url": "",
-        "repository_uri": repository_uri,
-        "project_id": None,
-        "repository_id": None,
-        "project_prefix": None,
-        "registry_origin": None,
-        "application_id": None,
-    }
-
-
-def list_dynamic_harbor_targets(
-    conn: sqlite3.Connection,
-    harbor_origin: str | None = None,
-    max_targets: int = _DEFAULT_MAX_DYNAMIC_TARGETS,
-) -> list[dict[str, Any]]:
-    """Build the current dynamic Repository sync targets from the sole
-    authoritative ``scope_repositories`` table with a stable ordering.
-
-    ``harbor_origin`` is accepted for call-site compatibility and never
-    filters the authoritative scope.  Raises ``ValueError`` with
-    ``dynamic_target_limit_exceeded`` when the scope exceeds *max_targets*.
-    """
-    del harbor_origin
-    rows = conn.execute(
-        "SELECT repository_uri, adapter_id, application FROM scope_repositories "
-        "ORDER BY repository_uri ASC LIMIT ?",
-        (max_targets + 1,),
-    ).fetchall()
-    if len(rows) > max_targets:
-        raise ValueError(
-            f"{ERR_DYNAMIC_TARGET_LIMIT_EXCEEDED}: more than {max_targets} "
-            f"repositories are currently in the authoritative scope"
-        )
-    return [_target_from_scope_row(row) for row in rows]
-
-
-def resolve_dynamic_target_by_uri(
-    conn: sqlite3.Connection,
-    harbor_origin: str | None,
-    repository_uri: str,
-) -> dict[str, Any] | None:
-    """Resolve *repository_uri* to its current dynamic target, or None.
-
-    None means the URI is not in the authoritative scope.
-    """
-    del harbor_origin
-    row = scope_row_for_repository(conn, repository_uri)
-    if row is None:
-        return None
-    return _target_from_scope_row(row)

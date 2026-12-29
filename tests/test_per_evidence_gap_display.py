@@ -27,6 +27,7 @@ from crl.artifact_evidence_batch_coordinator import (
 from crl.artifact_evidence_batch_planner import compute_batch_plan
 from crl.normalized_imports import _canonical_artifact_id
 from crl.object_store import ObjectStore
+from tests.test_per_evidence_read_model_golden import insert_manifest_attempt
 from crl.operation_eligibility import compute_artifact_eligibility
 from crl.scope_repositories import record_managed_repositories
 from crl.shared import stable_id
@@ -40,7 +41,7 @@ CV_CP_BASELINE_PATH = (
     "per_evidence_gap_display_cv_cp_baseline_714e44a.json")
 GOLDEN_PATH = (
     ROOT / "tests" / "fixtures" /
-    "per_evidence_read_model_golden.json")
+    "per_evidence_single_golden.json")
 REPOSITORY = "oci://h/team/r"
 SELECTION_REPOSITORY_PATH = "team/r"
 ARTIFACT_DIGEST_HEX = "a" * 64
@@ -310,50 +311,6 @@ def _insert_record(conn, *, artifact_id: str = ART_ID, evidence_id: str,
         verified_at=verified_at, created_at=created_at)
 
 
-def _insert_batch_operation(conn, operation_id: str, *, set_digest: str,
-                            artifact_id: str = ART_ID,
-                            status: str = "succeeded",
-                            manifest_status: str | None = "verified",
-                            result_object_sha256: str | None = None,
-                            created_at: str = "2026-01-01T00:00:02+00:00"
-                            ) -> None:
-    snapshot = {
-        "setDigest": set_digest,
-        "setDigestVersion": pev.SET_DIGEST_VERSION_V1,
-        "precisePolicyDigest": BASIS_JSON["precisePolicyDigest"],
-        "signerId": BASIS_JSON["signerId"],
-        "publicKeySha256": BASIS_JSON["publicKeySha256"],
-        "trustAnchorDigest": BASIS_JSON["trustAnchorDigest"],
-    }
-    request_payload: dict = {
-        "operationType": "attest-crl-observation",
-        "target": {
-            "kind": "ociArtifact",
-            "artifactId": artifact_id,
-            "repositoryUri": REPOSITORY,
-            "digest": "sha256:" + ARTIFACT_DIGEST_HEX,
-        },
-        "manifestSnapshot": snapshot,
-    }
-    if result_object_sha256 is not None:
-        request_payload["resultObjectSha256"] = result_object_sha256
-    result_json = (
-        json.dumps({"manifestStatus": manifest_status}, sort_keys=True)
-        if manifest_status is not None else None)
-    conn.execute(
-        "INSERT INTO operations (id, operation_type, target_kind, "
-        "target_uri, target_digest, target_id, request_json, requested_by, "
-        "idempotency_key, status, created_at, queued_at, updated_at, "
-        "result_json, result_object_sha256) "
-        "VALUES (?, 'attest-crl-observation', 'ociArtifact', ?, ?, ?, "
-        "?, 'test', ?, ?, ?, ?, ?, ?, ?)",
-        (operation_id, REPOSITORY, "sha256:" + ARTIFACT_DIGEST_HEX,
-         artifact_id,
-         json.dumps(request_payload, ensure_ascii=False, sort_keys=True),
-         "key-" + operation_id, status, created_at, created_at, created_at,
-         result_json, result_object_sha256))
-
-
 def _seed_external_attempt(conn, store: ObjectStore, evidence_id: str,
                            status: str = "verified", *,
                            artifact_id: str = ART_ID,
@@ -420,9 +377,9 @@ def _seed_external_attempt(conn, store: ObjectStore, evidence_id: str,
     return operation_id
 
 
-def _seed_batch_verified(conn, store: ObjectStore, *,
+def _seed_single_verified(conn, store: ObjectStore, *,
                          artifact_id: str = ART_ID,
-                         operation_id: str = "op-batch-verified",
+                         operation_id: str = "op-single-verified",
                          evidence_id: str = "ev-x",
                          with_record: bool = True) -> tuple[str, str]:
     statement_sha, _envelope_sha, _envelope = _seed_evidence(
@@ -432,25 +389,26 @@ def _seed_batch_verified(conn, store: ObjectStore, *,
     _insert_object(conn, store, raw, artifact_id=artifact_id,
                    manifest_sha=manifest_sha, set_digest=set_digest)
     object_sha = hashlib.sha256(raw).hexdigest()
-    _insert_batch_operation(
+    insert_manifest_attempt(
         conn, operation_id, artifact_id=artifact_id, set_digest=set_digest,
         status="succeeded", manifest_status="verified",
-        result_object_sha256=object_sha)
+        raw=raw, manifest_sha=manifest_sha, statement_sha=statement_sha,
+        evidence_id=evidence_id)
     if with_record:
         _insert_record(
             conn, artifact_id=artifact_id, evidence_id=evidence_id,
             operation_id=operation_id, kind=pev.MANIFEST_KIND,
             status="verified", statement_sha=m.statement_sha256,
             set_digest=set_digest, manifest_sha=manifest_sha,
-            signature_object_sha256=object_sha, attempt_scope="batch",
+            signature_object_sha256=object_sha, attempt_scope="single",
             member_identity_value=m.identity,
             verified_at="2026-01-01T00:00:02+00:00")
     return statement_sha, object_sha
 
 
-def _seed_batch_rejected(conn, store: ObjectStore, *,
+def _seed_single_rejected(conn, store: ObjectStore, *,
                          artifact_id: str = ART_ID,
-                         operation_id: str = "op-batch-rejected",
+                         operation_id: str = "op-single-rejected",
                          evidence_id: str = "ev-x") -> str:
     statement_sha, _envelope_sha, _envelope = _seed_evidence(
         conn, store, evidence_id, artifact_id=artifact_id)
@@ -458,11 +416,11 @@ def _seed_batch_rejected(conn, store: ObjectStore, *,
     raw, manifest_sha, set_digest = _bundle([m])
     _insert_object(conn, store, raw, artifact_id=artifact_id,
                    manifest_sha=manifest_sha, set_digest=set_digest)
-    object_sha = hashlib.sha256(raw).hexdigest()
-    _insert_batch_operation(
+    insert_manifest_attempt(
         conn, operation_id, artifact_id=artifact_id, set_digest=set_digest,
         status="failed", manifest_status="rejected",
-        result_object_sha256=object_sha)
+        raw=raw, manifest_sha=manifest_sha, statement_sha=statement_sha,
+        evidence_id=evidence_id)
     return statement_sha
 
 
@@ -479,57 +437,11 @@ def _seed_single_manifest(conn, store: ObjectStore, *,
     _insert_object(conn, store, raw, artifact_id=artifact_id,
                    manifest_sha=manifest_sha, set_digest=set_digest)
     object_sha = hashlib.sha256(raw).hexdigest()
-    body = {
-        "protocolVersion": "1",
-        "requestId": "req-" + operation_id,
-        "kind": pev.MANIFEST_KIND,
-        "object": {
-            "mediaType": pev.BUNDLE_MEDIA_TYPE,
-            "sha256": object_sha,
-            "sizeBytes": len(raw),
-        },
-        "statement": {"predicateType": pev.MANIFEST_PREDICATE},
-        "subject": {
-            "repositoryUri": REPOSITORY,
-            "digest": "sha256:" + ARTIFACT_DIGEST_HEX,
-        },
-        "manifest": {
-            "sha256": manifest_sha,
-            "setDigest": set_digest,
-            "setDigestVersion": "v1",
-        },
-    }
-    verified, _raw_request = pev.validate_request(body)
-    metadata = pev.manifest_request_metadata(verified)
-    request = {
-        "operationType": "verify-evidence",
-        "target": {
-            "kind": "evidence",
-            "artifactId": artifact_id,
-            "evidenceId": "ev-1",
-            "repositoryUri": REPOSITORY,
-            "digest": "sha256:" + sha1,
-        },
-        "verificationRequest": metadata,
-        "expectedBasis": BASIS_JSON,
-        "manifestVerificationSnapshot": {
-            "setDigest": set_digest,
-            "setDigestVersion": "v1",
-        },
-    }
+    insert_manifest_attempt(
+        conn, operation_id, raw=raw, manifest_sha=manifest_sha,
+        statement_sha=sha1, set_digest=set_digest, status="succeeded",
+        manifest_status="verified", artifact_id=artifact_id, evidence_id="ev-1")
     created_at = "2026-01-01T00:00:02+00:00"
-    conn.execute(
-        "INSERT INTO operations (id, operation_type, target_kind, "
-        "target_uri, target_digest, target_id, request_json, requested_by, "
-        "idempotency_key, status, created_at, queued_at, updated_at, "
-        "result_json, result_object_sha256) "
-        "VALUES (?, 'verify-evidence', 'evidence', ?, ?, ?, ?, 'test', ?, "
-        "'succeeded', ?, ?, ?, ?, ?)",
-        (operation_id, REPOSITORY, "sha256:" + sha1, artifact_id,
-         json.dumps(request, ensure_ascii=False, sort_keys=True),
-         "key-" + operation_id, created_at, created_at, created_at,
-         json.dumps({"manifestStatus": "verified"}, sort_keys=True),
-         object_sha))
     _insert_record(
         conn, artifact_id=artifact_id, evidence_id="ev-1",
         operation_id=operation_id, kind=pev.MANIFEST_KIND, status="verified",
@@ -577,17 +489,17 @@ def _seed_database(scenario: str, db_path: str, objects_dir: str, *,
         _seed_scope(conn)
         store = ObjectStore(objects_dir)
         if scenario == "G1-P":
-            _seed_batch_verified(conn, store, artifact_id=artifact_id)
+            _seed_single_verified(conn, store, artifact_id=artifact_id)
             _seed_external_attempt(
                 conn, store, "ev-ext", "verified", artifact_id=artifact_id)
         elif scenario == "G2-P":
-            _seed_batch_verified(conn, store, artifact_id=artifact_id)
+            _seed_single_verified(conn, store, artifact_id=artifact_id)
         elif scenario == "BR-P":
-            _seed_batch_rejected(conn, store, artifact_id=artifact_id)
+            _seed_single_rejected(conn, store, artifact_id=artifact_id)
         elif scenario == "SINGLE-2MEM":
             _seed_single_manifest(conn, store, artifact_id=artifact_id)
         elif scenario == "MVNV":
-            _seed_batch_verified(
+            _seed_single_verified(
                 conn, store, artifact_id=artifact_id, with_record=False)
         elif scenario == "EVU":
             _seed_evidence(conn, store, "ev-x", artifact_id=artifact_id)
@@ -610,10 +522,10 @@ def _seed_database(scenario: str, db_path: str, objects_dir: str, *,
                 conn, store, "ev-ext-r", "rejected",
                 artifact_id=artifact_id)
         elif scenario == "ISO-G2":
-            _seed_batch_verified(conn, store, artifact_id=artifact_id)
+            _seed_single_verified(conn, store, artifact_id=artifact_id)
             _add_presence(conn, artifact_id)
         elif scenario == "ISO-BR":
-            _seed_batch_rejected(conn, store, artifact_id=artifact_id)
+            _seed_single_rejected(conn, store, artifact_id=artifact_id)
             _add_presence(conn, artifact_id)
         else:
             raise ValueError(scenario)
@@ -937,29 +849,28 @@ class PureProjectionAndAggregationTests(unittest.TestCase):
     def test_acceptance_rows_01_to_07_g1_g2_status_counts_old_values_times(
             self) -> None:
         g1_gap, g1, default_g1 = self._golden_projection(
-            "batch_verified_with_external")
-        golden_g1 = self._golden["scenarios"]["batch_verified_with_external"]
+            "single_verified_with_external")
+        golden_g1 = self._golden["scenarios"]["single_verified_with_external"]
         self.assertEqual(g1["status"], "verified")
         self.assertEqual(_status_counts_tuple(g1["statusCounts"]),
                          (3, 0, 0, 0, 0, 1))
         self.assertEqual(list(g1["statusCounts"].keys()), list(STATUS_COUNT_KEYS))
-        self.assertEqual(g1_gap["evidence"]["verifiedEvidenceCount"], 1)
+        self.assertEqual(g1_gap["evidence"]["verifiedEvidenceCount"], 2)
         self.assertEqual(g1_gap["evidence"]["candidateCount"], 2)
         self.assertEqual(g1_gap["latestObservedAt"],
                          "2026-01-02T00:00:00+00:00")
         self.assertEqual(g1_gap["latestVerifiedObservedAt"],
                          "2026-01-02T00:00:00+00:00")
         self.assertEqual(default_g1, golden_g1)
-        g2_gap, g2, default_g2 = self._golden_projection("batch_verified")
-        golden_g2 = self._golden["scenarios"]["batch_verified"]
+        g2_gap, g2, default_g2 = self._golden_projection("single_verified")
+        golden_g2 = self._golden["scenarios"]["single_verified"]
         self.assertEqual(g2["status"], "verified")
         self.assertEqual(_status_counts_tuple(g2["statusCounts"]),
                          (2, 0, 0, 0, 0, 1))
-        self.assertEqual(g2_gap["evidence"]["verifiedEvidenceCount"], 0)
+        self.assertEqual(g2_gap["evidence"]["verifiedEvidenceCount"], 1)
         self.assertEqual(g2_gap["manifest"]["memberVerifiedCount"], 1)
-        self.assertIsNone(
-            g2_gap["evidence"]["manifestMemberVerifiedCount"])
-        self.assertIsNone(g2_gap["latestVerifiedObservedAt"])
+        self.assertEqual(g2_gap["evidence"]["manifestMemberVerifiedCount"], 1)
+        self.assertEqual(g2_gap["latestVerifiedObservedAt"], g2_gap["latestObservedAt"])
         self.assertEqual(g2_gap["latestObservedAt"],
                          "2026-01-01T00:00:00+00:00")
         self.assertEqual(default_g2, golden_g2)
@@ -967,9 +878,9 @@ class PureProjectionAndAggregationTests(unittest.TestCase):
     def test_acceptance_rows_25_to_30_golden_bp_oo_br_e_status_counts(
             self) -> None:
         expected = {
-            "batch_pending": ("unverified", None),
+            "single_pending": ("unverified", None),
             "object_only": ("not_covered", None),
-            "batch_rejected": ("rejected", (0, 1, 0, 0, 1, 1)),
+            "single_rejected": ("rejected", (0, 1, 0, 0, 1, 1)),
             "empty": ("missing", (0, 0, 0, 0, 0, 0)),
         }
         for scenario, (status, counts) in expected.items():
@@ -1007,9 +918,9 @@ class PureProjectionAndAggregationTests(unittest.TestCase):
         db_path = os.path.join(tmp.name, "crl.db")
         objects_dir = os.path.join(tmp.name, "objects")
         store = golden.build_fixture(
-            "batch_verified_with_external", db_path, objects_dir)
+            "single_verified_with_external", db_path, objects_dir)
         expected_gap = self._golden["scenarios"][
-            "batch_verified_with_external"]
+            "single_verified_with_external"]
         original_projection = pev.project_verification_projection
         with _query_only_connection(db_path) as conn:
             with mock.patch.object(
@@ -1180,8 +1091,8 @@ class HttpEligibilityScenarioTests(unittest.TestCase):
                 "status": "mixed", "counts": (1, 0, 0, 1, 0, 1),
                 "old": {
                     "verifiedEvidenceCount": 0,
-                    "manifestMemberVerifiedCount": None,
-                    "manifest.memberVerifiedCount": 1,
+                    "manifestMemberVerifiedCount": 0,
+                    "manifest.memberVerifiedCount": 0,
                 },
             },
             "EVU": {
@@ -1233,17 +1144,17 @@ class HttpEligibilityScenarioTests(unittest.TestCase):
             "G1-P": {
                 "baseline_status": "verified", "new_status": "verified",
                 "counts": (3, 0, 0, 0, 0, 1),
-                "golden": "batch_verified_with_external",
+                "golden": "single_verified_with_external",
             },
             "G2-P": {
                 "baseline_status": "unverified", "new_status": "verified",
                 "counts": (2, 0, 0, 0, 0, 1),
-                "golden": "batch_verified",
+                "golden": "single_verified",
             },
             "BR-P": {
                 "baseline_status": "unverified", "new_status": "rejected",
                 "counts": (0, 1, 0, 0, 1, 1),
-                "golden": "batch_rejected",
+                "golden": "single_rejected",
             },
         }
         for scenario, spec in expected.items():
@@ -1312,7 +1223,7 @@ class HttpEligibilityScenarioTests(unittest.TestCase):
         self.assertEqual(_field_paths(pev_gap), set(FIELD_PATHS))
         self.assertEqual(
             pev_gap, self._golden["scenarios"][
-                "batch_verified_with_external"])
+                "single_verified_with_external"])
 
     def test_acceptance_rows_19_to_22_63_64_cv_cp_contract_http(self) -> None:
         with CV_CP_BASELINE_PATH.open("r", encoding="utf-8") as handle:
@@ -1766,7 +1677,7 @@ class CounterexampleTests(unittest.TestCase):
         self.assertEqual(
             sum(1 for item in pev_gap["members"]["items"]
                 if item["status"] == "verified"), 0)
-        self.assertEqual(pev_gap["manifest"]["memberVerifiedCount"], 1)
+        self.assertEqual(pev_gap["manifest"]["memberVerifiedCount"], 0)
         self.assertEqual(gap["status"], "mixed")
         self.assertEqual(_status_counts_tuple(gap["statusCounts"]),
                          (1, 0, 0, 1, 0, 1))
@@ -1779,7 +1690,7 @@ class CounterexampleTests(unittest.TestCase):
                          (1, 1, 0, 0, 0, 0))
 
     def test_counterexample_gap_raw_status(self) -> None:
-        _bp_gap, bp = self._golden_summary("batch_pending")
+        _bp_gap, bp = self._golden_summary("single_pending")
         _oo_gap, oo = self._golden_summary("object_only")
         self.assertEqual(bp["status"], "unverified")
         self.assertEqual(oo["status"], "not_covered")
@@ -1794,9 +1705,9 @@ class CounterexampleTests(unittest.TestCase):
         with GOLDEN_PATH.open("r", encoding="utf-8") as handle:
             golden = json.load(handle)["scenarios"]
         pairs = {
-            "G1-P": ("batch_verified_with_external", "verified"),
-            "G2-P": ("batch_verified", "unverified"),
-            "BR-P": ("batch_rejected", "unverified"),
+            "G1-P": ("single_verified_with_external", "verified"),
+            "G2-P": ("single_verified", "unverified"),
+            "BR-P": ("single_rejected", "unverified"),
         }
         for scenario, (golden_name, old_status) in pairs.items():
             with self.subTest(scenario=scenario):

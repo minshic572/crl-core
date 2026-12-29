@@ -28,7 +28,7 @@ CDX = "https://cyclonedx.org/bom"
 VULN = "https://cosign.sigstore.dev/attestation/vuln/v1"
 GOLDEN_PATH = (
     Path(__file__).resolve().parent / "fixtures" /
-    "per_evidence_read_model_golden.json")
+    "per_evidence_single_golden.json")
 PROVENANCE_PATH = (
     Path(__file__).resolve().parent.parent / "docs" /
     "PER-EVIDENCE-READ-MODEL-PROVENANCE.md")
@@ -36,14 +36,14 @@ FROZEN_FIELDS_HEADING = "## 7. 冻结字段路径清单"
 FROZEN_FIELDS_FENCE = "```text"
 
 SCENARIO_INPUTS: dict[str, dict] = {
-    "batch_verified": {"basis": BASIS, "limit": 200, "offset": 0},
-    "batch_pending": {"basis": BASIS, "limit": 200, "offset": 0},
-    "batch_rejected": {"basis": BASIS, "limit": 200, "offset": 0},
-    "batch_verified_with_external": {
+    "single_verified": {"basis": BASIS, "limit": 200, "offset": 0},
+    "single_pending": {"basis": BASIS, "limit": 200, "offset": 0},
+    "single_rejected": {"basis": BASIS, "limit": 200, "offset": 0},
+    "single_verified_with_external": {
         "basis": BASIS, "limit": 200, "offset": 0},
     "object_only": {"basis": BASIS, "limit": 200, "offset": 0},
     "empty": {"basis": BASIS, "limit": 200, "offset": 0},
-    "batch_basis_unavailable": {"basis": None, "limit": 200, "offset": 0},
+    "single_basis_unavailable": {"basis": None, "limit": 200, "offset": 0},
     "pagination": {"basis": BASIS, "limit": 1, "offset": 0},
 }
 
@@ -115,13 +115,13 @@ FIELD_PATHS = frozenset({
 })
 
 REQUIRED_TEST_METHODS = frozenset({
-    "test_batch_verified",
-    "test_batch_pending",
-    "test_batch_rejected",
-    "test_batch_verified_with_external",
+    "test_single_verified",
+    "test_single_pending",
+    "test_single_rejected",
+    "test_single_verified_with_external",
     "test_object_only",
     "test_empty",
-    "test_batch_basis_unavailable",
+    "test_single_basis_unavailable",
     "test_pagination",
     "test_field_inventory_matches_documentation",
     "test_document_field_inventory_removal_control",
@@ -313,46 +313,64 @@ def _insert_record(
         verified_at=verified_at, created_at=created_at)
 
 
-def _insert_batch_operation(
-    conn, operation_id: str, *, set_digest: str,
-    status: str = "succeeded", manifest_status: str | None = "verified",
-    result_object_sha256: str | None = None,
-    created_at: str = "2026-01-01T00:00:02+00:00",
+def insert_manifest_attempt(
+    conn, operation_id: str, *, raw: bytes, manifest_sha: str,
+    statement_sha: str, set_digest: str, status: str,
+    manifest_status: str | None, artifact_id: str = "art",
+    evidence_id: str = "ev-x",
 ) -> None:
-    snapshot = {
-        "setDigest": set_digest,
-        "setDigestVersion": pev.SET_DIGEST_VERSION_V1,
-        "precisePolicyDigest": BASIS_JSON["precisePolicyDigest"],
-        "signerId": BASIS_JSON["signerId"],
-        "publicKeySha256": BASIS_JSON["publicKeySha256"],
-        "trustAnchorDigest": BASIS_JSON["trustAnchorDigest"],
-    }
-    request_payload: dict = {
-        "operationType": "attest-crl-observation",
-        "target": {
-            "kind": "ociArtifact",
-            "artifactId": "art",
+    object_sha = hashlib.sha256(raw).hexdigest()
+    body = {
+        "protocolVersion": "1",
+        "requestId": "req-" + operation_id,
+        "kind": pev.MANIFEST_KIND,
+        "object": {
+            "mediaType": pev.BUNDLE_MEDIA_TYPE,
+            "sha256": object_sha,
+            "sizeBytes": len(raw),
+        },
+        "statement": {"predicateType": pev.MANIFEST_PREDICATE},
+        "subject": {
             "repositoryUri": REPOSITORY,
             "digest": "sha256:" + ARTIFACT_DIGEST_HEX,
         },
-        "manifestSnapshot": snapshot,
+        "manifest": {
+            "sha256": manifest_sha,
+            "setDigest": set_digest,
+            "setDigestVersion": "v1",
+        },
     }
-    if result_object_sha256 is not None:
-        request_payload["resultObjectSha256"] = result_object_sha256
-    result_json = (
-        json.dumps({"manifestStatus": manifest_status}, sort_keys=True)
-        if manifest_status is not None else None)
+    verified, _raw_request = pev.validate_request(body)
+    metadata = pev.manifest_request_metadata(verified)
+    request = {
+        "operationType": "verify-evidence",
+        "target": {
+            "kind": "evidence",
+            "artifactId": artifact_id,
+            "evidenceId": evidence_id,
+            "repositoryUri": REPOSITORY,
+            "digest": "sha256:" + statement_sha,
+        },
+        "verificationRequest": metadata,
+        "expectedBasis": BASIS_JSON,
+        "manifestVerificationSnapshot": {
+            "setDigest": set_digest,
+            "setDigestVersion": "v1",
+        },
+    }
+    created_at = "2026-01-01T00:00:02+00:00"
     conn.execute(
         "INSERT INTO operations (id, operation_type, target_kind, "
         "target_uri, target_digest, target_id, request_json, requested_by, "
         "idempotency_key, status, created_at, queued_at, updated_at, "
-        "result_json, result_object_sha256) "
-        "VALUES (?, 'attest-crl-observation', 'ociArtifact', ?, ?, 'art', "
-        "?, 'test', ?, ?, ?, ?, ?, ?, ?)",
-        (operation_id, REPOSITORY, "sha256:" + ARTIFACT_DIGEST_HEX,
-         json.dumps(request_payload, ensure_ascii=False, sort_keys=True),
+        "result_json, result_object_sha256, error_code) "
+        "VALUES (?, 'verify-evidence', 'evidence', ?, ?, ?, ?, 'test', ?, "
+        "?, ?, ?, ?, ?, ?, ?)",
+        (operation_id, REPOSITORY, "sha256:" + statement_sha, artifact_id,
+         json.dumps(request, ensure_ascii=False, sort_keys=True),
          "key-" + operation_id, status, created_at, created_at, created_at,
-         result_json, result_object_sha256))
+         json.dumps({"manifestStatus": manifest_status}) if manifest_status else None,
+         object_sha, "verifier_rejected" if manifest_status == "rejected" else None))
 
 
 def _seed_external_verified(
@@ -417,7 +435,7 @@ def _seed_external_verified(
     return operation_id
 
 
-def _seed_batch_verified(conn, store: ObjectStore) -> str:
+def _seed_single(conn, store: ObjectStore, outcome: str) -> None:
     statement_sha, _envelope_sha, _envelope = _seed_evidence(
         conn, store, "ev-x")
     member = _member(statement_sha)
@@ -425,46 +443,21 @@ def _seed_batch_verified(conn, store: ObjectStore) -> str:
     _insert_object(conn, store, raw,
                    manifest_sha=manifest_sha, set_digest=set_digest)
     object_sha = hashlib.sha256(raw).hexdigest()
-    _insert_batch_operation(
-        conn, "op-batch-verified", set_digest=set_digest,
-        status="succeeded", manifest_status="verified",
-        result_object_sha256=object_sha)
+    operation_id = "op-single-" + outcome
+    status = {"verified": "succeeded", "pending": "running", "rejected": "failed"}
+    insert_manifest_attempt(
+        conn, operation_id, set_digest=set_digest,
+        status=status[outcome], manifest_status=None if outcome == "pending" else outcome,
+        raw=raw, manifest_sha=manifest_sha, statement_sha=statement_sha)
+    if outcome != "verified":
+        return
     _insert_record(
-        conn, evidence_id="ev-x", operation_id="op-batch-verified",
+        conn, evidence_id="ev-x", operation_id=operation_id,
         kind=pev.MANIFEST_KIND, status="verified",
         statement_sha=member.statement_sha256, set_digest=set_digest,
         manifest_sha=manifest_sha, signature_object_sha256=object_sha,
-        attempt_scope="batch", member_identity_value=member.identity,
+        attempt_scope="single", member_identity_value=member.identity,
         verified_at="2026-01-01T00:00:02+00:00")
-    return statement_sha
-
-
-def _seed_batch_pending(conn, store: ObjectStore) -> None:
-    statement_sha, _envelope_sha, _envelope = _seed_evidence(
-        conn, store, "ev-x")
-    member = _member(statement_sha)
-    raw, manifest_sha, set_digest = _bundle([member])
-    _insert_object(conn, store, raw,
-                   manifest_sha=manifest_sha, set_digest=set_digest)
-    object_sha = hashlib.sha256(raw).hexdigest()
-    _insert_batch_operation(
-        conn, "op-batch-pending", set_digest=set_digest,
-        status="running", manifest_status=None,
-        result_object_sha256=object_sha)
-
-
-def _seed_batch_rejected(conn, store: ObjectStore) -> None:
-    statement_sha, _envelope_sha, _envelope = _seed_evidence(
-        conn, store, "ev-x")
-    member = _member(statement_sha)
-    raw, manifest_sha, set_digest = _bundle([member])
-    _insert_object(conn, store, raw,
-                   manifest_sha=manifest_sha, set_digest=set_digest)
-    object_sha = hashlib.sha256(raw).hexdigest()
-    _insert_batch_operation(
-        conn, "op-batch-rejected", set_digest=set_digest,
-        status="failed", manifest_status="rejected",
-        result_object_sha256=object_sha)
 
 
 def _seed_object_only(conn, store: ObjectStore) -> None:
@@ -487,17 +480,18 @@ def _seed_pagination(conn, store: ObjectStore) -> None:
     _insert_object(conn, store, raw,
                    manifest_sha=manifest_sha, set_digest=set_digest)
     object_sha = hashlib.sha256(raw).hexdigest()
-    _insert_batch_operation(
-        conn, "op-batch-paginated", set_digest=set_digest,
-        status="succeeded", manifest_status="verified",
-        result_object_sha256=object_sha)
     for evidence_id, member in (("ev-x", x), ("ev-y", y)):
+        operation_id = "op-single-" + evidence_id
+        insert_manifest_attempt(
+            conn, operation_id, raw=raw, manifest_sha=manifest_sha,
+            statement_sha=member.statement_sha256, set_digest=set_digest,
+            status="succeeded", manifest_status="verified", evidence_id=evidence_id)
         _insert_record(
             conn, evidence_id=evidence_id,
-            operation_id="op-batch-paginated", kind=pev.MANIFEST_KIND,
+            operation_id=operation_id, kind=pev.MANIFEST_KIND,
             status="verified", statement_sha=member.statement_sha256,
             set_digest=set_digest, manifest_sha=manifest_sha,
-            signature_object_sha256=object_sha, attempt_scope="batch",
+            signature_object_sha256=object_sha, attempt_scope="single",
             member_identity_value=member.identity,
             verified_at="2026-01-01T00:00:02+00:00")
 
@@ -514,19 +508,19 @@ def build_fixture(scenario: str, db_path: str, objects_dir: str) -> ObjectStore:
         store = ObjectStore(objects_dir)
         if scenario == "empty":
             pass
-        elif scenario == "batch_verified":
-            _seed_batch_verified(conn, store)
-        elif scenario == "batch_pending":
-            _seed_batch_pending(conn, store)
-        elif scenario == "batch_rejected":
-            _seed_batch_rejected(conn, store)
-        elif scenario == "batch_verified_with_external":
-            _seed_batch_verified(conn, store)
+        elif scenario == "single_verified":
+            _seed_single(conn, store, "verified")
+        elif scenario == "single_pending":
+            _seed_single(conn, store, "pending")
+        elif scenario == "single_rejected":
+            _seed_single(conn, store, "rejected")
+        elif scenario == "single_verified_with_external":
+            _seed_single(conn, store, "verified")
             _seed_external_verified(conn, store, "ev-ext")
         elif scenario == "object_only":
             _seed_object_only(conn, store)
-        elif scenario == "batch_basis_unavailable":
-            _seed_batch_verified(conn, store)
+        elif scenario == "single_basis_unavailable":
+            _seed_single(conn, store, "verified")
         elif scenario == "pagination":
             _seed_pagination(conn, store)
         conn.commit()
@@ -649,17 +643,17 @@ class PerEvidenceReadModelGoldenTests(unittest.TestCase):
             json.dumps(result["output"], ensure_ascii=False),
             json.dumps(self.golden["scenarios"][scenario], ensure_ascii=False))
 
-    def test_batch_verified(self) -> None:
-        self._assert_scenario("batch_verified")
+    def test_single_verified(self) -> None:
+        self._assert_scenario("single_verified")
 
-    def test_batch_pending(self) -> None:
-        self._assert_scenario("batch_pending")
+    def test_single_pending(self) -> None:
+        self._assert_scenario("single_pending")
 
-    def test_batch_rejected(self) -> None:
-        self._assert_scenario("batch_rejected")
+    def test_single_rejected(self) -> None:
+        self._assert_scenario("single_rejected")
 
-    def test_batch_verified_with_external(self) -> None:
-        self._assert_scenario("batch_verified_with_external")
+    def test_single_verified_with_external(self) -> None:
+        self._assert_scenario("single_verified_with_external")
 
     def test_object_only(self) -> None:
         self._assert_scenario("object_only")
@@ -667,8 +661,8 @@ class PerEvidenceReadModelGoldenTests(unittest.TestCase):
     def test_empty(self) -> None:
         self._assert_scenario("empty")
 
-    def test_batch_basis_unavailable(self) -> None:
-        self._assert_scenario("batch_basis_unavailable")
+    def test_single_basis_unavailable(self) -> None:
+        self._assert_scenario("single_basis_unavailable")
 
     def test_pagination(self) -> None:
         self._assert_scenario("pagination")
@@ -735,30 +729,25 @@ class PerEvidenceReadModelGoldenTests(unittest.TestCase):
                         with self.assertRaises(ValueError):
                             normalize_selection_request(invalid)
 
-                        batch_ops = conn.execute(
-                            "SELECT * FROM operations WHERE operation_type = "
-                            "'attest-crl-observation'").fetchall()
-                        for operation in batch_ops:
-                            payload = json.loads(operation["request_json"])
-                            snapshot = pev.parse_batch_snapshot(
-                                payload["manifestSnapshot"])
-                            self.assertEqual(snapshot.basis, BASIS)
-                            self.assertEqual(
-                                snapshot.set_digest_version, "v1")
-                            if operation["result_json"] is not None:
-                                result = json.loads(operation["result_json"])
-                                self.assertIn("manifestStatus", result)
-
-                        external_ops = conn.execute(
+                        verify_ops = conn.execute(
                             "SELECT * FROM operations WHERE operation_type = "
                             "'verify-evidence'").fetchall()
-                        for operation in external_ops:
+                        for operation in verify_ops:
                             payload = json.loads(operation["request_json"])
                             target = payload["target"]
                             evidence = conn.execute(
                                 "SELECT * FROM evidence_records WHERE id = ?",
                                 (target["evidenceId"],)).fetchone()
                             self.assertIsNotNone(evidence)
+                            request = payload["verificationRequest"]
+                            if request["kind"] == pev.MANIFEST_KIND:
+                                metadata = pev.parse_manifest_request_metadata(request)
+                                self.assertEqual(metadata["objectSha256"],
+                                                 operation["result_object_sha256"])
+                                snapshot = pev.parse_manifest_snapshot(
+                                    payload["manifestVerificationSnapshot"])
+                                self.assertEqual(snapshot["setDigest"], metadata["setDigest"])
+                                continue
                             raw_envelope = store.get(
                                 evidence["envelope_sha256"])
                             self.assertIsNotNone(raw_envelope)
@@ -804,7 +793,7 @@ class PerEvidenceReadModelGoldenTests(unittest.TestCase):
     def test_golden_metadata(self) -> None:
         self.assertEqual(
             self.golden["generated_from_commit"],
-            "eaa8540c38e053e0b170c06a8ddc717951ecd1bf")
+            "0136d146ecebe7e3dcc91d961b952d292b096a17")
         self.assertEqual(
             set(self.golden["scenarios"]), set(SCENARIO_INPUTS))
 

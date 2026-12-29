@@ -6,7 +6,7 @@ verified_at), so two rows with the SAME verified_at but opposite statuses are
 legal.  Every "latest fixed-policy" read point must resolve that tie on a
 single line (``verified_at DESC, id DESC``) — never by ``MAX(verified_at)``
 stitching, which can select both sides of the pair.  These tests lock the
-API filter/list/detail, eligibility gap and policy facts to one authoritative
+API filter/list/detail, and eligibility gap to one authoritative
 row and prove vendor rows never shadow or inject a standard result.
 """
 
@@ -19,65 +19,17 @@ import time
 import unittest
 from pathlib import Path
 
+from crl.api import _V2ReadOnlyConfig, _load_static_files, create_server
+from crl.config_v2 import validate_and_build_config_v2
 from crl.database import connect, migrate
 from crl.evidence_importer import _upsert_verification_record
 from crl.operation_eligibility import _verification_gap
-from crl.policy import load_artifact_policy_facts
 
 HARBOR_ORIGIN = "http://harbor.crl:5080"
 REPO = "oci://harbor.crl:5080/target-v3-cicd/target-v3-cicd"
 DIGEST_X = "a" * 64
 DIGEST_Y = "b" * 64
 SAME_AT = "2026-01-01T00:00:00Z"
-
-
-def _base_config(data_dir: str) -> dict:
-    return {
-        "data_dir": data_dir,
-        "listen_host": "127.0.0.1",
-        "listen_port": 8080,
-        "gitea_base_url": "http://gitea.crl:3000",
-        "harbor_base_url": "http://harbor.crl:5080",
-        "signer_url": "http://signer.example:8090",
-        "verifier_url": "http://verifier.example:8091",
-        "trivy_server_url": "http://trivy-server.example:4954",
-        "sync_interval_seconds": 300,
-        "request_timeout_seconds": 30,
-        "max_body_bytes": 1048576,
-        "max_object_bytes": 104857600,
-        "operation_timeout_seconds": 3600,
-        "sync": {"page_size": 50, "max_pages": 100, "max_response_bytes": 4194304,
-                 "max_attempts": 3, "retry_base_seconds": 1, "retry_max_seconds": 30,
-                 "applications": [
-                     {"slug": "target-v3-cicd", "display_name": "Target v3 CICD",
-                      "gitea_repositories": [],
-                      "harbor_repositories": []}]},
-        "evidence": {"enabled": True, "max_referrers_pages": 20,
-                     "max_referrers_per_page": 100, "max_manifest_bytes": 1048576,
-                     "max_blob_bytes": 16777216,
-                     "max_total_blob_bytes_per_artifact": 67108864,
-                     "max_evidence_per_artifact": 50,
-                     "allow_cosign_legacy_fallback": True,
-                     "verifier_timeout_seconds": 30, "oci_repositories": [],
-                     "harbor_registry": {
-                         "registry_base_url": "http://harbor.crl:5080",
-                         "registry_origin": "http://harbor.crl:5080",
-                         "allow_http": True,
-                         "auth": {"type": "basic", "username_env": "OCI_USER",
-                                  "password_env": "OCI_PASS"}}},
-        "operations": {"enabled": True, "worker_id": "w", "lease_seconds": 300,
-                       "heartbeat_interval_seconds": 30,
-                       "stale_running_after_seconds": 900, "max_attempts": 1,
-                       "max_events_per_operation": 200, "max_event_message_bytes": 2048,
-                       "max_result_json_bytes": 65536, "tool_timeout_seconds": 10,
-                       "tool_output_max_bytes": 16777216,
-                       "allow_tool_operations": False,
-                       "allowed_operation_types": ["verify-evidence"],
-                       "gitea_dispatch": {"enabled": False, "timeout_seconds": 30,
-                                          "repositories": []}},
-        "trusted_upstreams": [],
-        "trusted_vendors": [],
-    }
 
 
 def _insert_artifact(conn, artifact_id, digest):
@@ -137,7 +89,7 @@ def _insert_vendor(conn, rid, artifact_id, status, verified_at):
 
 
 class FixedPolicyLatestDeterminismTests(unittest.TestCase):
-    """Direct (non-HTTP) consistency for gap + policy facts."""
+    """Direct (non-HTTP) consistency for the eligibility gap."""
 
     def setUp(self):
         self._conn = connect(":memory:")
@@ -170,14 +122,6 @@ class FixedPolicyLatestDeterminismTests(unittest.TestCase):
                          "rejected")
         self.assertEqual(_verification_gap(self._conn, "art-y")["status"],
                          "verified")
-
-    def test_policy_facts_latest_is_rejected(self):
-        self._seed_same_time_pair()
-        facts = load_artifact_policy_facts(self._conn, "art-x")
-        self.assertIsNotNone(facts)
-        self.assertEqual(len(facts["verifications"]), 2)
-        # Ordered verified_at DESC, id DESC -> rejected first.
-        self.assertEqual(facts["verifications"][0]["status"], "rejected")
 
     def test_same_verified_at_different_verifier_policy_kept_distinct(self):
         self._seed_same_time_pair()
@@ -220,16 +164,19 @@ class FixedPolicyLatestApiTests(unittest.TestCase):
                       "2025-12-01T00:00:00Z")
         self._conn.commit()
 
-        config_path = self.tmp / "config.json"
-        config_path.write_text(json.dumps(_base_config(self._data_dir)),
-                               encoding="utf-8")
         os.environ.setdefault("CRL_ADMIN_TOKEN", "test-admin-token-123")
-
-        from crl.api import _load_static_files, create_server
-        from crl.config import load_config
+        doc = validate_and_build_config_v2({
+            "config_version": 2,
+            "runtime": {
+                "data_dir": self._data_dir,
+                "listen_host": "127.0.0.1",
+                "listen_port": 8080,
+            },
+        })
+        self._config = _V2ReadOnlyConfig(
+            doc, data_dir=self._data_dir, listen_host="127.0.0.1",
+            listen_port=0)
         _load_static_files()
-        self._config = load_config(str(config_path))
-        self._config.listen_port = 0
         self._server = create_server(self._config, self._db_path)
         self._thread = threading.Thread(target=self._server.serve_forever,
                                         daemon=True)
@@ -276,7 +223,8 @@ class FixedPolicyLatestApiTests(unittest.TestCase):
         status, detail = self._get(f"/api/v1/evidence/{evidence_id}")
         self.assertEqual(status, 200)
         # verifications are fixed-policy only and ordered latest-first.
-        self.assertEqual(detail["verificationHistory"][0]["status"], "rejected")
+        self.assertEqual([row["status"] for row in detail["verificationHistory"]],
+                         ["rejected", "verified"])
 
 
 class ImporterFixedPolicyUpsertRetiredTests(unittest.TestCase):

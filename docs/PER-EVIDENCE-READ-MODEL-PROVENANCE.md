@@ -1,11 +1,9 @@
 # 逐证据读模型字段归属（compute_per_evidence_gap provenance）
 
-状态：当前实现字段归属表。对象为 `crl.per_evidence_verification.compute_per_evidence_gap`
-的完整返回值；实现基线为 `4d931ba`，值基线 golden 由 `eaa8540`（Phase 2 之前）生成并已在
-`tests/test_per_evidence_read_model_golden.py` 固定。本表描述现有可观察输出，不改变任何
-产品语义。文末 §7 的冻结字段路径清单由测试直接解析并与运行输出比较。
+本文记录 `crl.per_evidence_verification.compute_per_evidence_gap` 的字段来源。
+D6 移除旧批量成员回退，保留单条验证、精确签名和对象空态。§7 字段清单由测试直接解析。
 
-## 1. 输入与三个入口条件
+## 1. 输入与入口条件
 
 `compute_per_evidence_gap(conn, artifact_id, *, basis=None, object_store=None, limit=200,
 offset=0)` 先计算：
@@ -38,53 +36,40 @@ offset=0)` 先计算：
   `set_digest_version='v1'` 的当前候选。
 - `single_driven = bool(candidates)`：存在当前 single manifest 候选。**优先级：**
   `single_driven` 分支（A，当前候选）高于 `single_attempts` 且 basis 不可用分支（B），仅在
-  两者都不成立时进入 batch 回退分支（C）。
+  两者都不成立时检查精确签名（P），最后按当前对象是否存在投影（C）。
 - `object_row` / `any_object`：`latest_signed_manifest_object(conn, artifact_id, set_digest)`；
   `set_digest` 为空时恒为 `None`，否则取 `signed_manifest_objects` 中匹配 artifact、当前
   `set_digest`、`set_digest_version='v1'`，按 `created_at DESC, id DESC` 最新的 signed manifest
   object 行。
-- `batch_attempts`：`load_batch_attempts`，仅在 C 分支加载。来源为 `operations` 中
-  `operation_type='attest-crl-observation'`、`target_kind='ociArtifact'`、
-  `target_id=artifact_id` 的操作行；snapshot 解析优先级固定为
-  `request_json.manifestSnapshot` → `request_json.target.manifestSnapshot` →
-  `result_json.manifestSnapshot` → `result_json.target.manifestSnapshot`，取第一个可解析为
-  完整 `BatchSnapshot` 的候选（解析失败/缺字段的候选跳过继续下一位置；`request_json` 先于
-  `result_json`，每份 JSON 顶层先于 `target`）。每条 attempt 含固定 `set_digest`、固定 basis、
-  operation 状态、`result_object_sha256` 与 `result_json.manifestStatus`（仅当为字符串时）。
-- `current_batch_attempt`：`latest_attempt(batch_attempts, set_digest, current_basis or
-  (None, None, None, None))`；要求固定 `set_digest` 等于当前 `set_digest` 且固定 basis 等于
-  current basis，按 `(created_at, operation_id)` 最新。`current_basis is None` 时传入全 `None`
-  元组，不会匹配任何合法 batch snapshot。
+- 旧批量操作及其成员记录不参与当前状态、计数、时间或分母。Worker 仍校验签名请求快照。
 - `precise_attempts`（Phase 5）：`operations` 中 `operation_type='attest-crl-observation'`、
   `target_kind='ociArtifact'`、`target_id=artifact_id`，且 `result_json` 带
-  `preciseAttestation=true` 的操作行；legacy batch 行（`manifestSnapshot` 或缺少 precise 标记）
-  只保留为历史，不进入当前精确投影。`precise_driven` 分支仅在既非 `single_driven`、
-  也非「存在 single 历史且 current basis 不可用」时进入，且优先于 legacy batch 回退分支。
+  `preciseAttestation=true` 的有效结果，损坏结果按失败语义处理。
+  P 分支仅在 A、B 均不成立时进入。
   该分支按当前 artifact/subject、当前成员集合 setDigest v1、当前 precise basis 与当前可读
   `signed_manifest_objects` 行投影 manifest 槽：可读且内容派生一致的当前成功 precise 对象 →
   `verified`；无当前精确对象 → `missing` 或 `execution_error`；集合/basis 改变 → 非当前；
   signer 拒绝与 precise manifest 拒绝/执行错误分别映射为 `rejected`/`execution_error`。
-  `precise_driven` 不读取 legacy batch 成员记录，不把 manifest verified 计入成员 verified：
+  精确签名仅验证清单，无法单独为成员提供验证结论。
   `manifest.memberVerifiedCount=0`、`evidence.manifestVerifiedCount` 可计 1、
-  `evidence.verifiedEvidenceCount=0`、`evidence.manifestMemberVerifiedCount=0`、
-  `latestVerifiedObservedAt` 仅由 external/single 记录推进。旧 batch golden 场景保持原语义。
+  `evidence.manifestMemberVerifiedCount=0`，外部证据仍可独立贡献验证计数和时间。
 
 ## 2. manifest 槽与尝试归属（manifest.*）
 
 分支优先级严格为：**A. `single_driven` → B. `single_attempts` 非空且
-`current_basis is None` → P. `precise_driven`（Phase 5 精确 attest 行存在）→ C. batch 回退**。
+`current_basis is None` → P. `precise_driven` → C. 当前对象或空态**。
 
 | 字段 | 来源 | 条件与优先级 |
 | --- | --- | --- |
-| `manifest.status` | single manifest attempt / batch attempt / signed manifest object / CRL observation members | **A**：取当前 `candidates` 中 `(created_at, operation_id)` 最新的 attempt（artifact 级最新，不是目标级）。`queued/running`→`pending`→槽 `unknown`；`succeeded` 且 `manifestStatus='verified'`→`verified`，`succeeded` 其他（含未识别非空 `manifestStatus`）→`unknown`；`failed/blocked/cancelled` 且 `manifestStatus='rejected'` 且 `error_code='verifier_rejected'`→`rejected`，其余失败→`execution_error`；其他状态→`unknown`。**B**：`unknown`（不读历史成员，不回退旧 verified；`currentAttemptId`/`currentAttemptStatus` 均为 `None`）。**C**：有 `current_batch_attempt` 时先按当前 batch 指定对象可读性：对象不可读→`unknown`；可读时 `mapped_status` 优先取非空字符串 `result_json.manifestStatus`（**未识别的非空 `manifestStatus` 在 `batch_slot` 默认映射为 `(unknown, unknown)`**），为空/缺失时按 operation 状态映射 `queued/running→pending`、`succeeded→verified`、`failed/blocked/cancelled→failed`、其他→`pending`；再映射：`verified→verified`、`rejected→rejected`、`execution_error→execution_error`、`pending→unknown`、`failed→execution_error`。无匹配的当前 batch attempt（`current_batch_attempt is None`）时：有当前 signed object（`any_object`）→`not_covered`；有成员无对象→`missing`；无成员无对象（空）→`missing`。 |
+| `manifest.status` | single manifest attempt / precise attest / signed manifest object / CRL observation members | **A**：取当前 `candidates` 中 `(created_at, operation_id)` 最新的 attempt（artifact 级最新，不是目标级）。`queued/running`→`pending`→槽 `unknown`；`succeeded` 且 `manifestStatus='verified'`→`verified`，`succeeded` 其他（含未识别非空 `manifestStatus`）→`unknown`；`failed/blocked/cancelled` 且 `manifestStatus='rejected'` 且 `error_code='verifier_rejected'`→`rejected`，其余失败→`execution_error`；其他状态→`unknown`。**B**：`unknown`（不读历史成员，不回退旧 verified；`currentAttemptId`/`currentAttemptStatus` 均为 `None`）。**P**：可用为 verified，缺失或过期为 missing，拒绝为 rejected，无效或执行失败为 execution_error。**C**：有当前对象为 not_covered，否则 missing。 |
 | `manifest.setDigest` | CRL observation members | `members` 非空为 `compute_set_digest_v1(members)`，否则 `None`；不取 attempt 固定 setDigest 覆盖当前集合。 |
 | `manifest.setDigestVersion` | CRL observation members | `setDigest` 非空时 `'v1'`，否则 `None`。 |
-| `manifest.signatureObjectSha256` | single manifest attempt record / signed manifest object / batch attempt result object | **A**：最新当前候选有 `record` 时取 `record.signature_object_sha256`；否则 `any_object` 时取当前 signed object 行的 `signature_object_sha256`；否则 `None`。**B**：`any_object` 时直接取 object 行 `signature_object_sha256`（不重新做可读性检查），否则 `None`。**C**：有 `current_batch_attempt` 时取 `result_object_sha256`，并通过 `signed_manifest_objects`（artifact + `signature_object_sha256`，`created_at DESC, id DESC` 最新行）调用 `_readable(object_store, storage_uri)` 检查后才写入，否则 `None`：① `storage_uri` 必须为非空字符串且以 `objects://sha256/` 开头；② `object_store is None` 时仅凭①即返回 `True`（不校验后缀/digest）；③ `object_store` 存在时把后缀中的 `/` 全部移除得到 digest，必须为 64 位小写十六进制，`object_store.get(digest)` 捕获 `ValueError` 后返回失败，且只要求返回对象非 `None`（不校验对象 SHA-256 或长度）。无当前 batch attempt 时恒为 `None`（即使存在 `any_object`）。 |
-| `manifest.currentAttemptId` | single manifest attempt / batch attempt operation 行 | **A**：artifact 级最新当前候选的 `operation_id`。**B**：`None`。**C**：`current_batch_attempt.operation_id`，无当前 batch attempt 时 `None`。 |
-| `manifest.currentAttemptStatus` | single manifest attempt / batch attempt operation 行 | **A**：artifact 级最新当前候选的 `status`（如 `queued`/`running`/`succeeded`/`failed`）。**B**：`None`。**C**：`current_batch_attempt.status`，无当前 batch attempt 时 `None`。 |
+| `manifest.signatureObjectSha256` | 单条记录或当前对象 | A 优先取记录，否则取当前对象，校验降级时清空。B 取当前对象。P 仅在 available 时取签名对象。C 为空。 |
+| `manifest.currentAttemptId` | 操作 ID | A 取制品级最新当前候选，P 取精确投影当前操作。其余为空。 |
+| `manifest.currentAttemptStatus` | 同一操作 | 与 ID 同行，无当前操作时为空。 |
 | `manifest.memberCount` | CRL observation members | `len(members)`，尚未分页，不受 `limit`/`offset` 影响。 |
-| `manifest.memberVerifiedCount` | 成员遍历结果 / manifest 槽 | Phase 2 新增字段。存在任意 `single_attempts`（即使只是旧 basis/setDigest 历史）或 `precise_driven` 时，为未分页成员遍历中 `status='verified'` 的行数（Phase 5 精确 attest 恒为 0）；`single_attempts` 为空且非 `precise_driven`（纯 batch/对象/空夹具）时，为 `1 if manifest.status == 'verified' else 0`（batch verified 单成员与多成员都为 1；pending/rejected/object_only/basis 不可用为 0）。 |
-| `manifest.denominator` | 当前对象 / 当前 single 候选 / batch attempt 计数 | **A**：`1 if (any_object or candidates) else 0`；`single_driven` 非空故恒为 1。**B**：`1 if (any_object or batch_attempt_count) else 0`，B 分支不加载 batch attempts，`batch_attempt_count=0`，故仅 `any_object` 贡献 1；basis 不可用的旧 single 历史在无对象时为 `unknown/0`，有当前对象时为 `unknown/1`。**C**：`1 if (any_object or batch_attempt_count) else 0`，其中 `batch_attempt_count = len(batch_attempts)` 为全部可解析 snapshot 的 batch attempt 数，即使其 basis/setDigest 已过期也计入；因此 C 中可解析但不匹配当前条件的 batch attempt 且无对象时，有成员为 `missing/1`（成员默认 `unknown`），无成员无对象时也为 `missing/1`（`batch_attempt_count=1`）。**只有在没有匹配的当前 batch attempt（`current_batch_attempt is None`）的前提下**，C 的槽/分母才使用对象/成员默认：存在当前 signed object → `not_covered/1`；有成员无对象且无 parseable batch attempt → `missing/0`；无成员无对象且无 batch attempt → `missing/0`。若 C 存在匹配的当前 batch attempt（固定 basis/setDigest 等于 current，按 `(created_at, operation_id)` 最新），槽与分母改按该 attempt 的对象可读性/状态映射，不再无条件为 `not_covered/1`：例如 batch verified 且对象可读 → 槽 `verified`、分母 1、`currentAttemptId` 为该 batch operation，即使同时存在当前对象与旧 setDigest 历史 single 尝试；具名对照 `tests/test_per_evidence_verification_phase2.py:test_manifest_batch_verified_survives_old_set_single` 实际读得 `verified/1`。`batch_attempt_count` 未计入 `single_attempts` 历史。 |
+| `manifest.memberVerifiedCount` | 未分页成员 | 仅计成员状态为 verified 的行。 |
+| `manifest.denominator` | 当前操作或对象 | A 为 1。B、C 有当前对象为 1。P 有当前精确尝试或当前对象为 1。其余为 0。 |
 
 ## 3. members.*（成员分页与成员行）
 
@@ -105,7 +90,7 @@ offset=0)` 先计算：
 | `predicateType` | CRL observation member | 成员行 `predicate_type`。 |
 | `statementSha256` | CRL observation member | 成员行 `statement_sha256`。 |
 | `evidenceId` | evidence_records | 按 artifact、`producer_id`、`predicate_type`、`statement_sha256` 查 `evidence_records`，按 `last_seen_at DESC, observed_at DESC, id DESC` 最新行的 `id`；无匹配行时 `None`。 |
-| `status` | single manifest attempt / batch attempt record / manifest 槽默认 | **A (`single_driven`)**：若 `target_attempts`（当前 `candidates` 按 evidenceId 取目标级最新）有该 `evidenceId`，用 `manifest_target_status`：`outcome=verified` 且目标身份 `(predicate_type, producer_id, statement_sha256)` 在当前成员集合且 record 存在且 `record.status='verified'` → `verified`；`outcome=verified` 但目标不在集合→`not_covered`，在集合但 record 缺失/非 verified→`unknown`；`outcome=rejected`→`not_covered`；其他→`unknown`。无该目标当前候选时用 `member_default`（`manifest_default_target_status`：槽 `verified/unknown/execution_error/missing`→`unknown`，槽 `rejected/not_covered`→`not_covered`）。**非 A**：仅当 `current_object_sha` 非空且允许成员历史时，按 `member_identity`、`signature_object_sha256=current_object_sha`、`attempt_scope='batch'` 取最新 `evidence_verification_records` 行（排序 operation `created_at DESC, id DESC`、record `created_at DESC, id DESC`）；只读 `attempt_scope='batch'`，不读 `single` 记录。有 record 取 `record.status`；无 record 时若存在 `single_attempts` 且该 `evidenceId` 在全部 single manifest attempts 的 `all_target_attempts` 中→`unknown`（历史/非当前 single 尝试使目标不为默认值）；否则 `member_default`：C 无匹配当前 batch attempt 且有当前 signed object 时 `not_covered`；C 有匹配当前 batch attempt 时按该 batch 的槽默认（batch verified `unknown`、batch rejected `not_covered`、batch pending/execution_error `unknown`），若成员另有匹配 batch record 则取该 record 的 `status` 与字段（优先于历史 single 的 `unknown` 默认）；无对象且有成员 `unknown`、空 `missing`。**B 分支（`single_attempts` 非空且 basis 不可用）**：`member_history_allowed=False`，`current_object_sha` 不参与成员记录读取，故不读历史成员记录；所有成员状态为 `unknown`（B 的 `member_default=unknown`）。 |
+| `status` | single manifest attempt / manifest 槽默认 | **A (`single_driven`)**：若 `target_attempts`（当前 `candidates` 按 evidenceId 取目标级最新）有该 `evidenceId`，用 `manifest_target_status`：`outcome=verified` 且目标身份 `(predicate_type, producer_id, statement_sha256)` 在当前成员集合且 record 存在且 `record.status='verified'` → `verified`；`outcome=verified` 但目标不在集合→`not_covered`，在集合但 record 缺失/非 verified→`unknown`；`outcome=rejected`→`not_covered`；其他→`unknown`。无该目标当前候选时用 `member_default`（`manifest_default_target_status`：槽 `verified/unknown/execution_error/missing`→`unknown`，槽 `rejected/not_covered`→`not_covered`）。**B** 为 unknown。**P** 采用槽默认值。**C** 有当前对象为 not_covered，无对象或该目标仅有历史单条尝试为 unknown。 |
 | `observedAt` | evidence_records | 上述匹配 evidence 行的 `observed_at`；无匹配行时 `None`。 |
 | `setDigest` | 成员 record / 当前成员集合 | 成员有 record 时取 `record.set_digest`，否则取当前 `manifest.setDigest`（即当前成员集合摘要，可能为 `None`）。 |
 | `signatureObjectSha256` | 成员 record / 当前对象 sha | 成员有 record 时取 `record.signature_object_sha256`，否则取当前 `current_object_sha`（可能为 `None`）。 |
@@ -115,43 +100,11 @@ offset=0)` 先计算：
 **成员 record 归属：** 在 A 中，目标级最新当前 single 候选的 `attempt.record` 不仅决定该成员的
 `status`，也同时提供 `setDigest`、`signatureObjectSha256`、`verifiedAt`、`errorCode` 四个
 record 字段（`attempt` 存在但 `record is None` 时回退为当前 `setDigest`/`current_object_sha`/
-`None`/`None`）；非 A 中最新的匹配 batch record 同样同时提供 `status` 与这四个 record 字段。
-目标级 latest 不只是 status 的来源。
+ `None`/`None`）。其余分支没有成员记录。验证对象不可读、绑定不匹配时不得提升成员为 verified。
 
-**Phase 2 成员规则汇总：**
-
-1. batch 回退成员读取只使用 `attempt_scope='batch'` 的 `evidence_verification_records`，并受
-   当前 `current_object_sha` 与 `signature_object_sha256` 匹配约束；较新的 `single` 历史行不能
-   夺取 batch 成员的状态、`verifiedAt`、集合摘要或对象 SHA。
-2. 成员到 `verified` 身份的并集以及 `latestVerifiedObservedAt` 的成员观测时间推进**仅在
-   `single_driven` 分支执行**；batch-only 不把 batch verified 成员计入
-   `verifiedEvidenceCount`/`verifiedEvidenceSetDigest`/`latestVerifiedObservedAt`。
-3. batch-only 的 `verifiedEvidenceCount`、`verifiedEvidenceSetDigest`、
-   `latestVerifiedObservedAt` 与 Phase 2 之前基线（`eaa8540`，即读模型既有 HEAD 行为）一致：
-   仅由 external evidence 当前性聚合得出。
-4. `current basis` 不可用且存在 `single_attempts` 时，`member_history_allowed=False`，成员不读
-   历史成员记录；manifest 槽与目标均为 `unknown`，不把已执行历史提升为当前 `verified`。
-   此时成员行 `setDigest` 仍回退为当前 `set_digest`；B 在 `any_object` 时仍设置
-   `current_object_sha = object_row.signature_object_sha256`，故成员行
-   `signatureObjectSha256` 仍会回显当前对象 SHA，`verifiedAt`/`errorCode` 为 `None`。
-5. 仅历史 single 尝试的槽/分母结果取决于 basis 与 C 分支输入：**current basis 可用**时落 C。
-   在**没有匹配的当前 batch attempt（`current_batch_attempt is None`）的前提下**：无当前对象
-   且无 parseable batch attempt → `missing/0`；存在当前 signed object → `not_covered/1`；
-   存在可解析但不匹配的 batch attempt（无对象、有成员）→ `missing/1`。若 C **存在匹配的当前
-   batch attempt**（固定 basis/setDigest 等于 current），槽与分母按该 batch attempt 映射（例如
-   batch verified → 槽 `verified`、分母 1），成员在当前 `current_object_sha` 下若有匹配的
-   batch record 则取该 record 的 `status`/`setDigest`/`signatureObjectSha256`/`verifiedAt`/
-   `errorCode`，并优先于历史 single 的 `unknown` 默认值；具名对照
-   `tests/test_per_evidence_verification_phase2.py:test_manifest_batch_verified_survives_old_set_single`
-   中 batch verified、旧 setDigest 历史 single 与当前对象共存时实际为槽 `verified`、分母 1、
-   `currentAttemptId='op-batch-verified'`、成员 `verified`。**current basis 不可用**时落 B，
-   无对象→`unknown/0`，有对象→`unknown/1`。成员默认按分支：C **无匹配当前 batch attempt**且
-   存在当前对象时，历史 single 未针对的当前成员为 `not_covered`（被历史 single 针对的目标
-   才是 `unknown`）；存在匹配 batch record 时 batch record 优先于该历史 single 默认；B 下
-   全部成员为 `unknown`。
-6. manifest 槽、`currentAttemptId`/`currentAttemptStatus` 均按 artifact 级最新当前候选/当前
-   batch attempt 归属，不按目标级最新；目标级 latest 仅决定 `members.items[*].status` 及其
-   record 提供的 `setDigest`/`signatureObjectSha256`/`verifiedAt`/`errorCode` 四个字段。
+制品级最新尝试决定清单状态，每个 evidenceId 的最新当前尝试决定对应成员状态。
+排序使用同一行的 `created_at, operation_id`。存在历史单条尝试但当前依据不可用时，
+即使存在对象也保持 unknown。分页只影响返回行，不影响已验证身份、分母和时间。
 
 ## 4. evidence.*（external evidence 当前性、计数与摘要）
 
@@ -166,11 +119,11 @@ statement_sha256)` 取首行。
 | `evidence.items` | external evidence 行 / external attempt / evidence_verification_records | 每个 external evidence 身份一个 slot，字段见下表。 |
 | `evidence.basisAvailable` | external currentness | `current_basis`（`complete_basis(basis)`）非空为 `true`，否则 `false`。 |
 | `evidence.candidateCount` | external evidence 行 | `len(items)`，即 external evidence 身份数，不受分页影响。 |
-| `evidence.verifiedEvidenceCount` | external verified slots +（仅 single_driven）manifest verified 成员 | `verified_identities` 集合大小。集合先取 `evidence.items` 中 `status='verified'` 的外部身份；**仅 `single_driven`** 时再把 `members.items` 未分页行中 `status='verified'` 且 artifact 行存在（`artifact_subject` 非空）的身份 `(artifact_subject, predicateType, producerId, statementSha256)` 并入；同一身份去重。batch-only 不并入 batch 成员。 |
+| `evidence.verifiedEvidenceCount` | external verified slots +（仅 single_driven）manifest verified 成员 | `verified_identities` 集合大小。集合先取 `evidence.items` 中 `status='verified'` 的外部身份；**仅 `single_driven`** 时再把 `members.items` 未分页行中 `status='verified'` 且 artifact 行存在（`artifact_subject` 非空）的身份 `(artifact_subject, predicateType, producerId, statementSha256)` 并入；同一身份去重。 |
 | `evidence.verifiedEvidenceSetDigest` | 同上身份集合 | `identity_set_digest(verified_identities)`：对去重排序后的身份元组列表做规范 JSON 的 SHA-256；空集合固定为 `[]` 的 SHA-256 `4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945`。 |
 | `evidence.verifiedEvidenceSetDigestVersion` | external currentness 常量 | 固定 `'v1'`。 |
 | `evidence.manifestVerifiedCount` | manifest 槽 | `manifest.status == 'verified'` 为 1，否则 0。 |
-| `evidence.manifestMemberVerifiedCount` | 成员遍历 / Phase 2/5 | 存在任意 `single_attempts` 或 `precise_driven` 时为未分页成员 `status='verified'` 数（与 `manifest.memberVerifiedCount` 同源；Phase 5 精确 attest 恒为 0），否则（纯 batch/object/empty/basis 不可用且无 single attempt）为 `null`。 |
+| `evidence.manifestMemberVerifiedCount` | 成员遍历 / Phase 2/5 | 存在任意 `single_attempts` 或 `precise_driven` 时为未分页成员 `status='verified'` 数（与 `manifest.memberVerifiedCount` 同源；Phase 5 精确 attest 恒为 0），否则（没有单条尝试且未进入精确签名分支）为 `null`。 |
 | `evidence.manifestMemberCount` | CRL observation members | `len(members)`，未分页，不受 `limit`/`offset` 影响。 |
 
 `evidence.items[*]` 字段：
@@ -215,12 +168,13 @@ record）；只有 `currentAttemptId` 仍保留尝试的 `operation_id`。`execu
 | --- | --- | --- |
 | `origins` | external evidence slots + artifact_origin_paths + upstream_origin_declarations | 候选来自两部分：① 每个 `evidence.items` slot 生成 `originKey = producer 或 "unknown-local"`、`status = slot.status`、`observedAt = slot.observedAt`、`candidateId = slot.evidenceId`；② 独立 origin：`artifact_origin_paths`（artifact 行按 `last_seen_at DESC, id DESC`）生成 `originKey="<path_type>:<source_record_id>"`、`status=row.status`、`observedAt=COALESCE(last_verified_at,last_seen_at)`、`candidateId=row.id`；`upstream_origin_declarations`（artifact 行按 `declared_at DESC, id DESC`）生成 `originKey="upstream:<upstream_id>"`、`status=verification_status`、`observedAt=COALESCE(verified_at,declared_at)`、`candidateId=row.id`。按 `originKey` 分组，取 `(time or "", candidateId)` 最大的候选（时间为空按空串），按 `originKey` 升序输出 `{originKey, status: origin_status([candidate.status]), observedAt, candidateId}`；`origin_status` 对单状态映射：`verified→origin_verified`、`rejected→origin_rejected`、`execution_error→origin_execution_error`、`unverified/not_covered/not_verified→origin_unverified`、`unknown→origin_unknown`、其他→`not_applicable`、空→`missing`。 |
 | `originAggregate` | 全部 origin 候选原始状态（去重前） | `origin_aggregate_status` 对全部候选（external slots + 两类独立 origin）的原始 status 先用 `if value` **跳过空/falsy 状态**，再对每个非空状态经 `origin_status([value])` 映射，按固定优先级 `origin_verified > origin_mixed > origin_rejected > origin_execution_error > origin_unverified > origin_unknown > not_applicable > missing` 取首个出现值；空状态不产生候选优先级项，全部状态为空或候选为空时为 `missing`。注意它不读取 `origins` 去重后的每 key 结果。`origins` 的 `aggregate_origins` 不跳过候选，逐 `originKey` 按 `(time or "", candidateId)` 取最新后对 `[candidate.status]` 调用 `origin_status`（空串/None 状态落 `not_applicable`，只有空候选列表才得到空 `origins`）。`origin_status` 的完整映射为：`values=={"verified"}→origin_verified`，含 `verified` 的其他组合→`origin_mixed`，含 `rejected`→`origin_rejected`，含 `execution_error`→`origin_execution_error`，含 `unverified/not_covered/not_verified`→`origin_unverified`，含 `unknown`→`origin_unknown`，否则 `not_applicable`，空→`missing`；本输出中 `origins` 与 `originAggregate` 每次调用只传入单个状态，故 `origin_mixed` 不会实际出现。 |
-| `latestVerifiedObservedAt` | external verified slots +（仅 single_driven）manifest verified 成员 | 先取 external currentness 中 `status='verified'` slot 的最大 `observedAt`。**仅 `single_driven`** 时遍历未分页成员行，对 `status='verified'`、`observedAt` 为非空字符串且 `artifact_subject` 非空（即 `artifacts` 行存在，`repository_uri@sha256:digest_hex` 可构造）的成员，若时间大于当前值则推进（字符串最大）；`artifact_subject` 为 `None` 时跳过成员（既不并入 verified 身份集合也不推进时间）。batch-only 不推进，保持 external 结果（无 external verified 时为 `None`）。 |
+| `latestVerifiedObservedAt` | external verified slots +（仅 single_driven）manifest verified 成员 | 先取 external currentness 中 `status='verified'` slot 的最大 `observedAt`。**仅 `single_driven`** 时遍历未分页成员行，对 `status='verified'`、`observedAt` 为非空字符串且 `artifact_subject` 非空（即 `artifacts` 行存在，`repository_uri@sha256:digest_hex` 可构造）的成员，若时间大于当前值则推进（字符串最大）；`artifact_subject` 为 `None` 时跳过成员（既不并入 verified 身份集合也不推进时间）。仅有签名对象时不推进，保持 external 结果（无 external verified 时为 `None`）。 |
 | `latestObservedAt` | external evidence slots | 仅取 external currentness 所有 `evidence.items` 的最大 `observedAt`（不论状态），不包含 manifest 成员观测时间；无 external evidence 行时为 `None`。 |
 
 ## 6. 场景与夹具构造方式（golden 覆盖）
 
-`tests/fixtures/per_evidence_read_model_golden.json` 由 `eaa8540` 的
+历史合同固定的 `per_evidence_read_model_golden.json` 继续只读保留。
+当前 `tests/fixtures/per_evidence_single_golden.json` 使用提交 `0136d14` 的
 `compute_per_evidence_gap` 在 `build_fixture` 构造的同一套夹具 DB/对象目录上生成，覆盖以下
 最小场景。夹具固定 ID/时间/digest 与字节内容，**并非全部经生产写入 helper 构造**；实际
 构造方式如下：
@@ -249,33 +203,30 @@ record）；只有 `currentAttemptId` 仍保留尝试的 `operation_id`。`execu
   合成**无签名**载荷（无 signature 字段），manifest predicate 仅含 `evidence`，不含生产
   builder 的 `schemaVersion`/`subject`/`observedAt`/`configDigest`；这些简化不影响对象
   SHA/size/URI/manifestSha/setDigest 与存储字节和成员重算值的一致性。
-- `attest-crl-observation` batch operation：确定性 SQL seed，固定 ISO 时间，真实形状
-  `request_json` 含 `operationType`、`target`、`manifestSnapshot`（有结果对象时含
-  `resultObjectSha256`）；夹具简化：终态 `result_json` 仅含 `manifestStatus`（无则 `NULL`），
-  不包含生产终态还会保留的 `manifestSnapshot`，snapshot 只出现在 `request_json` 顶层；
-  `result_object_sha256` 与对象行一致。
+- 清单验证采用每个目标独立的 `verify-evidence` 操作，使用真实请求元数据、固定依据、
+  `manifestVerificationSnapshot` 与可读对象。分页场景为两次独立验证。
+  详情和资格 HTTP 对照由独立提交 `714e44a` 的处理器在相同场景生成。
 - `verify-evidence` external operation：确定性 SQL seed，固定 ISO 时间；`request_json` 含
   `operationType`、`target`、由真实外部 bundle 字节经 `pev.validate_external_request` /
   `pev.external_request_metadata` 生成的 `verificationRequest` 以及 `expectedBasis`；
   `test_fixture_requests_are_valid_under_production_parsers` 会对持久化 metadata 用真实
   envelope 字节调用 `pev.build_external_request`、`pev.validate_external_request`、
   `pev.external_request_metadata` 与 `pev.validate_request_against_target` 复核。
-- 夹具有效性测试还对所有 `attest-crl-observation` 夹具 `manifestSnapshot` 调用生产
-  `pev.parse_batch_snapshot`，并在内存中将 scope 的 `repository` 改回完整 URI 断言生产
-  `normalize_selection_request` 拒绝，防止夹具再次偏离生产输入合同。
+- 夹具测试使用 `parse_manifest_request_metadata` 与 `parse_manifest_snapshot` 核对对象和集合摘要，
+  同时验证范围选择拒绝完整 URI。
 - `evidence_verification_records`：经生产 `pev.append_verification_record` 写入，使用真实
   `ManifestMember.identity`、真实对象 SHA、固定 `verified_at`/`created_at`。
 
 | 场景 | 关键读模型结果 |
 | --- | --- |
-| `batch_verified` | batch verified、对象可读、单成员、**无独立 external 样例**（CRL 成员仍会形成 `evidence.items` 中的 `unverified` 候选，并进入 `origins` 的 `origin_unverified` 候选）：槽 `verified`、`manifest.memberVerifiedCount=1`、`manifestMemberVerifiedCount=null`、`verifiedEvidenceCount=0`、`manifestMemberCount=1`。 |
-| `batch_pending` | 当前 batch `running`、对象可读：槽 `unknown`、成员默认 `unknown`、`currentAttemptId` 指向无 manifestStatus 的当前 attempt。 |
-| `batch_rejected` | batch `manifestStatus='rejected'`：槽 `rejected`、成员默认 `not_covered`。 |
-| `batch_verified_with_external` | batch verified + external verified：external 进入 verified 身份计数 1 与摘要/时间；batch member 不并入 `verifiedEvidenceCount`/`latestVerifiedObservedAt`。 |
-| `object_only` | 有 signed_manifest_objects、无 batch/single 尝试：槽 `not_covered`、分母 1、`signatureObjectSha256=null`（无当前 batch attempt）。 |
-| `empty` | 无对象、无尝试、无成员：槽 `missing`、分母 0、`members.total=0`、空身份摘要。 |
-| `batch_basis_unavailable` | batch verified 夹具以 `basis=None` 读取：batch snapshot basis 不匹配且无 single_attempts（不进入 B，落 C），无 current attempt；对象存在→槽 `not_covered`、分母 1；external `basisAvailable=false`、external slot `unknown`。 |
-| `pagination` | 2 成员、`limit=1, offset=0`：`items` 只返回 1 行；`members.total=2`、`members.denominator=2`、`manifest.memberCount=2`、`evidence.manifestMemberCount=2` 不随分页变化。 |
+| `single_verified` | 清单和目标成员均 verified，验证身份数 1。 |
+| `single_pending` | running，清单和成员均 unknown。 |
+| `single_rejected` | 清单 rejected，成员 not_covered。 |
+| `single_verified_with_external` | 单条与外部验证各贡献一个身份。 |
+| `object_only` | 有当前对象，无验证尝试，清单 not_covered，分母 1。 |
+| `empty` | 无对象、尝试和成员，清单 missing，分母 0。 |
+| `single_basis_unavailable` | 依据不可用，清单和成员均 unknown。 |
+| `pagination` | 两成员独立验证通过，仅返回 1 行，完整验证计数为 2。 |
 
 ## 7. 冻结字段路径清单
 

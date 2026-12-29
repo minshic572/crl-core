@@ -796,108 +796,7 @@ class Phase2ManifestTests(unittest.TestCase):
         self.assertEqual(gap["evidence"]["verifiedEvidenceCount"], 0)
         self.assertEqual(gap["members"]["items"][0]["status"], "unknown")
 
-    def test_manifest_batch_verified_survives_old_set_single(self) -> None:
-        member, evidence_id = self._target_member()
-        raw, manifest_sha, set_digest = _bundle([member])
-        _insert_object(self.conn, self.store, raw,
-                       manifest_sha=manifest_sha, set_digest=set_digest)
-        object_sha = hashlib.sha256(raw).hexdigest()
-        _insert_batch_operation(
-            self.conn, "op-batch-verified", set_digest=set_digest,
-            status="succeeded", manifest_status="verified",
-            result_object_sha256=object_sha,
-            created_at="2026-01-01T00:00:02+00:00")
-        _insert_record(
-            self.conn, evidence_id=evidence_id, operation_id="op-batch-verified",
-            kind=pev.MANIFEST_KIND, status="verified",
-            statement_sha=member.statement_sha256, set_digest=set_digest,
-            manifest_sha=manifest_sha, signature_object_sha256=object_sha,
-            attempt_scope="batch", member_identity_value=member.identity,
-            created_at="2026-01-01T00:00:02+00:00")
-        old_set = "9" * 64
-        metadata = _metadata(_request(raw, manifest_sha, old_set))
-        _insert_operation(
-            self.conn, "op-single-old-set", evidence_id,
-            member.statement_sha256, metadata, BASIS_JSON,
-            status="succeeded", lease_token=None,
-            created_at="2026-01-01T00:00:01+00:00",
-            snapshot=old_set,
-            result_json=json.dumps({"manifestStatus": "verified"}))
-        _insert_record(
-            self.conn, evidence_id=evidence_id,
-            operation_id="op-single-old-set", kind=pev.MANIFEST_KIND,
-            status="verified", statement_sha=member.statement_sha256,
-            set_digest=old_set, manifest_sha=manifest_sha,
-            created_at="2026-01-01T00:00:01+00:00")
-        before = (
-            _record_count(self.conn),
-            self.conn.execute(
-                "SELECT COUNT(*) FROM signed_manifest_objects").fetchone()[0],
-            self.conn.execute(
-                "SELECT COUNT(*) FROM operations").fetchone()[0])
-        gap = _gap(self.conn, self.store)
-        self._assert_manifest_slot(
-            gap, m=1, c=1, e=0, slot="verified", target="verified")
-        self.assertEqual(
-            gap["manifest"]["currentAttemptId"], "op-batch-verified")
-        self.assertEqual(gap["manifest"]["currentAttemptStatus"], "succeeded")
-        self.assertEqual(gap["manifest"]["denominator"], 1)
-        self.assertEqual(
-            gap["manifest"]["signatureObjectSha256"], object_sha)
-        self.assertEqual(
-            (_record_count(self.conn),
-             self.conn.execute(
-                 "SELECT COUNT(*) FROM signed_manifest_objects").fetchone()[0],
-             self.conn.execute(
-                 "SELECT COUNT(*) FROM operations").fetchone()[0]),
-            before)
-
-    def test_manifest_batch_pending_survives_old_basis_single(self) -> None:
-        member, evidence_id = self._target_member()
-        raw, manifest_sha, set_digest = _bundle([member])
-        _insert_object(self.conn, self.store, raw,
-                       manifest_sha=manifest_sha, set_digest=set_digest)
-        _insert_batch_operation(
-            self.conn, "op-batch-pending", set_digest=set_digest,
-            status="queued", manifest_status=None,
-            created_at="2026-01-01T00:00:02+00:00")
-        old_basis = dict(BASIS_JSON, signerId="old")
-        metadata = _metadata(_request(raw, manifest_sha, set_digest))
-        _insert_operation(
-            self.conn, "op-single-old-basis", evidence_id,
-            member.statement_sha256, metadata, old_basis,
-            status="succeeded", lease_token=None,
-            created_at="2026-01-01T00:00:01+00:00",
-            snapshot=set_digest,
-            result_json=json.dumps({"manifestStatus": "verified"}))
-        _insert_record(
-            self.conn, evidence_id=evidence_id,
-            operation_id="op-single-old-basis", kind=pev.MANIFEST_KIND,
-            status="verified", statement_sha=member.statement_sha256,
-            set_digest=set_digest, manifest_sha=manifest_sha,
-            basis=old_basis, created_at="2026-01-01T00:00:01+00:00")
-        before = (
-            _record_count(self.conn),
-            self.conn.execute(
-                "SELECT COUNT(*) FROM signed_manifest_objects").fetchone()[0],
-            self.conn.execute(
-                "SELECT COUNT(*) FROM operations").fetchone()[0])
-        gap = _gap(self.conn, self.store)
-        self._assert_manifest_slot(
-            gap, m=0, c=0, e=0, slot="unknown", target="unknown")
-        self.assertEqual(
-            gap["manifest"]["currentAttemptId"], "op-batch-pending")
-        self.assertEqual(gap["manifest"]["currentAttemptStatus"], "queued")
-        self.assertEqual(gap["manifest"]["denominator"], 1)
-        self.assertEqual(
-            (_record_count(self.conn),
-             self.conn.execute(
-                 "SELECT COUNT(*) FROM signed_manifest_objects").fetchone()[0],
-             self.conn.execute(
-                 "SELECT COUNT(*) FROM operations").fetchone()[0]),
-            before)
-
-    def test_manifest_batch_without_single_is_unchanged(self) -> None:
+    def test_retired_batch_cannot_verify_members(self) -> None:
         member, evidence_id = self._target_member()
         raw, manifest_sha, set_digest = _bundle([member])
         _insert_object(self.conn, self.store, raw,
@@ -915,82 +814,21 @@ class Phase2ManifestTests(unittest.TestCase):
             attempt_scope="batch", member_identity_value=member.identity,
             created_at="2026-01-01T00:00:02+00:00")
         gap = _gap(self.conn, self.store)
-        self.assertEqual(gap["manifest"]["status"], "verified")
-        self.assertEqual(gap["manifest"]["currentAttemptId"], "op-batch-only")
-        self.assertEqual(gap["manifest"]["currentAttemptStatus"], "succeeded")
+        self.assertEqual(gap["manifest"]["status"], "not_covered")
+        self.assertIsNone(gap["manifest"]["currentAttemptId"])
+        self.assertIsNone(gap["manifest"]["currentAttemptStatus"])
         self.assertEqual(gap["manifest"]["denominator"], 1)
-        self.assertEqual(gap["manifest"]["memberVerifiedCount"], 1)
-        self.assertEqual(gap["evidence"]["manifestVerifiedCount"], 1)
-        self.assertIsNone(gap["evidence"]["manifestMemberVerifiedCount"])
+        self.assertEqual(gap["manifest"]["memberVerifiedCount"], 0)
+        self.assertEqual(gap["evidence"]["manifestVerifiedCount"], 0)
         self.assertEqual(gap["evidence"]["verifiedEvidenceCount"], 0)
-        self.assertEqual(
-            gap["evidence"]["verifiedEvidenceSetDigest"],
-            "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945")
         self.assertIsNone(gap["latestVerifiedObservedAt"])
-        self.assertEqual(gap["members"]["items"][0]["status"], "verified")
-
-    def test_manifest_batch_member_read_ignores_newer_single_history(
-            self) -> None:
-        member, evidence_id = self._target_member()
-        raw, manifest_sha, set_digest = _bundle([member])
-        _insert_object(self.conn, self.store, raw,
-                       manifest_sha=manifest_sha, set_digest=set_digest)
-        object_sha = hashlib.sha256(raw).hexdigest()
-        _insert_batch_operation(
-            self.conn, "op-batch-verified", set_digest=set_digest,
-            status="succeeded", manifest_status="verified",
-            result_object_sha256=object_sha,
-            created_at="2026-01-01T00:00:02+00:00")
-        _insert_record(
-            self.conn, evidence_id=evidence_id, operation_id="op-batch-verified",
-            kind=pev.MANIFEST_KIND, status="verified",
-            statement_sha=member.statement_sha256, set_digest=set_digest,
-            manifest_sha=manifest_sha, signature_object_sha256=object_sha,
-            attempt_scope="batch", member_identity_value=member.identity,
-            verified_at="2026-01-01T00:00:02+00:00",
-            created_at="2026-01-01T00:00:02+00:00")
-        old_basis = dict(BASIS_JSON, signerId="old")
-        self._run_real_single_success(
-            "op-single-old-basis", member, evidence_id, raw, manifest_sha,
-            set_digest, basis=old_basis,
-            created_at="2026-01-01T00:00:05+00:00",
-            receipt_basis=old_basis)
-        single = self.conn.execute(
-            "SELECT attempt_scope, member_identity, signature_object_sha256, "
-            "set_digest, verified_at FROM evidence_verification_records "
-            "WHERE operation_id = 'op-single-old-basis'").fetchone()
-        self.assertEqual(single["attempt_scope"], "single")
-        self.assertEqual(single["member_identity"], member.identity)
-        self.assertEqual(single["signature_object_sha256"], object_sha)
-        self.assertEqual(single["set_digest"], set_digest)
-        self.assertNotEqual(single["verified_at"], "2026-01-01T00:00:02+00:00")
-        before = (
-            _record_count(self.conn),
-            self.conn.execute(
-                "SELECT COUNT(*) FROM signed_manifest_objects").fetchone()[0],
-            self.conn.execute(
-                "SELECT COUNT(*) FROM operations").fetchone()[0])
+        self.assertEqual(gap["members"]["items"][0]["status"], "not_covered")
+        self.assertIsNone(gap["members"]["items"][0]["verifiedAt"])
+        self.conn.execute("DELETE FROM signed_manifest_objects")
         gap = _gap(self.conn, self.store)
-        self._assert_manifest_slot(
-            gap, m=1, c=1, e=0, slot="verified", target="verified")
-        self.assertEqual(
-            gap["manifest"]["currentAttemptId"], "op-batch-verified")
-        self.assertEqual(gap["manifest"]["currentAttemptStatus"], "succeeded")
-        self.assertEqual(gap["manifest"]["denominator"], 1)
-        self.assertEqual(
-            gap["manifest"]["signatureObjectSha256"], object_sha)
-        row = gap["members"]["items"][0]
-        self.assertEqual(row["status"], "verified")
-        self.assertEqual(row["verifiedAt"], "2026-01-01T00:00:02+00:00")
-        self.assertEqual(row["setDigest"], set_digest)
-        self.assertEqual(row["signatureObjectSha256"], object_sha)
-        self.assertEqual(
-            (_record_count(self.conn),
-             self.conn.execute(
-                 "SELECT COUNT(*) FROM signed_manifest_objects").fetchone()[0],
-             self.conn.execute(
-                 "SELECT COUNT(*) FROM operations").fetchone()[0]),
-            before)
+        self.assertEqual(gap["manifest"]["status"], "missing")
+        self.assertEqual(gap["manifest"]["denominator"], 0)
+        self.assertEqual(gap["members"]["items"][0]["status"], "unknown")
 
     def test_basis_unavailable_ignores_single_history_member(self) -> None:
         member, evidence_id = self._target_member()
@@ -1763,102 +1601,6 @@ class Phase2ManifestApiTests(_ApiHarness):
         gap = parsed["perEvidenceGap"]
         self.assertEqual(gap["manifest"]["status"], "unknown")
         self.assertEqual(gap["manifest"]["denominator"], 1)
-
-    def test_artifact_detail_batch_verified_with_history_single(self) -> None:
-        store = ObjectStore(os.path.join(self.tmp.name, "objects"))
-        member, evidence_id = _seed_member(self.conn, "ev")
-        raw, manifest_sha, set_digest = _bundle([member])
-        _insert_object(self.conn, store, raw,
-                       manifest_sha=manifest_sha, set_digest=set_digest)
-        object_sha = hashlib.sha256(raw).hexdigest()
-        _insert_batch_operation(
-            self.conn, "op-batch-verified", set_digest=set_digest,
-            status="succeeded", manifest_status="verified",
-            result_object_sha256=object_sha,
-            created_at="2026-01-01T00:00:02+00:00")
-        _insert_record(
-            self.conn, evidence_id=evidence_id, operation_id="op-batch-verified",
-            kind=pev.MANIFEST_KIND, status="verified",
-            statement_sha=member.statement_sha256, set_digest=set_digest,
-            manifest_sha=manifest_sha, signature_object_sha256=object_sha,
-            attempt_scope="batch", member_identity_value=member.identity,
-            created_at="2026-01-01T00:00:02+00:00")
-        old_set = "9" * 64
-        metadata = _metadata(_request(raw, manifest_sha, old_set))
-        _insert_operation(
-            self.conn, "op-single-old-set", evidence_id,
-            member.statement_sha256, metadata, BASIS_JSON,
-            status="succeeded", lease_token=None,
-            created_at="2026-01-01T00:00:01+00:00",
-            snapshot=old_set,
-            result_json=json.dumps({"manifestStatus": "verified"}))
-        _insert_record(
-            self.conn, evidence_id=evidence_id,
-            operation_id="op-single-old-set", kind=pev.MANIFEST_KIND,
-            status="verified", statement_sha=member.statement_sha256,
-            set_digest=old_set, manifest_sha=manifest_sha,
-            created_at="2026-01-01T00:00:01+00:00")
-        self.conn.commit()
-        before = self._counts()
-        status, parsed = self._get("/api/v1/artifacts/art")
-        self.assertEqual(status, 200, parsed)
-        gap = parsed["perEvidenceGap"]
-        self.assertEqual(gap["manifest"]["status"], "verified")
-        self.assertEqual(
-            gap["manifest"]["currentAttemptId"], "op-batch-verified")
-        self.assertEqual(
-            gap["manifest"]["currentAttemptStatus"], "succeeded")
-        self.assertEqual(gap["manifest"]["denominator"], 1)
-        self.assertEqual(gap["evidence"]["manifestVerifiedCount"], 1)
-        self.assertEqual(gap["evidence"]["verifiedEvidenceCount"], 0)
-        self.assertEqual(gap["evidence"]["manifestMemberVerifiedCount"], 1)
-        self.assertEqual(gap["manifest"]["memberVerifiedCount"], 1)
-        rows = {row["evidenceId"]: row["status"]
-                for row in gap["members"]["items"]}
-        self.assertEqual(rows[evidence_id], "verified")
-        self.assertEqual(self._counts(), before)
-
-    def test_artifact_detail_batch_pending_with_history_single(self) -> None:
-        store = ObjectStore(os.path.join(self.tmp.name, "objects"))
-        member, evidence_id = _seed_member(self.conn, "ev")
-        raw, manifest_sha, set_digest = _bundle([member])
-        _insert_object(self.conn, store, raw,
-                       manifest_sha=manifest_sha, set_digest=set_digest)
-        _insert_batch_operation(
-            self.conn, "op-batch-pending", set_digest=set_digest,
-            status="queued", manifest_status=None,
-            created_at="2026-01-01T00:00:02+00:00")
-        old_basis = dict(BASIS_JSON, signerId="old")
-        metadata = _metadata(_request(raw, manifest_sha, set_digest))
-        _insert_operation(
-            self.conn, "op-single-old-basis", evidence_id,
-            member.statement_sha256, metadata, old_basis,
-            status="succeeded", lease_token=None,
-            created_at="2026-01-01T00:00:01+00:00",
-            snapshot=set_digest,
-            result_json=json.dumps({"manifestStatus": "verified"}))
-        _insert_record(
-            self.conn, evidence_id=evidence_id,
-            operation_id="op-single-old-basis", kind=pev.MANIFEST_KIND,
-            status="verified", statement_sha=member.statement_sha256,
-            set_digest=set_digest, manifest_sha=manifest_sha,
-            basis=old_basis, created_at="2026-01-01T00:00:01+00:00")
-        self.conn.commit()
-        before = self._counts()
-        status, parsed = self._get("/api/v1/artifacts/art")
-        self.assertEqual(status, 200, parsed)
-        gap = parsed["perEvidenceGap"]
-        self.assertEqual(gap["manifest"]["status"], "unknown")
-        self.assertEqual(
-            gap["manifest"]["currentAttemptId"], "op-batch-pending")
-        self.assertEqual(gap["manifest"]["currentAttemptStatus"], "queued")
-        self.assertEqual(gap["manifest"]["denominator"], 1)
-        self.assertEqual(gap["evidence"]["manifestVerifiedCount"], 0)
-        self.assertEqual(gap["evidence"]["verifiedEvidenceCount"], 0)
-        rows = {row["evidenceId"]: row["status"]
-                for row in gap["members"]["items"]}
-        self.assertEqual(rows[evidence_id], "unknown")
-        self.assertEqual(self._counts(), before)
 
 
 class Phase2EnqueueFreezeTests(_ApiHarness):

@@ -31,7 +31,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from .config import Config, ConfigError, load_startup_config
+from .config import ConfigError, load_startup_config
 from .config_facade import (
     BATCH_FAMILY_CONFIG_ATTRS,
     VERIFY_UPSTREAM_WORKER_CONFIG_ATTRS,
@@ -55,24 +55,15 @@ from .worker_terminal import (
     persist_upstream_origin_result,
 )
 from .worker_results import (
-    _INVENTORY_ERROR_CODE_FALLBACK,
-    _INVENTORY_ERROR_CODE_RE,
-    _INVENTORY_FIXED_COLLECTOR,
-    _INVENTORY_FIXED_TARGET,
-    _INVENTORY_MAX_WARNINGS,
-    _INVENTORY_STATUSES,
-    _INVENTORY_WARNING_MARKER,
     _SELECTION_ERROR_CODE_RE,
     _SELECTION_FALLBACK_CODE,
     _SELECTION_MAX_TARGETS_IN_RESULT,
     _SELECTION_RESULT_SCHEMA,
-    _encode_inventory_result,
     _encode_selection_event_details,
     _encode_selection_result,
     _newly_included_scope_entries,
     _runtime_blocked_message,
     _runtime_blocked_result,
-    _sanitize_inventory_summary,
     _sanitize_selection_error_code,
     _stable_validation_failure,
     build_attestation_failure_result,
@@ -83,7 +74,6 @@ from .worker_results import (
     build_verification_record_payload,
     build_precise_attestation_terminal_result,
     parse_strict_upstream_payload,
-    verifier_rejected_message,
 )
 
 
@@ -195,7 +185,7 @@ class _LeaseLostRollback(Exception):
 class Worker:
     """Serial operation executor."""
 
-    def __init__(self, config: Config):
+    def __init__(self, config: _V2WorkerConfig):
         # Runtime load-bearing facade contract gate (R3-F1 / R4-F1): assert the
         # declared contract BEFORE the first facade read so a missing contract
         # attribute is attributed as the declared startup ``ConfigError``
@@ -296,7 +286,7 @@ class Worker:
         ops_tmp = Path(config.data_dir) / "operations" / "tmp"
         ops_tmp.mkdir(parents=True, exist_ok=True)
 
-    def _vendor_cosign_startup_preflight(self, config: Config) -> None:
+    def _vendor_cosign_startup_preflight(self, config: _V2WorkerConfig) -> None:
         """Fail closed unless the pinned Cosign binary is present and exact.
 
         Only runs when ``trusted_vendors`` is non-empty.  The binary is bound
@@ -494,10 +484,7 @@ class Worker:
         self._source_sync_start()
 
         while self._running:
-            exit_code = self._run_loop_iteration()
-
-            if exit_code != 0 and exit_code != 0:
-                pass  # keep looping on execution failures
+            self._run_loop_iteration()
 
         # Signal handler caught shutdown — mark current operation.
         if self._current_operation is not None:
@@ -1473,8 +1460,7 @@ class Worker:
             return _runtime_blocked_result("operation_type_disabled")
         # I3 defence in depth: a v2 operation whose fixed secret selector is
         # absent is not in the effective execution surface and must be blocked
-        # here, before any handler/tool/temp write.  v1 exposes no such
-        # predicate, so its behaviour is unchanged.
+        # here, before any handler/tool/temp write.
         secret_available = getattr(
             self._config, "ops_operation_secret_available", None)
         if callable(secret_available) and not secret_available(op_type):
@@ -1538,8 +1524,8 @@ class Worker:
         ``claimed`` cache — so a mid-request drift in the operation's own
         target identity is validated against the CURRENT state.  Returning a
         non-None code means the operation must be ``blocked`` and no trust
-        projection (verification_records, evidence_records,
-        operation_signature_records, source_artifact_links, result objects,
+        projection (evidence_verification_records, evidence_records,
+        signed_manifest_objects, source_artifact_links, result objects,
         upstream origins) may be written.
         """
         if op_type not in _OCI_OPERATION_TYPES:
@@ -2264,7 +2250,7 @@ class Worker:
         return window, start
 
     # ----------------------------------------------------------------
-    # Handler: verify-artifact
+    # Handler: complete-artifact-evidence-batch
     # ----------------------------------------------------------------
 
     def _handle_complete_artifact_evidence_batch(
@@ -2364,16 +2350,6 @@ class Worker:
         }
 
     # ----------------------------------------------------------------
-    # Handler: verify-artifact
-    # ----------------------------------------------------------------
-
-    def _handle_verify_artifact(self, claimed: dict[str, Any]) -> dict[str, Any]:
-        return {
-            "status": "blocked",
-            "error_code": "operation_type_retired",
-            "error_message": "operation type is retired; use verify-evidence",
-        }
-
     # Handler: verify-evidence (per-evidence external bundle / manifest)
     # ----------------------------------------------------------------
 
@@ -2462,8 +2438,6 @@ class Worker:
         doc = getattr(self._config, "_doc", None)
         origins = [a.ui_origin for a in getattr(doc, "adapters", ())
                    if a.kind == "gitea" and a.ui_origin]
-        if doc is None and getattr(self._config, "gitea_origin", None):
-            origins.append(self._config.gitea_origin)
         reconcile_provenance(
             conn, target["artifactId"], target["evidenceId"], basis,
             ObjectStore(self._config.objects_dir), origins)
@@ -3583,18 +3557,6 @@ class Worker:
         return snapshot, None
 
     # ----------------------------------------------------------------
-    # Handler: sign-evidence (Slice 6)
-    # ----------------------------------------------------------------
-
-    def _handle_sign_evidence(
-        self, claimed: dict[str, Any]
-    ) -> dict[str, Any]:
-        return {
-            "status": "blocked",
-            "error_code": "operation_type_retired",
-            "error_message": "operation type is retired; use verify-evidence",
-        }
-
     # Handler: attest-crl-observation (Phase E)
     # ----------------------------------------------------------------
 
@@ -4419,20 +4381,6 @@ class Worker:
             "verified_at": utcnow() if status == "verified" else None,
         }
 
-    def _build_sign_evidence_terminal(self, *args: Any, **kwargs: Any) -> dict[str, Any]:
-        return {
-            "status": "blocked",
-            "error_code": "operation_type_retired",
-            "error_message": "operation type is retired; use verify-evidence",
-        }
-
-    def _verifier_rejected_message(
-        self,
-        artifact_id: str | None,
-        verifier_result: dict[str, Any],
-    ) -> str:
-        return verifier_rejected_message(artifact_id, verifier_result)
-
     # ----------------------------------------------------------------
     # Handler: Gitea Dispatch (scan-source / trusted-build)
     # ----------------------------------------------------------------
@@ -4449,7 +4397,9 @@ class Worker:
 
         # Find the matching dispatch config.
         # Derive owner/repo from target_uri.
-        repo_path = target_uri.rstrip(".git").rstrip("/").split("/")
+        if op_type not in self._config.ops_allowed_operation_types:
+            return {"status": "blocked", "error_code": "target_not_allowed"}
+        repo_path = target_uri.split("/")
         if len(repo_path) < 2:
             return {
                 "status": "failed",
@@ -4460,7 +4410,8 @@ class Worker:
         repo_name = repo_path[-1]
 
         dispatch_repo = self._config.ops_gitea_dispatch_repo_for(owner, repo_name)
-        if dispatch_repo is None:
+        if dispatch_repo is None or target_uri != (
+                f"{self._config.gitea_base_url}/{owner}/{repo_name}"):
             return {
                 "status": "blocked",
                 "error_code": "target_not_allowed",
@@ -4474,30 +4425,24 @@ class Worker:
             workflow_file = dispatch_repo["trusted_build_workflow"]
 
         ref = dispatch_repo["ref"]
-        if dispatch_repo.get("use_revision_ref", False):
-            # Use the ref from the source_revision.
-            with open_connection(self._db_path) as ref_conn:
-                rev_row = ref_conn.execute(
-                    "SELECT ref FROM source_revisions WHERE id = ?",
-                    (claimed.get("target_id") or "",),
-                ).fetchone()
-                if rev_row and rev_row["ref"]:
-                    ref = rev_row["ref"]
+        with open_connection(self._db_path) as conn:
+            revision = conn.execute(
+                "SELECT s.repository_id, s.ref FROM source_revisions s "
+                "JOIN repositories r ON r.id = s.repository_id "
+                "WHERE r.canonical_uri = ? AND s.commit_sha = ? AND r.provider = 'gitea'",
+                (target_uri, commit_sha),
+            ).fetchone()
+        if revision is None:
+            return {"status": "blocked", "error_code": "target_not_allowed"}
+        repository_id = revision["repository_id"]
+        if dispatch_repo.get("use_revision_ref") and revision["ref"]:
+            ref = revision["ref"]
 
         inputs = {
             "commit_sha": commit_sha,
             "repository_uri": target_uri,
             "operation_id": claimed["id"],
         }
-
-        # Compute repository_id from DB.
-        with open_connection(self._db_path) as repo_conn:
-            repo_row = repo_conn.execute(
-                "SELECT id FROM repositories WHERE canonical_uri = ?",
-                (target_uri,),
-            ).fetchone()
-
-        repository_id = repo_row["id"] if repo_row else ""
 
         # Dispatch.
         client = GiteaDispatchClient(
@@ -4726,18 +4671,9 @@ class Worker:
         ops_tmp = Path(self._config.data_dir) / "operations" / "tmp" / claimed["id"]
         ops_tmp.mkdir(parents=True, exist_ok=True)
 
-        extra_env: dict[str, str] = {}
-        # Registry auth.
-        if self._config.harbor_username:
-            extra_env["HARBOR_USERNAME"] = self._config.harbor_username
-            extra_env["TRIVY_USERNAME"] = self._config.harbor_username
-        if self._config.harbor_password:
-            extra_env["HARBOR_PASSWORD"] = self._config.harbor_password
-            extra_env["TRIVY_PASSWORD"] = self._config.harbor_password
-        if self._config.trivy_server_token:
-            extra_env["TRIVY_TOKEN"] = self._config.trivy_server_token
-        if self._config.harbor_base_url.startswith("http://"):
-            extra_env["TRIVY_INSECURE"] = "true"
+        extra_env, error = self._build_trivy_registry_env(target_uri)
+        if error:
+            return _runtime_blocked_result(error)
 
         result = run_trivy_image(
             image_ref=image_ref,
@@ -4824,68 +4760,26 @@ class Worker:
     def _build_syft_registry_env(
         self, repository_uri: str,
     ) -> tuple[dict[str, str], str | None]:
-        """Build the fixed ``SYFT_REGISTRY_*`` environment for one target.
-
-        v2: the registry origin, ``allow_http`` and credential selectors come
-        only from the matching generic OCI adapter of the validated document;
-        the legacy ``evidence.harbor_registry`` template is used only for a
-        non-v2 Worker facade.  Credentials are injected ONLY into the
-        subprocess environment and a missing required credential fails closed
-        with a stable code.
-        """
-        if isinstance(self._config, _V2WorkerConfig):
-            access = self._config.ops_registry_access_for_repository(
-                repository_uri)
-            if access is None:
-                return {}, "syft_registry_credentials_missing"
-            from .operations.tool_handlers import (
-                ToolEnvError,
-                build_syft_registry_env,
-            )
-            try:
-                env = build_syft_registry_env(
-                    allow_http=access["allow_http"],
-                    auth_type=access["auth_type"],
-                    username=access["username"],
-                    password=access["password"],
-                    bearer=access["bearer"],
-                    authority=_origin_authority(access["registry_origin"]),
-                )
-            except ToolEnvError as exc:
-                return {}, getattr(
-                    exc, "code", "syft_registry_credentials_missing")
-            return env, None
-        template = getattr(self._config, "evidence_harbor_registry", None)
-        if not isinstance(template, dict) or not template.get("auth_type"):
-            return {}, "syft_registry_credentials_missing"
-        try:
-            username, password, bearer = self._config.resolve_oci_credentials(
-                template)
-        except Exception:
+        access = self._config.ops_registry_access_for_repository(
+            repository_uri)
+        if access is None:
             return {}, "syft_registry_credentials_missing"
         from .operations.tool_handlers import (
             ToolEnvError,
             build_syft_registry_env,
-            derive_syft_registry_authority,
         )
         try:
-            # CRL-SYFT-SR-01: the Syft registry authority comes ONLY from the
-            # validated template origin, re-checked against the fixed Harbor
-            # origin — never from a request or image ref.
-            authority = derive_syft_registry_authority(
-                template.get("registry_origin", ""),
-                self._config.harbor_origin,
-            )
             env = build_syft_registry_env(
-                allow_http=bool(template.get("allow_http", False)),
-                auth_type=template.get("auth_type", "none"),
-                username=username,
-                password=password,
-                bearer=bearer,
-                authority=authority,
+                allow_http=access["allow_http"],
+                auth_type=access["auth_type"],
+                username=access["username"],
+                password=access["password"],
+                bearer=access["bearer"],
+                authority=_origin_authority(access["registry_origin"]),
             )
         except ToolEnvError as exc:
-            return {}, getattr(exc, "code", "syft_registry_credentials_missing")
+            return {}, getattr(
+                exc, "code", "syft_registry_credentials_missing")
         return env, None
 
     def _run_syft_sbom_and_store(
@@ -5257,38 +5151,21 @@ class Worker:
     def _build_trivy_registry_env(
         self, repository_uri: str,
     ) -> tuple[dict[str, str], str | None]:
-        """Build the fixed Trivy registry environment for one target.
-
-        v2: the registry origin, ``allow_http`` and credential selectors come
-        only from the matching generic OCI adapter of the validated document.
-        The legacy v1 Harbor fields are used only for a non-v2 Worker facade —
-        v2 never dereferences a null Harbor field.  A missing or unsupported
-        credential fails closed with a stable blocked code.
-        """
         extra_env: dict[str, str] = {}
-        if isinstance(self._config, _V2WorkerConfig):
-            access = self._config.ops_registry_access_for_repository(
-                repository_uri)
-            if access is None:
-                return {}, "registry_credentials_unavailable"
-            if access["auth_type"] == "bearer_static_env":
-                # Trivy's fixed subprocess env contract has no bearer registry
-                # token slot; do not invent a mapping.
-                return {}, "registry_credentials_unavailable"
-            if access["allow_http"]:
-                extra_env["TRIVY_INSECURE"] = "true"
-            if access["auth_type"] == "basic":
-                extra_env["TRIVY_USERNAME"] = access["username"]
-                extra_env["TRIVY_PASSWORD"] = access["password"]
-        else:
-            if self._config.harbor_username:
-                extra_env["HARBOR_USERNAME"] = self._config.harbor_username
-                extra_env["TRIVY_USERNAME"] = self._config.harbor_username
-            if self._config.harbor_password:
-                extra_env["HARBOR_PASSWORD"] = self._config.harbor_password
-                extra_env["TRIVY_PASSWORD"] = self._config.harbor_password
-            if self._config.harbor_base_url.startswith("http://"):
-                extra_env["TRIVY_INSECURE"] = "true"
+        access = self._config.ops_registry_access_for_repository(
+            repository_uri)
+        if access is None:
+            return {}, "registry_credentials_unavailable"
+        if access["auth_type"] == "bearer_static_env":
+            # Trivy's fixed subprocess env contract has no bearer registry
+            # token slot; do not invent a mapping.
+            return {}, "registry_credentials_unavailable"
+        if access["allow_http"]:
+            extra_env["TRIVY_INSECURE"] = "true"
+        if access["auth_type"] == "basic":
+            extra_env["TRIVY_USERNAME"] = access["username"]
+            extra_env["TRIVY_PASSWORD"] = access["password"]
+
         if self._config.trivy_server_token:
             extra_env["TRIVY_TOKEN"] = self._config.trivy_server_token
         return extra_env, None
@@ -5607,12 +5484,27 @@ class _V2WorkerConfig:
         self.ops_selection_enabled = selection_enabled
 
         ops = getattr(doc, "operations", None) or disabled_operations_v2()
+        from .vendor_config import trusted_vendors_config_sha256
+        self.trusted_vendors = list(ops.trusted_vendors)
+        self.trusted_vendors_config_sha256 = trusted_vendors_config_sha256(self.trusted_vendors)
+        if self.trusted_vendors:
+            from urllib.parse import urlsplit
+            origins = {a.registry_origin for a in doc.adapters if a.registry_origin}
+            self.evidence_vendor_registry_authority = urlsplit(origins.pop()).netloc
+            self.evidence_vendor_cosign_timeout_seconds = ops.verifier.timeout_seconds
+
 
         # Tier 2 completion + selection are claimable; operations that require a
         # Worker-only secret are enabled only when that secret is present, so a
         # missing secret can never make the Worker fail to start (it fails
         # closed per-operation instead).  Secret availability shrinks the
         # effective execution surface (I3).
+        self.ops_gitea_dispatch_enabled = bool(ops.dispatch_repositories)
+        self.ops_gitea_dispatch_timeout_seconds = ops.dispatch_timeout_seconds
+        self.gitea_dispatch_token = (
+            os.environ.get("GITEA_DISPATCH_TOKEN") if self.ops_gitea_dispatch_enabled else None)
+        self.gitea_base_url = next(
+            (a.api_origin for a in doc.adapters if a.kind == "gitea"), None)
         self.verifier_token = os.environ.get("CRL_VERIFIER_TOKEN")
         self.signer_token = os.environ.get("CRL_SIGNER_TOKEN")
         self.trivy_server_token = os.environ.get("TRIVY_SERVER_TOKEN")
@@ -5632,7 +5524,6 @@ class _V2WorkerConfig:
         self.ops_max_events_per_operation = 100
         self.ops_max_result_json_bytes = 65536
         self.ops_max_event_message_bytes = 2048
-        self.ops_gitea_dispatch_enabled = False
         self.ops_allow_tool_operations = ops.allow_tool_operations
         self.ops_signing_enabled = ops.signing.enabled
         self.ops_artifact_evidence_batches_enabled = (
@@ -5641,8 +5532,6 @@ class _V2WorkerConfig:
         self.ops_artifact_evidence_batches_max_active_child_operations = (
             ops.artifact_evidence_batches.max_active_child_operations
         )
-        self.gitea_dispatch_token = None
-        self.trusted_vendors: list = []
         self.raw_config_sha256 = raw_config_sha256
         self.admin_token = admin_token
 
@@ -5677,7 +5566,7 @@ class _V2WorkerConfig:
         self.evidence_max_manifest_bytes = doc.limits.max_response_bytes
         # v2 has no Harbor management surface; the batch scan-platform resolver
         # and child-operation ops_config fail closed with these unset rather
-        # than reading a v1 provider.
+        # than deriving credentials from an unrelated provider.
         self.harbor_base_url = None
         self.harbor_username = None
         self.harbor_password = None
@@ -5703,6 +5592,10 @@ class _V2WorkerConfig:
             else {}
         )
 
+    def ops_gitea_dispatch_repo_for(self, owner: str, repo: str) -> dict | None:
+        return next((entry for entry in self._doc.operations.dispatch_repositories
+                     if entry["owner"] == owner and entry["repository"] == repo), None)
+
     def ops_operation_secret_available(self, operation_type: str) -> bool:
         """Whether the fixed Worker secret selector for *operation_type* is set.
 
@@ -5727,8 +5620,7 @@ class _V2WorkerConfig:
         """Resolve v2 generic-OCI registry access for one Repository URI.
 
         The registry origin and credential selector come only from the
-        validated v2 document's generic OCI adapter — never a legacy v1
-        Harbor field.  Returns a dict, or ``None`` when the URI does not map
+        validated generic OCI adapter. Returns a dict, or ``None`` when the URI does not map
         to exactly one configured generic OCI adapter, or a required
         credential selector is unavailable (fail closed).
         """
@@ -5898,7 +5790,6 @@ def main() -> None:
     )
     args = parser.parse_args()
 
-    # Load config with the shared single-read auto-classification seam.
     try:
         loaded, raw_sha, raw_document = load_startup_config(args.config)
     except ConfigError as exc:
@@ -5906,33 +5797,28 @@ def main() -> None:
                           "message": str(exc)}), file=sys.stderr)
         sys.exit(2)
 
-    from .config_v2 import ValidatedConfigDocument
-
-    if isinstance(loaded, ValidatedConfigDocument):
-        for warning in getattr(loaded, "config_warnings", ()):
-            print(json.dumps({"warning": warning}), file=sys.stderr)
-        selection_enabled = os.environ.get(
-            "CRL_REPOSITORY_SELECTION_OPERATIONS_ENABLED") == "1"
-        admin_token = os.environ.get("CRL_ADMIN_TOKEN", "")
-        # Management Operations are always claimable in a valid v2 document,
-        # including an empty/default ``operations`` block; the selection gate
-        # additionally requires the Admin Token.  Tier 2 types remain
-        # unclaimable unless their block explicitly allows them.
-        if selection_enabled and not admin_token:
-            print(json.dumps({"error": "config_error",
-                              "message": "CRL_ADMIN_TOKEN is required for "
-                                         "repository scope operations"}),
-                  file=sys.stderr)
-            sys.exit(2)
-        data_dir = os.environ.get("CRL_DATA_DIR", None) \
-            or loaded.runtime.data_dir
-        config = _V2WorkerConfig(
-            loaded, data_dir=data_dir, admin_token=admin_token,
-            raw_config_sha256=raw_sha,
-            raw_document=raw_document,
-        )
-    else:
-        config = loaded
+    for warning in getattr(loaded, "config_warnings", ()):
+        print(json.dumps({"warning": warning}), file=sys.stderr)
+    selection_enabled = os.environ.get(
+        "CRL_REPOSITORY_SELECTION_OPERATIONS_ENABLED") == "1"
+    admin_token = os.environ.get("CRL_ADMIN_TOKEN", "")
+    # Management Operations are always claimable in a valid v2 document,
+    # including an empty/default ``operations`` block; the selection gate
+    # additionally requires the Admin Token.  Tier 2 types remain
+    # unclaimable unless their block explicitly allows them.
+    if selection_enabled and not admin_token:
+        print(json.dumps({"error": "config_error",
+                          "message": "CRL_ADMIN_TOKEN is required for "
+                                     "repository scope operations"}),
+              file=sys.stderr)
+        sys.exit(2)
+    data_dir = os.environ.get("CRL_DATA_DIR", None) \
+        or loaded.runtime.data_dir
+    config = _V2WorkerConfig(
+        loaded, data_dir=data_dir, admin_token=admin_token,
+        raw_config_sha256=raw_sha,
+        raw_document=raw_document,
+    )
 
     # Apply migrations.
     db_conn = connect(config.db_path)

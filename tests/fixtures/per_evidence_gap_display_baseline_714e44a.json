@@ -65,7 +65,7 @@
                 }
               ],
               "manifestMemberCount": 1,
-              "manifestMemberVerifiedCount": null,
+              "manifestMemberVerifiedCount": 0,
               "manifestVerifiedCount": 0,
               "verifiedEvidenceCount": 0,
               "verifiedEvidenceSetDigest": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
@@ -74,7 +74,7 @@
             "latestObservedAt": "2026-01-01T00:00:00+00:00",
             "latestVerifiedObservedAt": null,
             "manifest": {
-              "currentAttemptId": "op-batch-rejected",
+              "currentAttemptId": "op-single-rejected",
               "currentAttemptStatus": "failed",
               "denominator": 1,
               "memberCount": 1,
@@ -249,7 +249,7 @@
                 }
               ],
               "manifestMemberCount": 1,
-              "manifestMemberVerifiedCount": null,
+              "manifestMemberVerifiedCount": 0,
               "manifestVerifiedCount": 0,
               "verifiedEvidenceCount": 0,
               "verifiedEvidenceSetDigest": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
@@ -258,7 +258,7 @@
             "latestObservedAt": "2026-01-01T00:00:00+00:00",
             "latestVerifiedObservedAt": null,
             "manifest": {
-              "currentAttemptId": "op-batch-rejected",
+              "currentAttemptId": "op-single-rejected",
               "currentAttemptStatus": "failed",
               "denominator": 1,
               "memberCount": 1,
@@ -398,16 +398,16 @@
                 }
               ],
               "manifestMemberCount": 1,
-              "manifestMemberVerifiedCount": null,
+              "manifestMemberVerifiedCount": 1,
               "manifestVerifiedCount": 1,
-              "verifiedEvidenceCount": 1,
-              "verifiedEvidenceSetDigest": "c8a10c1b741765ec89f6aeefc0c1079ac69fb7a92bc6fe87ae96a74ea7b948f4",
+              "verifiedEvidenceCount": 2,
+              "verifiedEvidenceSetDigest": "3b380aecd0c5a919b539ecd4a96f290f8a5a146ccc95870000cd8f811dfa26f4",
               "verifiedEvidenceSetDigestVersion": "v1"
             },
             "latestObservedAt": "2026-01-02T00:00:00+00:00",
             "latestVerifiedObservedAt": "2026-01-02T00:00:00+00:00",
             "manifest": {
-              "currentAttemptId": "op-batch-verified",
+              "currentAttemptId": "op-single-verified",
               "currentAttemptStatus": "succeeded",
               "denominator": 1,
               "memberCount": 1,
@@ -458,8 +458,8 @@
           "upstreamDeclaration": null,
           "upstreamDeclarationHistoryCount": 0,
           "vendorSignerState": null,
-          "verifiedEvidenceCount": 1,
-          "verifiedEvidenceSetDigest": "c8a10c1b741765ec89f6aeefc0c1079ac69fb7a92bc6fe87ae96a74ea7b948f4",
+          "verifiedEvidenceCount": 2,
+          "verifiedEvidenceSetDigest": "3b380aecd0c5a919b539ecd4a96f290f8a5a146ccc95870000cd8f811dfa26f4",
           "verifiedEvidenceSetDigestVersion": "v1",
           "verifiedOriginPaths": [],
           "verifiedPathCount": 0,
@@ -482,8 +482,8 @@
               "latestObservedAt": "2026-01-02T00:00:00+00:00",
               "latestVerifiedObservedAt": "2026-01-02T00:00:00+00:00",
               "status": "verified",
-              "verifiedEvidenceCount": 1,
-              "verifiedEvidenceSetDigest": "c8a10c1b741765ec89f6aeefc0c1079ac69fb7a92bc6fe87ae96a74ea7b948f4",
+              "verifiedEvidenceCount": 2,
+              "verifiedEvidenceSetDigest": "3b380aecd0c5a919b539ecd4a96f290f8a5a146ccc95870000cd8f811dfa26f4",
               "verifiedEvidenceSetDigestVersion": "v1"
             },
             "crlObservationAttestation": {
@@ -614,16 +614,16 @@
                 }
               ],
               "manifestMemberCount": 1,
-              "manifestMemberVerifiedCount": null,
+              "manifestMemberVerifiedCount": 1,
               "manifestVerifiedCount": 1,
-              "verifiedEvidenceCount": 1,
-              "verifiedEvidenceSetDigest": "c8a10c1b741765ec89f6aeefc0c1079ac69fb7a92bc6fe87ae96a74ea7b948f4",
+              "verifiedEvidenceCount": 2,
+              "verifiedEvidenceSetDigest": "3b380aecd0c5a919b539ecd4a96f290f8a5a146ccc95870000cd8f811dfa26f4",
               "verifiedEvidenceSetDigestVersion": "v1"
             },
             "latestObservedAt": "2026-01-02T00:00:00+00:00",
             "latestVerifiedObservedAt": "2026-01-02T00:00:00+00:00",
             "manifest": {
-              "currentAttemptId": "op-batch-verified",
+              "currentAttemptId": "op-single-verified",
               "currentAttemptStatus": "succeeded",
               "denominator": 1,
               "memberCount": 1,
@@ -708,7 +708,7 @@
           "crlObservationAttestation": null,
           "evidenceLevel": "L1",
           "latestObservedAt": "2026-01-01T00:00:00+00:00",
-          "latestVerifiedObservedAt": null,
+          "latestVerifiedObservedAt": "2026-01-01T00:00:00+00:00",
           "origin": null,
           "perEvidenceGap": {
             "evidence": {
@@ -743,16 +743,16 @@
                 }
               ],
               "manifestMemberCount": 1,
-              "manifestMemberVerifiedCount": null,
+              "manifestMemberVerifiedCount": 1,
               "manifestVerifiedCount": 1,
-              "verifiedEvidenceCount": 0,
-              "verifiedEvidenceSetDigest": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
+              "verifiedEvidenceCount": 1,
+              "verifiedEvidenceSetDigest": "1829a261f2796ed473d3aed6fcc0c85bb5e275e453814700b025dcb828412ac4",
               "verifiedEvidenceSetDigestVersion": "v1"
             },
             "latestObservedAt": "2026-01-01T00:00:00+00:00",
-            "latestVerifiedObservedAt": null,
+            "latestVerifiedObservedAt": "2026-01-01T00:00:00+00:00",
             "manifest": {
-              "currentAttemptId": "op-batch-verified",
+              "currentAttemptId": "op-single-verified",
               "currentAttemptStatus": "succeeded",
               "denominator": 1,
               "memberCount": 1,
@@ -797,8 +797,8 @@
           "upstreamDeclaration": null,
           "upstreamDeclarationHistoryCount": 0,
           "vendorSignerState": null,
-          "verifiedEvidenceCount": 0,
-          "verifiedEvidenceSetDigest": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
+          "verifiedEvidenceCount": 1,
+          "verifiedEvidenceSetDigest": "1829a261f2796ed473d3aed6fcc0c85bb5e275e453814700b025dcb828412ac4",
           "verifiedEvidenceSetDigestVersion": "v1",
           "verifiedOriginPaths": [],
           "verifiedPathCount": 0,
@@ -819,10 +819,10 @@
               "basisAvailable": true,
               "candidateCount": 1,
               "latestObservedAt": "2026-01-01T00:00:00+00:00",
-              "latestVerifiedObservedAt": null,
+              "latestVerifiedObservedAt": "2026-01-01T00:00:00+00:00",
               "status": "unverified",
-              "verifiedEvidenceCount": 0,
-              "verifiedEvidenceSetDigest": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
+              "verifiedEvidenceCount": 1,
+              "verifiedEvidenceSetDigest": "1829a261f2796ed473d3aed6fcc0c85bb5e275e453814700b025dcb828412ac4",
               "verifiedEvidenceSetDigestVersion": "v1"
             },
             "crlObservationAttestation": {
@@ -927,16 +927,16 @@
                 }
               ],
               "manifestMemberCount": 1,
-              "manifestMemberVerifiedCount": null,
+              "manifestMemberVerifiedCount": 1,
               "manifestVerifiedCount": 1,
-              "verifiedEvidenceCount": 0,
-              "verifiedEvidenceSetDigest": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
+              "verifiedEvidenceCount": 1,
+              "verifiedEvidenceSetDigest": "1829a261f2796ed473d3aed6fcc0c85bb5e275e453814700b025dcb828412ac4",
               "verifiedEvidenceSetDigestVersion": "v1"
             },
             "latestObservedAt": "2026-01-01T00:00:00+00:00",
-            "latestVerifiedObservedAt": null,
+            "latestVerifiedObservedAt": "2026-01-01T00:00:00+00:00",
             "manifest": {
-              "currentAttemptId": "op-batch-verified",
+              "currentAttemptId": "op-single-verified",
               "currentAttemptStatus": "succeeded",
               "denominator": 1,
               "memberCount": 1,

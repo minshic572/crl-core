@@ -9,9 +9,8 @@ v2 assembly module.
 
 Semantics frozen by the approved design:
 
-- Legacy documents have no ``config_version`` and use only the existing v1
-  path.  New documents require an integer ``config_version`` of exactly 2;
-  v1 and v2 fields cannot coexist.
+- Documents require integer config_version 2. Unversioned and mixed
+  configurations are rejected.
 - Unknown keys and unknown implementation selectors fail closed.  No module
   path, plugin URL, arbitrary header, arbitrary request URL, wildcard
   repository, catalog scope, or caller-provided Origin/Credential override is
@@ -87,7 +86,6 @@ from .validation import (
     RETIRED_OPERATION_TYPES,
 )
 from .upstream_config import (
-    TRUSTED_UPSTREAM_KNOWN_KEYS_V2,
     validate_trusted_upstreams,
 )
 
@@ -148,6 +146,7 @@ _REALM_CREDENTIAL_TYPES = frozenset({"none", "basic_env"})
 # type (including the selector-controlled ``sync-repository-selection`` and the
 # excluded legacy image types) is an unknown type and fails closed.
 V2_OPERATION_TYPES = frozenset({
+    "scan-source", "trusted-build",
     "generate-artifact-sbom",
     "scan-artifact-vulnerabilities",
     "attest-crl-observation",
@@ -395,6 +394,8 @@ def _reject_secret_like_operations(raw: Any, field: str) -> None:
                 raise ConfigV2Error(
                     f"config_v2.{field} must not contain secret-like keys"
                 )
+            if field in ("operations.trusted_vendors", "operations.trusted_vendors.keys") and key == "public_key":
+                continue
             _reject_secret_like_operations(value, f"{field}.{key}")
         return
     if isinstance(raw, list):
@@ -582,6 +583,9 @@ class OperationsV2:
     # ``token_realm_origin`` key) on the read-only/Worker facades; the raw
     # config spelling is validated and renamed by the shared pure validator.
     trusted_upstreams: tuple[dict[str, Any], ...] = ()
+    trusted_vendors: tuple[dict[str, Any], ...] = ()
+    dispatch_repositories: tuple[dict[str, Any], ...] = ()
+    dispatch_timeout_seconds: int = 30
 
     @property
     def declares_completion(self) -> bool:
@@ -1320,7 +1324,7 @@ def _validate_and_collect_env_selectors(
 
 _OPERATIONS_KNOWN_KEYS = frozenset({
     "allowed_operation_types", "allow_tool_operations", "tool", "verifier",
-    "signing", "artifact_evidence_batches", "trusted_upstreams",
+    "signing", "artifact_evidence_batches", "trusted_upstreams", "trusted_vendors", "gitea_dispatch",
 })
 _TOOL_KNOWN_KEYS = frozenset({
     "trivy_server_url", "timeout_seconds", "output_max_bytes",
@@ -1513,6 +1517,8 @@ def _parse_batch_settings(value: Any) -> ArtifactEvidenceBatchSettingsV2:
 
 def _validate_operations_cross(ops: OperationsV2) -> None:
     types = set(ops.allowed_operation_types)
+    if types & {"scan-source", "trusted-build"} and not ops.dispatch_repositories:
+        raise ConfigV2Error("source workflows require enabled operations.gitea_dispatch")
     if "verify-upstream" in types and not ops.trusted_upstreams:
         raise ConfigV2Error(
             "config_v2.operations: listing 'verify-upstream' requires at "
@@ -1565,21 +1571,28 @@ def _validate_operations_cross(ops: OperationsV2) -> None:
             )
 
 
-def _parse_operations(value: Any) -> OperationsV2:
+def _parse_operations(value: Any, adapters: tuple, targets: tuple) -> OperationsV2:
     if value is None:
         return disabled_operations_v2()
     if not isinstance(value, dict):
         raise ConfigV2Error("config_v2.operations must be an object")
     _validate_no_unknown_keys(value, _OPERATIONS_KNOWN_KEYS, "operations")
+    from .dispatch_config import validate_dispatch
+    from .vendor_config import validate_trusted_vendors
+
+    dispatch = value.get("gitea_dispatch")
+    try:
+        repositories = validate_dispatch(dispatch, adapters, targets)
+    except ValueError:
+        raise ConfigV2Error("invalid operations.gitea_dispatch") from None
+
+    try:
+        vendors = validate_trusted_vendors(value.get("trusted_vendors"))
+    except ValueError:
+        raise ConfigV2Error("invalid operations.trusted_vendors") from None
     _reject_secret_like_operations(value, "operations")
     trusted_upstreams = tuple(validate_trusted_upstreams(
         value.get("trusted_upstreams"),
-        allowed_keys=TRUSTED_UPSTREAM_KNOWN_KEYS_V2,
-        rename_map={"auth_realm_origin": "token_realm_origin"},
-        realm_key="auth_realm_origin",
-        allow_fixed=False,
-        allow_targets=False,
-        harbor_origin=None,
         field_prefix="operations.trusted_upstreams",
         error=lambda message: ConfigV2Error(f"config_v2.{message}"),
     ))
@@ -1596,6 +1609,9 @@ def _parse_operations(value: Any) -> OperationsV2:
         artifact_evidence_batches=_parse_batch_settings(
             value.get("artifact_evidence_batches")),
         trusted_upstreams=trusted_upstreams,
+        trusted_vendors=tuple(vendors),
+        dispatch_repositories=repositories,
+        dispatch_timeout_seconds=dispatch["timeout_seconds"] if repositories else 30,
     )
     _validate_operations_cross(ops)
     return ops
@@ -1612,7 +1628,9 @@ def _parse_runtime(raw: Any) -> RuntimeV2:
     listen_port = _require_int(
         raw.get("listen_port", 8080), "runtime.listen_port", lo=1, hi=65535,
     )
-    return RuntimeV2(data_dir=data_dir, listen_host=listen_host, listen_port=listen_port)
+    return RuntimeV2(
+        data_dir=data_dir, listen_host=listen_host, listen_port=listen_port,
+    )
 
 
 def _parse_limits(raw: Any) -> LimitsV2:
@@ -1672,12 +1690,7 @@ def validate_and_build_config_v2(raw: dict[str, Any]) -> ValidatedConfigDocument
     if not isinstance(raw, dict):
         raise ConfigV2Error("config_v2 must be a JSON object")
 
-    version = raw.get("config_version")
-    if version != CONFIG_VERSION_V2:
-        raise ConfigV2Error(
-            "config_version must be the integer 2 for a configuration v2 "
-            "document"
-        )
+    detect_config_version(raw)
 
     _validate_no_unknown_keys(
         raw,
@@ -1688,23 +1701,8 @@ def validate_and_build_config_v2(raw: dict[str, Any]) -> ValidatedConfigDocument
         "config_v2",
     )
 
-    # Reject legacy v1 field mixing (P2 §5.1): v2 must not carry legacy
-    # top-level Provider fields.  ``operations`` is a v2-reused top-level key
-    # with its own closed v2 schema (never interpreted with v1 semantics).
-    legacy_keys = (
-        "gitea_base_url", "harbor_base_url", "signer_url", "verifier_url",
-        "trivy_server_url", "sync", "evidence",
-        "trusted_upstreams", "trusted_vendors", "policy",
-    )
-    for key in legacy_keys:
-        if key in raw:
-            raise ConfigV2Error(
-                "config_v2 must not mix legacy v1 top-level fields"
-            )
-
     runtime = _parse_runtime(raw.get("runtime", {}))
     limits = _parse_limits(raw.get("limits", {}))
-    operations = _parse_operations(raw.get("operations"))
     verifier_token_env = _parse_verifier(raw.get("verifier"))
 
     adapters_raw = _require_list(raw.get("adapters", []), "adapters", max_len=_MAX_ADAPTERS)
@@ -1734,6 +1732,9 @@ def validate_and_build_config_v2(raw: dict[str, Any]) -> ValidatedConfigDocument
     _cross_reference(adapters, applications, targets, policies)
     _validate_and_collect_env_selectors(adapters)
 
+    operations = _parse_operations(raw.get("operations"), adapters, targets)
+    if operations.trusted_vendors and len({a.registry_origin for a in adapters if a.registry_origin}) != 1:
+        raise ConfigV2Error("trusted vendors require a unique registry origin")
     warnings: list[str] = []
     if applications_raw:
         # U1 frozen: the legacy list is accepted for compatibility but has no
@@ -1742,7 +1743,7 @@ def validate_and_build_config_v2(raw: dict[str, Any]) -> ValidatedConfigDocument
         warnings.append("applications_deprecated_ignored")
 
     return ValidatedConfigDocument(
-        config_version=version,
+        config_version=CONFIG_VERSION_V2,
         runtime=runtime,
         limits=limits,
         adapters=adapters,
@@ -1781,14 +1782,6 @@ def load_config_v2(path: str) -> ValidatedConfigDocument:
     return parse_config_v2_text(text)
 
 
-# ---------------------------------------------------------------------------
-# Explicit v1/v2 discriminator (P1-07) — the approved loading seam.
-# ---------------------------------------------------------------------------
-#
-# A document is classified exactly once here and then routed to the v1 or v2
-# path.  The discriminator is side-effect-free: it parses JSON only and never
-# resolves secrets, opens the database or touches the filesystem object store.
-
 _LEGACY_TOP_LEVEL_KEYS = frozenset({
     "gitea_base_url", "harbor_base_url", "signer_url", "verifier_url",
     "trivy_server_url", "sync", "evidence",
@@ -1797,25 +1790,9 @@ _LEGACY_TOP_LEVEL_KEYS = frozenset({
 
 
 def detect_config_version(raw: dict[str, Any]) -> str:
-    """Classify a raw config document as ``"v1"`` or ``"v2"``.
-
-    - No ``config_version`` key -> ``"v1"`` (legacy compatibility path).
-    - Integer ``config_version == 2`` -> ``"v2"``, provided the document does
-      not mix legacy v1 top-level fields (mixed documents fail closed).
-    - Any other presence/shape (bool, string, unknown integer, v1/v2 mixing)
-      -> :class:`ConfigV2Error`.
-    """
-    if not isinstance(raw, dict):
-        raise ConfigV2Error("config document must be a JSON object")
-    if "config_version" not in raw:
-        return "v1"
-    version = raw["config_version"]
-    if isinstance(version, bool) or not isinstance(version, int):
-        raise ConfigV2Error(
-            "config_version must be the integer 2 or absent for a legacy "
-            "document"
-        )
-    if version != CONFIG_VERSION_V2:
+    if not isinstance(raw, dict) or type(raw.get("config_version")) is not int:
+        raise ConfigV2Error("config_version must be the integer 2")
+    if raw["config_version"] != CONFIG_VERSION_V2:
         raise ConfigV2Error(
             "config_version must be the integer 2 for a configuration v2 "
             "document"
@@ -1826,39 +1803,3 @@ def detect_config_version(raw: dict[str, Any]) -> str:
                 "config_version 2 must not mix legacy v1 top-level fields"
             )
     return "v2"
-
-
-def load_config_auto(path: str) -> Any:
-    """Read a config file once, classify it and route to the v1 or v2 loader.
-
-    Legacy (no ``config_version``) documents are routed to the existing
-    :class:`~crl.config.Config` path with its exact behavior; explicit
-    ``config_version: 2`` documents are validated by
-    :meth:`load_config_v2`.  Mixed/unknown versions fail closed before any
-    side effect.  This seam does NOT wire v2 into production discovery.
-    """
-    try:
-        import os
-        size = os.path.getsize(path)
-    except OSError:
-        raise ConfigV2Error("config_file_not_found") from None
-    if size > _MAX_CONFIG_FILE_BYTES:
-        raise ConfigV2Error("config_file_too_large")
-    try:
-        with open(path, "r", encoding="utf-8") as fh:
-            text = fh.read()
-    except OSError:
-        raise ConfigV2Error("config_file_unreadable") from None
-    try:
-        raw = json.loads(text)
-    except json.JSONDecodeError as exc:
-        raise ConfigV2Error("config_invalid_json") from exc
-    kind = detect_config_version(raw)
-    if kind == "v2":
-        return validate_and_build_config_v2(raw)
-    # Legacy v1 path — deferred import preserves the exact v1 loader behavior
-    # while validating the SAME already-read raw document (single read, no
-    # re-opening of the file at the loading seam).
-    from .config import Config
-
-    return Config.from_raw_document(path, raw)

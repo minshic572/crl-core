@@ -6,7 +6,7 @@ Wires the Phase 4 pinned-Cosign tool layer
 (``docs/design/trusted-vendor-offline-signature-verification.md`` §6, §7,
 §12, §15 阶段 5).  It is a *read-only background enhancement*: it creates no
 Operation and exposes no UI/API write entry point.  The only entry points are
-the programmatic discovery callers (``crl.evidence`` / the background daemon).
+scheduled Worker discovery.
 
 Scope (phase 5, per design §15):
 
@@ -42,7 +42,6 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Any, Callable
 
-from .config import Config
 from .dsse_parser import SIGSTORE_BUNDLE_MEDIA_TYPE, is_known_predicate
 from .shared import stable_id
 from .vendor_verifier import (
@@ -289,7 +288,7 @@ def key_is_valid(key: dict[str, Any], now: datetime) -> bool:
     return True
 
 
-def current_valid_keys(config: Config, now: datetime) -> list[VendorKey]:
+def current_valid_keys(config: Any, now: datetime) -> list[VendorKey]:
     """Return currently-valid configured keys in stable (vendor_id, key_id)
     order.  Empty ``trusted_vendors`` yields an empty list (feature off)."""
     result: list[VendorKey] = []
@@ -394,7 +393,7 @@ def parse_verified_envelopes(stdout: str) -> list[dict[str, Any]]:
 # ---------------------------------------------------------------------------
 
 def run_vendor_verification(
-    config: Config,
+    config: Any,
     *,
     artifact_id: str,
     repository_path: str,

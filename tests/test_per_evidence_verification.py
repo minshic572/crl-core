@@ -124,13 +124,6 @@ class RequestValidationTests(unittest.TestCase):
 
 
 class ProjectionTests(unittest.TestCase):
-    def test_batch_slot_mapping(self):
-        self.assertEqual(pev.batch_slot("verified", object_readable=True), ("verified", "unknown"))
-        self.assertEqual(pev.batch_slot("rejected", object_readable=True), ("rejected", "not_covered"))
-        self.assertEqual(pev.batch_slot("execution_error", object_readable=True), ("execution_error", "unknown"))
-        self.assertEqual(pev.batch_slot("pending", object_readable=False), ("unknown", "unknown"))
-        self.assertEqual(pev.batch_slot("failed", object_readable=True), ("execution_error", "unknown"))
-
     def test_evidence_priority(self):
         self.assertEqual(pev.evidence_status_priority([]), "missing")
         self.assertEqual(pev.evidence_status_priority(["verified"]), "verified")
@@ -159,22 +152,6 @@ class ProjectionTests(unittest.TestCase):
         self.assertEqual(pev.origin_status(["execution_error"]), "origin_execution_error")
         self.assertEqual(pev.origin_status(["unknown"]), "origin_unknown")
         self.assertEqual(pev.origin_status([]), "missing")
-
-    def test_drift_keeps_matching_attempt_current(self):
-        basis = ("policy", "signer", "key", "anchor")
-        m2 = pev.Attempt("m2", "2026-01-01T00:00:20+00:00", "S2", *basis, "verified")
-        m3 = pev.Attempt("m3", "2026-01-01T00:00:30+00:00", "S1", *basis, "failed")
-        current = pev.latest_attempt([m3, m2], "S2", basis)
-        self.assertIsNotNone(current)
-        self.assertEqual(current.operation_id, "m2")
-        self.assertTrue(pev.drifted_attempt(m3, "S2", basis))
-        self.assertIs(pev.latest_attempt([m3, m2], "S1", basis), m3)
-
-    def test_latest_wins_created_at_even_if_completed_later(self):
-        basis = ("p", "s", "k", "a")
-        m1 = pev.Attempt("m1", "2026-01-01T00:00:10+00:00", "S", *basis, "verified")
-        m2 = pev.Attempt("m2", "2026-01-01T00:00:20+00:00", "S", *basis, "rejected")
-        self.assertEqual(pev.latest_attempt([m1, m2], "S", basis).operation_id, "m2")
 
 
 class SchemaTests(unittest.TestCase):

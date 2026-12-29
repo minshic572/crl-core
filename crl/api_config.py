@@ -51,8 +51,6 @@ class _V2ReadOnlyConfig:
         self.db_path = os.path.join(data_dir, "crl.db")
         self.objects_dir = os.path.join(data_dir, "objects")
         self.max_body_bytes = 1 << 20
-        self.sync_interval_seconds = 60
-        self.trusted_vendors: list = []
         self.sync_gitea_targets: dict = {}
         self.sync_harbor_targets: dict = {}
         self.ops_enabled = False
@@ -62,7 +60,6 @@ class _V2ReadOnlyConfig:
         self.ops_artifact_evidence_batches_enabled = False
         self.user_declared_upstreams_enabled = False
         self.evidence_oci_repositories: list = []
-        self.sync_applications: list = []
         # O-2: the server-side Admin Token is exposed to the facade whenever the
         # fixed environment selector is non-empty, independent of the selection
         # gate.  It is only ever compared with hmac.compare_digest and never
@@ -72,6 +69,15 @@ class _V2ReadOnlyConfig:
 
         from .config_v2 import disabled_operations_v2
         ops = getattr(doc, "operations", None) or disabled_operations_v2()
+        from .vendor_config import trusted_vendors_config_sha256
+        origin = next((a.api_origin for a in doc.adapters if a.kind == "gitea"), None)
+        self.sync_applications = [{"gitea_repositories": [
+            {**repo, "repository_uri": f"{origin}/{repo['owner']}/{repo['repository']}"}
+            for repo in ops.dispatch_repositories
+        ]}]
+        self.trusted_vendors = list(ops.trusted_vendors)
+        self.trusted_vendors_config_sha256 = trusted_vendors_config_sha256(self.trusted_vendors)
+
 
         # Creation gate: the selection gate OR a declared completion surface
         # with an Admin Token.  The facade never reads, holds or infers any

@@ -4,24 +4,17 @@ Covers the fixed enums, the result envelope and its invariants (including
 capability-missing error-category isolation and safe-message leak
 canaries), canonical batch core-identity invariants, the fail-closed
 registry (builtin allowlist, mandatory Origin pinning, implementation
-descriptor equality) and the compatibility configuration assembly.
+descriptor equality).
 """
 
 from __future__ import annotations
 
 import sys
-import tempfile
 import unittest
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from crl.adapters.assembly import (
-    GITEA_ADAPTER_ID,
-    HARBOR_ADAPTER_ID,
-    OCI_ADAPTER_ID,
-    build_compat_registry,
-)
 from crl.adapters.capabilities import (
     AdapterContractError,
     AdapterDescriptor,
@@ -57,14 +50,12 @@ from crl.adapters.registry import (
 
 from tests.adapter_contracts import (
     FakeSourceAdapter,
-    MINIMAL_CONFIG_DATA,
     assert_adapter_result_invariants,
-    load_config_with,
+    evidence_harbor_registry,
     make_artifact,
     make_build_run,
     make_repository,
     make_revision,
-    minimal_config_with_evidence,
 )
 
 APP = ApplicationRef(slug="app-one", display_name="App One")
@@ -239,23 +230,6 @@ class AdapterDescriptorTests(unittest.TestCase):
         # IPv6 literals keep their brackets so the origin stays re-parseable.
         self.assertEqual(exact_origin("http://[::1]:5080"), "http://[::1]:5080")
         self.assertEqual(exact_origin("http://[::1]"), "http://[::1]")
-
-    def test_config_origin_ipv6_bracket_defect_pinned(self):
-        # Compatibility characteristic: the config layer's origin builders
-        # currently DROP IPv6 brackets (a known defect).  exact_origin is
-        # the stricter, correct normaliser; IPv6-literal configured origins
-        # therefore fail closed in the compat assembly until config is
-        # fixed (P1-B review item), instead of binding malformed origins.
-        from crl.config import _build_gitea_origin
-
-        self.assertEqual(
-            _build_gitea_origin("http://[::1]:5080"), "http://::1:5080",
-        )
-        self.assertNotEqual(
-            exact_origin("http://[::1]:5080"),
-            _build_gitea_origin("http://[::1]:5080"),
-        )
-
 
 # ---------------------------------------------------------------------------
 # AdapterResult / AdapterProblem (§5.3)
@@ -1305,121 +1279,6 @@ class AdapterRegistryTests(unittest.TestCase):
             registry.implementation_for("gitea:admin/service-a"), fake,
         )
 
-
-# ---------------------------------------------------------------------------
-# Compatibility configuration assembly (§7.1)
-# ---------------------------------------------------------------------------
-
-
-class CompatAssemblyTests(unittest.TestCase):
-
-    def setUp(self):
-        self._tmpdir = tempfile.TemporaryDirectory()
-        self.tmp = Path(self._tmpdir.name)
-
-    def tearDown(self):
-        self._tmpdir.cleanup()
-
-    def test_minimal_config_binds_gitea_and_harbor(self):
-        config = load_config_with(MINIMAL_CONFIG_DATA, self.tmp)
-        registry = build_compat_registry(config)
-
-        self.assertTrue(registry.frozen)
-        self.assertEqual(
-            set(registry.adapter_ids), {GITEA_ADAPTER_ID, HARBOR_ADAPTER_ID},
-        )
-        self.assertEqual(
-            set(registry.target_keys),
-            {
-                "gitea:admin/service-a", "gitea:admin/service-b",
-                "harbor:proj/service-a",
-            },
-        )
-
-        gitea = registry.descriptor_for(GITEA_ADAPTER_ID)
-        self.assertEqual(gitea.origin, config.gitea_origin)
-        self.assertEqual(gitea.implementation, "builtin.gitea.v1")
-        self.assertEqual(
-            gitea.kinds, {AdapterKind.SOURCE, AdapterKind.CI},
-        )
-        self.assertIn(Capability.REPOSITORY_LOOKUP, gitea.capabilities)
-        self.assertIn(Capability.CI_RUN_LIST, gitea.capabilities)
-        self.assertIn(Capability.PROVIDER_DEEP_LINKS, gitea.capabilities)
-        # Gitea dispatch is disabled in the minimal config.
-        self.assertNotIn(Capability.COMPLETION_DISPATCH, gitea.capabilities)
-
-        harbor = registry.descriptor_for(HARBOR_ADAPTER_ID)
-        self.assertEqual(harbor.origin, config.harbor_origin)
-        self.assertIn(Capability.OCI_ARTIFACT_LIST, harbor.capabilities)
-        self.assertIn(Capability.NATIVE_VULNERABILITY_OBSERVATION, harbor.capabilities)
-        self.assertIn(Capability.NATIVE_ACCESSORY_OBSERVATION, harbor.capabilities)
-
-        target = registry.target_for("gitea:admin/service-a")
-        self.assertEqual(target.adapter_id, GITEA_ADAPTER_ID)
-        self.assertEqual(target.application.slug, "app-one")
-        self.assertEqual(target.opaque_locator, "admin/service-a")
-
-        harbor_target = registry.target_for("harbor:proj/service-a")
-        self.assertEqual(harbor_target.adapter_id, HARBOR_ADAPTER_ID)
-        self.assertEqual(harbor_target.opaque_locator, "proj/service-a")
-
-        # No evidence template → no OCI distribution binding, no extra targets.
-        self.assertNotIn(OCI_ADAPTER_ID, registry.adapter_ids)
-        self.assertEqual(
-            registry.targets_for_adapter(HARBOR_ADAPTER_ID)[0].target_key,
-            "harbor:proj/service-a",
-        )
-
-    def test_dispatch_capability_gated_by_config(self):
-        config = load_config_with(MINIMAL_CONFIG_DATA, self.tmp)
-        config.ops_gitea_dispatch_enabled = True
-        registry = build_compat_registry(config)
-        self.assertIn(
-            Capability.COMPLETION_DISPATCH,
-            registry.descriptor_for(GITEA_ADAPTER_ID).capabilities,
-        )
-
-    def test_oci_adapter_bound_only_with_evidence_template(self):
-        config = load_config_with(
-            minimal_config_with_evidence(MINIMAL_CONFIG_DATA), self.tmp,
-        )
-        registry = build_compat_registry(config)
-        oci = registry.descriptor_for(OCI_ADAPTER_ID)
-        self.assertEqual(oci.origin, config.harbor_origin)
-        # P1-C: the OCI Distribution (Core) adapter is an ATTESTATION_SOURCE
-        # only — it carries Manifest/Referrers/Presence but never lists
-        # artifacts (that is the Harbor observation extension's OCI_REGISTRY
-        # job).
-        self.assertEqual(
-            oci.kinds, {AdapterKind.ATTESTATION_SOURCE},
-        )
-        self.assertIn(Capability.OCI_MANIFEST_GET, oci.capabilities)
-        self.assertIn(Capability.OCI_REFERRERS, oci.capabilities)
-        self.assertIn(Capability.OCI_REFERRERS_FALLBACK, oci.capabilities)
-        self.assertIn(Capability.REGISTRY_PRESENCE, oci.capabilities)
-        # The OCI binding carries no static targets — evidence targets are
-        # enumerated by the P1-D EvidenceTargetSource, not the config.
-        self.assertEqual(registry.targets_for_adapter(OCI_ADAPTER_ID), ())
-
-    def test_ipv6_config_origin_fails_closed(self):
-        # The config layer currently produces bracket-less IPv6 origins
-        # (pinned defect); the assembly refuses to bind such an origin
-        # instead of registering a malformed one.
-        data = dict(MINIMAL_CONFIG_DATA)
-        data["gitea_base_url"] = "http://[::1]:3000"
-        data["harbor_base_url"] = "http://[::1]:5080"
-        config = load_config_with(data, self.tmp)
-        self.assertEqual(config.gitea_origin, "http://::1:3000")
-        with self.assertRaises((AdapterContractError, AdapterRegistryError)):
-            build_compat_registry(config)
-
-    def test_compat_registry_is_not_production_runnable(self):
-        """P1-A binds descriptors only — every target fails closed."""
-        config = load_config_with(MINIMAL_CONFIG_DATA, self.tmp)
-        registry = build_compat_registry(config)
-        for target_key in registry.target_keys:
-            with self.assertRaises(AdapterRegistryError):
-                registry.implementation_for(target_key)
 
 
 class GitHubAdapterContractInvariantTests(unittest.TestCase):

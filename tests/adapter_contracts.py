@@ -84,91 +84,41 @@ def route_github_ok(transport, *, repository=None, commits=None, runs=None):
     return transport
 
 # ---------------------------------------------------------------------------
-# Minimal valid Config fixture (compat assembly tests)
+# Directly constructed runtime configuration object (compat assembly tests)
 # ---------------------------------------------------------------------------
 
-MINIMAL_CONFIG_DATA = {
-    "data_dir": "data",
-    "listen_host": "127.0.0.1",
-    "listen_port": 8080,
-    "gitea_base_url": "http://gitea.example:3000",
-    "harbor_base_url": "http://harbor.example:5080",
-    "signer_url": "http://signer.example:8090",
-    "verifier_url": "http://verifier.example:8091",
-    "trivy_server_url": "http://trivy-server.example:4954",
-    "sync_interval_seconds": 300,
-    "request_timeout_seconds": 30,
-    "max_body_bytes": 1048576,
-    "max_object_bytes": 104857600,
-    "operation_timeout_seconds": 3600,
-    "sync": {
-        "page_size": 50,
-        "max_pages": 100,
-        "max_response_bytes": 4194304,
-        "max_attempts": 3,
-        "retry_base_seconds": 1,
-        "retry_max_seconds": 30,
-        "applications": [
-            {
-                "slug": "app-one",
-                "display_name": "App One",
-                "gitea_repositories": [
-                    {"owner": "admin", "repository": "service-a"},
-                ],
-                "harbor_repositories": [
-                    {"project": "proj", "repository": "service-a"},
-                ],
-            },
-            {
-                "slug": "app-two",
-                "display_name": "App Two",
-                "gitea_repositories": [
-                    {"owner": "admin", "repository": "service-b"},
-                ],
-                "harbor_repositories": [],
-            },
-        ],
+DEFAULT_GITEA_TARGETS = {
+    "gitea:admin/service-a": {
+        "app_slug": "app-one",
+        "app_display_name": "App One",
+        "owner": "admin",
+        "repository": "service-a",
+    },
+    "gitea:admin/service-b": {
+        "app_slug": "app-two",
+        "app_display_name": "App Two",
+        "owner": "admin",
+        "repository": "service-b",
+    },
+}
+
+DEFAULT_HARBOR_TARGETS = {
+    "harbor:proj/service-a": {
+        "app_slug": "app-one",
+        "app_display_name": "App One",
+        "project": "proj",
+        "repository": "service-a",
     },
 }
 
 
-def write_config(tmp_dir: Path, data: dict) -> str:
-    """Write a JSON config file and return its path."""
-    path = Path(tmp_dir) / "config.json"
-    path.write_text(json.dumps(data), encoding="utf-8")
-    return str(path)
-
-
-def load_config_with(data: dict, tmp_dir: Path):
-    from crl.config import load_config
-
-    return load_config(write_config(tmp_dir, data))
-
-
-def minimal_config_with_evidence(data: dict) -> dict:
-    """Return config data with the fixed internal Harbor evidence template.
-
-    The template's origin matches the minimal config's Harbor origin and
-    uses auth type ``none`` so no environment credentials are needed.
-    """
-    merged = json.loads(json.dumps(data))
-    merged["evidence"] = {
-        "enabled": True,
-        "max_referrers_pages": 20,
-        "max_referrers_per_page": 100,
-        "max_manifest_bytes": 1048576,
-        "max_blob_bytes": 16777216,
-        "max_total_blob_bytes_per_artifact": 67108864,
-        "max_evidence_per_artifact": 50,
-        "verifier_timeout_seconds": 30,
-        "harbor_registry": {
-            "registry_base_url": "http://harbor.example:5080",
-            "registry_origin": "http://harbor.example:5080",
-            "allow_http": True,
-            "auth": {"type": "none"},
-        },
+def evidence_harbor_registry(origin: str = "http://harbor.example:5080") -> dict:
+    return {
+        "registry_base_url": origin,
+        "registry_origin": origin,
+        "allow_http": True,
+        "auth": {"type": "none"},
     }
-    return merged
 
 
 # ---------------------------------------------------------------------------

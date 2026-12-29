@@ -347,7 +347,7 @@ class ApplicationIdentityTests(unittest.TestCase):
 
     def test_ce_app_migration(self):
         sql_001 = Path(database.__file__).resolve().parent.parent / "migrations"
-        sql_001 = (sql_001 / "001_crl_core_baseline.sql").read_text("utf-8")
+        sql_001 = (sql_001 / "001_crl_core_baseline_v2.sql").read_text("utf-8")
         conn = sqlite3.connect(":memory:")
         conn.row_factory = sqlite3.Row
         try:
@@ -355,7 +355,7 @@ class ApplicationIdentityTests(unittest.TestCase):
             database._ensure_migrations_table(conn)
             conn.execute(
                 "INSERT INTO schema_migrations (version, name, checksum, "
-                "applied_at) VALUES (1, '001_crl_core_baseline', ?, ?)",
+                "applied_at) VALUES (1, '001_crl_core_baseline_v2', ?, ?)",
                 (database._migration_checksum(sql_001),
                  "2026-01-01T00:00:00+00:00"))
             _seed_operation(conn, "op-legacy")

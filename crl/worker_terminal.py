@@ -175,8 +175,6 @@ def persist_terminal_handler_records(
                 verified_at=record.get("verified_at"),
             )
 
-    # Slice 6: signature record from sign-evidence handler.
-    # Retired at the top of the function; no signature record may be written.
 
 def persist_source_link_result(
     conn: Any, claimed: dict[str, Any], result: dict[str, Any],

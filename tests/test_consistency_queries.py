@@ -51,13 +51,6 @@ _REQUIRED_COLUMNS: dict[str, set[str]] = {
         "trust_anchor_digest", "status",
         "verified_at", "error_code", "error_message", "details_json",
     },
-    "operation_signature_records": {
-        "id", "operation_id", "artifact_id", "repository_uri",
-        "digest_hex", "signer_id", "signer_url_origin",
-        "evidence_set_sha256", "evidence_manifest_sha256", "request_sha256",
-        "status", "signed_at", "verifier_record_id", "error_code",
-        "error_message", "response_summary_json", "created_at", "updated_at",
-    },
     "operation_events": {
         "id", "operation_id", "sequence", "event_type", "status",
         "message", "details_json", "created_at",
@@ -72,9 +65,6 @@ _REQUIRED_COLUMNS: dict[str, set[str]] = {
 
 _ABSENT_COLUMNS: dict[str, set[str]] = {
     "verification_records": {"created_at", "evidence_record_id"},
-    "operation_signature_records": {
-        "predicate_type", "signature_algorithm", "key_id",
-    },
 }
 
 

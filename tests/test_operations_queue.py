@@ -182,7 +182,7 @@ class SharedInactiveCreationGateTests(unittest.TestCase):
     """CE-SHARED-GATE-*: the queue creation boundary enforces inactive."""
 
     NOW = NOW
-    SOURCE_URI = "http://gitea.example/acme/app.git"
+    SOURCE_URI = "http://gitea.example/acme/app"
     COMMIT_SHA = "a" * 40
     SELECTION_REQUEST = {
         "schema": "crl-repository-selection-sync-v1",
@@ -414,6 +414,13 @@ class SharedInactiveCreationGateTests(unittest.TestCase):
                 "INSERT INTO source_revisions (id, repository_id, commit_sha) "
                 "VALUES ('rev-1', 'repo-src', ?)", (self.COMMIT_SHA,))
             conn.commit()
+        with self.assertRaisesRegex(ValueError, "repository not in sync gitea targets"):
+            self._create("scan-source", {
+                "kind": "sourceRevision", "revisionId": "rev-1",
+                "repositoryUri": self.SOURCE_URI, "commitSha": self.COMMIT_SHA,
+            }, "wrong-origin", ops_config={"sync_applications": [{
+                "gitea_repositories": [{"repository_uri": "https://other.example/acme/app"}],
+            }]})
         created = self._create(
             "scan-source",
             {
@@ -424,7 +431,7 @@ class SharedInactiveCreationGateTests(unittest.TestCase):
             },
             "source-1",
             ops_config={"sync_applications": [{
-                "gitea_repositories": [{"owner": "acme", "repository": "app"}],
+                "gitea_repositories": [{"repository_uri": self.SOURCE_URI}],
             }]})
         self.assertTrue(created["created"])
 

@@ -279,8 +279,7 @@ def _attestation_gap(
 
     The current projection is bound to the current Artifact subject, the
     current setDigest v1, the current precise basis and the readable
-    signed_manifest_objects row.  Legacy operation_signature_records history
-    is never used to derive the current status.
+    signed_manifest_objects row.
     """
     from .per_evidence_verification import (
         crl_observation_attestation_projection,

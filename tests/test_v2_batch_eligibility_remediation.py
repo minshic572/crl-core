@@ -194,36 +194,12 @@ _READ_ONLY_CONSUMER_MODULES = (
 
 # Derived attributes each module references on a config receiver.
 EXPECTED_CONFIG_CONSUMER_ATTRS_BY_MODULE: dict[str, tuple[str, ...]] = {
-    "adapters/assembly.py": (
-        "evidence_harbor_registry",
-        "gitea_origin",
-        "harbor_origin",
-        "ops_gitea_dispatch_enabled",
-        "sync_gitea_targets",
-        "sync_harbor_targets",
-    ),
-    "adapters/oci_factory.py": (
-        "evidence_allow_cosign_legacy_fallback",
-        "evidence_harbor_registry",
-        "evidence_max_blob_bytes",
-        "evidence_max_evidence_per_artifact",
-        "evidence_max_manifest_bytes",
-        "evidence_max_referrers_pages",
-        "evidence_max_referrers_per_page",
-        "evidence_max_total_blob_bytes_per_artifact",
-        "request_timeout_seconds",
-        "resolve_oci_credentials",
-        "sync_max_attempts",
-        "sync_retry_base_seconds",
-        "sync_retry_max_seconds",
-    ),
     "api.py": (
         "data_dir",
         "db_path",
         "listen_host",
         "listen_port",
         "objects_dir",
-        "sync_interval_seconds",
     ),
     "api_operations.py": (
         "admin_token",
@@ -280,14 +256,6 @@ EXPECTED_CONFIG_CONSUMER_ATTRS_BY_MODULE: dict[str, tuple[str, ...]] = {
         "expected_signer_id",
         "expected_trust_anchor_digest",
     ),
-    "evidence.py": (
-        "db_path",
-        "evidence_enabled",
-        "evidence_harbor_registry",
-        "legacy_evidence_repository_count",
-        "max_object_bytes",
-        "objects_dir",
-    ),
     "evidence_discovery.py": (
         "db_path",
         "evidence_allow_cosign_legacy_fallback",
@@ -303,9 +271,6 @@ EXPECTED_CONFIG_CONSUMER_ATTRS_BY_MODULE: dict[str, tuple[str, ...]] = {
         "harbor_origin",
         "trusted_vendors",
     ),
-    "evidence_target_source.py": (
-        "evidence_harbor_registry",
-    ),
     "operation_eligibility.py": (
         "local_registry_origin_for_repository",
         "ops_allow_tool_operations",
@@ -316,29 +281,6 @@ EXPECTED_CONFIG_CONSUMER_ATTRS_BY_MODULE: dict[str, tuple[str, ...]] = {
         "trusted_upstreams",
         "trusted_vendors",
     ),
-    "sync.py": (
-        "db_path",
-        "gitea_base_url",
-        "gitea_read_token",
-        "harbor_base_url",
-        "harbor_inventory_enabled",
-        "harbor_inventory_max_projects",
-        "harbor_inventory_max_repositories_per_project",
-        "harbor_origin",
-        "harbor_password",
-        "harbor_username",
-        "legacy_harbor_repository_count",
-        "request_timeout_seconds",
-        "sync_gitea_targets",
-        "sync_harbor_targets",
-        "sync_lock_path",
-        "sync_max_attempts",
-        "sync_max_pages",
-        "sync_max_response_bytes",
-        "sync_page_size",
-        "sync_retry_base_seconds",
-        "sync_retry_max_seconds",
-    ),
     "vendor_background.py": (
         "trusted_vendors",
         "trusted_vendors_config_sha256",
@@ -346,7 +288,6 @@ EXPECTED_CONFIG_CONSUMER_ATTRS_BY_MODULE: dict[str, tuple[str, ...]] = {
     "worker.py": (
         "data_dir",
         "db_path",
-        "evidence_harbor_registry",
         "evidence_max_manifest_bytes",
         "evidence_vendor_cosign_timeout_seconds",
         "evidence_vendor_registry_authority",
@@ -357,7 +298,6 @@ EXPECTED_CONFIG_CONSUMER_ATTRS_BY_MODULE: dict[str, tuple[str, ...]] = {
         "expected_trust_anchor_digest",
         "gitea_base_url",
         "gitea_dispatch_token",
-        "gitea_origin",
         "harbor_base_url",
         "harbor_origin",
         "harbor_password",
@@ -390,7 +330,6 @@ EXPECTED_CONFIG_CONSUMER_ATTRS_BY_MODULE: dict[str, tuple[str, ...]] = {
         "ops_worker_id",
         "raw_document",
         "request_timeout_seconds",
-        "resolve_oci_credentials",
         "scope_document",
         "signer_token",
         "signer_url",
@@ -408,17 +347,7 @@ EXPECTED_CONFIG_CONSUMER_ATTRS_BY_MODULE: dict[str, tuple[str, ...]] = {
 
 # Functions/methods that receive config (parameter or ``self._config``).
 EXPECTED_CONFIG_RECEIVER_FUNCTIONS_BY_MODULE: dict[str, tuple[str, ...]] = {
-    "adapters/assembly.py": (
-        "build_compat_registry",
-        "build_gitea_descriptor",
-        "build_harbor_descriptor",
-        "build_oci_descriptor",
-    ),
-    "adapters/oci_factory.py": (
-        "build_oci_evidence_adapter",
-    ),
     "api.py": (
-        "_run_background_sync_loop",
         "create_server",
     ),
     "api_operations.py": (
@@ -472,16 +401,6 @@ EXPECTED_CONFIG_RECEIVER_FUNCTIONS_BY_MODULE: dict[str, tuple[str, ...]] = {
         "missing_config_facade_attrs",
         "require_config_facade",
     ),
-    "evidence.py": (
-        "_build_engine",
-        "_discover_artifact",
-        "_find_target_artifacts",
-        "_make_oci_adapter_resolver",
-        "_managed_target_source",
-        "_revalidate_target_scope",
-        "_subject_to_target_dict",
-        "run_programmatic_evidence_discovery",
-    ),
     "evidence_discovery.py": (
         "__init__",
         "_full_discovery",
@@ -490,10 +409,6 @@ EXPECTED_CONFIG_RECEIVER_FUNCTIONS_BY_MODULE: dict[str, tuple[str, ...]] = {
         "_recheck",
         "discover",
         "production_vendor_tool_factory",
-    ),
-    "evidence_target_source.py": (
-        "__init__",
-        "_build_subject",
     ),
     "operation_eligibility.py": (
         "_attest_crl_observation",
@@ -506,15 +421,6 @@ EXPECTED_CONFIG_RECEIVER_FUNCTIONS_BY_MODULE: dict[str, tuple[str, ...]] = {
         "_verify_artifact",
         "_verify_upstream",
         "compute_artifact_eligibility",
-    ),
-    "sync.py": (
-        "_build_gitea_sync_registry",
-        "_build_harbor_sync_registry",
-        "_build_sync_harbor_targets",
-        "_sync_gitea_target",
-        "_sync_harbor_inventory",
-        "_sync_harbor_target",
-        "run_programmatic_sync",
     ),
     "vendor_background.py": (
         "current_valid_keys",
@@ -563,9 +469,6 @@ EXPECTED_CONFIG_RECEIVER_FUNCTIONS_BY_MODULE: dict[str, tuple[str, ...]] = {
 # names.  Each entry is ``"<enclosing function>:<form>"``.  Any change (a new
 # form, a new location, a removed entry) fails the gate closed.
 EXPECTED_UNDECIDABLE_CONFIG_ACCESSES_BY_MODULE: dict[str, tuple[str, ...]] = {
-    "api.py": (
-        "main:container(config)",
-    ),
     "artifact_evidence_batch_coordinator.py": (
         "_diagnostic_secret_values:getattr(config,<non-literal>)",
     ),
@@ -576,13 +479,6 @@ EXPECTED_UNDECIDABLE_CONFIG_ACCESSES_BY_MODULE: dict[str, tuple[str, ...]] = {
 # callee's own parameter names may differ, so this is the compensation that
 # makes a new cross-module config flow fail closed.
 EXPECTED_CROSS_MODULE_CONFIG_PASSES_BY_MODULE: dict[str, tuple[str, ...]] = {
-    "adapters/oci_factory.py": (
-        "build_oci_evidence_adapter->build_oci_descriptor",
-    ),
-    "api.py": (
-        "_run_background_sync_loop->run_programmatic_evidence_discovery",
-        "_run_background_sync_loop->run_programmatic_sync",
-    ),
     "artifact_evidence_batch_coordinator.py": (
         "_materialize_item->compute_artifact_eligibility",
         "_plan_for_batch->compute_batch_plan",
@@ -595,22 +491,11 @@ EXPECTED_CROSS_MODULE_CONFIG_PASSES_BY_MODULE: dict[str, tuple[str, ...]] = {
     "artifact_evidence_batch_planner.py": (
         "compute_batch_plan->compute_artifact_eligibility",
     ),
-    "evidence.py": (
-        "_build_engine->EvidenceDiscoveryEngine",
-        "_managed_target_source->ManagedHarborEvidenceTargetSource",
-        "_resolve->build_oci_evidence_adapter",
-    ),
     "evidence_discovery.py": (
         "_full_discovery->run_vendor_verification",
     ),
     "operation_eligibility.py": (
         "compute_artifact_eligibility->expected_basis_from_config",
-    ),
-    "sync.py": (
-        "_build_gitea_sync_registry->build_compat_registry",
-        "_build_gitea_sync_registry->build_gitea_descriptor",
-        "_build_harbor_sync_registry->build_compat_registry",
-        "_build_harbor_sync_registry->build_harbor_descriptor",
     ),
     "worker.py": (
         "__init__->require_config_facade",
@@ -670,7 +555,6 @@ EXPECTED_READ_ONLY_FACADE_ATTRS = frozenset({
     "ops_enabled",
     "ops_refresh_crl_evidence_gate_open",
     "ops_signing_enabled",
-    "sync_interval_seconds",
     "trusted_upstream_options_for_repository",
     "trusted_upstreams",
     "trusted_vendors",

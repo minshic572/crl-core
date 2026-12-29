@@ -1,6 +1,6 @@
 """Provider-neutral Evidence Discovery Engine — P1-D (design §7.2).
 
-Extracted from ``crl.evidence`` (Slice 4 / Phase G6): the engine consumes an
+The engine consumes an
 authorized :class:`~crl.adapters.contracts.AuthorizedArtifactSubject` (from an
 :class:`~crl.adapters.contracts.EvidenceTargetSource`) and a bound
 :class:`~crl.adapters.contracts.AttestationSourceAdapter` (resolved by
@@ -14,7 +14,7 @@ config implementation or ``harbor_*`` tables.  It never constructs an
 transport attributes or Provider response JSON — it only calls the public
 :meth:`discover` / :meth:`discover_legacy_fallback` / :meth:`fetch_object`
 methods.  The OCI transport/factory lives in
-:mod:`crl.adapters.oci_factory` (assembly layer).
+:mod:`crl.adapters.oci_v2_factory` (assembly layer).
 
 Security invariants preserved (Phase G6-R1):
 
@@ -30,9 +30,6 @@ Security invariants preserved (Phase G6-R1):
   ``not_found``;
 - all Base URL, Origin, repository binding, credential selector, redirect,
   realm, timeout, page, object and total-size bounds stay server-fixed.
-
-``crl.evidence`` remains the CLI/programmatic compatibility assembly surface
-and delegates here.
 """
 
 from __future__ import annotations
@@ -69,7 +66,7 @@ from .shared import stable_id, utcnow
 # ---------------------------------------------------------------------------
 
 def acquire_evidence_lock(lock_path: str) -> int | None:
-    """Non-blocking exclusive file lock (moved from crl.evidence)."""
+    """Non-blocking exclusive file lock."""
     import os
     fd = os.open(lock_path, os.O_CREAT | os.O_RDWR)
     try:
@@ -217,7 +214,7 @@ class EvidenceDiscoveryEngine:
 
         Re-validates the subject against the SAME EvidenceTargetSource
         contract before any network work; returns a sanitized JSON summary
-        dict (same shape as the legacy ``crl.evidence._discover_artifact``).
+        dict.
         """
         if not isinstance(subject, AuthorizedArtifactSubject):
             raise TypeError(

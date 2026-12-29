@@ -1,32 +1,12 @@
-"""Shared pure trusted-upstream validation and local registry-origin resolution.
-
-This module is the single implementation source for:
-
-- the per-entry trusted-upstream validation / normalization used by both the
-  legacy (v1) top-level ``trusted_upstreams`` section and the v2
-  ``operations.trusted_upstreams`` block.  Callers parameterize it with the
-  allowed raw field set and a raw-key -> internal-key rename map (v1 is the
-  identity map; v2 renames the original ``auth_realm_origin`` to the internal
-  ``token_realm_origin`` consumed by the Worker/transport);
-- the local OCI adapter registry-origin resolver (U1) used to derive the
-  zero-authorization default repository suggestion and the server-derived
-  ``declaration_method``.
-
-The module is pure: no I/O, no environment, no side effects.  Validation
-failures are raised through the caller-supplied ``error`` factory so v1 keeps
-raising ``ConfigError`` and v2 keeps raising ``ConfigV2Error`` with the same
-messages.
-"""
-
+"""Registry-level trusted upstream validation and local origin resolution."""
 from __future__ import annotations
 
 import hashlib
 import json
 import re
-from typing import Any, Callable, Iterable, Mapping
+from typing import Any, Callable, Iterable
 from urllib.parse import urlsplit
 
-from .shared import UpstreamRepositoryPathError, validate_upstream_repository_path
 
 ErrorFactory = Callable[[str], ValueError]
 
@@ -38,17 +18,6 @@ _UPSTREAM_ID_RE = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
 _SECRET_KEY_PATTERNS = frozenset({
     "token", "password", "secret", "authorization", "cookie",
     "bearer_token", "access_token",
-})
-
-_TRUSTED_UPSTREAM_KNOWN_KEYS_V1 = frozenset({
-    "id",
-    "registry",
-    "allow_http",
-    "repository",
-    "allowed_target_repositories",
-    "require_digest_match",
-    "token_realm_origin",
-    "repository_inference",
 })
 
 _PUBLIC_UPSTREAM_KEY_NAMES = (
@@ -179,76 +148,6 @@ def validate_token_realm_origin(
     return origin
 
 
-def _normalize_oci_target_uri(
-    value: str, field_path: str, error: ErrorFactory,
-) -> str:
-    """Validate a canonical ``oci://<authority>/<project>/<repository>`` URI."""
-    if not isinstance(value, str):
-        raise error(f"{field_path} must be a string")
-    stripped = value.strip()
-    if not stripped:
-        raise error(f"{field_path} must not be empty")
-    if any(ord(ch) < 0x20 for ch in stripped):
-        raise error(f"{field_path} contains control characters")
-    if len(stripped) > 1024:
-        raise error(f"{field_path} exceeds maximum length of 1024")
-    try:
-        parsed = urlsplit(stripped)
-    except ValueError:
-        raise error(f"{field_path} is not a valid URI")
-    if parsed.scheme != "oci":
-        raise error(f"{field_path} must use the oci:// scheme")
-    if parsed.username is not None or parsed.password is not None:
-        raise error(f"{field_path} must not contain userinfo")
-    if not parsed.hostname:
-        raise error(f"{field_path} must include a registry host")
-    if parsed.query or parsed.fragment:
-        raise error(f"{field_path} must not contain a query or fragment")
-    try:
-        if parsed.port is not None and (parsed.port < 1 or parsed.port > 65535):
-            raise error(f"{field_path} port out of range: {parsed.port}")
-    except ValueError:
-        raise error(f"{field_path} has an invalid port")
-    path = parsed.path
-    if not path.startswith("/") or "//" in path:
-        raise error(f"{field_path} has an invalid path")
-    segments = [seg for seg in path.split("/") if seg != ""]
-    if len(segments) < 2:
-        raise error(f"{field_path} must include a project and repository path")
-    for seg in segments:
-        if seg in (".", ".."):
-            raise error(f"{field_path} must not contain '.' or '..' segments")
-        if not seg.islower() or not all(ch.isalnum() or ch in "._-" for ch in seg):
-            raise error(
-                f"{field_path}: each path segment must be lowercase and "
-                f"DNS-safe"
-            )
-    return f"oci://{parsed.netloc}/{path.lstrip('/')}"
-
-
-def _oci_uri_belongs_to_harbor_origin(uri: str, harbor_origin: str) -> bool:
-    """True when a canonical ``oci://`` URI belongs to the fixed Harbor origin."""
-    try:
-        parsed_uri = urlsplit(uri)
-        parsed_origin = urlsplit(harbor_origin)
-    except ValueError:
-        return False
-    if parsed_uri.scheme != "oci":
-        return False
-    if parsed_origin.scheme not in ("http", "https"):
-        return False
-    if parsed_uri.hostname is None or parsed_origin.hostname is None:
-        return False
-
-    uri_authority = parsed_uri.hostname
-    if parsed_uri.port is not None:
-        uri_authority = f"{uri_authority}:{parsed_uri.port}"
-    origin_authority = parsed_origin.hostname
-    if parsed_origin.port is not None:
-        origin_authority = f"{origin_authority}:{parsed_origin.port}"
-    return uri_authority == origin_authority
-
-
 def _upstream_config_sha256(
     *,
     id: str,
@@ -277,26 +176,11 @@ def _upstream_config_sha256(
 def validate_trusted_upstreams(
     raw_entries: Any,
     *,
-    allowed_keys: Iterable[str],
-    rename_map: Mapping[str, str],
-    realm_key: str,
-    allow_fixed: bool,
-    allow_targets: bool,
-    harbor_origin: str | None,
     field_prefix: str,
     error: ErrorFactory,
     max_entries: int = 100,
 ) -> list[dict[str, Any]]:
-    """Validate and normalize a trusted-upstream entry list.
-
-    The caller controls the raw field set (``allowed_keys``), the
-    raw -> internal key rename (``rename_map``) and whether the v1 fixed mode
-    and per-repository narrowing list are accepted.  The normalized internal
-    entry always carries ``token_realm_origin``, ``mode``, ``repository``,
-    ``allowed_target_repositories`` and ``upstream_config_sha256`` in the
-    exact v1 shape, so Worker/transport read points and v1 parity are
-    preserved.
-    """
+    realm_key = "auth_realm_origin"
     if raw_entries is None:
         return []
     if not isinstance(raw_entries, list):
@@ -304,7 +188,7 @@ def validate_trusted_upstreams(
     if len(raw_entries) > max_entries:
         raise error(f"'{field_prefix}' must not exceed {max_entries} entries")
 
-    allowed = frozenset(allowed_keys)
+    allowed = TRUSTED_UPSTREAM_KNOWN_KEYS_V2
     parsed_entries: list[dict[str, Any]] = []
     seen_ids: set[str] = set()
 
@@ -355,7 +239,6 @@ def validate_trusted_upstreams(
             )
         else:
             token_realm_origin = None
-        realm_internal_key = rename_map.get(realm_key, realm_key)
 
         require_digest_match_raw = entry.get("require_digest_match", True)
         if not isinstance(require_digest_match_raw, bool):
@@ -369,32 +252,8 @@ def validate_trusted_upstreams(
                 f"require_digest_match=true"
             )
 
-        repository_raw = entry.get("repository") if allow_fixed else None
-        if allow_fixed:
-            if "repository" in entry and repository_raw is not None:
-                if not isinstance(repository_raw, str):
-                    raise error(
-                        f"{field_prefix}[{i}].repository must be a string, "
-                        f"got {type(repository_raw).__name__}"
-                    )
-                if not repository_raw.strip():
-                    raise error(
-                        f"{field_prefix}[{i}].repository must not be blank "
-                        f"when present"
-                    )
-        if repository_raw is not None and repository_raw:
-            mode = "fixed"
-            try:
-                repository = validate_upstream_repository_path(
-                    repository_raw, configured_registry=registry,
-                )
-            except UpstreamRepositoryPathError as exc:
-                raise error(
-                    f"{field_prefix}[{i}].repository: {exc}") from None
-        else:
-            mode = "user-declared"
-            repository = None
-
+        mode = "user-declared"
+        repository = None
         inference_raw = entry.get("repository_inference")
         if inference_raw is not None:
             if not isinstance(inference_raw, dict):
@@ -414,56 +273,8 @@ def validate_trusted_upstreams(
                     f"{field_prefix}[{i}].repository_inference.mode must "
                     f"be 'strip-harbor-project'"
                 )
-            if mode == "fixed":
-                raise error(
-                    f"{field_prefix}[{i}]: fixed upstream entries must "
-                    f"not set repository_inference"
-                )
-            repository_inference_mode = "strip-harbor-project"
-        else:
-            repository_inference_mode = (
-                "none" if mode == "fixed" else "strip-harbor-project"
-            )
-
+        repository_inference_mode = "strip-harbor-project"
         targets: list[str] = []
-        if allow_targets:
-            targets_raw = entry.get("allowed_target_repositories", [])
-            if not isinstance(targets_raw, list):
-                raise error(
-                    f"{field_prefix}[{i}].allowed_target_repositories "
-                    f"must be a list"
-                )
-            if mode == "fixed" and not targets_raw:
-                raise error(
-                    f"{field_prefix}[{i}].allowed_target_repositories "
-                    f"must not be empty in fixed mode"
-                )
-            if len(targets_raw) > max_entries:
-                raise error(
-                    f"{field_prefix}[{i}].allowed_target_repositories "
-                    f"must not exceed {max_entries} entries"
-                )
-            seen_targets: set[str] = set()
-            for j, target in enumerate(targets_raw):
-                norm = _normalize_oci_target_uri(
-                    target,
-                    f"{field_prefix}[{i}].allowed_target_repositories[{j}]",
-                    error,
-                )
-                if harbor_origin is None or not _oci_uri_belongs_to_harbor_origin(
-                        norm, harbor_origin):
-                    raise error(
-                        f"{field_prefix}[{i}].allowed_target_repositories[{j}] "
-                        f"'{norm}' is not a canonical repository under the "
-                        f"fixed Harbor origin"
-                    )
-                if norm in seen_targets:
-                    raise error(
-                        f"{field_prefix}[{i}].allowed_target_repositories[{j}] "
-                        f"duplicates '{norm}'"
-                    )
-                seen_targets.add(norm)
-                targets.append(norm)
 
         for key in ("id", "registry", "repository"):
             val = entry.get(key, "")
@@ -495,7 +306,7 @@ def validate_trusted_upstreams(
             "repository": repository,
             "allowed_target_repositories": targets,
             "require_digest_match": True,
-            realm_internal_key: token_realm_origin,
+            "token_realm_origin": token_realm_origin,
             "repository_inference_mode": repository_inference_mode,
             "upstream_config_sha256": upstream_config_sha256,
         })
@@ -560,20 +371,4 @@ def resolve_local_registry_origin(
     }
     if len(origins) == 1:
         return next(iter(origins))
-    return None
-
-
-def resolve_fixed_harbor_origin(
-    repository_uri: str, harbor_origin: str | None,
-) -> str | None:
-    """v1-equivalent resolver: return *harbor_origin* on an exact authority
-    match, else ``None`` (byte-for-byte equivalent to the legacy direct
-    ``infer_upstream_repository_default`` authority gate)."""
-    if not harbor_origin:
-        return None
-    authority = _canonical_repository_authority(repository_uri)
-    if authority is None:
-        return None
-    if origin_authority(harbor_origin) == authority:
-        return harbor_origin
     return None

@@ -26,7 +26,6 @@ from crl.configured_oci_targets import (
 from crl.operations.queue import create_operation
 from crl.project_scope import repository_is_in_scope
 from crl.shared import stable_id
-from crl.sync import _DYNAMIC_TARGET_PREFIX
 
 _GENERIC_URI = "oci://ghcr.io/acme/widget"
 _P = "oci://registry.example.com/p/app"
@@ -190,21 +189,6 @@ class SingleAuthorityTests(unittest.TestCase):
             self.assertTrue(result["created"])
         finally:
             conn.close()
-
-    def test_dynamic_target_derives_from_scope(self) -> None:
-        conn = _conn()
-        try:
-            op = _seed_operation(conn)
-            _seed_scope(conn, _GENERIC_URI, op_id=op)
-            from crl.project_scope import list_dynamic_harbor_targets
-            targets = list_dynamic_harbor_targets(conn)
-            self.assertEqual(len(targets), 1)
-            self.assertEqual(targets[0]["repository_uri"], _GENERIC_URI)
-            self.assertTrue(
-                targets[0]["target_key"].startswith(_DYNAMIC_TARGET_PREFIX))
-        finally:
-            conn.close()
-
 
 _APP_DEFAULT_FINGERPRINT = (
     "382838b81ca13361d3aa759e35b60c4dde1852fd2923a1f625bd3cb95f2f7031")

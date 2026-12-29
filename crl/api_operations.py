@@ -6,7 +6,6 @@ import time
 from typing import Any
 
 from . import database
-from .api_config import _V2ReadOnlyConfig
 from .api_management import _create_management_operation_api
 from .api_validation import (
     _HttpError,
@@ -159,8 +158,6 @@ def _create_operation(self, body: bool) -> None:  # type: ignore[no-untyped-def]
     # Validate admin token.
     _ops_check_admin_token(self)
 
-    is_v2 = isinstance(self.config, _V2ReadOnlyConfig)
-
     # Validate Content-Type.
     content_type = self.headers.get("Content-Type", "")
     if "application/json" not in content_type:
@@ -217,13 +214,7 @@ def _create_operation(self, body: bool) -> None:  # type: ignore[no-untyped-def]
         deadline_at = _enqueue_deadline(accepted_at)
         _require_enqueue_time(deadline_at)
 
-    # Management Operations are v2-only and never consult the Tier 2
-    # allow-list.  v1 rejects them with the stable version gate after the
-    # Admin Token and before replay or any mutable validation.
     if operation_type in MANAGEMENT_OPERATION_TYPES:
-        if not is_v2:
-            raise _HttpError(503, ERR_OPERATIONS_DISABLED,
-                             "Operations are disabled in local config")
         _create_management_operation_api(self, body_obj, body)
         return
 

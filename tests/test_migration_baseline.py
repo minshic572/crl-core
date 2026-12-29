@@ -29,7 +29,7 @@ class BaselineMigrationTests(unittest.TestCase):
             applied = database.migrate(conn)
             self.assertEqual(
                 applied,
-                ["001_crl_core_baseline", "002_application_identity",
+                ["001_crl_core_baseline_v2", "002_application_identity",
                  "003_scope_repository_status",
                  "004_operations_management",
                  "005_per_evidence_verification"])
@@ -39,6 +39,8 @@ class BaselineMigrationTests(unittest.TestCase):
                     "SELECT name FROM sqlite_master WHERE type = 'table'"
                 ).fetchall()
             }
+            self.assertNotIn("operation_signature_records", tables)
+            self.assertEqual(database.migrate(conn), [])
             for required in (
                 "scope_repositories",
                 "observed_repositories",
@@ -90,6 +92,18 @@ class BaselineMigrationTests(unittest.TestCase):
         finally:
             conn.close()
 
+    def test_pre_d5_database_is_refused_without_changes(self) -> None:
+        conn = _memory_conn()
+        self.addCleanup(conn.close)
+        database.migrate(conn)
+        conn.execute("UPDATE schema_migrations SET name = '001_crl_core_baseline' "
+                     "WHERE version = 1")
+        conn.commit()
+        before = list(conn.iterdump())
+        with self.assertRaisesRegex(MigrationError, "different CRL lineage"):
+            database.migrate(conn)
+        self.assertEqual(list(conn.iterdump()), before)
+
     def test_foreign_lineage_is_refused(self) -> None:
         conn = _memory_conn()
         try:
@@ -111,7 +125,7 @@ class BaselineMigrationTests(unittest.TestCase):
             database.migrate(conn)
             conn.execute(
                 "UPDATE schema_migrations SET checksum = 'tampered' "
-                "WHERE name = '001_crl_core_baseline'"
+                "WHERE name = '001_crl_core_baseline_v2'"
             )
             conn.commit()
             with self.assertRaises(MigrationError):
@@ -157,7 +171,7 @@ class BaselineMigrationTests(unittest.TestCase):
             self.assertEqual(
                 [row["name"] for row in conn.execute(
                     "SELECT name FROM schema_migrations ORDER BY version")],
-                ["001_crl_core_baseline", "002_application_identity"])
+                ["001_crl_core_baseline_v2", "002_application_identity"])
             columns = {
                 row["name"] for row in conn.execute(
                     "PRAGMA table_info(scope_repositories)")}
@@ -205,7 +219,7 @@ class BaselineMigrationTests(unittest.TestCase):
             self.assertEqual(
                 [row["name"] for row in conn.execute(
                     "SELECT name FROM schema_migrations ORDER BY version")],
-                ["001_crl_core_baseline", "002_application_identity",
+                ["001_crl_core_baseline_v2", "002_application_identity",
                  "003_scope_repository_status"])
             self.assertEqual(conn.execute(
                 "SELECT id FROM operations").fetchone()["id"], "op-keep")
@@ -368,7 +382,7 @@ class BaselineMigrationTests(unittest.TestCase):
             self.assertEqual(
                 [row["name"] for row in conn.execute(
                     "SELECT name FROM schema_migrations ORDER BY version")],
-                ["001_crl_core_baseline", "002_application_identity",
+                ["001_crl_core_baseline_v2", "002_application_identity",
                  "003_scope_repository_status",
                  "004_operations_management"])
             self.assertEqual(conn.execute(

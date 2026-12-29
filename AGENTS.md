@@ -38,14 +38,10 @@ crl-core 是 CyberResilienceLaboratory（CRL）的**最小核心**实现：多�
 
 ## 目标与入口
 
-- 配置主路径是 v2（`config_version: 2`，Tier 2 补全由顶层 `operations` 块声明，默认全关）；
-  v1 兼容路径保留且语义不变。
-- 入口沿用 `python -m crl.api` / `python -m crl.worker` 命名；另有 `crl.sync`。
-- **选择台并入 8090**：原独立 8081 服务端渲染选择台现由 `python -m crl.api` 在 `/scope`
-  前缀下提供；独立 8081 监听入口退役。`python -m crl.scope_config_operator` 仅保留为
-  不监听、不 bind 的兼容桩（非零退出并提示已并入 8090）。8090 单一监听同时提供既有
-  `/api/v1/*` 面与 `/scope` 模块。
-- 保留 B9 的 v1 配置加载器与 CLI（`crl.config`）；选择台不再有独立监听配置面。
+- 唯一配置格式为 v2（`config_version: 2`）。拒绝无版本、混合配置及其他版本，禁止回退到 v1。
+  Tier 2 补全由顶层 `operations` 声明，默认全关。
+- 运行入口为 `python -m crl.api` 和 `python -m crl.worker`。同步和证据发现由 Worker 执行，独立同步 CLI 和旧定时同步已退役。保留源码轮询与 Scope 内 OCI 周期刷新。
+- 8090 单一监听提供 `/api/v1/*` 和 `/scope`，移除独立 8081 启动桩。HTTP 版本独立于配置版本。
 - crl-core **不携带** `crl.legacy_config_report`：该工具用于从归档 A 遗留配置/数据库迁移
   的报告，而 crl-core 明确拒绝 A lineage，故在 crl-core 无对象；B9 的"保留"由 A 归档满足。
 

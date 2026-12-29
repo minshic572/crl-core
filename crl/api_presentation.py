@@ -11,7 +11,6 @@ import sqlite3
 from typing import Any
 from urllib.parse import urlsplit
 
-from . import policy as policy_mod
 from .provenance import summarize_provenance
 
 
@@ -856,20 +855,3 @@ def _aeb_step(step: Any) -> dict[str, Any]:
         "finishedAt": step["finished_at"],
         "links": links,
     }
-
-
-def _fail_closed_decision(
-    facts: dict[str, Any],
-    evaluated_at: str,
-    violation: dict[str, str],
-) -> dict[str, Any]:
-    """Build a fail-closed ``unknown`` decision carrying a stable violation.
-
-    Used for ``source=unconfigured`` artifacts (unconfigured Project / broken
-    stored configuration).  The decision shape and the Phase F Verification
-    Gate are computed by the production Policy Engine
-    (:func:`policy_mod.fail_closed_decision`), so a rejected latest
-    verification stays ``deny`` and an ``execution_error`` stays ``unknown``
-    — the configuration violation is appended without replacing the gate.
-    """
-    return policy_mod.fail_closed_decision(facts, evaluated_at, violation)

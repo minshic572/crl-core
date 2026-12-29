@@ -4,7 +4,7 @@ External-Origin Phase 4 — fixed-policy verification query isolation.
 After Migration 020 a vendor-signature verification row must never be treated
 as a standard Trust-Policy (fixed-policy) Verifier result.  This locks the
 regression touch points named in docs/design/trusted-vendor-offline-signature-
-verification.md §8.3: API/Policy queries latest fixed-policy only, and the
+verification.md §8.3: API queries latest fixed-policy only, and the
 eligibility verification gap ignores vendor rows.
 """
 
@@ -18,7 +18,6 @@ from crl.operation_eligibility import (
     GAP_VERIFIED,
     _verification_gap,
 )
-from crl.policy import load_artifact_policy_facts
 
 
 def _seed_artifact(conn, artifact_id="art-x"):
@@ -68,22 +67,6 @@ class FixedPolicyIsolationTests(unittest.TestCase):
 
     def tearDown(self):
         self._conn.close()
-
-    def test_policy_facts_only_see_fixed_policy(self):
-        _insert_fixed_policy(self._conn, "fp-1", "art-x", "verified",
-                             "2026-01-01T00:00:00Z")
-        # A NEWER vendor execution_error row must not shadow or leak into the
-        # fixed-policy fact set.
-        _insert_vendor(self._conn, "vs-1", "art-x", "execution_error",
-                       "2026-01-02T00:00:00Z")
-        self._conn.commit()
-
-        facts = load_artifact_policy_facts(self._conn, "art-x")
-        self.assertIsNotNone(facts)
-        verifications = facts["verifications"]
-        self.assertEqual(len(verifications), 1)
-        self.assertEqual(verifications[0]["status"], "verified")
-        self.assertEqual(verifications[0]["trust_policy_digest"], "sha256:tp")
 
     def test_vendor_verified_never_injects_a_verified_gap(self):
         # fixed-policy rejected is the latest real standard result; a newer

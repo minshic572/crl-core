@@ -1,6 +1,6 @@
 """Production entry-point import closure (design §3.7.0 / §7).
 
-The closure is computed by pure static AST parsing from the five retained
+The closure is computed by pure static AST parsing from the four retained
 production entry points.  crl-core requires the closure to be exactly the
 A ∪ B set: zero unclassified modules, zero retired (C) modules.
 """
@@ -19,13 +19,10 @@ _CRL_ROOT = os.path.join(_REPO_ROOT, "crl")
 # crl-core carries four retained production entry points.  The legacy
 # ``crl.legacy_config_report`` module is NOT part of crl-core (user ruling):
 # it reports on migration from the archived A lineage, which crl-core
-# explicitly refuses; B9's "retain" is satisfied by the archived repo.  The
-# B9 v1 config loader/CLI (``crl.config``) remains.
+# explicitly refuses; B9's "retain" is satisfied by the archived repo.
 _ROOTS = (
     "crl.api",
     "crl.worker",
-    "crl.sync",
-    "crl.scope_config_operator",
     # Retained Source/CI collector-role production surfaces (Task B2).  The
     # container launcher that wires them is not part of the crl-core package,
     # so these are the package-level entry points of the GitHub/Gitea v2
@@ -39,23 +36,23 @@ _ROOTS = (
 # The design baseline classification (appendix D).  A = reused as-is,
 # B = transformed.  C modules must never appear in the crl-core closure.
 _A = frozenset("""
-crl crl.adapters.assembly crl.adapters.capabilities crl.adapters.contracts
-crl.adapters.gitea crl.adapters.harbor crl.adapters.oci_distribution
-crl.adapters.oci_factory crl.adapters.oci_realm_contract
+crl crl.adapters.capabilities crl.adapters.contracts
+crl.adapters.gitea crl.adapters.oci_distribution
+crl.adapters.oci_realm_contract
 crl.adapters.oci_v2_factory crl.adapters.registry
 crl.adapters.repository_inventory crl.adapters.v2_capability_matrix
 crl.collectors crl.collectors.gitea crl.collectors.gitea_client
 crl.collectors.harbor crl.collectors.harbor_client
 crl.collectors.harbor_inventory crl.collectors.oci_catalog_inventory
 crl.collectors.oci_named_resolve
-crl.config_v2_assembly crl.dsse_parser crl.evidence
+crl.config_v2_assembly crl.dsse_parser
 crl.evidence_level crl.http_transport crl.models crl.normalized_imports
 crl.object_store crl.oci_client crl.oci_manifest_resolution crl.oci_transport
 crl.operations.crl_observation_manifest crl.operations.dispatch_client
 crl.operations.scan_resolver
 crl.operations.signer_client crl.operations.tool_handlers
-crl.operations.upstream_verifier crl.origin_paths crl.per_evidence_verification crl.precise_source_links crl.policy
-crl.policy_validation crl.provenance crl.sbom_validator
+crl.operations.upstream_verifier crl.origin_paths crl.per_evidence_verification crl.precise_source_links crl.vendor_config crl.dispatch_config
+crl.provenance crl.sbom_validator
 crl.scope_config_inventory crl.scope_config_operator crl.scope_config_pages
 crl.scope_config_render crl.scope_config_session crl.shared crl.spki
 crl.sync_state crl.validation crl.vendor_background crl.vendor_verifier
@@ -74,11 +71,11 @@ crl.collectors.github_client crl.github_source_sync
 # Task A gap was that these modules were declared but never reached by the
 # closure, so they were silently dropped.  `crl.adapters` is the package.
 DECLARED_ADAPTER_MODULES: frozenset[str] = frozenset("""
-crl.adapters.assembly crl.adapters.capabilities
+crl.adapters.capabilities
 crl.adapters.contracts crl.adapters.registry
 crl.adapters.v2_capability_matrix crl.adapters.oci_realm_contract
-crl.adapters.oci_distribution crl.adapters.harbor crl.adapters.gitea
-crl.adapters.github crl.adapters.oci_factory crl.adapters.oci_v2_factory
+crl.adapters.oci_distribution crl.adapters.gitea
+crl.adapters.github crl.adapters.oci_v2_factory
 crl.adapters.gitea_v2_factory crl.adapters.github_v2_factory
 crl.adapters.repository_inventory
 """.split())
@@ -162,14 +159,16 @@ crl.api_management crl.api_presentation crl.api_read_handlers crl.api_validation
 crl.artifact_evidence_batch_planner crl.artifact_runtime crl.config
 crl.config_facade crl.config_v2 crl.configured_oci_targets crl.database
 crl.evidence_discovery
-crl.evidence_importer crl.evidence_target_source crl.imports crl.legacy_022_single_source
+crl.evidence_importer crl.imports crl.legacy_022_single_source
 crl.operation_eligibility crl.operations.queue
 crl.operations.trusted_build_result crl.project_scope
-crl.registry_presence crl.scope_repositories crl.sync crl.upstream_config
+crl.registry_presence crl.scope_repositories crl.upstream_config
 crl.worker crl.worker_management crl.worker_results crl.worker_runtime crl.worker_terminal
 """.split())
 
 _C = frozenset("""
+crl.adapters.assembly crl.adapters.harbor crl.adapters.oci_factory crl.evidence_target_source
+crl.scheduled_config crl.scheduled_sync crl.scheduled_evidence
 crl.migration_020_guard crl.migration_022_rebuild crl.migration_024_rebuild
 crl.migration_026_rebuild crl.policy_assignment crl.repository_scope
 crl.repository_scope_activation crl.repository_scope_tier1

@@ -14,9 +14,11 @@
 
 ## 2. Schema 与 Migration
 
-- `migrations/001_crl_core_baseline.sql` 是 crl-core 的空库最小 schema 基线；后续 Migration
+- `migrations/001_crl_core_baseline_v2.sql` 是 crl-core 的空库最小 schema 基线；后续 Migration
   （当前 `002`–`005`）按版本顺序追加，每个 Migration 与其 `schema_migrations` 记录在同一事务
   提交，并在启动时校验已应用 Migration 的 SHA-256 校验和。
+- OS0.2 D5 从新空库基线中移除了旧签名表。原 `001_crl_core_baseline` 库不支持原地升级。
+  备份并保留原数据目录，使用独立空目录重新同步，禁止改写迁移记录或与旧库共用对象存储。
 - 新 Migration 只能增量扩展或重建表以放宽约束，同时保留既有行与身份；不得删除历史记录，
   不得引入 `deleted`/revision/seal/activation/`snapshot_seq` 语义。
 - 支持从当前 crl-core 基线版本按序升级；检测到其它迁移谱系（归档 CRL lineage）时
@@ -34,7 +36,7 @@
   `docs/LEGACY-COMPATIBILITY.md`）。
 - **Operation 生命周期退役例外（同一 `/api/v1` 前缀）**：`verify-artifact` 与
   `sign-evidence` 已退役。`POST /api/v1/operations` 在认证、Content-Type、大小限制、
-  JSON 对象与 `operationType` 基础格式校验通过后，对这两个类型在 v1/v2 与全局 operations
+  JSON 对象与 `operationType` 基础格式校验通过后，对这两个类型在 v2 与全局 operations
   开启/关闭态一律返回 `410`，错误码固定为 `operation_type_retired`、message 固定指向
   `verify-evidence`，不回显输入、不读取 target/scope/业务配置/幂等存储，不创建
   Operation/Event/Verification/对象，不重放历史幂等响应。非退役类型在全局 operations
@@ -46,16 +48,19 @@
   Content-Type、超大请求体、坏 JSON 与基础 `operationType` 格式错误现在保持框架原码
   （401/403/415/413/400），合法非退役请求才落 `503 operations_disabled`，合法退役请求
   一律先落 `410 operation_type_retired`。
+- **Trust 只读模块移除**：Trust 导航/页面、Evidence completion 中的 legacy fixed-policy
+  history 入口与 `GET|HEAD /api/v1/trust/artifacts` 已移除；该路径 GET/HEAD 返回 404，
+  POST 返回 405。历史 `verification_records(fixed-policy)` 数据不删除，但不再通过该接口
+  展示；当前验证状态使用 Artifact Assessment 与 `verify-evidence` 读取面。
 
-## 4. 配置（v1 与 v2）
+## 4. 配置 v2
 
-- `config_version: 2` 是主路径；无 `config_version` 的 v1 文档保留既有兼容语义，不新增
-  能力。
-- **v1/v2 配置断代（2026-12-27）**：两版配置格式继续支持，但有效 Operation 类型集合均
+- 所有运行入口只接受整数 `config_version: 2`，无版本文档和混合配置均拒绝加载。
+- 有效 Operation 类型集合已
   移除 `verify-artifact` 与 `sign-evidence`；任一旧配置仍列出这两个类型时 fail-closed，
   稳定错误 `operation_type_retired`（固定类型名，无 Secret/路径/配置回显），不做
-  parse-ignore。迁移须从旧配置删除退役类型（v1 仅含退役类型时移除对应项或整个
-  `operations` 块）。合法配置保留原有依赖校验：如 `verify-evidence` 仍需
+  parse-ignore。迁移须从旧配置删除退役类型。
+  合法配置保留原有依赖校验。如 `verify-evidence` 仍需
   `verifier.verifier_url`，`attest-crl-observation` 仍需 `signing.enabled=true`；不再仅
   因退役类型要求 verifier/signer token 或 URL。示例配置与测试夹具已同步重写。
 - v2 文档校验是严格白名单校验：未知键、非法 Origin/URL/枚举/凭据形态 fail-closed；
@@ -79,7 +84,7 @@
   Origin 与范围纳入历史只追加，不删除；`unknown` 不等于 `absent`，验证失败/执行错误不得
   伪装为成功或“零发现”。
 - 下游只依赖 `/api/v1` 只读 API/稳定文档，不读取 SQLite 或对象存储内部布局。
-- legacy `verify-artifact`/fixed-policy、v1 配置/同步、`.att`/`.sig` fallback 等兼容面的
+- legacy `verify-artifact`/fixed-policy、`.att`/`.sig` fallback 等兼容面的
   退役条件与边界见 `docs/LEGACY-COMPATIBILITY.md` 与 `docs/LEGACY-RETIREMENT.md`；在明确
   的新版本边界前保持可读兼容。Phase 2 已停止 `verify-artifact`/`sign-evidence` 新请求与
   全部 fixed-policy 新写入：新原始 Evidence 为 `discovered_unverified`，含旧验证声明的
@@ -100,5 +105,6 @@
   命名合同版本并保留旧版本读取断言；破坏性传输变更另升 API 前缀。
 - Assessment **不包含 Policy/Trust 结论或 `policyDigest`**（2026-12-27 用户决议）；下游
   不得从 `gaps`/`actions`/`legacy` 推断 Policy 接受或部署授权。
-- 历史 `fixed-policy` / `verify-artifact` 记录只读保留并标注 legacy，不作为当前逐证据
-  信任依据；Phase 2 退役实现与阶段见 `docs/LEGACY-RETIREMENT.md`。
+- 历史 `fixed-policy` / `verify-artifact` 记录数据只读保留，不作为当前逐证据信任依据；
+  Trust 页面与 `/api/v1/trust/artifacts` 已移除；Phase 2 退役实现与阶段见
+  `docs/LEGACY-RETIREMENT.md`。

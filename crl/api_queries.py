@@ -4,7 +4,6 @@ import json
 from typing import Any
 
 from .api_validation import _HttpError
-from .config import Config
 from .object_store import ObjectStore
 
 
@@ -28,7 +27,7 @@ def _trusted_vendor_display_names(config: Any) -> dict[str, str]:
     return names
 
 
-def _provider_origins(provider: str, config: Config | None = None) -> list[str]:
+def _provider_origins(provider: str, config: Any | None = None) -> list[str]:
     """Return the allowed origin(s) for a provider namespace.
 
     Uses the opaque server-configured source-to-origin mapping

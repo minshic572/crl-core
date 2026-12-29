@@ -3,8 +3,7 @@
 Server-side factory that binds one
 :class:`~crl.adapters.oci_distribution.BuiltinOciDistributionAdapter` to one
 validated configuration-v2 ``oci_repository`` target on a
-``builtin.oci-distribution.v1`` adapter.  This is an **assembly** module
-(like :mod:`crl.adapters.assembly`): it is the only place allowed to
+``builtin.oci-distribution.v1`` adapter.  This is an **assembly** module: it is the only place allowed to
 construct the OCI transport/client for the generic-OCI path, and it derives
 every URL, Origin, repository, credential selector, realm entry and bound
 from frozen server configuration plus role-scoped secret material.  No

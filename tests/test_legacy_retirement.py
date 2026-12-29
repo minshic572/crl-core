@@ -35,7 +35,6 @@ from crl.artifact_evidence_batch_planner import (
     PLAN_SCHEMA_VERSION,
     compute_batch_plan,
 )
-from crl.config import ConfigError, load_config
 from crl.config_v2 import ConfigV2Error, validate_and_build_config_v2
 from crl.database import connect, migrate, open_connection
 from crl.evidence_discovery import EvidenceDiscoveryEngine
@@ -56,7 +55,6 @@ from crl.operations.queue import create_operation
 from crl.per_evidence_verification import BUNDLE_MEDIA_TYPE
 from crl.shared import stable_id
 from crl.worker import Worker, _V2WorkerConfig
-from tests.test_phase4_fixed_policy_latest import _base_config as _v1_base_config
 from tests.test_v2_completion_enablement import _raw_doc as _v2_base_doc
 
 ADMIN_TOKEN = "test-admin-token-value"
@@ -78,38 +76,6 @@ def _env(**values):
         if key not in values:
             os.environ.pop(key, None)
     return patcher
-
-
-def _v1_config_dict(data_dir: str, allowed: list[str], *, enabled: bool = True,
-                    extra_ops: dict | None = None) -> dict:
-    raw = copy.deepcopy(_v1_base_config(data_dir))
-    raw["operations"]["enabled"] = enabled
-    raw["operations"]["allowed_operation_types"] = list(allowed)
-    raw["operations"]["allow_tool_operations"] = True
-    if extra_ops:
-        raw["operations"].update(extra_ops)
-    return raw
-
-
-def _write_v1_config(tmpdir: str, allowed: list[str], *, enabled: bool = True,
-                     extra_ops: dict | None = None,
-                     filename: str = "config.json") -> tuple[str, dict]:
-    raw = _v1_config_dict(tmpdir, allowed, enabled=enabled, extra_ops=extra_ops)
-    path = os.path.join(tmpdir, filename)
-    with open(path, "w", encoding="utf-8") as handle:
-        json.dump(raw, handle)
-    return path, raw
-
-
-def _v1_server_config(tmpdir: str, allowed: list[str], *, enabled: bool = True):
-    path, _raw = _write_v1_config(tmpdir, allowed, enabled=enabled)
-    patcher = _env(CRL_ADMIN_TOKEN=ADMIN_TOKEN)
-    try:
-        config = load_config(path)
-    finally:
-        patcher.stop()
-    config.listen_port = 0
-    return config
 
 
 def _v2_doc_dict(data_dir: str, operations: dict | None = None) -> dict:
@@ -226,22 +192,9 @@ def _seed_scope_artifact(db_path: str) -> None:
 # ---------------------------------------------------------------------------
 
 class ConfigRetirementTests(unittest.TestCase):
-    def test_both_versions_reject_both_retired_tokens_fail_closed(self):
+    def test_v2_rejects_both_retired_tokens_fail_closed(self):
         for op_type in ("verify-artifact", "sign-evidence"):
-            with self.subTest(version="v1", op_type=op_type):
-                tmp = tempfile.TemporaryDirectory()
-                self.addCleanup(tmp.cleanup)
-                path, _raw = _write_v1_config(
-                    tmp.name, [op_type],
-                    filename=f"{CANARY}-v1.json")
-                with self.assertRaises(ConfigError) as ctx:
-                    load_config(path)
-                self.assertEqual(str(ctx.exception),
-                                 f"operation_type_retired: {op_type}")
-                self.assertNotIn(CANARY, str(ctx.exception))
-                self.assertNotIn(tmp.name, str(ctx.exception))
-
-            with self.subTest(version="v2", op_type=op_type):
+            with self.subTest(op_type=op_type):
                 tmp = tempfile.TemporaryDirectory()
                 self.addCleanup(tmp.cleanup)
                 raw = _v2_doc_dict(tmp.name, {
@@ -257,13 +210,6 @@ class ConfigRetirementTests(unittest.TestCase):
     def test_retired_only_config_does_not_require_verifier_or_signer(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
-        path, _raw = _write_v1_config(
-            tmp.name, ["sign-evidence"],
-            extra_ops={"signing": {"enabled": False}})
-        with self.assertRaises(ConfigError) as ctx:
-            load_config(path)
-        self.assertEqual(str(ctx.exception),
-                         "operation_type_retired: sign-evidence")
         raw = _v2_doc_dict(tmp.name, {
             "allowed_operation_types": ["verify-artifact"],
         })
@@ -306,43 +252,10 @@ class ConfigRetirementTests(unittest.TestCase):
         self.assertIn("signing", str(ctx.exception))
         self.assertNotIn("operation_type_retired", str(ctx.exception))
 
-        v1_path, _raw = _write_v1_config(
-            tmp.name, ["attest-crl-observation"],
-            extra_ops={"signing": {
-                "enabled": True, "signer_id": "signer-1",
-                "timeout_seconds": 180,
-                "max_request_bytes": 2_097_152,
-                "max_response_bytes": 65536,
-            }})
-        patcher = _env()
-        try:
-            config = load_config(v1_path)
-        finally:
-            patcher.stop()
-        self.assertEqual(config.ops_allowed_operation_types,
-                         ["attest-crl-observation"])
-
-        v1_missing_signing, _raw = _write_v1_config(
-            tmp.name, ["attest-crl-observation"], filename="v1-missing.json")
-        with self.assertRaises(ConfigError) as ctx:
-            load_config(v1_missing_signing)
-        self.assertIn("signing_disabled_but_operation_allowed",
-                      str(ctx.exception))
-
     def test_worker_starts_without_retired_tokens_for_legal_configs(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
-        data_dir = os.path.join(tmp.name, "v1data")
-        os.makedirs(data_dir)
-        path, _raw = _write_v1_config(
-            data_dir, ["generate-artifact-sbom"])
-        patcher = _env()
-        try:
-            config = load_config(path)
-            Worker(config)
-        finally:
-            patcher.stop()
-
+        data_dir = os.path.join(tmp.name, "v2data")
         doc = validate_and_build_config_v2(_v2_doc_dict(data_dir, {
             "allowed_operation_types": ["verify-evidence"],
             "verifier": {"verifier_url": "https://verifier.internal:4961/v"},
@@ -350,7 +263,7 @@ class ConfigRetirementTests(unittest.TestCase):
         patcher = _env()
         try:
             v2_config = _V2WorkerConfig(
-                doc, data_dir=os.path.join(tmp.name, "v2data"),
+                doc, data_dir=data_dir,
                 admin_token="", raw_config_sha256="a" * 64,
                 raw_document={})
             os.makedirs(v2_config.data_dir, exist_ok=True)
@@ -364,18 +277,13 @@ class ConfigRetirementTests(unittest.TestCase):
 # ---------------------------------------------------------------------------
 
 class GateRetirementTests(unittest.TestCase):
-    def _server_for(self, version: str, enabled: bool) -> _Server:
+    def _server_for(self, enabled: bool) -> _Server:
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         data_dir = os.path.join(tmp.name, "data")
         os.makedirs(data_dir)
-        if version == "v1":
-            config = _v1_server_config(
-                data_dir, ["generate-artifact-sbom"], enabled=enabled)
-        else:
-            allowed = ["verify-evidence"] if enabled else []
-            config = _v2_server_config(
-                data_dir, allowed, enabled=enabled)
+        allowed = ["verify-evidence"] if enabled else []
+        config = _v2_server_config(data_dir, allowed, enabled=enabled)
         conn = connect(config.db_path)
         migrate(conn)
         conn.close()
@@ -389,102 +297,99 @@ class GateRetirementTests(unittest.TestCase):
         return server.request("POST", "/api/v1/operations", raw, hdrs)
 
     def test_retired_gate_matrix(self):
-        for version in ("v1", "v2"):
-            for enabled in (True, False):
-                server = self._server_for(version, enabled)
-                tables = ("operations", "operation_events",
-                          "verification_records", "evidence_records")
-                before = _snapshot(server.db_path, tables)
-                for op_type in ("verify-artifact", "sign-evidence"):
-                    with self.subTest(version=version, enabled=enabled,
-                                      op_type=op_type):
-                        valid = {
-                            "operationType": op_type,
-                            "target": {
-                                "kind": "ociArtifact",
-                                "artifactId": CANARY,
-                                "repositoryUri": CANARY,
-                                "digest": CANARY,
-                            },
-                            "idempotencyKey": CANARY,
-                        }
-                        status, body, _, _ = self._post(
-                            server, valid, {"X-CRL-Admin-Token": ""})
-                        self.assertEqual(status, 401)
-                        self.assertEqual(body["error"]["code"],
-                                         "admin_token_required")
-                        status, body, _, _ = self._post(
-                            server, valid,
-                            {"X-CRL-Admin-Token": "wrong-" + CANARY})
-                        self.assertEqual(status, 403)
-                        self.assertNotIn(CANARY, json.dumps(body))
-
-                        status, body, _, _ = server.request(
-                            "POST", "/api/v1/operations",
-                            json.dumps(valid).encode(),
-                            {"Content-Type": "text/plain",
-                             "X-CRL-Admin-Token": ADMIN_TOKEN})
-                        self.assertEqual(status, 415)
-
-                        status, body, _, _ = self._post(
-                            server, b"{not-json")
-                        self.assertEqual(status, 400)
-                        status, body, _, _ = self._post(
-                            server, {"target": {}})
-                        self.assertEqual(status, 400)
-                        status, body, _, _ = self._post(server, [1, 2, 3])
-                        self.assertEqual(status, 400)
-
-                        status, body, _, _ = self._post(server, {
-                            "operationType": op_type,
-                            "target": {"kind": "ociArtifact",
-                                       "artifactId": CANARY},
-                            "idempotencyKey": CANARY,
-                        })
-                        self.assertEqual(status, 410)
-                        self.assertEqual(body["error"]["code"],
-                                         "operation_type_retired")
-                        self.assertEqual(body["error"]["message"],
-                                         "operation type is retired; "
-                                         "use verify-evidence")
-                        self.assertNotIn(CANARY, json.dumps(body))
-
-                        oversized = json.dumps({
-                            "operationType": op_type,
-                            "target": {},
-                            "pad": "x" * 70000,
-                        }).encode()
-                        conn = http.client.HTTPConnection(
-                            server.config.listen_host,
-                            server.server.server_address[1], timeout=10)
-                        try:
-                            conn.request(
-                                "POST", "/api/v1/operations", oversized,
-                                {"Content-Type": "application/json",
-                                 "X-CRL-Admin-Token": ADMIN_TOKEN})
-                            resp = conn.getresponse()
-                            resp.read()
-                            self.assertEqual(resp.status, 413)
-                        finally:
-                            conn.close()
-                self.assertEqual(_snapshot(server.db_path, tables), before)
-                self.assertEqual(
-                    _counts(server.db_path, ("operations",))["operations"], 0)
-
-                server_enabled = enabled
-                if not server_enabled:
-                    status, body, _, _ = self._post(server, {
-                        "operationType": "generate-artifact-sbom",
-                        "target": {"kind": "ociArtifact",
-                                   "artifactId": "x"},
-                        "idempotencyKey": "disabled-key",
-                    })
-                    self.assertEqual(status, 503)
+        for enabled in (True, False):
+            server = self._server_for(enabled)
+            tables = ("operations", "operation_events",
+                      "verification_records", "evidence_records")
+            before = _snapshot(server.db_path, tables)
+            for op_type in ("verify-artifact", "sign-evidence"):
+                with self.subTest(enabled=enabled, op_type=op_type):
+                    valid = {
+                        "operationType": op_type,
+                        "target": {
+                            "kind": "ociArtifact",
+                            "artifactId": CANARY,
+                            "repositoryUri": CANARY,
+                            "digest": CANARY,
+                        },
+                        "idempotencyKey": CANARY,
+                    }
+                    status, body, _, _ = self._post(
+                        server, valid, {"X-CRL-Admin-Token": ""})
+                    self.assertEqual(status, 401)
                     self.assertEqual(body["error"]["code"],
-                                     "operations_disabled")
+                                     "admin_token_required")
+                    status, body, _, _ = self._post(
+                        server, valid,
+                        {"X-CRL-Admin-Token": "wrong-" + CANARY})
+                    self.assertEqual(status, 403)
+                    self.assertNotIn(CANARY, json.dumps(body))
+
+                    status, body, _, _ = server.request(
+                        "POST", "/api/v1/operations",
+                        json.dumps(valid).encode(),
+                        {"Content-Type": "text/plain",
+                         "X-CRL-Admin-Token": ADMIN_TOKEN})
+                    self.assertEqual(status, 415)
+
+                    status, body, _, _ = self._post(
+                        server, b"{not-json")
+                    self.assertEqual(status, 400)
+                    status, body, _, _ = self._post(
+                        server, {"target": {}})
+                    self.assertEqual(status, 400)
+                    status, body, _, _ = self._post(server, [1, 2, 3])
+                    self.assertEqual(status, 400)
+
+                    status, body, _, _ = self._post(server, {
+                        "operationType": op_type,
+                        "target": {"kind": "ociArtifact",
+                                   "artifactId": CANARY},
+                        "idempotencyKey": CANARY,
+                    })
+                    self.assertEqual(status, 410)
+                    self.assertEqual(body["error"]["code"],
+                                     "operation_type_retired")
+                    self.assertEqual(body["error"]["message"],
+                                     "operation type is retired; "
+                                     "use verify-evidence")
+                    self.assertNotIn(CANARY, json.dumps(body))
+
+                    oversized = json.dumps({
+                        "operationType": op_type,
+                        "target": {},
+                        "pad": "x" * 70000,
+                    }).encode()
+                    conn = http.client.HTTPConnection(
+                        server.config.listen_host,
+                        server.server.server_address[1], timeout=10)
+                    try:
+                        conn.request(
+                            "POST", "/api/v1/operations", oversized,
+                            {"Content-Type": "application/json",
+                             "X-CRL-Admin-Token": ADMIN_TOKEN})
+                        resp = conn.getresponse()
+                        resp.read()
+                        self.assertEqual(resp.status, 413)
+                    finally:
+                        conn.close()
+            self.assertEqual(_snapshot(server.db_path, tables), before)
+            self.assertEqual(
+                _counts(server.db_path, ("operations",))["operations"], 0)
+
+            if not enabled:
+                status, body, _, _ = self._post(server, {
+                    "operationType": "generate-artifact-sbom",
+                    "target": {"kind": "ociArtifact",
+                               "artifactId": "x"},
+                    "idempotencyKey": "disabled-key",
+                })
+                self.assertEqual(status, 503)
+                self.assertEqual(body["error"]["code"],
+                                 "operations_disabled")
 
     def test_retired_gate_does_not_open_database_and_handles_size_limit(self):
-        server = self._server_for("v2", True)
+        server = self._server_for(True)
         tables = ("operations", "operation_events")
         before = _snapshot(server.db_path, tables)
         with unittest.mock.patch(
@@ -516,7 +421,7 @@ class GateRetirementTests(unittest.TestCase):
             conn.close()
 
     def test_v2_management_operation_exemption_and_malformed_target(self):
-        server = self._server_for("v2", False)
+        server = self._server_for(False)
         status, body, _, _ = self._post(server, {
             "operationType": "create-application",
             "target": {"kind": "application", "slug": "payments"},
@@ -524,7 +429,7 @@ class GateRetirementTests(unittest.TestCase):
         self.assertEqual(status, 201)
         self.assertEqual(body["operationType"], "create-application")
 
-        server_enabled = self._server_for("v2", True)
+        server_enabled = self._server_for(True)
         status, body, _, _ = self._post(server_enabled, {
             "operationType": "generate-artifact-sbom",
             "target": "not-an-object",
@@ -535,33 +440,32 @@ class GateRetirementTests(unittest.TestCase):
                             "operation_type_retired")
 
     def test_historical_idempotency_key_is_not_replayed(self):
-        for version in ("v1", "v2"):
-            server = self._server_for(version, True)
-            with open_connection(server.db_path) as conn:
-                conn.execute(
-                    "INSERT INTO operations "
-                    "(id, operation_type, target_kind, target_uri, "
-                    " target_digest, request_json, requested_by, "
-                    " idempotency_key, status, created_at, queued_at, "
-                    " updated_at) VALUES "
-                    "('op-hist-replay', 'verify-artifact', 'ociArtifact', ?, "
-                    " ?, '{}', 'api', 'replay-key', 'succeeded', ?, ?, ?)",
-                    (URI, DIGEST, NOW, NOW, NOW))
-                conn.commit()
-            before = _snapshot(server.db_path, ("operations",))
-            for op_type in ("verify-artifact", "sign-evidence"):
-                status, body, _, _ = self._post(server, {
-                    "operationType": op_type,
-                    "target": {
-                        "kind": "ociArtifact", "artifactId": ARTIFACT_ID,
-                        "repositoryUri": URI, "digest": DIGEST,
-                    },
-                }, {"Idempotency-Key": "replay-key"})
-                self.assertEqual(status, 410)
-                self.assertEqual(body["error"]["code"],
-                                 "operation_type_retired")
-            self.assertEqual(_snapshot(server.db_path, ("operations",)),
-                             before)
+        server = self._server_for(True)
+        with open_connection(server.db_path) as conn:
+            conn.execute(
+                "INSERT INTO operations "
+                "(id, operation_type, target_kind, target_uri, "
+                " target_digest, request_json, requested_by, "
+                " idempotency_key, status, created_at, queued_at, "
+                " updated_at) VALUES "
+                "('op-hist-replay', 'verify-artifact', 'ociArtifact', ?, "
+                " ?, '{}', 'api', 'replay-key', 'succeeded', ?, ?, ?)",
+                (URI, DIGEST, NOW, NOW, NOW))
+            conn.commit()
+        before = _snapshot(server.db_path, ("operations",))
+        for op_type in ("verify-artifact", "sign-evidence"):
+            status, body, _, _ = self._post(server, {
+                "operationType": op_type,
+                "target": {
+                    "kind": "ociArtifact", "artifactId": ARTIFACT_ID,
+                    "repositoryUri": URI, "digest": DIGEST,
+                },
+            }, {"Idempotency-Key": "replay-key"})
+            self.assertEqual(status, 410)
+            self.assertEqual(body["error"]["code"],
+                             "operation_type_retired")
+        self.assertEqual(_snapshot(server.db_path, ("operations",)),
+                         before)
 
     def test_internal_queue_rejects_retired_types_zero_write(self):
         tmp = tempfile.TemporaryDirectory()
@@ -610,22 +514,12 @@ class GateRetirementTests(unittest.TestCase):
 # ---------------------------------------------------------------------------
 
 class WritePathRetirementTests(unittest.TestCase):
-    def test_cli_verify_only_exits_before_any_side_effect(self):
-        tmp = tempfile.TemporaryDirectory()
-        self.addCleanup(tmp.cleanup)
-        missing_config = os.path.join(tmp.name, f"{CANARY}.json")
-        env = dict(os.environ)
-        env.pop("CRL_CONFIG", None)
-        env["PYTHONPATH"] = str(Path(__file__).resolve().parent.parent)
-        proc = subprocess.run(
-            [sys.executable, "-m", "crl.evidence",
-             "--config", missing_config, "--all", "--verify-only"],
-            cwd=tmp.name, env=env, capture_output=True, text=True,
-            timeout=30)
-        self.assertNotEqual(proc.returncode, 0)
-        self.assertIn("evidence_verify_only_retired", proc.stderr)
-        self.assertNotIn(CANARY, proc.stderr)
-        self.assertEqual(os.listdir(tmp.name), [])
+    def test_retired_commands_have_no_entry_points(self):
+        from importlib.util import find_spec
+        for name in ("crl.sync", "crl.evidence", "crl.cli_config",
+                     "crl.scheduled_config", "crl.scheduled_sync", "crl.scheduled_evidence"):
+            with self.subTest(name=name):
+                self.assertIsNone(find_spec(name))
 
     def test_engine_verify_only_retired_zero_side_effect(self):
         tmp = tempfile.TemporaryDirectory()
@@ -657,77 +551,35 @@ class WritePathRetirementTests(unittest.TestCase):
                          "evidence_verify_only_retired")
         self.assertEqual(os.listdir(tmp.name), [])
 
-    def test_programmatic_discovery_never_constructs_legacy_verifier(self):
-        from crl import evidence as evidence_module
-        from types import SimpleNamespace
+    def test_retired_types_blocked_before_dispatch_or_network(self):
+        worker = unittest.mock.create_autospec(Worker, instance=True)
+        with unittest.mock.patch("urllib.request.OpenerDirector.open") as send:
+            for op_type in ("verify-artifact", "sign-evidence"):
+                with self.subTest(op_type=op_type):
+                    result = Worker._dispatch_claimed_operation(
+                        worker, {"operation_type": op_type}, op_type)
+                    self.assertEqual(result["status"], "blocked")
+                    self.assertEqual(result["error_code"], "operation_type_retired")
+                    self.assertEqual(worker.mock_calls, [])
+                    send.assert_not_called()
 
-        class _Source:
-            def enumerate_authorized(self):
-                return []
-
-        tmp = tempfile.TemporaryDirectory()
-        self.addCleanup(tmp.cleanup)
-        config = SimpleNamespace(
-            evidence_enabled=True, evidence_lock_path=os.path.join(
-                tmp.name, "evidence.lock"),
-            db_path=os.path.join(tmp.name, "crl.db"),
-            objects_dir=os.path.join(tmp.name, "objects"),
-            max_object_bytes=1 << 20,
-            crl_verifier_token_env=CANARY,
-            verifier_url="http://127.0.0.1:5999",
-            evidence_verifier_timeout_seconds=5,
-            evidence_oci_repositories=[], sync_applications=[],
-            trusted_upstreams=[], trusted_vendors=[],
-            harbor_origin=None, evidence_allow_cosign_legacy_fallback=False,
-            evidence_max_evidence_per_artifact=10,
-            evidence_max_total_blob_bytes_per_artifact=1 << 20,
-            evidence_max_blob_bytes=1 << 20,
-            evidence_crl_signer_identities=frozenset(),
-            evidence_vendor_registry_authority="",
-            evidence_harbor_registry=None,
-            gitea_origin=None,
-        )
-        with unittest.mock.patch.object(
-                evidence_module, "VerifierClient",
-                side_effect=AssertionError("legacy verifier constructed")), \
-                unittest.mock.patch.object(
-                    evidence_module, "_managed_target_source",
-                    lambda _c: _Source()):
-            self.assertEqual(
-                evidence_module.run_programmatic_evidence_discovery(config),
-                [])
-        self.assertEqual(os.listdir(tmp.name), [])
-
-    def test_retired_handlers_and_signature_writer_are_blocked(self):
+    def test_retired_terminal_records_are_rejected_without_writes(self):
         from crl.worker_terminal import persist_terminal_handler_records
 
-        with unittest.mock.patch(
-                "crl.verifier_client.VerifierClient.verify",
-                side_effect=AssertionError("legacy verifier called")):
-            for op_type in ("verify-artifact", "sign-evidence"):
-                result = Worker._dispatch_claimed_operation(
-                    object(), {}, op_type)
-                self.assertEqual(result["status"], "blocked")
-                self.assertEqual(result["error_code"],
-                                 "operation_type_retired")
-        self.assertEqual(
-            Worker._handle_verify_artifact(object(), {})["error_code"],
-            "operation_type_retired")
-        self.assertEqual(
-            Worker._handle_sign_evidence(object(), {})["error_code"],
-            "operation_type_retired")
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         db_path = os.path.join(tmp.name, "crl.db")
         conn = connect(db_path)
         migrate(conn)
         try:
+            before = conn.total_changes
             for key in ("verification_record", "signature_record"):
                 with self.assertRaises(ValueError) as ctx:
                     persist_terminal_handler_records(
                         conn, {"id": "op-x"}, {key: {"id": "row-x"}})
                 self.assertEqual(str(ctx.exception),
                                  "operation_type_retired")
+                self.assertEqual(conn.total_changes, before)
         finally:
             conn.close()
 
@@ -2038,8 +1890,7 @@ class HistoryAndPreconditionTests(unittest.TestCase):
         before = _snapshot(db_path, (
             "operations", "operation_events", "artifact_evidence_batches",
             "artifact_evidence_batch_items", "artifact_evidence_batch_steps",
-            "evidence_records", "verification_records",
-            "operation_signature_records"))
+            "evidence_records", "verification_records"))
         with open_connection(db_path) as ro:
             ro.execute("PRAGMA query_only = ON")
             total_changes = ro.total_changes
@@ -2109,16 +1960,6 @@ class HistoryAndPreconditionTests(unittest.TestCase):
             " details_json, created_at) VALUES "
             "('op-legacy-verify', 1, 'created', 'queued', 'historical', '{}', ?)"
             , (NOW,))
-        conn.execute(
-            "INSERT INTO operation_signature_records "
-            "(id, operation_id, artifact_id, repository_uri, digest_hex, "
-            " signer_id, signer_url_origin, evidence_set_sha256, "
-            " evidence_manifest_sha256, request_sha256, status, signed_at, "
-            " response_summary_json, created_at, updated_at) VALUES "
-            "('sr-legacy', 'op-legacy-verify', ?, ?, ?, 'signer', "
-            " 'http://signer', ?, ?, ?, 'verified_after_sign', ?, '{}', ?, ?)",
-            (ARTIFACT_ID, URI, DIGEST_HEX, "8" * 64, "9" * 64, "6" * 64,
-             NOW, NOW, NOW))
         batch_id = "aeb-" + "3" * 64
         conn.execute(
             "INSERT INTO operations (id, operation_type, target_kind, "
@@ -2143,7 +1984,7 @@ class HistoryAndPreconditionTests(unittest.TestCase):
         conn.commit()
         tables = (
             "evidence_records", "verification_records", "operations",
-            "operation_events", "operation_signature_records",
+            "operation_events",
             "artifact_evidence_batches")
         before = _snapshot(db_path, tables)
         # Retirement requests and internal rejection leave history untouched.

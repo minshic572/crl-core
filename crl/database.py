@@ -122,8 +122,8 @@ def _ensure_migrations_table(conn: sqlite3.Connection) -> None:
 # refused (fail-closed) rather than silently migrated.
 def _migrations() -> list[tuple[int, str, str]]:
     return [
-        (1, "001_crl_core_baseline",
-         _read_migration("001_crl_core_baseline.sql")),
+        (1, "001_crl_core_baseline_v2",
+         _read_migration("001_crl_core_baseline_v2.sql")),
         (2, "002_application_identity",
          _read_migration("002_application_identity.sql")),
         (3, "003_scope_repository_status",

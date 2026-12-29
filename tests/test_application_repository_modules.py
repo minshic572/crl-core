@@ -915,62 +915,6 @@ class ApiManagementTests(_Harness):
         self.assertEqual(status, 400)
         self.assertEqual(body["error"]["code"], "invalid_idempotency_key")
 
-    def test_v1_management_write_is_503_zero_writes(self) -> None:
-        class V1Config:
-            data_dir = self.data_dir
-            listen_host = "127.0.0.1"
-            listen_port = 0
-            gitea_base_url = "http://gitea.example:3000"
-            harbor_base_url = "http://harbor.example:5080"
-            signer_url = "http://signer.example:8090"
-            verifier_url = "http://verifier.example:8091"
-            trivy_server_url = "http://trivy.example:4954"
-            sync_interval_seconds = 300
-            request_timeout_seconds = 30
-            max_body_bytes = 1_048_576
-            max_object_bytes = 104_857_600
-            operation_timeout_seconds = 3600
-            admin_token = ADMIN_TOKEN
-            ops_enabled = True
-            ops_allowed_operation_types: list = []
-            gitea_origin = "http://gitea.example:3000"
-            harbor_origin = "http://harbor.example:5080"
-
-            @property
-            def db_path(self):
-                return self.path
-
-            @property
-            def objects_dir(self):
-                return os.path.join(self.data_dir, "objects")
-
-        cfg = V1Config()
-        cfg.path = self.db_path
-        server = create_server(cfg, self.db_path)
-        thread = threading.Thread(target=server.serve_forever, daemon=True)
-        thread.start()
-        self.addCleanup(thread.join, 2)
-        self.addCleanup(server.server_close)
-        self.addCleanup(server.shutdown)
-        conn = http.client.HTTPConnection(
-            "127.0.0.1", server.server_address[1], timeout=5)
-        conn.request(
-            "POST", "/api/v1/operations",
-            json.dumps({"operationType": "create-application",
-                        "target": {"kind": "application",
-                                   "slug": "payments"}}),
-            {"Content-Type": "application/json",
-             "X-CRL-Admin-Token": ADMIN_TOKEN,
-             "Idempotency-Key": "v1"})
-        resp = conn.getresponse()
-        body = json.loads(resp.read())
-        conn.close()
-        self.assertEqual(resp.status, 503)
-        self.assertEqual(body["error"]["code"], "operations_disabled")
-        with open_connection(self.db_path) as db:
-            self.assertEqual(db.execute(
-                "SELECT COUNT(*) FROM operations").fetchone()[0], 0)
-
     def test_repositories_read_filters_and_bounds(self) -> None:
         with open_connection(self.db_path) as conn:
             _seed_application(conn, "default")

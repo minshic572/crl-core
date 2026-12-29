@@ -71,7 +71,6 @@ SUPPORTED_PREDICATES = (
     "https://slsa.dev/provenance/v1",
 )
 
-_BATCH_OPERATION_TYPE = "attest-crl-observation"
 _SINGLE_OPERATION_TYPE = "verify-evidence"
 
 _HEX64 = re.compile(r"^[0-9a-f]{64}$")
@@ -1225,49 +1224,6 @@ def basis_tuple(
     )
 
 
-@dataclass(frozen=True)
-class Attempt:
-    operation_id: str
-    created_at: str
-    set_digest: str | None
-    precise_policy_digest: str | None
-    signer_id: str | None
-    public_key_sha256: str | None
-    trust_anchor_digest: str | None
-    status: str
-    signature_object_sha256: str | None = None
-    manifest_status: str | None = None
-
-    @property
-    def basis(self) -> tuple[str | None, ...]:
-        return basis_tuple(
-            self.precise_policy_digest, self.signer_id,
-            self.public_key_sha256, self.trust_anchor_digest)
-
-
-def attempt_matches(
-    attempt: Attempt, set_digest: str | None, basis: Sequence[str | None],
-) -> bool:
-    return attempt.set_digest == set_digest and attempt.basis == tuple(basis)
-
-
-def latest_attempt(
-    attempts: Iterable[Attempt], set_digest: str | None,
-    basis: Sequence[str | None],
-) -> Attempt | None:
-    matching = [a for a in attempts if attempt_matches(a, set_digest, basis)]
-    if not matching:
-        return None
-    return sorted(
-        matching, key=lambda a: (a.created_at, a.operation_id), reverse=True)[0]
-
-
-def drifted_attempt(
-    attempt: Attempt, set_digest: str | None, basis: Sequence[str | None],
-) -> bool:
-    return not attempt_matches(attempt, set_digest, basis)
-
-
 def _snapshot_from_json(value: Any) -> BatchSnapshot | None:
     if not isinstance(value, dict):
         return None
@@ -1278,10 +1234,6 @@ def _snapshot_from_json(value: Any) -> BatchSnapshot | None:
 
 
 def operation_snapshot(row: Mapping[str, Any]) -> BatchSnapshot | None:
-    return _operation_snapshot(row)
-
-
-def _operation_snapshot(row: Mapping[str, Any]) -> BatchSnapshot | None:
     for column in ("request_json", "result_json"):
         raw = row[column] if column in row.keys() else None
         if not isinstance(raw, str) or not raw:
@@ -1301,51 +1253,6 @@ def _operation_snapshot(row: Mapping[str, Any]) -> BatchSnapshot | None:
             if candidate is not None:
                 return candidate
     return None
-
-
-def load_batch_attempts(
-    conn: sqlite3.Connection, artifact_id: str,
-) -> list[Attempt]:
-    rows = conn.execute(
-        """
-        SELECT id, created_at, status, result_json,
-               result_object_sha256, request_json
-        FROM operations
-        WHERE operation_type = ? AND target_kind = 'ociArtifact'
-          AND target_id = ?
-        ORDER BY created_at ASC, id ASC
-        """,
-        (_BATCH_OPERATION_TYPE, artifact_id),
-    ).fetchall()
-    attempts: list[Attempt] = []
-    for row in rows:
-        snapshot = _operation_snapshot(row)
-        if snapshot is None:
-            continue
-        manifest_status = None
-        raw_result = row["result_json"]
-        if isinstance(raw_result, str) and raw_result:
-            try:
-                parsed = json.loads(raw_result)
-            except (ValueError, TypeError):
-                parsed = None
-            if isinstance(parsed, dict) and isinstance(
-                    parsed.get("manifestStatus"), str):
-                manifest_status = parsed["manifestStatus"]
-        signature_object = row["result_object_sha256"]
-        attempts.append(Attempt(
-            operation_id=row["id"],
-            created_at=row["created_at"],
-            set_digest=snapshot.set_digest,
-            precise_policy_digest=snapshot.precise_policy_digest,
-            signer_id=snapshot.signer_id,
-            public_key_sha256=snapshot.public_key_sha256,
-            trust_anchor_digest=snapshot.trust_anchor_digest,
-            status=row["status"],
-            signature_object_sha256=signature_object,
-            manifest_status=manifest_status,
-        ))
-    return attempts
 
 
 def latest_signed_manifest_object(
@@ -1689,27 +1596,6 @@ def manifest_default_target_status(slot_status: str) -> str:
     return MANIFEST_NOT_COVERED
 
 
-def current_attempt_object(
-    conn: sqlite3.Connection, artifact_id: str, set_digest: str | None,
-    basis: Sequence[str | None],
-) -> sqlite3.Row | None:
-    """Select the object of the latest attempt matching the current basis."""
-    if set_digest is None:
-        return None
-    attempt = latest_attempt(
-        load_batch_attempts(conn, artifact_id), set_digest, basis)
-    if attempt is None or not attempt.signature_object_sha256:
-        return None
-    return conn.execute(
-        """
-        SELECT * FROM signed_manifest_objects
-        WHERE artifact_id = ? AND signature_object_sha256 = ?
-        ORDER BY created_at DESC, id DESC LIMIT 1
-        """,
-        (artifact_id, attempt.signature_object_sha256),
-    ).fetchone()
-
-
 def current_evidence_rows(
     conn: sqlite3.Connection, artifact_id: str,
 ) -> list[sqlite3.Row]:
@@ -1838,21 +1724,6 @@ def derive_batch_snapshot(
         public_key_sha256=public_key,
         trust_anchor_digest=anchor,
     )
-
-
-_BATCH_SLOT = {
-    "verified": (MANIFEST_VERIFIED, MANIFEST_UNKNOWN),
-    "rejected": (MANIFEST_REJECTED, MANIFEST_NOT_COVERED),
-    "execution_error": (MANIFEST_EXECUTION_ERROR, MANIFEST_UNKNOWN),
-    "pending": (MANIFEST_UNKNOWN, MANIFEST_UNKNOWN),
-    "failed": (MANIFEST_EXECUTION_ERROR, MANIFEST_UNKNOWN),
-}
-
-
-def batch_slot(status: str, *, object_readable: bool) -> tuple[str, str]:
-    if not object_readable:
-        return (MANIFEST_UNKNOWN, MANIFEST_UNKNOWN)
-    return _BATCH_SLOT.get(status, (MANIFEST_UNKNOWN, MANIFEST_UNKNOWN))
 
 
 def evidence_status_priority(statuses: Sequence[str]) -> str:
@@ -2045,44 +1916,6 @@ def aggregate_origins(
 # ---------------------------------------------------------------------------
 # Per-evidence / manifest projection
 # ---------------------------------------------------------------------------
-
-def _readable(object_store: Any, storage_uri: str | None) -> bool:
-    if not storage_uri or not isinstance(storage_uri, str) \
-            or not storage_uri.startswith("objects://sha256/"):
-        return False
-    if object_store is None:
-        return True
-    digest = storage_uri[len("objects://sha256/"):].replace("/", "")
-    if not is_hex64(digest):
-        return False
-    try:
-        raw = object_store.get(digest)
-    except ValueError:
-        return False
-    return raw is not None
-
-
-def _latest_member_record(
-    conn: sqlite3.Connection, artifact_id: str, member_identity_value: str,
-    *, signature_object_sha256: str | None = None,
-    attempt_scope: str | None = None,
-) -> sqlite3.Row | None:
-    sql = (
-        "SELECT r.* FROM evidence_verification_records r "
-        "JOIN operations o ON o.id = r.operation_id "
-        "WHERE r.artifact_id = ? AND r.member_identity = ?"
-    )
-    params: list[Any] = [artifact_id, member_identity_value]
-    if signature_object_sha256 is not None:
-        sql += " AND r.signature_object_sha256 = ?"
-        params.append(signature_object_sha256)
-    if attempt_scope is not None:
-        sql += " AND r.attempt_scope = ?"
-        params.append(attempt_scope)
-    sql += (" ORDER BY o.created_at DESC, o.id DESC, r.created_at DESC, "
-            "r.id DESC LIMIT 1")
-    return conn.execute(sql, tuple(params)).fetchone()
-
 
 def _latest_evidence_record(
     conn: sqlite3.Connection, evidence_id: str,
@@ -2676,7 +2509,7 @@ def _project_per_evidence_gap(
         if artifact is not None else None)
 
     single_attempts = load_manifest_attempts(conn, artifact_id)
-    all_target_attempts = _latest_by_target(single_attempts)
+    single_target_ids = {attempt.evidence_id for attempt in single_attempts}
     target_attempts: dict[str, ManifestAttempt] = {}
     target_status: dict[str, str] = {}
     candidates = [
@@ -2694,8 +2527,6 @@ def _project_per_evidence_gap(
     current_object_sha: str | None = None
     current_attempt_id: str | None = None
     current_attempt_status: str | None = None
-    batch_attempt_count = 0
-    member_history_allowed = True
 
     if single_driven:
         latest = max(
@@ -2790,7 +2621,6 @@ def _project_per_evidence_gap(
     elif single_attempts and current_basis is None:
         manifest_status = MANIFEST_UNKNOWN
         member_default = MANIFEST_UNKNOWN
-        member_history_allowed = False
         if any_object:
             current_object_sha = object_row["signature_object_sha256"]
     elif precise_attempts:
@@ -2807,7 +2637,6 @@ def _project_per_evidence_gap(
             "invalid": MANIFEST_EXECUTION_ERROR,
         }.get(projection_state["status"], MANIFEST_MISSING)
         member_default = manifest_default_target_status(manifest_status)
-        member_history_allowed = False
         if projection_state.get("currentOperationId"):
             current_attempt_id = projection_state["currentOperationId"]
             current_attempt_status = projection_state[
@@ -2817,43 +2646,12 @@ def _project_per_evidence_gap(
         manifest_denominator_override = (
             1 if (projection_state.get("hasCurrentAttempt")
                   or projection_state.get("hasCurrentObject")) else 0)
+    elif any_object:
+        manifest_status = MANIFEST_NOT_COVERED
+        member_default = MANIFEST_NOT_COVERED
     else:
-        attempts = load_batch_attempts(conn, artifact_id)
-        batch_attempt_count = len(attempts)
-        current_attempt = latest_attempt(
-            attempts, set_digest, current_basis or (None, None, None, None))
-        if current_attempt is not None:
-            current_attempt_id = current_attempt.operation_id
-            current_attempt_status = current_attempt.status
-            object_sha = current_attempt.signature_object_sha256
-            object_readable = False
-            if object_sha:
-                row = conn.execute(
-                    "SELECT storage_uri FROM signed_manifest_objects "
-                    "WHERE artifact_id = ? AND signature_object_sha256 = ? "
-                    "ORDER BY created_at DESC, id DESC LIMIT 1",
-                    (artifact_id, object_sha),
-                ).fetchone()
-                object_readable = _readable(
-                    object_store, row["storage_uri"] if row else None)
-                if object_readable:
-                    current_object_sha = object_sha
-            mapped_status = current_attempt.manifest_status or {
-                "queued": "pending", "running": "pending",
-                "succeeded": "verified", "failed": "failed",
-                "blocked": "failed", "cancelled": "failed",
-            }.get(current_attempt.status, "pending")
-            manifest_status, member_default = batch_slot(
-                mapped_status, object_readable=object_readable)
-        elif any_object:
-            manifest_status = MANIFEST_NOT_COVERED
-            member_default = MANIFEST_NOT_COVERED
-        elif members:
-            manifest_status = MANIFEST_MISSING
-            member_default = MANIFEST_UNKNOWN
-        else:
-            manifest_status = MANIFEST_MISSING
-            member_default = MANIFEST_MISSING
+        manifest_status = MANIFEST_MISSING
+        member_default = MANIFEST_UNKNOWN
 
     member_rows: list[dict[str, Any]] = []
     verified_member_count = 0
@@ -2886,20 +2684,10 @@ def _project_per_evidence_gap(
                         object_store=object_store):
                     status = MANIFEST_UNKNOWN
                     record = None
-        elif precise_driven:
-            status = member_default
+        elif not precise_driven and evidence_id in single_target_ids:
+            status = MANIFEST_UNKNOWN
         else:
-            if current_object_sha is not None and member_history_allowed:
-                record = _latest_member_record(
-                    conn, artifact_id, member.identity,
-                    signature_object_sha256=current_object_sha,
-                    attempt_scope=ATTEMPT_BATCH)
-            if record is not None:
-                status = record["status"]
-            elif single_attempts and evidence_id in all_target_attempts:
-                status = MANIFEST_UNKNOWN
-            else:
-                status = member_default
+            status = member_default
         if status == MANIFEST_VERIFIED:
             verified_member_count += 1
         member_rows.append({
@@ -2953,9 +2741,9 @@ def _project_per_evidence_gap(
     if precise_driven:
         manifest_denominator = manifest_denominator_override or 0
     elif single_driven:
-        manifest_denominator = 1 if (any_object or candidates) else 0
+        manifest_denominator = 1
     else:
-        manifest_denominator = 1 if (any_object or batch_attempt_count) else 0
+        manifest_denominator = int(any_object)
     projection = project_verification_projection(
         manifest_status=manifest_status,
         manifest_denominator=manifest_denominator,
@@ -2976,10 +2764,7 @@ def _project_per_evidence_gap(
             "currentAttemptId": current_attempt_id,
             "currentAttemptStatus": current_attempt_status,
             "memberCount": projection["manifest"]["memberCount"],
-            "memberVerifiedCount": (
-                verified_member_count
-                if (single_attempts or precise_driven) else (
-                    1 if manifest_status == MANIFEST_VERIFIED else 0)),
+            "memberVerifiedCount": verified_member_count,
             "denominator": projection["manifest"]["denominator"],
         },
         "members": projection["members"],

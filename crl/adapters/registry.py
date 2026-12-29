@@ -2,14 +2,13 @@
 
 The registry binds :class:`~crl.adapters.capabilities.AdapterDescriptor`
 entries and immutable :class:`BoundTarget` rows.  It is explicitly
-assembled at process start / CLI assembly time — never inside an HTTP
+assembled at process start — never inside an HTTP
 request thread — and supports **built-in adapters only**: no importlib, no
 entry points, no file scanning, no caller-supplied module names (guarded by
 tests/test_core_provider_boundaries.py).
 
 This module stays a pure structure layer: it never imports the
-configuration implementation.  The compatibility assembly that converts a
-validated ``Config`` lives in :mod:`crl.adapters.assembly`.
+configuration implementation.
 
 Fail-closed guarantees (P1 design §7.1, audit P1-2):
 

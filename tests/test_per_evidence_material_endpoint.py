@@ -2244,10 +2244,7 @@ class MaterialResourceAndZeroSideEffectTests(_MaterialHarness):
                     "crl.verifier_client.VerifierClient.verify_evidence",
                     network_guard), \
                 mock.patch(
-                    "crl.verifier_client.VerifierClient.verify",
-                    network_guard), \
-                mock.patch(
-                    "crl.operations.signer_client.SignerClient.sign",
+                    "urllib.request.OpenerDirector.open",
                     network_guard), \
                 mock.patch(
                     "crl.operations.signer_client.SignerClient.sign_manifest",

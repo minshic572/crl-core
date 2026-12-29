@@ -39,10 +39,10 @@ _API_PY = os.path.join(_REPO_ROOT, "crl", "api.py")
 # --- Frozen expected product surface (do not derive from the filesystem) ----
 
 EXPECTED_CLOSURE: frozenset[str] = frozenset("""
-crl crl.adapters.assembly crl.adapters.capabilities crl.adapters.contracts
+crl crl.adapters.capabilities crl.adapters.contracts
 crl.adapters.gitea crl.adapters.gitea_v2_factory crl.adapters.github
-crl.adapters.github_v2_factory crl.adapters.harbor crl.adapters.oci_distribution
-crl.adapters.oci_factory crl.adapters.oci_realm_contract
+crl.adapters.github_v2_factory crl.adapters.oci_distribution
+crl.adapters.oci_realm_contract
 crl.adapters.oci_v2_factory crl.adapters.registry
 crl.adapters.repository_inventory crl.adapters.v2_capability_matrix crl.api
 crl.assessment crl.assessment.actions crl.assessment.aggregate crl.assessment.b1
@@ -63,8 +63,8 @@ crl.collectors.harbor_client crl.collectors.harbor_inventory
 crl.collectors.oci_catalog_inventory crl.collectors.oci_named_resolve crl.config
 crl.config_facade crl.config_v2
 crl.config_v2_assembly crl.configured_oci_targets crl.database crl.dsse_parser
-crl.evidence crl.evidence_discovery crl.evidence_importer crl.evidence_level
-crl.evidence_target_source crl.github_source_sync crl.http_transport crl.imports
+crl.evidence_discovery crl.evidence_importer crl.evidence_level
+crl.github_source_sync crl.http_transport crl.imports
 crl.legacy_022_single_source crl.models crl.normalized_imports
 crl.object_store crl.oci_client crl.oci_manifest_resolution crl.oci_transport
 crl.operation_eligibility crl.operations.crl_observation_manifest
@@ -72,11 +72,11 @@ crl.operations.dispatch_client
 crl.operations.queue crl.operations.scan_resolver crl.operations.signer_client
 crl.operations.tool_handlers crl.operations.trusted_build_result
 crl.operations.upstream_verifier crl.origin_paths crl.per_evidence_verification crl.precise_source_links
-crl.policy
-crl.policy_validation crl.project_scope crl.provenance crl.registry_presence
+crl.vendor_config crl.dispatch_config
+crl.project_scope crl.provenance crl.registry_presence
 crl.sbom_validator crl.scope_config_inventory crl.scope_config_operator
 crl.scope_config_pages crl.scope_config_render crl.scope_config_session
-crl.scope_repositories crl.shared crl.spki crl.sync crl.sync_state
+crl.scope_repositories crl.shared crl.spki crl.sync_state
 crl.upstream_config crl.validation crl.vendor_background crl.vendor_verifier
 crl.verifier_client
 crl.worker
@@ -101,7 +101,7 @@ EXPECTED_STATIC_RELPATHS: tuple[str, ...] = (
 EXPECTED_INLINE_STATIC: frozenset[str] = frozenset(
     os.path.basename(p) for p in EXPECTED_STATIC_RELPATHS)
 
-EXPECTED_BASELINE = "migrations/001_crl_core_baseline.sql"
+EXPECTED_BASELINE = "migrations/001_crl_core_baseline_v2.sql"
 # Shipped JSON product surface: the legacy container compatibility input plus
 # the two example configs.  `config.container.json` is retained (design
 # §6.1.1) as the legacy external-environment config and is sanitized to the
@@ -427,7 +427,7 @@ class SemanticResidueTests(unittest.TestCase):
         original = globals()["_module_file"]
 
         def _broken(name: str) -> str:
-            if name == "crl.evidence":
+            if name == "crl.evidence_discovery":
                 return os.path.join(_REPO_ROOT, "crl", "no_such_module.py")
             return original(name)
 

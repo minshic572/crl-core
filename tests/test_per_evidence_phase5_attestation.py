@@ -11,6 +11,7 @@ import shutil
 import subprocess
 import tempfile
 import threading
+import time
 import unittest
 from http.server import ThreadingHTTPServer
 from pathlib import Path
@@ -20,7 +21,7 @@ from unittest import mock
 from crl import api as crl_api
 from crl import database
 from crl import per_evidence_verification as pev
-from crl.object_store import ObjectStore
+from crl.object_store import ObjectStore, clean_orphans, referenced_sha256
 from crl.operation_eligibility import compute_artifact_eligibility
 from crl.scope_repositories import record_managed_repositories
 from crl.shared import stable_id
@@ -665,7 +666,6 @@ class Phase5AttestationTests(unittest.TestCase):
         self.assertEqual(derived["subjectDigestHex"], DIGEST_HEX)
         self.assertEqual(self._record_count("evidence_verification_records"), 0)
         self.assertEqual(self._record_count("verification_records"), 0)
-        self.assertEqual(self._record_count("operation_signature_records"), 0)
 
         gap = pev.compute_per_evidence_gap(
             self.conn, ARTIFACT_ID, basis=tuple(self.basis.values()),
@@ -795,8 +795,7 @@ class Phase5AttestationTests(unittest.TestCase):
             + "".join(
                 str(tuple(row)) for table in (
                     "operations", "operation_events",
-                    "signed_manifest_objects", "verification_records",
-                    "operation_signature_records")
+                    "signed_manifest_objects", "verification_records")
                 for row in self.conn.execute(
                     f'SELECT * FROM "{table}"').fetchall()))
         self.assertNotIn(COSIGN_PASSWORD, blob_dump)
@@ -1567,23 +1566,7 @@ class Phase5AttestationTests(unittest.TestCase):
                      }}, sort_keys=True),
                  "legacy-key-" + str(index), TS, TS, TS,
                  json.dumps({"manifestStatus": "verified"})))
-            self.conn.execute(
-                "INSERT INTO operation_signature_records (id, operation_id, "
-                "artifact_id, repository_uri, digest_hex, signer_id, "
-                "signer_url_origin, evidence_set_sha256, "
-                "evidence_manifest_sha256, request_sha256, status, signed_at, "
-                "verifier_record_id, error_code, error_message, "
-                "response_summary_json, created_at, updated_at) "
-                "VALUES (?, ?, ?, ?, ?, 'legacy-signer', 'http://signer', "
-                "?, ?, ?, ?, ?, NULL, ?, '', '{}', ?, ?)",
-                (f"sr-legacy-{index}", op_id, ARTIFACT_ID, REPOSITORY,
-                 DIGEST_HEX, "8" * 64, "9" * 64, "6" * 64, status, TS,
-                 "legacy_rejected" if "failed" in status else None, TS, TS))
         self.conn.commit()
-        legacy_before = [
-            tuple(row) for row in self.conn.execute(
-                "SELECT * FROM operation_signature_records "
-                "ORDER BY id").fetchall()]
         legacy_ops_before = [
             tuple(row) for row in self.conn.execute(
                 "SELECT * FROM operations WHERE id LIKE 'op-legacy-%' "
@@ -1601,6 +1584,10 @@ class Phase5AttestationTests(unittest.TestCase):
         self.assertTrue(attest_op["eligible"])
         self.assertTrue(attest_op["recommended"])
         port = self._start_api()
+        status, operation, _, _ = self._api_get(
+            port, "/api/v1/operations/op-legacy-verified_after_sign")
+        self.assertEqual(status, 200)
+        self.assertIsNone(operation["signature"])
         status, detail, detail_raw, _ = self._api_get(
             port, f"/api/v1/artifacts/{ARTIFACT_ID}")
         self.assertEqual(status, 200)
@@ -1615,11 +1602,6 @@ class Phase5AttestationTests(unittest.TestCase):
         listed = next(item for item in listing["artifacts"]
                       if item["id"] == ARTIFACT_ID)
         self.assertIsNone(listed.get("crlObservationAttestation"))
-        self.assertEqual(
-            [tuple(row) for row in self.conn.execute(
-                "SELECT * FROM operation_signature_records ORDER BY id"
-            ).fetchall()],
-            legacy_before)
         self.assertEqual(
             [tuple(row) for row in self.conn.execute(
                 "SELECT * FROM operations WHERE id LIKE 'op-legacy-%' "
@@ -1761,11 +1743,15 @@ class Phase5AttestationTests(unittest.TestCase):
             self.assertEqual(
                 old_payload["signatureObjectSha256"],
                 old_row["signature_object_sha256"])
-            self.assertEqual(
-                self._record_count("operation_signature_records"),
-                len([row for row in self.conn.execute(
-                    "SELECT * FROM operation_signature_records "
-                    "ORDER BY id").fetchall()]))
+            signature_sha = old_row["signature_object_sha256"]
+            self.assertIn(signature_sha, referenced_sha256(self.conn))
+            orphan = b"unreferenced control"
+            orphan_sha = _sha256(orphan)
+            self.store.put(orphan, orphan_sha)
+            clean_orphans(self.store, self.conn, now_epoch=time.time() + 1,
+                          ttl_seconds=0)
+            self.assertIsNone(self.store.get(orphan_sha))
+            self.assertIsNotNone(self.store.get(signature_sha))
             status, _, material_raw, _ = self._api_get(
                 port, "/api/v1/evidence/ev-cdx-2/verification-request")
             self.assertEqual(status, 200)

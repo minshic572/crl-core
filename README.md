@@ -19,20 +19,32 @@ python3.11 -m crl.worker --help       # Operation Worker
 python3.11 -m unittest discover -s tests -v
 ```
 
+### 配置与运行入口
+
+| 入口 | 支持配置 | 用途 |
+| --- | --- | --- |
+| `crl.api` | v2 | UI、只读查询和受控操作入队。配置版本与 HTTP 路径 `/api/v1` 独立。 |
+| `crl.worker --loop` | v2 | 执行队列。v2 还按 900 秒周期轮询已配置的 Gitea/GitHub 源仓库，单次运行与恢复模式不触发此轮询。 |
+
+两个入口都要求整数 `config_version: 2`。迁移时按示例重建 adapters、targets 和 operations，不能只添加版本号。
+
+独立的 `crl.sync` 和 `crl.evidence` 命令已退役。使用 `/scope` 纳管仓库，在 Artifacts 页面通过 Sync Evidence 发现已有证据，或多选镜像预览并提交批量补全任务。Worker 负责执行，验证使用 `verify-evidence`。
+
 数据库从空库迁移：
 
 ```python
-import sqlite3
 from crl import database
-conn = sqlite3.connect("data/crl.db")
-database.migrate(conn)
+
+with database.open_connection("data/crl.db") as conn:
+    database.migrate(conn)
 ```
 
-crl-core **不提供**从归档 CRL 数据库的升级路径；检测到其它迁移谱系时 fail-closed 拒绝启动。
+当前版本使用 `001_crl_core_baseline_v2` 空库基线。旧版 `001_crl_core_baseline` 和归档 CRL 库均会拒绝启动。
+切换前备份数据库与对象存储，使用新的空数据目录重新同步。回退时使用旧版本与原数据目录。
 
 ## 配置与运行身份
 
-- `CRL_CONFIG`：配置 JSON 路径（默认 `config.json`）。v1 与 v2 文档由同一入口自动判别。
+- `CRL_CONFIG` 指定配置 JSON 路径，默认 `config.json`。
 - `CRL_DATA_DIR`：数据库与对象存储根目录（默认取配置文件的 `runtime.data_dir`）。
 - `CRL_REPOSITORY_SELECTION_OPERATIONS_ENABLED`：启用仓库纳入
   （`sync-repository-selection`）Operation 的启动门。**默认不设置 = 关闭（fail-closed）**；
@@ -45,8 +57,7 @@ crl-core **不提供**从归档 CRL 数据库的升级路径；检测到其它�
   只由 Worker 完成）。
 
 选择台（原独立 8081 服务）现并入 8090：`python3.11 -m crl.api --config <v2>.json` 在
-`/scope` 前缀提供选择台页面，`/api/v1/*` 与静态 UI 不变。`python -m crl.scope_config_operator`
-仅保留为不监听、不 bind 的兼容桩（非零退出）。
+`/scope` 前缀提供选择台页面，`/api/v1/*` 与静态 UI 不变。
 
 ```bash
 CRL_REPOSITORY_SELECTION_OPERATIONS_ENABLED=1 CRL_ADMIN_TOKEN=... \
@@ -55,9 +66,17 @@ CRL_REPOSITORY_SELECTION_OPERATIONS_ENABLED=1 CRL_ADMIN_TOKEN=... \
 
 ### 配置主路径
 
-**配置 v2 是当前主路径**：新部署应从 `config_version: 2` 文档开始，并在其中用顶层
-`operations` 块声明 Tier 2 补全开关、端点与上限（默认全关）。v1 文档（无
-`config_version`）保留为兼容路径，语义与行为不变，不是主路径，也不在本阶段弃用。
+Worker 保留两项周期任务。启动 `--loop` 后，首次源码轮询等待 15 分钟，覆盖已配置的 Gitea 和 GitHub 仓库。Scope 内活跃 OCI 仓库的状态刷新周期为 60 分钟，Worker 优先处理队列。重启后重新计时。
+
+旧定时同步已移除。升级时请删除 `runtime` 下的 `background_sync_interval_seconds`、`harbor_inventory_enabled`、`allow_cosign_legacy_fallback` 和 `crl_signer_identities`。保留这些字段会导致启动校验失败，即使值为 0 或 false。
+
+旧任务不再定时导入 Harbor 清单、遍历全部镜像发现证据或自动验证供应商签名。选择台仍可按需查询仓库清单。OCI 状态刷新不会触发全量证据发现。
+
+v2 API 只监听回环地址。容器需要访问宿主机 API 时，请单独配置受控转发。工具、签名和验证服务须提供符合 v2 要求的 HTTPS 端点，后台任务须单独启动 Worker。
+
+`operations.trusted_vendors` 配置供应商公钥，要求唯一注册表来源。
+`operations.gitea_dispatch` 的仓库须匹配 Gitea 源目标，启用后由 Worker 读取 `GITEA_DISPATCH_TOKEN`。
+`scan-source` 和 `trusted-build` 还需列入 `allowed_operation_types`。
 
 `operations` 块只承载非秘密结构：`allowed_operation_types`、`allow_tool_operations`、
 `tool.trivy_server_url`、`verifier.verifier_url`、`signing.*` 与
@@ -69,11 +88,10 @@ HTTP 仅允许字面 loopback（`127.0.0.1` / `::1`），固定服务 path 前�
 示例：`config.v2.developer-alpha.example.json` 给出 `operations` 的**关闭态**，
 `config.v2.operations.example.json` 给出**开启态**（工具/端点/verifier）。
 
-**配置断代（legacy fixed-policy 退役，2026-12-27）**：v1 与 v2 配置格式继续支持，但两版
-`allowed_operation_types` 均不再接受 `verify-artifact` 与 `sign-evidence`；旧配置若仍
+**退役操作**。配置中的
+`allowed_operation_types` 不再接受 `verify-artifact` 与 `sign-evidence`；旧配置若仍
 包含任一退役类型，加载时 fail-closed，返回稳定错误 `operation_type_retired`（仅固定
-类型名，不回显 Secret/路径/配置），不做 parse-ignore。迁移时从旧配置删除这两个类型
-（v1 仅含退役类型时可移除整个 `operations` 块）。`verify-evidence`、`attest-crl-observation`、
+类型名，不回显 Secret/路径/配置），不做 parse-ignore。迁移时从旧配置删除这两个类型。`verify-evidence`、`attest-crl-observation`、
 `verify-upstream` 与 vendor-signature 路径不变；`verify-artifact`/`sign-evidence` 请求现在
 返回 `410 operation_type_retired`，不执行、不落库、不重放历史幂等键。历史 fixed-policy
 验证/签名/Link/Build/Origin/Operation/Event/Batch 只读保留；当前逐证据可信判断使用
@@ -103,7 +121,7 @@ Operation（`create-application`、`delete-application`、
 `repositories` 的引用在同一 Worker 事务迁到 `default`，并保留 Operation 台账。
 管理写面在 v2 **恒可用**，只受 Admin Token、显式 `Idempotency-Key` 与请求形状约束；它不经
 `operations.allowed_operation_types` 开关，在 `operations` 缺省/为空时仍可创建和执行，把
-管理类型写入该列表属非法配置。v1 读面不变，四类管理写返回稳定 `503 operations_disabled`。
+管理类型写入该列表属非法配置。
 
 `GET /api/v1/applications` 返回 `system`/`legacy`/`scopeRepositoryCount`，兼容字段
 `displayName` 固定等于 slug（deprecated）。`GET /api/v1/repositories` 只读投影
@@ -121,7 +139,7 @@ artifacts/evidence 仍由既有读 API 返回。
 可信上游声明固定在 `operations` 块内，默认全关；条目只有六个原始字段：
 `id`/`registry`/`allow_http`/`require_digest_match`/`auth_realm_origin`/
 `repository_inference`。`auth_realm_origin` 是 v2 的**原始**字段名（归一化内部键仍为
-`token_realm_origin`，与 v1 归一化形状一致）；`repository_inference` 只接受
+`token_realm_origin`）；`repository_inference` 只接受
 `{"mode": "strip-harbor-project"}`。v2 无逐仓库收窄面：任一已声明的可信注册表对**所有在
 scope 内**的 Artifact 可选，但上游配置**不是**授权条件——授权仍只由 `scope_repositories`
 决定。

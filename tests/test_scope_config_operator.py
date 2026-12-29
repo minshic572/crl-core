@@ -53,7 +53,6 @@ from crl.scope_config_operator import (
     OPERATOR_UNKNOWN_ADAPTER,
     OPERATOR_VERSION_CONFLICT,
     POST_ROUTES,
-    SCOPE_CONSOLE_MERGED_MESSAGE,
     SCOPE_REQUEST_READ_DEADLINE_SECONDS,
     SELF_CHECK_FAILED_CODE,
     OperatorHandler,
@@ -61,7 +60,6 @@ from crl.scope_config_operator import (
     _read_scope_paths,
     _scope_paths_for_origin,
     build_runtime,
-    main as scope_operator_main,
 )
 from crl.scope_repositories import scope_repository_uri
 from crl.operations.queue import (
@@ -2120,7 +2118,7 @@ class StartupGateTests(unittest.TestCase):
             build_runtime(
                 doc=self._doc(), base_raw=_base_doc(),
                 resolver=DictSecretResolver({}),
-                listen_host="0.0.0.0", port=8081, data_dir="data")
+                listen_host="0.0.0.0", port=8090, data_dir="data")
 
     def test_api_legal_port_domain_accepts_8080(self):
         # The mounted console follows the API legal host/port domain; 8080 is
@@ -2819,8 +2817,8 @@ class R1aFirstRunAndInventoryGuardTests(OperatorHttpCase):
 
 
 # ---------------------------------------------------------------------------
-# Merged 8090 console: mounted /scope surface, single read, read deadline,
-# 8081 retirement and the navigation entry.
+# Merged 8090 console: mounted /scope surface, single read, read deadline
+# and the navigation entry.
 # ---------------------------------------------------------------------------
 
 FROZEN_SCOPE_GET_ROUTES = frozenset({
@@ -3189,37 +3187,6 @@ class ScopeWriteThreadTests(_MountedScopeHarness):
         ops_after, scope_after = self._row_counts()
         self.assertEqual(ops_after, ops_before + 1)
         self.assertEqual(scope_after, 0)
-
-
-class RetiredStandaloneEntrypointTests(unittest.TestCase):
-    """SCOPE-CE-RETIRE: the retired entrypoint never binds a socket."""
-
-    def test_retired_entrypoint_does_not_bind(self):
-        original = socket.socket.bind
-        binds: list = []
-
-        def _record(sock_self, *args, **kwargs):
-            binds.append(args)
-            return original(sock_self, *args, **kwargs)
-
-        socket.socket.bind = _record
-        try:
-            code = scope_operator_main([])
-        finally:
-            socket.socket.bind = original
-        self.assertNotEqual(code, 0)
-        self.assertEqual(binds, [])
-
-    def test_retirement_notice_is_stable_and_points_at_scope(self):
-        import contextlib
-        import io as _io
-        err = _io.StringIO()
-        with contextlib.redirect_stderr(err):
-            code = scope_operator_main([])
-        self.assertNotEqual(code, 0)
-        self.assertEqual(err.getvalue().strip(), SCOPE_CONSOLE_MERGED_MESSAGE)
-        self.assertIn("/scope", err.getvalue())
-        self.assertNotIn("listening", err.getvalue())
 
 
 class NavigationEntryTests(unittest.TestCase):

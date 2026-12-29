@@ -1192,12 +1192,7 @@ class IdentityTests(_DbCase):
                     conn.close()
                 self.assertEqual(rows, {"github-owner": terminal})
 
-    def test_legacy_v1_gitea_empty_commits_succeeds_but_v2_fails_closed(self):
-        from crl import sync
-        from crl.adapters.contracts import ApplicationRef
-        from crl.adapters.gitea import BuiltinGiteaAdapter, GiteaTargetSpec
-        from tests.test_slice3_exception_boundary import _fake_cfg
-
+    def test_gitea_empty_commits_fails_closed(self):
         v2_result = self._run_gitea(
             self._doc(_gitea_config()),
             _GiteaFakeTransport(commit_pages=[[]], run_pages=[[]]),
@@ -1218,51 +1213,6 @@ class IdentityTests(_DbCase):
         finally:
             conn.close()
         self.assertEqual(successful, 0)
-
-        key = "gitea:acme/app"
-        cfg = _fake_cfg(str(self.tmp), {"gitea": {key: {
-            "owner": "acme",
-            "repository": "app",
-            "app_slug": "example",
-            "app_display_name": "Example",
-        }}}, extra={"ops_gitea_dispatch_enabled": False})
-
-        class _FakeTransport:
-            def authorize_gitea(self, value):
-                pass
-
-            def get_json(self, url, **kwargs):
-                if "/commits" in url or "/actions/runs" in url:
-                    return []
-                return {"id": 1, "name": "app", "full_name": "acme/app"}
-
-        transport = _FakeTransport()
-        adapter = BuiltinGiteaAdapter(
-            descriptor=sync.build_gitea_descriptor(cfg),
-            transport=transport,
-            base_url=cfg.gitea_base_url,
-            page_size=cfg.sync_page_size,
-            max_pages=cfg.sync_max_pages,
-            max_attempts=cfg.sync_max_attempts,
-            retry_base_seconds=1,
-            retry_max_seconds=8,
-            targets={key: GiteaTargetSpec(
-                ApplicationRef("example", "Example"), "acme", "app")},
-        )
-        legacy = sync._sync_gitea_target(cfg, transport, adapter, key)
-        conn = self._conn()
-        try:
-            repo_count = conn.execute(
-                "SELECT COUNT(*) AS n FROM repositories").fetchone()["n"]
-            legacy_checkpoint = conn.execute(
-                "SELECT last_success_at FROM sync_checkpoints "
-                "WHERE collector = 'gitea' AND target_key = ?", (key,)
-            ).fetchone()
-        finally:
-            conn.close()
-        self.assertEqual(legacy["status"], "succeeded")
-        self.assertEqual(repo_count, 1)
-        self.assertIsNotNone(legacy_checkpoint["last_success_at"])
 
     def test_cross_provider_normal_claim(self):
         claim = claim_source_sync_run(
@@ -2065,141 +2015,6 @@ class CiAndDataQualityTests(_DbCase):
                 self.assertEqual(count, 0, table)
         finally:
             conn.close()
-
-
-class BoundaryCompatibilityTests(_DbCase):
-    def _legacy_ci_404(self, responses):
-        from collections import deque
-        from email.message import Message
-        from urllib.error import HTTPError
-        from urllib.parse import parse_qs, urlsplit
-
-        from crl import sync
-        from crl.adapters.contracts import ApplicationRef
-        from crl.adapters.gitea import BuiltinGiteaAdapter, GiteaTargetSpec
-        from crl.http_transport import BoundedHTTPTransport
-        from tests.test_slice3_exception_boundary import _fake_cfg
-
-        key = "gitea:acme/app"
-        cfg = _fake_cfg(str(self.tmp), {"gitea": {key: {
-            "owner": "acme",
-            "repository": "app",
-            "app_slug": "example",
-            "app_display_name": "Example",
-        }}}, extra={"ops_gitea_dispatch_enabled": False})
-        todo = deque(responses)
-        pages: list[int] = []
-
-        class _Opener:
-            def open(self, request, timeout):
-                parsed = urlsplit(request.full_url)
-                page = int(parse_qs(parsed.query).get("page", ["1"])[0])
-                if "/actions/runs" in parsed.path:
-                    pages.append(page)
-                    item = todo.popleft()
-                elif "/commits" in parsed.path:
-                    item = ([{"sha": "a" * 40}] if page == 1 else [])
-                else:
-                    item = {"id": 1, "name": "app", "full_name": "acme/app"}
-                if isinstance(item, int):
-                    raise HTTPError(
-                        request.full_url, item, "synthetic", Message(), None)
-                body = io.BytesIO(json.dumps(item).encode())
-                body.headers = Message()
-                return body
-
-        transport = BoundedHTTPTransport(sleep_fn=lambda _: None)
-        adapter = BuiltinGiteaAdapter(
-            descriptor=sync.build_gitea_descriptor(cfg),
-            transport=transport,
-            base_url=cfg.gitea_base_url,
-            page_size=1,
-            max_pages=cfg.sync_max_pages,
-            max_attempts=2,
-            retry_base_seconds=1,
-            retry_max_seconds=1,
-            targets={key: GiteaTargetSpec(
-                ApplicationRef("example", "Example"), "acme", "app")},
-        )
-        with mock.patch(
-            "crl.http_transport._build_no_redirect_opener",
-            return_value=_Opener(),
-        ):
-            result = sync._sync_gitea_target(cfg, transport, adapter, key)
-        self.assertFalse(todo)
-        conn = self._conn()
-        try:
-            counts = tuple(conn.execute(
-                f"SELECT COUNT(*) AS n FROM {table}").fetchone()["n"]
-                for table in ("repositories", "source_revisions", "build_runs"))
-            dq = [row["issue_code"] for row in conn.execute(
-                "SELECT issue_code FROM data_quality_issues WHERE active = 1")]
-            success = conn.execute(
-                "SELECT COUNT(*) AS n FROM sync_checkpoints "
-                "WHERE last_success_at IS NOT NULL").fetchone()["n"]
-        finally:
-            conn.close()
-        return result["status"], pages, counts, dq, success
-
-    def test_legacy_gitea_missing_closes_old_workflow_dq(self):
-        old = self._insert_dq(
-            "gitea", "gitea:acme/app", "workflow_run", "7",
-            "invalid_workflow_run")
-        status, _pages, counts, dq, success = self._legacy_ci_404([503, 404])
-        conn = self._conn()
-        try:
-            old_row = conn.execute(
-                "SELECT active, resolved_at FROM data_quality_issues "
-                "WHERE id = ?", (old,)).fetchone()
-        finally:
-            conn.close()
-        self.assertEqual(status, "succeeded_with_warnings")
-        self.assertEqual(counts, (1, 1, 0))
-        self.assertEqual((old_row["active"], old_row["resolved_at"] is None),
-                         (0, False))
-        self.assertEqual(dq, ["collector_capability_missing"])
-        self.assertEqual(success, 1)
-
-    def test_legacy_gitea_visible_ci_closes_old_workflow_dq(self):
-        old = self._insert_dq(
-            "gitea", "gitea:acme/app", "workflow_run", "7",
-            "invalid_workflow_run")
-        status, _pages, _counts, dq, success = self._legacy_ci_404([[]])
-        conn = self._conn()
-        try:
-            old_row = conn.execute(
-                "SELECT active FROM data_quality_issues WHERE id = ?",
-                (old,)).fetchone()
-        finally:
-            conn.close()
-        self.assertEqual(status, "succeeded")
-        self.assertEqual(old_row["active"], 0)
-        self.assertEqual(dq, [])
-        self.assertEqual(success, 1)
-
-    def test_legacy_gitea_missing_without_old_dq_records_capability(self):
-        status, _pages, counts, dq, success = self._legacy_ci_404([503, 404])
-        self.assertEqual(status, "succeeded_with_warnings")
-        self.assertEqual(counts, (1, 1, 0))
-        self.assertEqual(dq, ["collector_capability_missing"])
-        self.assertEqual(success, 1)
-
-    def test_legacy_gitea_retry_then_404_is_capability_missing(self):
-        self.assertEqual(
-            self._legacy_ci_404([503, 404]),
-            ("succeeded_with_warnings", [1, 1], (1, 1, 0),
-             ["collector_capability_missing"], 1),
-        )
-
-    def test_legacy_gitea_second_page_404_is_capability_missing(self):
-        self.assertEqual(
-            self._legacy_ci_404([
-                [{"id": 7, "head_sha": "a" * 40, "status": "completed"}],
-                404,
-            ]),
-            ("succeeded_with_warnings", [1, 2], (1, 1, 0),
-             ["collector_capability_missing"], 1),
-        )
 
 
 if __name__ == "__main__":

@@ -770,56 +770,6 @@ CREATE TABLE worker_runs (
 CREATE INDEX idx_worker_runs_worker_latest
   ON worker_runs(worker_id, started_at DESC);
 
-CREATE TABLE operation_signature_records (
-    id                          TEXT PRIMARY KEY,
-    operation_id                TEXT NOT NULL,
-    artifact_id                 TEXT NOT NULL,
-    repository_uri              TEXT NOT NULL,
-    digest_hex                  TEXT NOT NULL,
-    signer_id                   TEXT NOT NULL,
-    signer_url_origin           TEXT NOT NULL,
-    evidence_set_sha256         TEXT NOT NULL,
-    evidence_manifest_sha256    TEXT NOT NULL,
-    request_sha256              TEXT NOT NULL,
-    status                      TEXT NOT NULL,
-    signed_at                   TEXT,
-    verifier_record_id          TEXT,
-    error_code                  TEXT,
-    error_message               TEXT,
-    response_summary_json       TEXT NOT NULL,
-    created_at                  TEXT NOT NULL,
-    updated_at                  TEXT NOT NULL,
-    FOREIGN KEY (operation_id) REFERENCES operations(id) ON DELETE CASCADE,
-    FOREIGN KEY (artifact_id) REFERENCES artifacts(id),
-    FOREIGN KEY (verifier_record_id) REFERENCES verification_records(id),
-    UNIQUE(operation_id),
-    CHECK(digest_hex GLOB '[0-9a-f][0-9a-f][0-9a-f][0-9a-f]*'),
-    CHECK(length(digest_hex) = 64),
-    CHECK(evidence_set_sha256 GLOB '[0-9a-f][0-9a-f][0-9a-f][0-9a-f]*'),
-    CHECK(length(evidence_set_sha256) = 64),
-    CHECK(evidence_manifest_sha256 GLOB '[0-9a-f][0-9a-f][0-9a-f][0-9a-f]*'),
-    CHECK(length(evidence_manifest_sha256) = 64),
-    CHECK(request_sha256 GLOB '[0-9a-f][0-9a-f][0-9a-f][0-9a-f]*'),
-    CHECK(length(request_sha256) = 64),
-    CHECK(status IN (
-      'signing_requested',
-      'signed',
-      'already_signed',
-      'rejected',
-      'execution_error',
-      'verified_after_sign',
-      'verification_failed_after_sign'
-    )),
-    CHECK(error_message IS NULL OR length(error_message) <= 1024),
-    CHECK(length(response_summary_json) <= 65536)
-);
-CREATE INDEX idx_operation_signature_artifact_latest
-  ON operation_signature_records(artifact_id, updated_at DESC, id DESC);
-CREATE INDEX idx_operation_signature_evidence_set
-  ON operation_signature_records(artifact_id, signer_id, evidence_set_sha256, status);
-CREATE INDEX idx_operation_signature_operation
-  ON operation_signature_records(operation_id);
-
 CREATE TABLE artifact_evidence_batches (
     id                    TEXT PRIMARY KEY,
     parent_operation_id   TEXT NOT NULL,

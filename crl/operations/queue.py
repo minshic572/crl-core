@@ -276,8 +276,6 @@ def _validate_target(
         # ``target_not_allowed`` and no Operation is created.
         from ..artifact_runtime import (
             ERR_INVALID_ARTIFACT_PROJECTION,
-            ERR_TARGET_NOT_ALLOWED,
-            ERR_TARGET_NOT_FOUND,
             ArtifactRuntimeError,
             revalidate_artifact_runtime,
         )
@@ -362,8 +360,6 @@ def _validate_target(
                 f"{ERR_INVALID_TARGET}: digest does not match evidence statement")
         from ..artifact_runtime import (
             ERR_INVALID_ARTIFACT_PROJECTION,
-            ERR_TARGET_NOT_ALLOWED,
-            ERR_TARGET_NOT_FOUND,
             ArtifactRuntimeError,
             revalidate_artifact_runtime,
         )
@@ -445,17 +441,7 @@ def _validate_target(
                 f"{ERR_INVALID_TARGET}: repositoryUri does not match revision"
             )
 
-        # Build (owner, repo) key for dispatch lookup.
-        # The repository_uri is like 'http://gitea.example/admin/target-v3-cicd.git'
-        path_parts = repository_uri.rstrip(".git").rstrip("/").split("/")
-        if len(path_parts) < 2:
-            raise ValueError(
-                f"{ERR_INVALID_TARGET}: cannot derive owner/repo from repository URI"
-            )
-        owner = path_parts[-2]
-        repo_name = path_parts[-1]
-        gitea_key = f"gitea:{owner}/{repo_name}"
-        if gitea_key not in sync_gitea_targets:
+        if repository_uri not in sync_gitea_targets:
             raise ValueError(
                 f"{ERR_TARGET_NOT_ALLOWED}: repository not in sync gitea targets"
             )
@@ -464,7 +450,7 @@ def _validate_target(
             "target_kind": target_kind,
             "target_uri": repository_uri,
             "target_digest": commit_sha,
-            "target_id": None,  # sourceRevision uses None target_id
+            "target_id": None,
         }
 
     raise ValueError(f"{ERR_INVALID_TARGET}: unsupported combination")
@@ -1645,7 +1631,7 @@ def create_operation(
     gitea_targets: set[str] = set()
     for app in ops_config.get("sync_applications", []):
         for gr in app.get("gitea_repositories", []):
-            gitea_targets.add(f"gitea:{gr['owner']}/{gr['repository']}")
+            gitea_targets.add(gr["repository_uri"])
 
     if operation_type == SELECTION_OPERATION_TYPE:
         validated = _validate_selection_target(

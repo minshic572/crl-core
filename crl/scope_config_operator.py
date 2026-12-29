@@ -35,7 +35,6 @@ import io
 import json
 import os
 import re
-import sys
 import time
 from dataclasses import dataclass
 from http.server import BaseHTTPRequestHandler
@@ -1738,8 +1737,7 @@ class OperatorHandler(ReadDeadlineHandlerMixin, ScopeConsoleMixin,
     The production mount is the API's ``_Handler`` (see ``crl.api``), which
     routes ``/scope`` to this mixin; this concrete class keeps the console
     directly instantiable for tests and remains the importable module
-    implementation.  It defines no bind path — the standalone 8081 listener
-    is retired.
+    implementation.  It defines no bind path.
     """
 
     runtime: OperatorRuntime
@@ -2055,37 +2053,6 @@ def _project_selection_operation(
     }
 
 
-# ---------------------------------------------------------------------------
-# Entrypoint
-# ---------------------------------------------------------------------------
-
 class _EnvSecretResolver:
-    """SecretResolver reading process environment lazily (no selector cap)."""
-
     def resolve(self, selector: str) -> str | None:
-        value = os.environ.get(selector)
-        return value if isinstance(value, str) and value else None
-
-
-# Stable, value-free retirement notice for the retired standalone listener.
-SCOPE_CONSOLE_MERGED_MESSAGE = (
-    "scope_config_operator: the standalone 8081 listener is retired; "
-    "the scope console is served by crl.api at /scope"
-)
-
-
-def main(argv: list[str] | None = None) -> int:
-    """Retired standalone entrypoint: never binds a listening socket.
-
-    ``python -m crl.scope_config_operator`` is kept only as an importable,
-    non-listening compatibility stub.  It opens no socket, resolves no
-    selector, and exits non-zero with a stable, Secret-free notice pointing at
-    the merged 8090 ``/scope`` console.
-    """
-    del argv
-    print(SCOPE_CONSOLE_MERGED_MESSAGE, file=sys.stderr)
-    return 2
-
-
-if __name__ == "__main__":
-    sys.exit(main())
+        return os.environ.get(selector) or None
