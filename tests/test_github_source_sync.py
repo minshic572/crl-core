@@ -73,7 +73,6 @@ def _base_config() -> dict:
                 },
             },
         ],
-        "applications": [{"slug": "example.com/example", "display_name": "Example"}],
         "targets": [
             {
                 "key": "github:app",

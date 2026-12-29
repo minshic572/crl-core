@@ -4,10 +4,9 @@ import base64
 import binascii
 import hashlib
 import json
-import re
 from typing import Any
 
-from .facts import AssessmentError, Facts, ObjectReader, is_b1_id, is_hex64, is_timestamp
+from .facts import AssessmentError, Facts, ObjectReader, is_hex64, is_timestamp
 
 SBOM_PRED = "https://cyclonedx.org/bom"
 VULN_PRED = "https://cosign.sigstore.dev/attestation/vuln/v1"

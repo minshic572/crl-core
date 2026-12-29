@@ -214,7 +214,7 @@ class GiteaDispatchClient:
                 result["error_code"] = "gitea_dispatch_network_error"
             return result
 
-        except OSError as exc:
+        except OSError:
             result["status"] = DISPATCH_EXECUTION_ERROR
             result["error_code"] = "gitea_dispatch_os_error"
             return result

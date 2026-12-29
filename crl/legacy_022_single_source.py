@@ -1,15 +1,10 @@
-"""Migration 022 single-source compatibility persistence — P2-C.
+"""Import OCI artifacts and discover evidence from one artifact-routed source.
 
-The ONLY P2-C production Evidence persistence bridge.  It accepts exactly
-one generic-OCI plan/subject and delegates to the existing subject-only
-:class:`~crl.evidence_discovery.EvidenceDiscoveryEngine` plus the existing
-Migration 022 run/checkpoint/referrer importer semantics.  This is
-**compatibility persistence, never generic multi-source persistence**: one
-artifact-routed ``builtin.oci-distribution.v1`` binding per run, no
-binding-fingerprint state, no GitHub state and no new locator kinds are
-written anywhere.
+The Worker resolves configured tags and digests, persists the registry batch,
+and passes authorized subjects to EvidenceDiscoveryEngine. The projection
+stores runs, checkpoints and referrers, not per-source binding fingerprints.
 
-Fail-closed proofs performed BEFORE any network or write:
+Checks before evidence discovery:
 
 - the plan carries exactly ONE source; zero or two-or-more sources fail;
 - that one source is the artifact route (``source_target_key is None``);
@@ -17,7 +12,7 @@ Fail-closed proofs performed BEFORE any network or write:
   ``builtin.oci-distribution.v1`` binding whose repository URI equals the
   subject's — no GitHub/non-OCI/Harbor-extension source can arrive here;
 - the plan contains NO verification binding (P2-E policy bindings fail the
-  run closed instead of being persisted through the 022 bridge).
+  run closed instead of being persisted through the single-source importer).
 
 This module is an assembly/orchestration seam: it imports the existing
 importer/engine surface and the generic-OCI factory, never Harbor clients,
@@ -26,7 +21,6 @@ importer/engine surface and the generic-OCI factory, never Harbor clients,
 
 from __future__ import annotations
 
-import hashlib
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Callable
@@ -42,7 +36,6 @@ from .adapters.contracts import (
     CollectionStats,
     DataQualityCandidate,
     DiscoveredObjectBatch,
-    DiscoveredObjectDescriptor,
     EvidenceDiscoveryPlan,
     RegistryImportBatch,
     SnapshotAuthority,
@@ -91,8 +84,8 @@ ERR_FOLLOW_ENUMERATION_UNAVAILABLE = "follow_enumeration_unavailable"
 ERR_FOLLOW_ENUMERATION_INCOMPLETE = "follow_tag_enumeration_incomplete"
 
 
-class Legacy022PersistenceError(ValueError):
-    """A fail-closed Migration 022 compatibility bridge rejection.
+class OciPersistenceError(ValueError):
+    """Reject an invalid OCI target or discovery plan.
 
     ``args[0]`` is always a short stable code (never a sentence, response
     fragment or credential material); an optional safe message may follow.
@@ -110,7 +103,7 @@ class _ReferrersFallbackDiscoverAdapter:
     Referrers first; ONLY on an exact endpoint-not-available judgement — and
     only when enabled on the binding — the Distribution 1.1 referrers-tag
     fallback supplies descriptors with the persistable discovery method
-    ``oci_referrers`` (the 022 CHECK vocabulary).  Auth/network/parse
+    ``oci_referrers`` (the persisted discovery method).  Auth/network/parse
     failures propagate as failures, never as authoritative empties.  The
     cosign legacy fallback stays permanently unavailable for v2 bindings.
     """
@@ -158,13 +151,13 @@ class _ReferrersFallbackDiscoverAdapter:
 
 
 @dataclass(slots=True)
-class V022CompatibilityEngineSettings:
+class OciDiscoverySettings:
     """The exact attribute surface :class:`EvidenceDiscoveryEngine` reads.
 
     Values are derived once from the validated server-side assembly; nothing
-    is caller-controlled at runtime.  Vendor verification is disabled (no
-    trusted vendors), Link-A extraction has no Gitea origin, and the cosign
-    legacy fallback stays disabled for generic OCI bindings.
+    is caller-controlled at runtime. The Worker supplies Gitea UI origins
+    separately for Link-A extraction. Vendor verification and legacy Cosign
+    tag fallback are disabled for this binding.
     """
 
     db_path: str
@@ -192,13 +185,13 @@ def _origin_of(repository_uri: str) -> str:
     return origin
 
 
-class Legacy022SingleSourcePersistenceAdapter:
-    """Run ONE generic-OCI plan through the existing 022 persistence."""
+class SingleSourceOciPersistence:
+    """Validate and persist one artifact-routed OCI discovery plan."""
 
     def __init__(
         self,
         *,
-        settings: V022CompatibilityEngineSettings,
+        settings: OciDiscoverySettings,
         object_store: ObjectStore,
         target_source: ConfiguredOciEvidenceTargetSource,
         bindings_by_adapter_id: dict[str, GenericOciAdapterBinding],
@@ -206,10 +199,10 @@ class Legacy022SingleSourcePersistenceAdapter:
         source_origins: tuple[str, ...] | None = None,
     ):
         if not isinstance(target_source, ConfiguredOciEvidenceTargetSource):
-            raise Legacy022PersistenceError(
+            raise OciPersistenceError(
                 "bridge_target_source_type")
         if not bindings_by_adapter_id:
-            raise Legacy022PersistenceError(
+            raise OciPersistenceError(
                 "bridge_binding_registry_empty")
         self._settings = settings
         self._store = object_store
@@ -230,34 +223,34 @@ class Legacy022SingleSourcePersistenceAdapter:
         fail here — before any network request or database write.
         """
         if not isinstance(plan, EvidenceDiscoveryPlan):
-            raise Legacy022PersistenceError(
+            raise OciPersistenceError(
                 ERR_PLAN_TYPE, "the 022 bridge requires an "
                 "EvidenceDiscoveryPlan")
         sources = plan.sources
         if len(sources) != 1:
-            raise Legacy022PersistenceError(ERR_PLAN_NOT_SINGLE_SOURCE)
+            raise OciPersistenceError(ERR_PLAN_NOT_SINGLE_SOURCE)
         source = sources[0]
         if source.source_target_key is not None:
-            raise Legacy022PersistenceError(ERR_PLAN_SOURCE_TARGETED)
+            raise OciPersistenceError(ERR_PLAN_SOURCE_TARGETED)
         if plan.verification_bindings:
-            raise Legacy022PersistenceError(ERR_PLAN_HAS_VERIFICATION_BINDING)
+            raise OciPersistenceError(ERR_PLAN_HAS_VERIFICATION_BINDING)
         subject = plan.subject
         if source.adapter_id != subject.adapter_id:
-            raise Legacy022PersistenceError(ERR_PLAN_ROUTE_MISMATCH)
+            raise OciPersistenceError(ERR_PLAN_ROUTE_MISMATCH)
         binding = self._bindings.get(subject.adapter_id)
         if binding is None:
-            raise Legacy022PersistenceError(ERR_PLAN_ROUTE_MISMATCH)
+            raise OciPersistenceError(ERR_PLAN_ROUTE_MISMATCH)
         try:
             adapter = require_authorized_route(
                 binding, subject.adapter_id, subject.repository_uri)
         except AdapterContractError:
-            raise Legacy022PersistenceError(ERR_PLAN_ROUTE_MISMATCH) from None
+            raise OciPersistenceError(ERR_PLAN_ROUTE_MISMATCH) from None
         return _ReferrersFallbackDiscoverAdapter(adapter)
 
     # -- public entry ---------------------------------------------------------
 
     def run_plan(self, plan: EvidenceDiscoveryPlan) -> dict:
-        """Validate *plan* then delegate to the subject-only 022 engine."""
+        """Validate *plan* then delegate to the subject-only evidence engine."""
         adapter_wrapper = self._prove_single_generic_oci_plan(plan)
 
         # Pre-network scope revalidation through the SAME configured source.
@@ -290,7 +283,7 @@ class Legacy022SingleSourcePersistenceAdapter:
 
 
 # ---------------------------------------------------------------------------
-# Generic OCI target → canonical RegistryImportBatch import (Migration 022)
+# Generic OCI target → canonical RegistryImportBatch import
 # ---------------------------------------------------------------------------
 
 GENERIC_OCI_COLLECTOR = "oci"
@@ -383,7 +376,7 @@ def _artifact_model(
 ) -> Artifact:
     digest_hex = digest[7:]
     # P2-H honest media type: the original value persists in media_type;
-    # artifact_kind stays the existing 022 vocabulary (index-like kinds for
+    # artifact_kind stays the persisted vocabulary (index-like kinds for
     # OCI index plus Docker list, image otherwise).
     if media_type.endswith("index.v1+json") or media_type.endswith(
         "manifest.list.v2+json"
@@ -440,10 +433,10 @@ def build_generic_oci_registry_batch(
     object of its own resolution.
     """
     if binding.target_key != facts.target_key:
-        raise Legacy022PersistenceError(
+        raise OciPersistenceError(
             "target_binding_mismatch")
     if not facts.digests and not facts.tags and not allow_empty_selectors:
-        raise Legacy022PersistenceError(
+        raise OciPersistenceError(
             "target_has_no_selectors")
     adapter = binding.adapter
     now = observed_at or utcnow()
@@ -625,7 +618,7 @@ def build_generic_oci_registry_batch(
         # Every configured selector failed complete verification — importing
         # an empty snapshot would misrepresent the outcome as a warned
         # success.  Fail the run closed instead.
-        raise Legacy022PersistenceError("target_resolution_failed")
+        raise OciPersistenceError("target_resolution_failed")
 
     authority = (
         SnapshotAuthority.AUTHORITATIVE if not problems
@@ -734,12 +727,12 @@ def import_configured_oci_target(
         Callable[[str], tuple[tuple[str, ...], str | None]] | None
     ) = None,
 ) -> dict:
-    """Import one configured generic-OCI target atomically into Migration 022.
+    """Import one configured OCI target as an atomic registry batch.
 
     Creates the sync run, drives configured Digest/Tag resolution through the
     bound adapter, builds the canonical batch and commits it via the existing
-    normalized importer.  On any failure the run is marked failed and nothing
-    beyond existing 022 semantics is written.
+    normalized importer.  A failed run does not commit a partial
+    registry batch.
 
     A ``follow_repository_tags`` target first enumerates the repository's
     CURRENT tags through the read-only named resolver and imports only a
@@ -798,13 +791,13 @@ def import_configured_oci_target(
                 batch.authority is not SnapshotAuthority.AUTHORITATIVE
                 or len(batch.tags) != len(facts.tags)
             ):
-                raise Legacy022PersistenceError(
+                raise OciPersistenceError(
                     ERR_FOLLOW_ENUMERATION_INCOMPLETE)
-        except (Legacy022PersistenceError, OciManifestResolutionError,
+        except (OciPersistenceError, OciManifestResolutionError,
                 AdapterContractError) as exc:
             code = getattr(exc, "code", None) or (
                 str(exc).split(":")[0]
-                if isinstance(exc, Legacy022PersistenceError)
+                if isinstance(exc, OciPersistenceError)
                 else "oci_target_import_failed"
             )
             fail_sync_run(
@@ -892,8 +885,8 @@ def run_generic_oci_single_source_discovery(
 
     Resolves exactly one configured target/artifact plan, imports the
     canonical Artifact/Tag projection through :class:`RegistryImportBatch`
-    onto Migration 022, then delegates Evidence discovery through
-    :class:`Legacy022SingleSourcePersistenceAdapter`.  ``target_key`` must be
+    and delegates evidence discovery to
+    :class:`SingleSourceOciPersistence`.  ``target_key`` must be
     an exact configured generic-OCI key or ``artifact_id`` an already-
     imported artifact still authorized by one — bare URLs/repositories/
     tags/digests never expand scope.
@@ -1012,13 +1005,13 @@ def run_generic_oci_single_source_discovery(
         and isinstance(adapter.ui_origin, str)
         and adapter.ui_origin
     )
-    settings = V022CompatibilityEngineSettings(
+    settings = OciDiscoverySettings(
         db_path=db_path,
         evidence_lock_path=str(Path(evidence_lock_dir) / "evidence.lock"),
         harbor_origin=_origin_of(facts.repository_uri),
         verifier_url=doc.operations.verifier.verifier_url or "",
     )
-    persistence = Legacy022SingleSourcePersistenceAdapter(
+    persistence = SingleSourceOciPersistence(
         settings=settings,
         object_store=ObjectStore(objects_dir, max_object_bytes),
         target_source=source,
@@ -1028,7 +1021,7 @@ def run_generic_oci_single_source_discovery(
     )
 
     # One generic OCI binding per run: canonical Artifact/Tag import first,
-    # then the compatibility-persisted discovery run(s).  A follow target
+    # then the evidence discovery runs.  A follow target
     # enumerates its current tags through the server-fixed named resolver.
     follow_enumerator = (
         make_follow_tag_enumerator(doc, subject_adapter, resolver)
@@ -1066,7 +1059,7 @@ def run_generic_oci_single_source_discovery(
             "evidence_discovery_failed",
         )
     elif warned and merged.get("status") == "succeeded":
-        # A warned compatibility discovery run must never be reported as a
+        # A discovery run with warnings must never be reported as a
         # clean success.
         merged["status"] = "succeeded_with_warnings"
     merged["discovery"] = discovery_results

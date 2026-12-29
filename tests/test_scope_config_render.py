@@ -63,7 +63,6 @@ def _base_raw():
             "registry_credential": {"type": "none"},
             "token_realms": [],
         }],
-        "applications": [{"slug": "127.0.0.1:5199/shop"}],
         "targets": [],
         "verification_policies": [],
     }

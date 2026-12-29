@@ -85,7 +85,6 @@ class ArtifactSyncEvidenceTests(unittest.TestCase):
                 "registry_credential": {"type": "none"},
                 "token_realms": [],
             }],
-            "applications": [{"slug": APPLICATION}],
             "targets": [],
             "verification_policies": [],
         }
@@ -375,7 +374,6 @@ class SyncEvidenceClosedLoopTests(unittest.TestCase):
                 "registry_credential": {"type": "none"},
                 "token_realms": [],
             }],
-            "applications": [{"slug": APPLICATION}],
             "targets": [],
             "verification_policies": [],
         }

@@ -55,17 +55,11 @@ from .worker_terminal import (
     persist_upstream_origin_result,
 )
 from .worker_results import (
-    _SELECTION_ERROR_CODE_RE,
     _SELECTION_FALLBACK_CODE,
-    _SELECTION_MAX_TARGETS_IN_RESULT,
-    _SELECTION_RESULT_SCHEMA,
-    _encode_selection_event_details,
-    _encode_selection_result,
     _newly_included_scope_entries,
     _runtime_blocked_message,
     _runtime_blocked_result,
     _sanitize_selection_error_code,
-    _stable_validation_failure,
     build_attestation_failure_result,
     build_manifest_precall_failure,
     build_manifest_result,
@@ -169,13 +163,8 @@ def _collect_source_sync_targets(config: Any) -> list[_SourceSyncTarget]:
 
 
 class _LeaseLostRollback(Exception):
-    """Internal: the lease was lost before the terminal state could be
-    written, so a Phase G3 config write must not be committed."""
+    """Roll back the transaction if the Worker loses its lease before completion."""
 
-
-# ---------------------------------------------------------------------------
-# File lock helpers
-# ---------------------------------------------------------------------------
 
 # ---------------------------------------------------------------------------
 # Worker
@@ -866,7 +855,6 @@ class Worker:
 
         # Start heartbeat thread.
         import threading
-        import time
 
         hb_stop = threading.Event()
 
@@ -1133,8 +1121,6 @@ class Worker:
                             entries=managed_entries,
                             source_operation_id=claimed["id"],
                             managed_at=utcnow(),
-                            configured_display_names=(
-                                self._configured_application_display_names()),
                         )
                     except ScopePersistenceError as exc:
                         newly_included_entries = []
@@ -1704,14 +1690,6 @@ class Worker:
             locator["follow_repository_tags"] = True
         return locator
 
-    def _configured_application_display_names(self) -> dict[str, str]:
-        """Legacy ``applications[]`` is ignored (U1 frozen).
-
-        It never seeds an application or supplies a display name; a newly
-        created scope application falls back to the key's last path component.
-        """
-        return {}
-
     def _handle_sync_repository_selection(
         self, claimed: dict[str, Any],
     ) -> dict[str, Any]:
@@ -2102,15 +2080,10 @@ class Worker:
     def _maybe_run_tier0_periodic_refresh(self) -> bool:
         """Run one periodic Tier 0 sweep when the in-memory period elapsed.
 
-        Called only from the idle branch of ``run_once`` when ``claim_next``
-        returned None.  The queue may be refilled just after that point (for
-        example by batch reconciliation), so the sweep observes at most one
-        Repository and then yields; it is never invoked from the HTTP request
-        thread (design R3 §1/§2.2/§3/§2.7).  The start timestamp is stamped
-        before the work so a slow sweep cannot immediately retrigger; the
-        cadence lives only in process memory, so a restart resets it and the
-        next sweep is a full interval later — never a DB-derived catch-up
-        (design §2.9, CE5).
+        Both run_once and the loop scheduler can trigger a due refresh.
+        The sweep yields to queued Operations between repositories. The
+        timer is reset before work starts, so restarts never cause a catch-up
+        sweep.
 
         A sweep failure never changes an Operation, never leaves half-state and
         never crashes the Worker (design §2.6, CE3): the whole routine is
@@ -2137,9 +2110,8 @@ class Worker:
     def _run_tier0_periodic_refresh(self) -> None:
         """Sweep the in-scope Repositories via the shared observation path.
 
-        Runs only from the idle branch and processes the window **in Repository
-        order** (never regrouped by adapter), one entry at a time; after each
-        entry it checks the queue and, if an Operation is now queued, ends the
+        Process repositories in order, without regrouping by adapter.
+        After each entry, check the queue. A queued operation ends the
         round early so the pending Operation is claimed after at most one
         bounded step (design R3 §2.2/§2.6, CE7).  The in-memory resume key stores
         only the canonical ``repository_uri`` (never the mutable ``adapter_id``,
@@ -2160,7 +2132,6 @@ class Worker:
         repositories = self._load_scope_repositories_for_refresh()
         if not repositories:
             return
-        total = len(repositories)
         window, start = self._tier0_periodic_window(repositories)
         observed_at = utcnow()
         sources: dict[str, Any] = {}
@@ -3800,7 +3771,6 @@ class Worker:
         evidence_manifest_sha256: str,
         items: list[Any],
     ) -> dict[str, Any]:
-        import json as _json
         precise = self._attest_precise_manifest(
             claimed, artifact_id, target_uri, digest_hex,
             image_ref, manifest, evidence_manifest_sha256, items,
@@ -3868,7 +3838,6 @@ class Worker:
         owner_token = claimed.get("lease_token") or claimed["id"]
         candidate_raw: bytes | None = None
         candidate_derived: dict[str, Any] | None = None
-        candidate_row: Any = None
         reused = False
 
         with open_connection(self._db_path) as conn:
@@ -3914,7 +3883,6 @@ class Worker:
                         and derived_candidate["subjectDigestHex"] == digest_hex:
                     candidate_raw = raw_candidate
                     candidate_derived = derived_candidate
-                    candidate_row = existing_row
                     reused = True
 
         if not reused:
@@ -4033,7 +4001,6 @@ class Worker:
                     "signed_manifest_object_mismatch")
             candidate_raw = raw
             candidate_derived = derived
-            candidate_row = None
         raw = candidate_raw
         derived = candidate_derived
         assert raw is not None and derived is not None
@@ -4390,7 +4357,6 @@ class Worker:
     ) -> dict[str, Any]:
         """Dispatch a Gitea workflow."""
         from .operations.dispatch_client import GiteaDispatchClient
-        from .operations.queue import insert_dispatch_record
 
         target_uri = claimed["target_uri"]
         commit_sha = claimed["target_digest"]  # For sourceRevision, digest=commit_sha
@@ -4799,7 +4765,6 @@ class Worker:
         result object record on failure).
         """
         from .operations.tool_handlers import run_syft_sbom
-        from .object_store import ObjectStore
         from crl.shared import stable_id as _stable_id, utcnow as _utcnow
         import json as _json
         import hashlib as _hashlib
@@ -4933,10 +4898,6 @@ class Worker:
                 "status_reason": "allow_tool_operations is not enabled",
             }
 
-        from .operations.tool_handlers import run_syft_sbom
-        from .object_store import ObjectStore
-        from crl.shared import stable_id as _stable_id, utcnow as _utcnow
-        import json as _json
 
         target_uri = claimed["target_uri"]
         target_digest = claimed["target_digest"]
@@ -5797,8 +5758,6 @@ def main() -> None:
                           "message": str(exc)}), file=sys.stderr)
         sys.exit(2)
 
-    for warning in getattr(loaded, "config_warnings", ()):
-        print(json.dumps({"warning": warning}), file=sys.stderr)
     selection_enabled = os.environ.get(
         "CRL_REPOSITORY_SELECTION_OPERATIONS_ENABLED") == "1"
     admin_token = os.environ.get("CRL_ADMIN_TOKEN", "")
@@ -5823,7 +5782,7 @@ def main() -> None:
     # Apply migrations.
     db_conn = connect(config.db_path)
     try:
-        applied = migrate(db_conn)
+        migrate(db_conn)
     except Exception as exc:
         db_conn.close()
         print(json.dumps({"error": "migration_error",

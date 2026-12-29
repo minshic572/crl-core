@@ -243,7 +243,7 @@ def require_authorized_route(
     Fails closed unless the subject's ``adapter_id`` resolves in the frozen
     registry to the bound ``builtin.oci-distribution.v1`` implementation AND
     the subject's repository URI equals the binding's repository URI.  This
-    is the routing half of the Migration 022 bridge's single-source proof.
+    is the routing check for single-source OCI discovery.
     """
     if subject_adapter_id != binding.descriptor.adapter_id:
         raise AdapterContractError(

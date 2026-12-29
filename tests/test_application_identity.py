@@ -43,7 +43,7 @@ APP_B = "127.0.0.1:5199/b"
 IPV6_APP = "[2001:db8::1]:5080/a/cilium"
 
 
-def _raw_doc(*, applications=None, adapters=None, targets=None) -> dict:
+def _raw_doc(*, adapters=None, targets=None) -> dict:
     return {
         "config_version": 2,
         "runtime": {
@@ -73,8 +73,6 @@ def _raw_doc(*, applications=None, adapters=None, targets=None) -> dict:
                 "registry_credential": {"type": "none"}, "token_realms": [],
             },
         ],
-        "applications": applications if applications is not None else [
-            {"slug": APP_A}],
         "targets": targets or [],
         "verification_policies": [],
     }
@@ -116,7 +114,7 @@ class ApplicationIdentityTests(unittest.TestCase):
         self.db_path = os.path.join(self.data_dir, "crl.db")
         _migrate(self.db_path)
 
-    def _record(self, entries, *, op_id="op-1", configured=None) -> None:
+    def _record(self, entries, *, op_id="op-1") -> None:
         conn = database.connect(self.db_path)
         try:
             conn.execute("BEGIN IMMEDIATE")
@@ -126,7 +124,6 @@ class ApplicationIdentityTests(unittest.TestCase):
                     conn, adapter_id="harbor.obs", entries=entries,
                     source_operation_id=op_id,
                     managed_at="2026-01-01T00:00:00+00:00",
-                    configured_display_names=configured,
                 )
                 conn.commit()
             except Exception:
@@ -136,10 +133,6 @@ class ApplicationIdentityTests(unittest.TestCase):
             conn.close()
 
     def test_ce_app_o2_distinct(self):
-        doc = validate_and_build_config_v2(_raw_doc(applications=[
-            {"slug": APP_A}, {"slug": APP_B}]))
-        self.assertEqual(
-            doc.config_warnings, ("applications_deprecated_ignored",))
         self._record([
             (scope_repository_uri(HARBOR_ORIGIN, "a/cilium"), APP_A),
             (scope_repository_uri(HARBOR_ORIGIN, "b/cilium"), APP_B),
@@ -264,9 +257,6 @@ class ApplicationIdentityTests(unittest.TestCase):
             conn.close()
 
     def test_ce_app_default_builtin(self):
-        doc = validate_and_build_config_v2(_raw_doc(applications=[]))
-        self.assertEqual(
-            doc.applications, ())
         uri = scope_repository_uri(HARBOR_ORIGIN, "root/repo")
         self._record([(uri, "default")], op_id="op-default")
         conn = database.connect(self.db_path)
@@ -276,8 +266,7 @@ class ApplicationIdentityTests(unittest.TestCase):
         finally:
             conn.close()
 
-        self._record([(uri, "default")], op_id="op-default-2",
-                     configured={"default": "Built In"})
+        self._record([(uri, "default")], op_id="op-default-2")
         conn = database.connect(self.db_path)
         try:
             apps = _applications(conn)
@@ -564,7 +553,6 @@ class ApplicationIdentityTests(unittest.TestCase):
             application_key_for_origin_path(IPV6_ORIGIN, "a/cilium"),
             IPV6_APP)
         validate_and_build_config_v2(_raw_doc(
-            applications=[{"slug": IPV6_APP}],
             adapters=[{
                 "id": "oci.ipv6",
                 "implementation": "builtin.oci-distribution.v1",
@@ -847,7 +835,7 @@ class RequestThreadNoWriteIntegrationTests(unittest.TestCase):
         self.data_dir = tmp.name
         db_path = os.path.join(self.data_dir, "crl.db")
         _migrate(db_path)
-        raw = _raw_doc(applications=[{"slug": "127.0.0.1:5199/acme"}])
+        raw = _raw_doc()
         raw["runtime"]["data_dir"] = self.data_dir
         doc = validate_and_build_config_v2(raw)
         runtime = build_runtime(

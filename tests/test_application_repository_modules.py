@@ -38,7 +38,6 @@ def _raw_doc(
     *,
     operations: dict | None = None,
     targets: list[dict] | None = None,
-    applications: list[dict] | None = None,
 ) -> dict:
     doc = {
         "config_version": 2,
@@ -58,7 +57,6 @@ def _raw_doc(
             "registry_credential": {"type": "none"},
             "token_realms": [],
         }],
-        "applications": applications or [],
         "targets": targets or [],
         "verification_policies": [],
     }
@@ -1009,15 +1007,14 @@ class ApiManagementTests(_Harness):
 
 
 class ConfigCompatibilityTests(_Harness):
-    def test_applications_are_accepted_ignored_warned_and_never_seeded(
-        self,
-    ) -> None:
-        raw = _raw_doc(
-            self.data_dir,
-            operations={},
-            applications=[{"slug": "payments", "display_name": "Payments"}])
-        doc = validate_and_build_config_v2(raw)
-        self.assertIn("applications_deprecated_ignored", doc.config_warnings)
+    def test_config_applications_key_is_rejected(self) -> None:
+        from crl.config_v2 import ConfigV2Error
+        raw = _raw_doc(self.data_dir, operations={})
+        raw["applications"] = [
+            {"slug": "payments", "display_name": "Payments"}]
+        with self.assertRaisesRegex(
+                ConfigV2Error, "unknown key 'applications'"):
+            validate_and_build_config_v2(raw)
         with open_connection(self.db_path) as conn:
             self.assertEqual(conn.execute(
                 "SELECT COUNT(*) FROM applications").fetchone()[0], 0)

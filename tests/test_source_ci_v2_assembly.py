@@ -85,7 +85,6 @@ def _host_harbor_shaped_config() -> dict:
                 },
             },
         ],
-        "applications": [{"slug": "harbor.crl:5080/example", "display_name": "Example"}],
         "targets": [
             {
                 "key": "github:app", "kind": "source_repository",

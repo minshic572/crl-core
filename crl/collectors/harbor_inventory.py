@@ -155,7 +155,7 @@ class HarborInventoryReader:
     def _consume(self, budget: InventoryBudget) -> None:
         try:
             budget.consume(self._clock())
-        except AdapterContractError as exc:
+        except AdapterContractError:
             raise AdapterBudgetExceeded() from None
 
     def read(

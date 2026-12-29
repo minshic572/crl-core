@@ -20,6 +20,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 class TestConfig:
     """Minimal fake config for the API test server."""
 
+    __test__ = False
+
     def __init__(self, data_dir: str):
         self.data_dir = data_dir
         self.listen_host = "127.0.0.1"

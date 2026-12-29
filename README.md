@@ -107,9 +107,10 @@ Repository URI 决定。新 Application 只用简单逻辑名（`[A-Za-z0-9][A-Z
 字符，按字面唯一、不可改名、无昵称）；`default` 为系统保留项，不可创建/删除/改名。
 旧 O2 形态（`authority/path`，含 `/`）作为 legacy 可读、可分配、可删除，但不能新建。
 
-配置中的 `applications[]` 已废弃：仍被接受以兼容旧文档，但不解释、不种入、重启后不复活，
-并产生有界告警。配置文档 `targets[].application` 只能写 `default` 或运行中已存在的 slug；
-目标缺失 application 时 fail-closed，不隐式建行。选择请求（`sync-repository-selection`）
+配置文件不接受顶层 `applications` 键：v2 严格白名单校验将其作为未知键 fail-closed。
+Application 只通过 UI 与 `/api/v1/operations` 管理 Operation 创建和管理。配置文档
+`targets[].application` 只能写 `default` 或运行中已存在的 slug；目标缺失 application 时
+fail-closed，不隐式建行。选择请求（`sync-repository-selection`）
 的 `targets[].application` 接受简单名与 O2 兼容引用；Worker 在成功事务中写入
 `scope_repositories.application`，缺失的 `applications` 行在同一事务内按需创建。`/scope`
 选择台自身仍固定提交 `default`，不接收 application 输入。

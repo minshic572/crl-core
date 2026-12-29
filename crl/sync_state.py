@@ -9,7 +9,6 @@ SQL is executed by imports.py.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import Any
 from .shared import stable_id, utcnow
 
 
@@ -21,10 +20,6 @@ SYNC_RUNNING = "running"
 SYNC_SUCCEEDED = "succeeded"
 SYNC_SUCCEEDED_WITH_WARNINGS = "succeeded_with_warnings"
 SYNC_FAILED = "failed"
-
-_VALID_SYNC_STATUSES = frozenset({
-    SYNC_RUNNING, SYNC_SUCCEEDED, SYNC_SUCCEEDED_WITH_WARNINGS, SYNC_FAILED,
-})
 
 
 @dataclass(slots=True)

@@ -17,7 +17,6 @@ from __future__ import annotations
 
 import base64
 import json
-import re
 import socket
 import ssl
 import time
@@ -134,7 +133,7 @@ class OciNamedResolver:
             return
         try:
             budget.consume(self._clock())
-        except AdapterContractError as exc:
+        except AdapterContractError:
             raise OciBudgetExceeded() from None
 
     # -- named tag list ---------------------------------------------------------
@@ -421,9 +420,6 @@ def _require_repository(repository: str) -> None:
 def _tag_list_url(origin: str, repository: str) -> str:
     """Build the first ``tags/list`` page URL for one repository."""
     return f"{origin}/v2/{repository}/tags/list?n={TAG_LIST_PAGE_SIZE}"
-
-
-_REL_NEXT_RE = re.compile(r'rel\s*=\s*"?\s*next\s*"?', re.IGNORECASE)
 
 
 def _iter_link_parts(raw: str) -> list[str]:

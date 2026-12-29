@@ -295,7 +295,7 @@ Like ``get_json`` but also returns metadata from the final response.
 
                 try:
                     data = json.loads(body.decode("utf-8"))
-                except (json.JSONDecodeError, UnicodeDecodeError) as exc:
+                except (json.JSONDecodeError, UnicodeDecodeError):
                     raise TransportError(
                         INVALID_JSON,
                         f"response is not valid UTF-8 JSON",

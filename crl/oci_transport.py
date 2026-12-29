@@ -23,7 +23,6 @@ import time
 import urllib.error
 import urllib.request
 from typing import Any, Callable
-from urllib.parse import urljoin
 
 from .adapters.oci_realm_contract import TokenRealmEntry
 
@@ -113,7 +112,6 @@ _LINK_NEXT_RE = re.compile(r'<([^>]+)>;\s*rel="next"', re.IGNORECASE)
 # Bearer challenge params.
 _REALM_RE = re.compile(r'realm="([^"]*)"')
 _SERVICE_RE = re.compile(r'service="([^"]*)"')
-_SCOPE_RE = re.compile(r'scope="([^"]*)"')
 
 # Retry-After seconds pattern.
 _RETRY_AFTER_DIGITS = re.compile(r"^\s*(\d+)\s*$")
@@ -886,7 +884,7 @@ class OciTransport:
                 f"token endpoint returned HTTP {exc.code}",
                 status=exc.code,
             ) from None
-        except urllib.error.URLError as exc:
+        except urllib.error.URLError:
             raise OciTransportError(
                 NETWORK_UNREACHABLE, "token endpoint request failed",
             ) from None

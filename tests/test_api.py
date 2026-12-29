@@ -31,6 +31,8 @@ _UI_SCRIPTS = (
 class TestConfig:
     """Minimal fake config for the API test server."""
 
+    __test__ = False
+
     def __init__(self, data_dir: str):
         self.data_dir = data_dir
         self.listen_host = "127.0.0.1"
@@ -594,7 +596,6 @@ class V2MainStartupTests(unittest.TestCase):
                 "max_pages": 4, "page_size": 10, "max_attempts": 2,
             },
             "adapters": [],
-            "applications": [],
             "targets": [],
             "verification_policies": [],
         }

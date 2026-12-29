@@ -56,9 +56,9 @@ crl.api_read_handlers
 crl.api_validation
 crl.application_identity
 crl.artifact_evidence_batch_coordinator crl.artifact_evidence_batch_planner
-crl.artifact_runtime crl.collectors crl.collectors.gitea
+crl.artifact_runtime crl.collectors.gitea
 crl.collectors.gitea_client crl.collectors.github
-crl.collectors.github_client crl.collectors.harbor
+crl.collectors.github_client
 crl.collectors.harbor_client crl.collectors.harbor_inventory
 crl.collectors.oci_catalog_inventory crl.collectors.oci_named_resolve crl.config
 crl.config_facade crl.config_v2
@@ -85,6 +85,8 @@ crl.worker_results
 crl.worker_runtime
 crl.worker_terminal
 """.split())
+
+ADDITIONAL_COLLECTOR_SOURCES = frozenset({"crl.collectors", "crl.collectors.harbor"})
 
 EXPECTED_STATIC_RELPATHS: tuple[str, ...] = (
     "crl/static/app-core.js",
@@ -119,7 +121,7 @@ _SHIPPED_JSON_PATTERNS: tuple[str, ...] = (
     "*.example.json",
 )
 EXPECTED_TOTAL_SOURCES = (
-    len(EXPECTED_CLOSURE)
+    len(EXPECTED_CLOSURE | ADDITIONAL_COLLECTOR_SOURCES)
     + len(EXPECTED_STATIC_RELPATHS)
     + 1
     + len(EXPECTED_SHIPPED_JSON)
@@ -334,7 +336,7 @@ def scan_sources(
             f"extra={sorted(set(actual_shipped) - set(EXPECTED_SHIPPED_JSON))}")
 
     sources: list[tuple[str, str]] = []
-    for name in sorted(EXPECTED_CLOSURE):
+    for name in sorted(EXPECTED_CLOSURE | ADDITIONAL_COLLECTOR_SOURCES):
         sources.append((name, _read(_module_file(name))))
     for rel in EXPECTED_STATIC_RELPATHS:
         physical = os.path.join(_REPO_ROOT, rel)

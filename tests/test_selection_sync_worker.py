@@ -279,7 +279,6 @@ class SelectionSyncWorkerTests(unittest.TestCase):
                 "registry_credential": {"type": "none"},
                 "token_realms": [],
             }],
-            "applications": [{"slug": APPLICATION}],
             "targets": [],
             "verification_policies": [],
         }
@@ -518,7 +517,7 @@ class SelectionSyncWorkerTests(unittest.TestCase):
         self.assertTrue(details["targets"][0]["errorCode"])
 
     def test_event_details_compaction_is_bounded(self):
-        from crl.worker import (
+        from crl.worker_results import (
             _SELECTION_RESULT_SCHEMA,
             _encode_selection_event_details,
         )
@@ -698,7 +697,6 @@ class Tier0WiringTests(unittest.TestCase):
                 "registry_credential": {"type": "none"},
                 "token_realms": [],
             }],
-            "applications": [{"slug": APPLICATION}],
             "targets": [],
             "verification_policies": [],
         }
@@ -898,7 +896,6 @@ class FollowRequestAndImportTests(unittest.TestCase):
                 "registry_credential": {"type": "none"},
                 "token_realms": [],
             }],
-            "applications": [{"slug": APPLICATION}, {"slug": "example.com/other"}],
             "targets": [],
             "verification_policies": [],
         }
@@ -1292,7 +1289,6 @@ class GroupedSelectionCounterexampleTests(unittest.TestCase):
                 "registry_credential": {"type": "none"},
                 "token_realms": [],
             }],
-            "applications": [{"slug": APPLICATION}, {"slug": "default"}],
             "targets": [],
             "verification_policies": [],
         }
@@ -1506,7 +1502,6 @@ class SourceLinkWiringTests(unittest.TestCase):
                 "ui_origin": "http://gitea.example:3000",
                 "credential": {"type": "none"},
             }],
-            "applications": [{"slug": APPLICATION}],
             "targets": [],
             "verification_policies": [],
             "operations": {

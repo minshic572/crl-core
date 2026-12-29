@@ -36,12 +36,11 @@ Roles (P2 §5.5):
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from typing import Any, Protocol
 from urllib.parse import urlsplit
 
 from .adapters.capabilities import (
-    AdapterContractError,
     AdapterDescriptor,
     exact_origin,
 )

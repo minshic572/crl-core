@@ -18,7 +18,8 @@ Harbor/Gitea 私有 ID、Tag、页面链接和扫描摘要只是来源数据或�
 唯一、不可改名、无昵称）；`default` 是系统保留项，不可创建/删除/改名。旧 O2 形态 key
 （`authority/path`）作为 legacy 保留，可读、可分配、可删除但不能新建。key 只是分组标签，
 不参与授权、Artifact 身份或信任判断。删除非 default Application 会把 scope、Artifact、
-Evidence 与源码仓引用迁移到 `default`；配置 `applications[]` 不再种入。
+Evidence 与源码仓引用迁移到 `default`；配置不接受顶层 `applications` 键，Application
+只由 UI 与管理 Operation 创建和管理。
 
 ### SourceRepository
 

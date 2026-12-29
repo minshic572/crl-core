@@ -34,7 +34,6 @@ Security invariants preserved (Phase G6-R1):
 
 from __future__ import annotations
 
-import json
 from typing import Any, Callable
 from urllib.parse import urlsplit
 
@@ -171,9 +170,8 @@ class EvidenceDiscoveryEngine:
     def _allowed_source_origins(self) -> list[str]:
         """Return the fixed allowed source origins for Link-A extraction.
 
-        ``source_origins`` is the v2 assembly path.  When it is omitted, the
-        legacy single ``config.gitea_origin`` is used so v1 behavior is
-        unchanged.
+        An explicit list takes precedence, including an empty list. Only
+        callers that omit it fall back to the configured Gitea origin.
         """
         if self._source_origins is not None:
             return list(self._source_origins)
@@ -462,7 +460,6 @@ class EvidenceDiscoveryEngine:
                 continue
 
             blob_raw = fetch_result.value.content
-            blob_media_type = fetch_result.value.media_type
             manifests_fetched += 1
             blobs_fetched += 1
             blob_size = len(blob_raw)

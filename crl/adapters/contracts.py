@@ -31,7 +31,7 @@ import hashlib
 import re
 from dataclasses import dataclass
 from enum import Enum
-from typing import Generic, Protocol, TypeVar
+from typing import Any, Generic, Protocol, TypeVar
 from urllib.parse import urlsplit
 
 
@@ -54,6 +54,7 @@ from ..validation import (
     validate_sha256_digest_hex,
 )
 from .capabilities import (
+    AdapterDescriptor,
     AdapterContractError,
     Availability,
     Capability,
@@ -1872,8 +1873,6 @@ LOCATOR_KINDS = frozenset({
 MAX_PLAN_SOURCES = 8
 # A source may bind at most this many *distinct* canonical policy digests.
 MAX_POLICY_DIGESTS_PER_SOURCE = 4
-
-_LOCATOR_KIND_RE = re.compile(r"^[a-z][a-z0-9_]{0,63}$")
 
 
 def validate_locator_kind(value: str) -> str:

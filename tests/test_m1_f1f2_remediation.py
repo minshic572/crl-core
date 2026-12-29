@@ -78,7 +78,6 @@ def _raw_doc(operations: dict | None = None) -> dict:
             "registry_credential": {"type": "none"},
             "token_realms": [],
         }],
-        "applications": [{"slug": "example.com/app"}],
         "targets": [],
         "verification_policies": [],
     }

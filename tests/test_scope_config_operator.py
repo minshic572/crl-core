@@ -102,7 +102,6 @@ def _base_doc(*, targets=(), harbor_origin="http://127.0.0.1:5199",
              "registry_origin": harbor_origin, "allow_http": True,
              "registry_credential": {"type": "none"}, "token_realms": []},
         ],
-        "applications": [{"slug": SHOP}, {"slug": "default"}],
         "targets": list(targets),
         "verification_policies": [],
     }
@@ -3070,8 +3069,6 @@ class ScopeConfigOnceTests(unittest.TestCase):
             **dict(raw_b.get("runtime", {})), "data_dir": tmp.name}
         for adapter in raw_b["adapters"]:
             adapter["id"] = adapter["id"] + ".changed"
-        for application in raw_b["applications"]:
-            application["slug"] = "changed"
         with open(path, "w", encoding="utf-8") as handle:
             _jsonmod.dump(raw_b, handle)
 

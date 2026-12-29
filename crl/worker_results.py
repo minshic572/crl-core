@@ -199,10 +199,9 @@ def _encode_selection_result(
     payload: dict[str, Any], max_bytes: int,
 ) -> str:
     """Serialize the bounded selection result; drop per-target rows first."""
-    import json as _json
 
     def _serialize(value: dict[str, Any]) -> str:
-        return _json.dumps(value, ensure_ascii=False, separators=(",", ":"))
+        return json.dumps(value, ensure_ascii=False, separators=(",", ":"))
 
     encoded = _serialize(payload)
     if len(encoded.encode("utf-8")) <= max_bytes:
@@ -232,10 +231,9 @@ def _encode_selection_event_details(
     rows are dropped and ``targetsTruncated`` records how many were omitted;
     raw engine text never enters the document.
     """
-    import json as _json
 
     def _serialize(value: dict[str, Any]) -> str:
-        return _json.dumps(value, ensure_ascii=False, separators=(",", ":"))
+        return json.dumps(value, ensure_ascii=False, separators=(",", ":"))
 
     encoded = _serialize(payload)
     if len(encoded.encode("utf-8")) <= max_bytes:

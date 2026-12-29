@@ -38,7 +38,6 @@ from .object_store import ObjectStore
 from .operations.crl_observation_manifest import (
     ERR_CRL_OBSERVATION_DIGEST_MISMATCH,
     ERR_CRL_OBSERVATION_OBJECT_MISSING,
-    ERR_INCOMPLETE_CRL_OBSERVATION_EVIDENCE,
     compute_crl_observation_evidence_set_sha256,
     select_crl_observation_evidence_by_predicate,
 )

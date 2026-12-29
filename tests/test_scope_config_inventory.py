@@ -450,7 +450,6 @@ class OrchestrationTests(unittest.TestCase):
                      credential or {"type": "none"}),
                  "token_realms": []},
             ],
-            "applications": [{"slug": "example.com/shop"}],
             "targets": [
                 {"key": "oci:a", "kind": "oci_repository",
                  "application": "example.com/shop", "adapter": "harbor.obs",
@@ -601,7 +600,6 @@ class WalkSoftBudgetTests(unittest.TestCase):
                  "registry_credential": {"type": "none"},
                  "token_realms": []},
             ],
-            "applications": [{"slug": "example.com/shop"}],
             "targets": [],
             "verification_policies": [],
         })
@@ -670,7 +668,6 @@ def _oci_adapter(origin, adapter_id="oci.obs", credential=None):
             "registry_origin": origin, "allow_http": True,
             "registry_credential": credential or {"type": "none"},
             "token_realms": []}],
-        "applications": [{"slug": "example.com/shop"}],
         "targets": [],
         "verification_policies": [],
     })
@@ -1302,7 +1299,6 @@ class OciHarborProviderGuardTests(unittest.TestCase):
                 "registry_origin": self.origin, "allow_http": True,
                 "registry_credential": {"type": "none"},
                 "token_realms": []}],
-            "applications": [{"slug": "example.com/shop"}],
             "targets": [],
             "verification_policies": [],
         })

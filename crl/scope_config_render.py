@@ -340,7 +340,7 @@ def self_check(
     except ConfigV2Error as exc:
         raise SelfCheckError(str(exc.args[0]) if exc.args else "invalid") \
             from None
-    except (RenderInputError, ValueError, TypeError, KeyError) as exc:
+    except (RenderInputError, ValueError, TypeError, KeyError):
         raise SelfCheckError("unrenderable candidate document") from None
     return text
 

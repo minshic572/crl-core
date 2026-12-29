@@ -283,7 +283,6 @@ class SharedInactiveCreationGateTests(unittest.TestCase):
                 "registry_credential": {"type": "none"},
                 "token_realms": [],
             }],
-            "applications": [{"slug": "default"}],
             "targets": [],
             "verification_policies": [],
         })

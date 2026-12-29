@@ -166,7 +166,6 @@ def _resolve_old_dq_issues(
 
 _SOURCE_DQ_RESOURCE_KINDS = ("repository", "commit")
 _CI_DQ_RESOURCE_KINDS = ("workflow_run",)
-_ORIGIN_DQ_RESOURCE_KINDS = ("artifact_origin",)
 
 
 def _resolve_dq_domain(

@@ -148,12 +148,6 @@ _PREDICATE_NAMES: dict[str, str] = {
 # Allowed source_artifact_links.link_source values (design §3.2).
 SOURCE_LINK_SLSA = "slsa-provenance"
 SOURCE_LINK_MANIFEST = "evidence-manifest"
-_SOURCE_LINK_SOURCES = frozenset({
-    SOURCE_LINK_SLSA,
-    SOURCE_LINK_MANIFEST,
-    "trusted-build-result",
-    "manual-admin-reviewed",
-})
 
 # Full-hex validation.  SQLite GLOB '[0-9a-f]*' only constrains the first
 # character; full validation requires the NOT GLOB pattern with a length
@@ -309,14 +303,14 @@ def _normalize_source_uri(raw: Any, allowed_origins: list[str]) -> str | None:
         return None
     if not parsed.hostname:
         return None
-    if parsed.port is not None and (parsed.port < 1 or parsed.port > 65535):
+    if port is not None and (port < 1 or port > 65535):
         return None
     if parsed.query or parsed.fragment:
         return None
 
     origin = f"{parsed.scheme}://{parsed.hostname}"
-    if parsed.port is not None:
-        origin += f":{parsed.port}"
+    if port is not None:
+        origin += f":{port}"
     if origin not in allowed_origins:
         return None
 
@@ -1063,7 +1057,6 @@ def _build_summary(statement: dict[str, Any], predicate_type: str) -> str:
             summary["componentCount"] = len(components)
 
     elif predicate_type == SLSA_PREDICATE:
-        pred_type = predicate.get("predicateType", "")
         build_def = predicate.get("buildDefinition", {}) or {}
         if isinstance(build_def, dict):
             summary["buildType"] = build_def.get("buildType")

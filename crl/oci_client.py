@@ -12,16 +12,12 @@ Handles:
 from __future__ import annotations
 
 import hashlib
-import json
 import re
 from typing import Any
 
 from .oci_transport import (
     OciTransport,
     OciTransportError,
-    DIGEST_MISMATCH,
-    PAGINATION_LIMIT_EXCEEDED,
-    UNEXPECTED_MEDIA_TYPE,
     normalize_media_type as _normalize,
 )
 
@@ -78,10 +74,6 @@ def _validated_layer_media_type(value):
     if normalized not in _EVIDENCE_LAYER_MEDIA_TYPES:
         return "layer_media_not_allowed", normalized
     return None, normalized
-
-# Cosign legacy tag prefix patterns.
-_COSIGN_SIG_TAG = "sha256-{digest_hex}.sig"
-_COSIGN_ATT_TAG_PREFIX = "sha256-{digest_hex}.att"
 
 
 class OciEvidenceClient:

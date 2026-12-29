@@ -588,7 +588,6 @@ def _raw_doc(operations: dict | None = None, *, credential: dict | None = None):
             "registry_credential": credential or {"type": "none"},
             "token_realms": [],
         }],
-        "applications": [{"slug": _APP}],
         "targets": [],
         "verification_policies": [],
     }

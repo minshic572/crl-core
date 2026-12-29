@@ -1583,7 +1583,6 @@ class SupportedReconfirmTests(unittest.TestCase):
                 "ui_origin": "http://gitea.example:3000",
                 "credential": {"type": "none"},
             }],
-            "applications": [{"slug": APPLICATION}],
             "targets": [],
             "verification_policies": [],
             "operations": {

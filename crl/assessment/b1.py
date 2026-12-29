@@ -55,7 +55,6 @@ _REPO_RE = re.compile(
     r"(?:/[a-z0-9]+(?:[._-][a-z0-9]+)*)*$"
 )
 _DIGEST_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
-_ART_ID_RE = re.compile(r"^art-[0-9a-f]{64}$")
 _FORBIDDEN = frozenset((
     "projectionBasis memberIdentity dualSource dualSourceDetails sourceDetails "
     "rawProviderResponse internalStoragePath storagePath tableName columnName "

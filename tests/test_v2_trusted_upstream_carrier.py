@@ -484,7 +484,6 @@ def _raw_doc(*, port: int = 5999, upstream: dict | None = None,
         },
         "adapters": adapters if adapters is not None else [
             _adapter(f"http://127.0.0.1:{port}")],
-        "applications": [{"slug": _APP}],
         "targets": [],
         "verification_policies": [],
     }

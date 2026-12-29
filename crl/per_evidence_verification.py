@@ -71,7 +71,6 @@ SUPPORTED_PREDICATES = (
     "https://slsa.dev/provenance/v1",
 )
 
-_SINGLE_OPERATION_TYPE = "verify-evidence"
 
 _HEX64 = re.compile(r"^[0-9a-f]{64}$")
 _SHA256_PREFIXED = re.compile(r"^sha256:([0-9a-f]{64})$")
@@ -752,7 +751,6 @@ def validate_request_against_target(
 # ---------------------------------------------------------------------------
 
 IDENTITY_SET_DIGEST_VERSION = "v1"
-_IDENTITY_FIELDS = ("subject", "predicateType", "producer", "statementSha256")
 
 
 def evidence_subject(row: Mapping[str, Any]) -> str:

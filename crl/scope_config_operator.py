@@ -43,7 +43,6 @@ from urllib.parse import urlsplit
 
 from .adapters.capabilities import AdapterContractError
 from .adapters.repository_inventory import (
-    InventoryBudget,
     implementation_supports_repository_inventory,
 )
 from .application_identity import (
@@ -59,10 +58,9 @@ from .config_v2_assembly import (
     assemble_operator_metadata,
 )
 from .scope_config_inventory import (
-    WALK_SOFT_BUDGET_SECONDS,
     run_inventory,
 )
-from .shared import parse_canonical_oci_repository_uri, utcnow
+from .shared import parse_canonical_oci_repository_uri
 from .scope_config_pages import (
     MOUNT_PREFIX,
     SECURITY_HEADERS,
@@ -71,8 +69,6 @@ from .scope_config_pages import (
     error_page,
     inventory_page,
     inventory_prefix_fragment,
-    manual_page,
-    page,
     preview_page,
     start_page,
     status_page,
@@ -84,7 +80,6 @@ from .scope_config_render import (
     OutputLimitError,
     SelfCheckError,
     directory_prefix,
-    make_target_key,
     normalize_repository,
     prefix_ancestors,
     render_follow_candidate_targets,
@@ -1720,7 +1715,6 @@ class ScopeConsoleMixin:
         self._redirect("/")
 
     def _redirect(self, location: str) -> None:
-        body = b""
         self.send_response(303)
         for name, value in SECURITY_HEADERS:
             self.send_header(name, value)

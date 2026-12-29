@@ -16,6 +16,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 class TestConfig:
     """Minimal config for API tests."""
+
+    __test__ = False
+
     def __init__(self, tmpdir):
         self.config_dir = tmpdir
         self.data_dir = str(Path(tmpdir) / "data")

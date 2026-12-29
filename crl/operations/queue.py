@@ -16,7 +16,6 @@ from __future__ import annotations
 
 import hashlib
 import json
-import os
 import re
 import secrets
 import sqlite3
@@ -25,14 +24,12 @@ from typing import Any
 
 from ..shared import (
     UpstreamRepositoryPathError,
-    json_str,
     stable_id,
     utcnow,
     validate_upstream_repository_path,
 )
 from ..application_identity import (
     ApplicationIdentityError,
-    normalize_application_key,
     normalize_application_reference,
     normalize_display_name,
     normalize_simple_application_slug,
@@ -47,7 +44,6 @@ from ..validation import (
     validate_sha256_digest,
     validate_sha256_digest_hex,
     validate_commit_sha,
-    validate_non_empty_identifier,
 )
 
 # ---------------------------------------------------------------------------
@@ -55,7 +51,6 @@ from ..validation import (
 # ---------------------------------------------------------------------------
 
 _OP_PREFIX = "op"
-_EVENT_PREFIX = "evt"  # auto-increment; not usually called from outside
 _DISPATCH_PREFIX = "dsp"
 _RESULT_OBJ_PREFIX = "ro"
 _WORKER_RUN_PREFIX = "wr"
@@ -173,7 +168,6 @@ _MAX_IDEMPOTENCY_KEY_LEN = 256
 
 # SHA-256 hex digest definition.
 _SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
-_DIGEST_PREFIX_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
 
 
 # ---------------------------------------------------------------------------
@@ -1556,12 +1550,6 @@ def create_operation(
             stored_request = {}
 
         stored_target = stored_request.get("target", {})
-        new_target_uri = canonical_target.get("repositoryUri", "")
-        new_target_digest = canonical_target.get("digest",
-                                                 canonical_target.get("commitSha", ""))
-        if target_kind in ("ociRepository",):
-            new_target_uri = canonical_target["uri"]
-            new_target_digest = None
 
         # Phase G3/G4: the canonical (pure-normalised) request payload is what
         # is compared — never the raw client spelling.
@@ -1908,7 +1896,6 @@ def claim_next(
                     conn.rollback()
                     return None
             target_id = row["id"]
-            target_type = row["operation_type"]
             recovered = row["status"] == "running"
         else:
             row = None
@@ -1955,7 +1942,6 @@ def claim_next(
                 conn.rollback()
                 return None
             target_id = row["id"]
-            target_type = row["operation_type"]
             recovered = row["status"] == "running"
 
         # Compute lease_expires_at in SQL using datetime() function.

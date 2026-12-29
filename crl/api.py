@@ -248,13 +248,6 @@ _PROVENANCE_STATEMENT_SUFFIX = "/statement"
 # Artifact sub-route: /api/v1/artifacts/{artifactId}/provenance
 _ARTIFACT_PROVENANCE_SUFFIX = "/provenance"
 
-# Phase G1 Harbor inventory read-only routes.
-_HARBOR_PROJECTS_PREFIX = "/api/v1/harbor/projects/"
-_HARBOR_PROJECTS_PREFIX_LEN = len(_HARBOR_PROJECTS_PREFIX)
-_HARBOR_REPOSITORIES_PREFIX = "/api/v1/harbor/repositories/"
-_HARBOR_REPOSITORIES_PREFIX_LEN = len(_HARBOR_REPOSITORIES_PREFIX)
-_HARBOR_SELF_PREFIX = "/api/v1/harbor/"
-_HARBOR_SELF_PREFIX_LEN = len(_HARBOR_SELF_PREFIX)
 
 # Artifact Evidence Batch Completion routes.
 _ARTIFACT_EVIDENCE_BATCHES_PATH = "/api/v1/artifact-evidence-batches"
@@ -265,10 +258,6 @@ _ARTIFACT_EVIDENCE_BATCHES_PREVIEW = (
 _ARTIFACT_EVIDENCE_BATCH_ITEMS_SUFFIX = "/items"
 _ARTIFACT_EVIDENCE_BATCH_CANCEL_SUFFIX = "/cancel"
 
-# Bounds for Phase G1 harbor inventory list/detail endpoints.
-_HARBOR_DEFAULT_LIMIT = 200
-_HARBOR_MAX_LIMIT = 500
-_HARBOR_MAX_OFFSET = 10_000
 
 # Fallback for unknown routes — still only GET/HEAD for uniform 405.
 _FALLBACK_ALLOWED = frozenset({"GET", "HEAD"})
@@ -1586,8 +1575,6 @@ def _main_v2(
     value — including the legacy ``0.0.0.0`` default — is refused here and by
     the Developer Alpha launcher.
     """
-    for warning in getattr(doc, "config_warnings", ()):
-        print(f"CONFIG WARNING: {warning}", file=sys.stderr)
     data_dir = os.environ.get("CRL_DATA_DIR", None) or doc.runtime.data_dir
     listen_host = os.environ.get("CRL_BIND_HOST", None) or doc.runtime.listen_host
     listen_port = int(os.environ.get("CRL_BIND_PORT", str(doc.runtime.listen_port)))

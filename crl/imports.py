@@ -1,37 +1,7 @@
-"""
-Fixture import module — single-transaction, idempotent upsert.
+"""Track sync runs and persist artifact origins and related observations.
 
-Every import function:
-- Opens its own independent SQLite connection via ``database.open_connection``.
-- Runs all INSERT/UPDATE/DELETE operations inside a single transaction.
-- On any failure, rolls back the entire transaction so no partial
-  records remain.
-- Uses stable identifiers (Repository URI, Commit SHA, OCI Digest)
-  derived from content — never from Provider internal IDs.
-- When a record already exists (matched by natural key), the importer
-  uses the *persisted* database ID — not the newly computed one — so
-  foreign-key relationships remain correct across identity migrations.
-- Provider private IDs are confined to ``provider_external_ref`` and
-  ``external_run_id``.
-- Re-importing the same fixture twice produces identical record
-  ID sets and row counts.
-
-Slice 3: adds ``begin_sync_run()``, ``import_gitea_sync_batch()``,
-``import_harbor_sync_batch()``, ``fail_sync_run()`` for real sync.
-Fixture strict-rollback contracts are unchanged.
-
-P1-E compatibility classification:
-
-- ``begin_sync_run`` / ``fail_sync_run`` /
-  ``_upsert_data_quality_issue`` are **production** entry points consumed by
-  :mod:`crl.worker`;
-- ``import_gitea_sync_batch`` / ``import_harbor_sync_batch`` are
-  **explicitly non-production** raw-JSON compatibility wrappers that parse at
-  the Adapter boundary and delegate to :mod:`crl.normalized_imports`; retained
-  only for historical compat tests (guarded);
-- ``import_gitea_fixture`` / ``import_harbor_fixture`` are **test-only**
-  fixture importers that consume raw Provider JSON directly; never used by
-  production orchestration (guarded).
+Provider records are normalized before import. Use the stored database ID
+when a natural key already exists so related rows keep their foreign keys.
 """
 
 from __future__ import annotations
@@ -40,8 +10,6 @@ import sqlite3
 from typing import Any
 
 from . import database
-from .collectors import gitea as gitea_collector
-from .collectors import harbor as harbor_collector
 from .normalized_imports import (  # noqa: F401  (re-export, audit P2-1)
     _resolve_old_dq_issues,
     _upsert_checkpoint,

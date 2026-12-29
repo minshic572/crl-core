@@ -61,7 +61,6 @@ from typing import Any, Iterable
 from urllib.parse import urlsplit
 
 from .adapters.capabilities import (
-    BUILTIN_IMPLEMENTATIONS,
     AdapterContractError,
     Capability,
     exact_origin,
@@ -69,7 +68,6 @@ from .adapters.capabilities import (
 )
 from .adapters.contracts import (
     MAX_PLAN_SOURCES,
-    validate_locator_kind,
     validate_target_key,
 )
 from .adapters.v2_capability_matrix import (
@@ -97,7 +95,6 @@ CONFIG_VERSION_V2 = 2
 
 _MAX_CONFIG_FILE_BYTES = 2 * 1024 * 1024
 _MAX_ADAPTERS = 32
-_MAX_APPLICATIONS = 64
 _MAX_TARGETS = 256
 _MAX_POLICIES = 64
 _MAX_EVIDENCE_SOURCES_PER_TARGET = MAX_PLAN_SOURCES
@@ -456,12 +453,6 @@ class AdapterV2:
 
 
 @dataclass(slots=True, frozen=True)
-class ApplicationV2:
-    slug: str
-    display_name: str
-
-
-@dataclass(slots=True, frozen=True)
 class SourceRepositoryLocator:
     owner: str
     repository: str
@@ -633,19 +624,14 @@ class ValidatedConfigDocument:
     runtime: RuntimeV2
     limits: LimitsV2
     adapters: tuple[AdapterV2, ...]
-    applications: tuple[ApplicationV2, ...]
     targets: tuple[TargetV2, ...]
     policies: tuple[PolicyV2, ...]
     # v2 Tier 2 completion switch/settings block (all-off when absent).
     operations: OperationsV2 = field(default_factory=disabled_operations_v2)
     # Optional Verifier call-token selector (discovery role projection).
     verifier_token_env: str | None = None
-    # Bounded, non-secret compatibility warnings (e.g. deprecated
-    # ``applications[]`` accepted but never seeded).
-    config_warnings: tuple[str, ...] = ()
     # Cross-reference indexes (immutable mapping proxies).
     adapter_by_id: dict = field(default_factory=dict)
-    application_by_slug: dict = field(default_factory=dict)
     policy_by_id: dict = field(default_factory=dict)
     target_by_key: dict = field(default_factory=dict)
 
@@ -656,10 +642,6 @@ class ValidatedConfigDocument:
         object.__setattr__(
             self, "adapter_by_id",
             MappingProxyType({a.id: a for a in self.adapters}),
-        )
-        object.__setattr__(
-            self, "application_by_slug",
-            MappingProxyType({a.slug: a for a in self.applications}),
         )
         object.__setattr__(
             self, "policy_by_id",
@@ -1045,7 +1027,7 @@ def _parse_verification_binding(raw: Any, field: str) -> VerificationBindingRef:
     )
 
 
-def _parse_target(raw: Any, *, applications: frozenset[str]) -> TargetV2:
+def _parse_target(raw: Any) -> TargetV2:
     if not isinstance(raw, dict):
         raise ConfigV2Error("config_v2.targets entry must be an object")
     _validate_no_unknown_keys(
@@ -1212,18 +1194,14 @@ def _policy_canonical_digest(
 
 def _cross_reference(
     adapters: tuple[AdapterV2, ...],
-    applications: tuple[ApplicationV2, ...],
     targets: tuple[TargetV2, ...],
     policies: tuple[PolicyV2, ...],
 ) -> None:
     adapter_ids = {a.id for a in adapters}
-    app_slugs = {a.slug for a in applications}
     policy_ids = {p.id for p in policies}
 
     if len(adapter_ids) != len(adapters):
         raise ConfigV2Error("config_v2.adapters contains duplicate ids")
-    if len(app_slugs) != len(applications):
-        raise ConfigV2Error("config_v2.applications contains duplicate slugs")
     if len(policy_ids) != len(policies):
         raise ConfigV2Error("config_v2.verification_policies contains duplicate ids")
 
@@ -1695,7 +1673,7 @@ def validate_and_build_config_v2(raw: dict[str, Any]) -> ValidatedConfigDocument
     _validate_no_unknown_keys(
         raw,
         (
-            "config_version", "runtime", "limits", "adapters", "applications",
+            "config_version", "runtime", "limits", "adapters",
             "targets", "verification_policies", "operations",
         ),
         "config_v2",
@@ -1706,9 +1684,6 @@ def validate_and_build_config_v2(raw: dict[str, Any]) -> ValidatedConfigDocument
     verifier_token_env = _parse_verifier(raw.get("verifier"))
 
     adapters_raw = _require_list(raw.get("adapters", []), "adapters", max_len=_MAX_ADAPTERS)
-    applications_raw = _require_list(
-        raw.get("applications", []), "applications", max_len=_MAX_APPLICATIONS,
-    )
     targets_raw = _require_list(raw.get("targets", []), "targets", max_len=_MAX_TARGETS)
     policies_raw = _require_list(
         raw.get("verification_policies", []), "verification_policies",
@@ -1721,38 +1696,25 @@ def validate_and_build_config_v2(raw: dict[str, Any]) -> ValidatedConfigDocument
         )
 
     adapters = tuple(_parse_adapter(a) for a in adapters_raw)
-    # U1 frozen: ``applications[]`` is accepted but has no runtime effect.
-    # It never seeds a row, never authorizes a target and never resurrects a
-    # deleted application, so no entry value is interpreted here.
-    applications: tuple[ApplicationV2, ...] = ()
     policies = tuple(_parse_policy(p) for p in policies_raw)
-    targets = tuple(_parse_target(t, applications=frozenset())
-                    for t in targets_raw)
+    targets = tuple(_parse_target(t) for t in targets_raw)
 
-    _cross_reference(adapters, applications, targets, policies)
+    _cross_reference(adapters, targets, policies)
     _validate_and_collect_env_selectors(adapters)
 
     operations = _parse_operations(raw.get("operations"), adapters, targets)
     if operations.trusted_vendors and len({a.registry_origin for a in adapters if a.registry_origin}) != 1:
         raise ConfigV2Error("trusted vendors require a unique registry origin")
-    warnings: list[str] = []
-    if applications_raw:
-        # U1 frozen: the legacy list is accepted for compatibility but has no
-        # runtime effect.  Applications are created only by the explicit
-        # create-application Operation; nothing is seeded or resurrected.
-        warnings.append("applications_deprecated_ignored")
 
     return ValidatedConfigDocument(
         config_version=CONFIG_VERSION_V2,
         runtime=runtime,
         limits=limits,
         adapters=adapters,
-        applications=applications,
         targets=targets,
         policies=policies,
         operations=operations,
         verifier_token_env=verifier_token_env,
-        config_warnings=tuple(warnings),
     )
 
 

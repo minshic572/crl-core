@@ -98,7 +98,6 @@ class PeriodicObservationTests(unittest.TestCase):
                 "registry_credential": {"type": "none"},
                 "token_realms": [],
             }],
-            "applications": [{"slug": APPLICATION}],
             "targets": [],
             "verification_policies": [],
         }
@@ -219,6 +218,21 @@ class PeriodicObservationTests(unittest.TestCase):
         self.assertEqual(
             self._tags(first), [{"tag": "latest", "digest": digest}])
         self.assertEqual(self._counts()["operations"], 1)
+
+    def test_tag_drift_preserves_history_across_worker_restart(self):
+        canonical = self._seed_scope(REPOSITORY)
+        first = self._put_tagged(REPOSITORY)
+        self.assertEqual(self._run_idle(Worker(self._config())), 0)
+        second = self.registry.put_tag(
+            REPOSITORY, "latest", _manifest_body("replacement"),
+            "application/vnd.oci.image.manifest.v1+json")
+        self.assertNotEqual(first, second)
+        self.assertEqual(self._run_idle(Worker(self._config())), 0)
+        self.assertEqual(self._tags(canonical), [
+            {"tag": "latest", "digest": first},
+            {"tag": "latest", "digest": second},
+        ])
+        self.assertEqual(self._counts()["scope_repositories"], 1)
 
     def test_ce1_historically_included_repository_is_refreshed(self):
         digest = self._put_tagged(REPOSITORY)

@@ -126,7 +126,6 @@ class _GiteaFakeTransport:
 def _gitea_config(
     *,
     targets: list[dict] | None = None,
-    applications: list[dict] | None = None,
     adapters: list[dict] | None = None,
     page_size: int = 50,
 ) -> dict:
@@ -151,9 +150,6 @@ def _gitea_config(
             "ui_origin": _UI_ORIGIN,
             "credential": {"type": "bearer_env", "token_env": _TOKEN_ENV},
         }],
-        "applications": applications or [
-            {"slug": _APP, "display_name": "Example"},
-        ],
         "targets": targets or [{
             "key": "gitea:app",
             "kind": "source_repository",
@@ -243,7 +239,6 @@ class _DbCase(unittest.TestCase):
 class SchedulingTests(_DbCase):
     def _worker(self, target_count: int, repository_prefix: str = "repo"):
         raw = _gitea_config(
-            applications=[],
             targets=[
                 _source_target(
                     f"gitea:{repository_prefix}{i}",
@@ -1309,7 +1304,6 @@ class IdentityTests(_DbCase):
         ]
         raw = _gitea_config(
             adapters=adapters,
-            applications=[],
             targets=[
                 _source_target(
                     "one", "app", application="default", adapter="gitea.one"),

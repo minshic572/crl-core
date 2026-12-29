@@ -45,7 +45,7 @@ Rules honoured here (structural-review P1-1/P1-2):
 from __future__ import annotations
 
 import json
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timedelta
 from typing import Any
 
 from .shared import stable_id, utcnow

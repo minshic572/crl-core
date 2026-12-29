@@ -33,7 +33,6 @@ from .database import open_connection
 from .application_identity import (
     ApplicationIdentityError,
     derived_display_name,
-    normalize_application_key,
     normalize_application_reference,
     normalize_display_name,
 )
@@ -104,7 +103,6 @@ def record_managed_repositories(
     entries: Iterable[tuple[str, str] | tuple[str, str, str | None]],
     source_operation_id: str,
     managed_at: str,
-    configured_display_names: dict[str, str] | None = None,
 ) -> int:
     """Idempotently persist the explicitly included repositories.
 
@@ -114,9 +112,9 @@ def record_managed_repositories(
     inclusion an update, never a duplicate row.
 
     Missing ``applications`` rows are created in the SAME transaction with
-    ``id = stable_id('app', slug)``.  The display-name precedence is configured
-    explicit value > request nickname > the key's last path component, and an
-    existing row is never updated (``ON CONFLICT(slug) DO NOTHING``).
+    ``id = stable_id('app', slug)``.  The display-name precedence is request
+    nickname > the key's last path component, and an existing row is never
+    updated (``ON CONFLICT(slug) DO NOTHING``).
 
     This function executes only parameterised ``INSERT ... ON CONFLICT``
     statements on the caller's connection and NEVER commits or rolls back: the
@@ -162,23 +160,11 @@ def record_managed_repositories(
     if len(normalized) > MAX_MANAGED_PER_WRITE:
         raise ScopePersistenceError("scope_entry_limit_exceeded")
 
-    configured: dict[str, str] = {}
-    for slug, display_name in (configured_display_names or {}).items():
-        try:
-            key = normalize_application_key(slug)
-            name = normalize_display_name(display_name)
-        except ApplicationIdentityError:
-            raise ScopePersistenceError(
-                "invalid_scope_configured_display_name") from None
-        if name is not None:
-            configured[key] = name
-
     conn.execute("SAVEPOINT crl_scope_write")
     try:
         for application in sorted(set(normalized.values())):
             display_name = (
-                configured.get(application)
-                or nicknames.get(application)
+                nicknames.get(application)
                 or derived_display_name(application)
             )
             conn.execute(

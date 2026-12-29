@@ -43,11 +43,6 @@
   关闭时仍为 `503 operations_disabled`；v2 管理 Operation 独立豁免保持；未知/畸形后续
   target 字段按既有后置校验返回 `400`。历史终态 legacy Operation/Event 只读保留，内部
   队列创建入口独立拒绝退役类型并零写入。
-- **v1 关闭态 gate 顺序变化（具名兼容差异）**：v1 下 `POST /api/v1/operations` 不再在
-  请求框架校验之前提前返回 `503 operations_disabled`；缺少/错误 Admin Token、错误
-  Content-Type、超大请求体、坏 JSON 与基础 `operationType` 格式错误现在保持框架原码
-  （401/403/415/413/400），合法非退役请求才落 `503 operations_disabled`，合法退役请求
-  一律先落 `410 operation_type_retired`。
 - **Trust 只读模块移除**：Trust 导航/页面、Evidence completion 中的 legacy fixed-policy
   history 入口与 `GET|HEAD /api/v1/trust/artifacts` 已移除；该路径 GET/HEAD 返回 404，
   POST 返回 405。历史 `verification_records(fixed-policy)` 数据不删除，但不再通过该接口
@@ -66,7 +61,7 @@
 - v2 文档校验是严格白名单校验：未知键、非法 Origin/URL/枚举/凭据形态 fail-closed；
   `operations` 缺省时 Tier 2 能力默认关闭。
 - 配置文档只承载非秘密结构；凭据通过 `bearer_env` / `basic_env` / `none` 与固定环境选择器
-  解析。废弃字段（如 `applications[]`）只保留有界告警语义，不复活或隐式写入。
+  解析。已移除的顶层 `applications` 键按未知键 fail-closed。
 - 新配置字段必须同时更新 schema 校验、示例配置与文档；删除既有配置键需按版本兼容规则处理。
 
 ## 5. Capability 与 Adapter

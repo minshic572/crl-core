@@ -90,8 +90,9 @@ CRL 是一个多源软件供应链安全证据管理平台。它围绕不可变�
   系统保留；旧 O2 名可读/可分配/可删除但不能新建。删除 Application 会把
   `scope_repositories`、`artifacts`、`evidence_records`、`repositories` 的引用在同一
   Worker 事务迁到 `default`，失败整体回滚。
-- 配置 `applications[]` 已废弃：接受但忽略并告警，不种入、不复活；`targets[].application`
-  只能引用 `default` 或运行时已存在的 slug，缺失时 fail-closed。
+- 配置不接受顶层 `applications` 键（未知键 fail-closed）；Application 只通过 UI 与管理
+  Operation 创建和管理。`targets[].application` 只能引用 `default` 或运行时已存在的
+  slug，缺失时 fail-closed。
 - v2 管理写面只受 Admin Token 与显式 `Idempotency-Key` 约束，在 `operations` 缺省/为空时
   仍可用；管理类型不属于 Tier 2 允许列表，写入 `allowed_operation_types` 属非法配置。v1
   读面不变，管理写返回稳定 `503 operations_disabled`。

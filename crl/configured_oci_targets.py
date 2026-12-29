@@ -465,7 +465,7 @@ class ConfiguredOciEvidenceTargetSource:
             digest_algorithm="sha256",
             digest_hex=digest_hex,
             # The persisted applications.id (stable_id of the slug) — the
-            # exact value every 022 projection foreign key expects.
+            # value required by the projection foreign keys.
             application_id=stable_id("app", facts.application),
             adapter_id=facts.adapter_id,
             scope_fingerprint=facts.scope_fingerprint,
@@ -475,7 +475,7 @@ class ConfiguredOciEvidenceTargetSource:
         self, facts: GenericOciTargetFacts, subject: AuthorizedArtifactSubject,
     ) -> EvidenceDiscoveryPlan:
         # Single artifact-routed OCI source binding — the only shape the
-        # Migration 022 compatibility bridge accepts.  Verification-policy
+        # single-source OCI importer accepts.  Verification-policy
         # bindings are deliberately NOT part of P2-C plans.
         fingerprint = compute_binding_fingerprint(
             facts.adapter_id,

@@ -41,8 +41,8 @@ crl.adapters.gitea crl.adapters.oci_distribution
 crl.adapters.oci_realm_contract
 crl.adapters.oci_v2_factory crl.adapters.registry
 crl.adapters.repository_inventory crl.adapters.v2_capability_matrix
-crl.collectors crl.collectors.gitea crl.collectors.gitea_client
-crl.collectors.harbor crl.collectors.harbor_client
+crl.collectors.gitea crl.collectors.gitea_client
+crl.collectors.harbor_client
 crl.collectors.harbor_inventory crl.collectors.oci_catalog_inventory
 crl.collectors.oci_named_resolve
 crl.config_v2_assembly crl.dsse_parser

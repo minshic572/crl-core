@@ -45,14 +45,11 @@ from .artifact_runtime import (
     load_validated_artifact,
 )
 from .operation_eligibility import (
-    GAP_AVAILABLE,
     GAP_EXECUTION_ERROR,
     GAP_INVALID,
     GAP_MISSING,
     GAP_REJECTED,
     GAP_STALE,
-    GAP_VERIFIED,
-    ArtifactNotFoundError,
     compute_artifact_eligibility,
 )
 from .registry_presence import repository_last_sync_start, registry_presence
@@ -118,7 +115,6 @@ ITEM_BLOCKED = "blocked"
 ITEM_NOT_FILLABLE = "not_fillable"
 
 _ARTIFACT_ID_RE = re.compile(r"^art-[0-9a-f]{64}$")
-_SHA256_PREFIX_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
 
 # SLSA Provenance predicate used to detect whether a build provenance exists.
 SLSA_PREDICATE = "https://slsa.dev/provenance/v1"

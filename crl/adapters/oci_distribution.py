@@ -56,7 +56,6 @@ from ..oci_manifest_resolution import (
     OciManifestResolutionError,
     ResolvedOciObject,
     derive_config_enrichment,
-    expand_index_children,
     referrers_tag_for_digest,
     resolve_manifest_response,
 )
@@ -100,13 +99,10 @@ _TAG_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 
 # Referrers capability judgements produced by the OCI transport/client.
 _REFERRERS_SUPPORTED = "supported"
-_REFERRERS_MISSING = "missing"
-_REFERRERS_ERROR = "error"
 
 # Stable codes for referrer descriptors that do not survive the Adapter
 # boundary (isolated as quality problems — never silently persisted).
 _PROBLEM_MALFORMED_DESCRIPTOR = "malformed_descriptor"
-_PROBLEM_INVALID_MEDIA_TYPE = "invalid_media_type"
 
 
 @dataclass(slots=True, frozen=True)
@@ -640,7 +636,6 @@ class BuiltinOciDistributionAdapter:
         self, resolved: ResolvedOciObject,
     ):
         """One bounded config-blob GET for Schema 2 single manifests."""
-        from ..oci_manifest_resolution import ConfigEnrichment
 
         if resolved.media_type != MEDIA_TYPE_DOCKER_MANIFEST:
             return None

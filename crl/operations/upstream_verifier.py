@@ -82,8 +82,6 @@ DECLARATION_ACTOR_TYPE = "shared-admin-token"
 DECLARATION_ACTOR_ID = "crl-admin-token"
 DECLARATION_AUTHENTICATION_METHOD = "crl-admin-token"
 
-# Statuses that express a definitive trust decision.
-_DEFINITIVE_STATUSES = frozenset({VERIFIED, REJECTED})
 
 # A well-formed SHA-256 hex digest (64 lowercase hex).  Held at module level so
 # the origin writers can defend against malformed output.

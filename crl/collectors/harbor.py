@@ -21,7 +21,6 @@ from ..models import HarborRepositoryInventory
 from ..models import VulnerabilityObservation
 from ..shared import (
     _MAX_OCI_REPOSITORY_NAME_LEN,
-    _MAX_OCI_SEGMENT_LEN,
     oci_repository_uri,
     stable_id,
     validate_oci_segment,
@@ -32,10 +31,6 @@ from ..shared import (
 # Inventory parsers — Phase G1 (read-only Project/Repository inventory)
 # ---------------------------------------------------------------------------
 
-# Max length (bytes) of a single OCI path segment and of a full repository
-# name / project name.  The single source of truth lives in crl.shared so the
-# API's exact ``repositoryUri`` filter and the parser use identical bounds.
-_MAX_SEGMENT_LEN = _MAX_OCI_SEGMENT_LEN
 _MAX_REPOSITORY_NAME_LEN = _MAX_OCI_REPOSITORY_NAME_LEN
 
 

@@ -41,9 +41,7 @@ import sqlite3
 from typing import Any
 
 from .artifact_evidence_batch_planner import (
-    BATCH_CHILD_OPERATION_TYPES,
     BATCH_MODE_FILL_GAPS,
-    BATCH_MODES,
     ITEM_BLOCKED,
     ITEM_PLANNED,
     ITEM_SKIPPED,
@@ -57,8 +55,6 @@ from .artifact_evidence_batch_planner import (
     RC_BATCH_PLAN_CHANGED,
     RC_COORDINATOR_ERROR,
     RC_DEPENDENCY_FAILED,
-    RC_MANAGED_PROJECT_APPLICATION_CONFLICT,
-    RC_OPERATION_ALREADY_ACTIVE,
     RC_OPERATION_TYPE_DISABLED,
     RC_REGISTRY_PRESENCE_UNKNOWN,
     RC_REPOSITORY_INACTIVE,
@@ -72,14 +68,13 @@ from .artifact_evidence_batch_planner import (
     validate_batch_request,
 )
 from .config_facade import (
-    BATCH_FAMILY_CONFIG_ATTRS,
     ConfigFacadeIncomplete,
     READ_ONLY_BATCH_CONFIG_ATTRS,
     config_facade_incomplete_diagnostic,
     require_config_facade,
 )
 from .database import open_connection
-from .operations.queue import cancel_operation, create_operation
+from .operations.queue import create_operation
 from .project_scope import managed_scope_for_repository
 from .registry_presence import artifact_presence
 from .shared import stable_id, utcnow
@@ -89,18 +84,10 @@ _BATCH_PREFIX = "aeb"
 _ITEM_PREFIX = "aebi"
 _STEP_PREFIX = "aebs"
 
-# Non-terminal batch statuses (an active batch exists).
-_ACTIVE_BATCH_STATUSES = frozenset(
-    {"queued", "planning", "running", "cancelling"})
 # Terminal batch statuses.
 _TERMINAL_BATCH_STATUSES = frozenset(
     {"succeeded", "completed_with_failures", "blocked", "cancelled", "failed"})
 
-# Non-terminal step statuses.
-_STEP_ACTIVE_STATUSES = frozenset({
-    "planned", "waiting_dependency", "waiting_existing_operation",
-    "queued", "running",
-})
 # Step statuses bound to a child Operation whose own status we mirror.
 # ``waiting_existing_operation`` (an adopted Operation created by another
 # actor) must ALSO mirror queued→running→terminal, otherwise the adopted Step
@@ -118,12 +105,6 @@ _OP_TO_STEP_STATUS = {
     "cancelled": "cancelled",
 }
 
-# Stable operation-type → count key.
-_COUNT_KEYS = {
-    "generate-artifact-sbom": "generateArtifactSbom",
-    "scan-artifact-vulnerabilities": "scanArtifactVulnerabilities",
-    "attest-crl-observation": "attestCrlObservation",
-}
 
 _SHA256_FULL_RE = re.compile(r"^[0-9a-f]{64}$")
 _PLAN_DIGEST_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
@@ -1589,7 +1570,6 @@ def _reconcile_steps(db_path: str, batch_id: str) -> None:
             (batch_id,),
         ).fetchall()
         steps = [dict(r) for r in rows]
-        by_id = {s["step_id"]: s for s in steps}
 
         for step in steps:
             step_id = step["step_id"]

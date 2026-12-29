@@ -46,9 +46,6 @@ def _provider_origins(provider: str, config: Any | None = None) -> list[str]:
 # Phase 2 helpers — object store access and evidence statement extraction
 # ---------------------------------------------------------------------------
 
-# Maximum in-toto statement size for Phase 2 endpoint reading.
-_MAX_VULN_STATEMENT_BYTES = 16_777_216       # 16 MiB
-_MAX_SBOM_STATEMENT_BYTES = 16_777_216       # 16 MiB
 
 # Storage URI prefix for the object store.
 _STORAGE_URI_PREFIX = "objects://sha256/"
