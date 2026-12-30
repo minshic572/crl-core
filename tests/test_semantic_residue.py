@@ -63,7 +63,7 @@ crl.collectors.harbor_client crl.collectors.harbor_inventory
 crl.collectors.oci_catalog_inventory crl.collectors.oci_named_resolve crl.config
 crl.config_facade crl.config_v2
 crl.config_v2_assembly crl.configured_oci_targets crl.database crl.dsse_parser
-crl.evidence_discovery crl.evidence_importer crl.evidence_level
+crl.evidence_discovery crl.evidence_importer crl.evidence_types crl.evidence_level
 crl.github_source_sync crl.http_transport crl.imports
 crl.legacy_022_single_source crl.models crl.normalized_imports
 crl.object_store crl.oci_client crl.oci_manifest_resolution crl.oci_transport

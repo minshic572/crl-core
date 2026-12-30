@@ -5,6 +5,7 @@ from typing import Any
 from urllib.parse import parse_qs
 
 from . import database
+from .evidence_types import VULN_PREDICATE
 from .api_presentation import (
     _build_crl_observation_attestation,
     _build_origin_response,
@@ -419,15 +420,15 @@ class CatalogEndpoints:
                         f"er.signature_profile, er.signature_identity "
                         f"FROM evidence_records er "
                         f"WHERE er.artifact_id IN ({placeholders}) "
-                        f"AND er.predicate_type = 'https://cosign.sigstore.dev/attestation/vuln/v1' "
+                        f"AND er.predicate_type = ? "
                         f"AND er.status = 'verified' "
                         f"AND er.last_seen_at = ("
                         f"  SELECT MAX(last_seen_at) FROM evidence_records "
                         f"  WHERE artifact_id = er.artifact_id "
-                        f"  AND predicate_type = 'https://cosign.sigstore.dev/attestation/vuln/v1' "
+                        f"  AND predicate_type = ? "
                         f"  AND status = 'verified'"
                         f")",
-                        art_ids,
+                        (*art_ids, VULN_PREDICATE, VULN_PREDICATE),
                     ).fetchall()
 
                     store = _get_object_store(self)

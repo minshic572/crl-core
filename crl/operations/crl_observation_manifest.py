@@ -23,6 +23,10 @@ import json
 import sqlite3
 from typing import Any
 
+from ..evidence_types import (
+    APPLICATION_OBSERVATION_PREDICATES,
+    BASE_OBSERVATION_PREDICATES,
+)
 from ..object_store import ObjectStore
 
 # ---------------------------------------------------------------------------
@@ -39,10 +43,7 @@ CRL_OBSERVATION_MANIFEST_PREDICATE = (
 
 # The predicates Phase D generates as CRL observations.  Signing is fixed to
 # exactly this set; no other predicate type may be attested here.
-CRL_OBSERVATION_PREDICATES = frozenset({
-    "https://cyclonedx.org/bom",
-    "https://cosign.sigstore.dev/attestation/vuln/v1",
-})
+CRL_OBSERVATION_PREDICATES = frozenset(BASE_OBSERVATION_PREDICATES)
 
 CRL_OBSERVATION_PRODUCER = "crl-observation"
 
@@ -111,6 +112,14 @@ class CrlObservationEvidence:
 # Selector
 # ---------------------------------------------------------------------------
 
+def observation_predicates(name: str) -> frozenset[str]:
+    if name == "base":
+        return CRL_OBSERVATION_PREDICATES
+    if name == "application":
+        return APPLICATION_OBSERVATION_PREDICATES
+    raise ValueError("invalid_observation_group")
+
+
 def select_crl_observation_member_rows(
     conn: sqlite3.Connection,
     *,
@@ -124,7 +133,16 @@ def select_crl_observation_member_rows(
     The filter is the exact subject + CRL observation producer identity and the
     ordering is ``last_seen_at DESC, observed_at DESC, id DESC`` per predicate.
     """
-    predicates = sorted(predicate_types or CRL_OBSERVATION_PREDICATES)
+    if predicate_types is None:
+        predicate_types = CRL_OBSERVATION_PREDICATES
+    if not isinstance(predicate_types, (set, frozenset)) or not predicate_types:
+        return []
+    if not (
+        predicate_types <= CRL_OBSERVATION_PREDICATES
+        or predicate_types == APPLICATION_OBSERVATION_PREDICATES
+    ):
+        return []
+    predicates = sorted(predicate_types)
     placeholders = ",".join("?" for _ in predicates)
     return conn.execute(
         f"""
@@ -161,24 +179,7 @@ def select_crl_observation_evidence_by_predicate(
     digest_hex: str,
     predicate_type: str,
 ) -> tuple[CrlObservationEvidence | None, str | None, dict[str, Any] | None]:
-    """Select the latest CRL observation evidence row for ONE Phase D predicate.
-
-    Uses the exact same deterministic ordering as
-    :func:`select_crl_observation_evidence` (``last_seen_at DESC,
-    observed_at DESC, id DESC``).  The raw observation statement is read from
-    the local object store and its content SHA-256 is cross-checked against
-    ``statement_sha256``, so a missing or corrupt object is never reported as
-    complete evidence.
-
-    This single-predicate selector is the shared production logic used by both
-    the attestation manifest preflight and the G5 eligibility/gap calculator —
-    the two callers must never drift on what counts as complete CRL
-    observation evidence.
-
-    Returns ``(item, None, None)`` on success, or ``(None, error_code,
-    failure)`` where ``failure`` is a bounded, non-sensitive dict carrying
-    ``predicateType`` / ``error`` and an optional ``evidenceId``.
-    """
+    """Check one base observation for eligibility, sharing manifest object checks."""
     if predicate_type not in CRL_OBSERVATION_PREDICATES:
         return None, ERR_INCOMPLETE_CRL_OBSERVATION_EVIDENCE, {
             "predicateType": predicate_type,
@@ -193,8 +194,14 @@ def select_crl_observation_evidence_by_predicate(
         digest_hex=digest_hex,
         predicate_types=frozenset({predicate_type}),
     )
-    row = rows[0] if rows else None
+    return _checked_observation(object_store, predicate_type, rows[0] if rows else None)
 
+
+def _checked_observation(
+    object_store: ObjectStore,
+    predicate_type: str,
+    row: sqlite3.Row | None,
+) -> tuple[CrlObservationEvidence | None, str | None, dict[str, Any] | None]:
     if row is None:
         return None, ERR_INCOMPLETE_CRL_OBSERVATION_EVIDENCE, {
             "predicateType": predicate_type,
@@ -268,30 +275,24 @@ def select_crl_observation_evidence(
     artifact_id: str,
     repository_uri: str,
     digest_hex: str,
+    group: frozenset[str] = CRL_OBSERVATION_PREDICATES,
 ) -> tuple[list[CrlObservationEvidence] | None, str | None, list[dict[str, Any]]]:
-    """Select the latest CRL observation evidence row per Phase D predicate.
+    """Read one complete group in a single query. Groups cannot be combined."""
+    if not isinstance(group, frozenset) or group not in (
+        CRL_OBSERVATION_PREDICATES, APPLICATION_OBSERVATION_PREDICATES
+    ):
+        return None, ERR_INCOMPLETE_CRL_OBSERVATION_EVIDENCE, []
 
-    Order is ``last_seen_at DESC, observed_at DESC, id DESC`` (same
-    deterministic ordering as the Slice 6 evidence set selector).  The raw
-    observation statement is read from the object store and its content
-    SHA-256 is cross-checked against ``statement_sha256`` so the manifest can
-    never reference a corrupt or missing object.
-
-    Returns ``(items, None, [])`` on success, or ``(None, error_code,
-    failures)`` when at least one required predicate is missing or invalid.
-    """
+    rows = select_crl_observation_member_rows(
+        conn, artifact_id=artifact_id, repository_uri=repository_uri,
+        digest_hex=digest_hex, predicate_types=group,
+    )
+    by_type = {row["predicate_type"]: row for row in rows}
     selected: list[CrlObservationEvidence] = []
     failures: list[dict[str, Any]] = []
-
-    for predicate_type in sorted(CRL_OBSERVATION_PREDICATES):
-        item, _err_code, failure = select_crl_observation_evidence_by_predicate(
-            conn,
-            object_store,
-            artifact_id=artifact_id,
-            repository_uri=repository_uri,
-            digest_hex=digest_hex,
-            predicate_type=predicate_type,
-        )
+    for predicate_type in sorted(group):
+        item, _err_code, failure = _checked_observation(
+            object_store, predicate_type, by_type.get(predicate_type))
         if item is None:
             failures.append(failure)
             continue
@@ -305,9 +306,6 @@ def select_crl_observation_evidence(
             else failures[0]["error"]
         )
         return None, primary, failures
-
-    if len(selected) != len(CRL_OBSERVATION_PREDICATES):
-        return None, ERR_INCOMPLETE_CRL_OBSERVATION_EVIDENCE, failures
 
     return selected, None, []
 
@@ -386,6 +384,7 @@ def build_crl_observation_manifest(
     digest_hex: str,
     items: list[CrlObservationEvidence],
     config_digest: str | None,
+    observation_group: str = "base",
 ) -> dict[str, Any]:
     """Build the CRL Observation Evidence Manifest predicate.
 
@@ -398,6 +397,10 @@ def build_crl_observation_manifest(
     the non-secret config digest — no current clock, no non-determinism — so
     the same evidence set always produces the same manifest and signer request.
     """
+    group = observation_predicates(observation_group)
+    if len(items) != len(group) or {item.predicate_type for item in items} != group:
+        raise ValueError(ERR_INCOMPLETE_CRL_OBSERVATION_EVIDENCE)
+
     repo_without_scheme = repository_uri
     if repository_uri.startswith("oci://"):
         repo_without_scheme = repository_uri[6:]

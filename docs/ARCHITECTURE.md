@@ -78,6 +78,7 @@ ArtifactAssessment 只读投影 → API → Web UI / 下游消费者
 | `crl/worker_runtime.py` | Worker Origin 权威、环境 Secret 解析与文件锁辅助（自 `worker.py` 提取） |
 | `crl/worker_terminal.py` | Worker 终态事务内记录写入辅助（自 `_execute` 提取，保持顺序与 SQL） |
 | `crl/operations/` | 队列、CRL Observation Manifest、Signer/Verifier 客户端等 |
+| `crl/evidence_types.py` | Core 共享的证据类型标识、显示名称和基础观测必需项。签名、验证与评估分别限定适用类型 |
 | `crl/assessment/` | ArtifactAssessment 只读投影、补全建议、批量摘要与 HTTP 接入 |
 | `crl/collectors/` | Gitea/Harbor/OCI 的采集、解析与命名解析 |
 | `crl/adapters/` | Adapter/Capability 合同与装配 |

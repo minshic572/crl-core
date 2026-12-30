@@ -11,6 +11,13 @@ from __future__ import annotations
 import re
 import urllib.parse
 
+from .evidence_types import (
+    CYCLONEDX_PREDICATE,
+    EVIDENCE_MANIFEST_PREDICATE,
+    SLSA_PREDICATE,
+    VULN_PREDICATE,
+)
+
 # ---------------------------------------------------------------------------
 # Predicate Types (allowlist)
 # ---------------------------------------------------------------------------
@@ -21,10 +28,10 @@ import urllib.parse
 # parser, not by validate_predicate_type.
 VALID_PREDICATE_TYPES = frozenset(
     {
-        "https://cyclonedx.org/bom",
-        "https://slsa.dev/provenance/v1",
-        "https://cosign.sigstore.dev/attestation/vuln/v1",
-        "https://cyberresilience.local/attestations/evidence-manifest/v1",
+        CYCLONEDX_PREDICATE,
+        SLSA_PREDICATE,
+        VULN_PREDICATE,
+        EVIDENCE_MANIFEST_PREDICATE,
         "https://spdx.dev/Document",
     }
 )

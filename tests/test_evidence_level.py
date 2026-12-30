@@ -9,6 +9,7 @@ import threading
 import unittest
 from contextlib import closing
 from pathlib import Path
+from unittest.mock import patch
 
 from crl import database
 from crl.api import create_server
@@ -198,6 +199,85 @@ class EvidenceLevelTests(unittest.TestCase):
             ).hexdigest() == object_sha:
                 return path
         self.fail("stored object file not found")
+
+    def test_recognized_report_does_not_expand_base_manifest(self) -> None:
+        from crl import assessment, dsse_parser, evidence_types, validation
+        from crl import per_evidence_verification as pev
+        from crl.api_presentation import _predicate_short_name
+        from crl.operations import crl_observation_manifest as manifest
+
+        self._seed_current_chain()
+        self._add_path("platform-built", path_id="platform-1")
+        self.conn.commit()
+
+        def detail():
+            return assessment.assess(
+                self.db_path, self.store, ARTIFACT_ID, core.EVALUATED_AT,
+                basis=BASIS)
+
+        before = detail()
+        self.assertEqual(before["members"]["verifiedCount"], 2)
+        self.assertEqual(self._level(), "L3")
+        extra = "https://example.org/app-analysis/v1"
+        labels = {**evidence_types.PREDICATE_LABELS, extra: "Application analysis"}
+        with patch.object(evidence_types, "PREDICATE_LABELS", labels), patch.object(
+                validation, "VALID_PREDICATE_TYPES", validation.VALID_PREDICATE_TYPES | {extra}):
+            self.assertEqual(validation.validate_predicate_type(extra), extra)
+            self.assertFalse(dsse_parser.is_known_predicate(extra))
+            self.assertEqual(_predicate_short_name(extra), "Application analysis")
+            self._seed_evidence("evd-app-0001", extra, "2026-12-20T11:30:00+00:00")
+            self.conn.commit()
+            items, error, failures = manifest.select_crl_observation_evidence(
+                self.conn, self.store, artifact_id=ARTIFACT_ID,
+                repository_uri=REPOSITORY, digest_hex=DIGEST_HEX)
+            self.assertIsNone(error)
+            self.assertEqual(failures, [])
+            self.assertEqual([item.predicate_type for item in items], sorted([CDX, VULN]))
+            self.assertEqual(
+                manifest.compute_crl_observation_evidence_set_sha256(
+                    ARTIFACT_ID, REPOSITORY, DIGEST_HEX, items),
+                "90acc06f2d8143c6e42a303d4386d9905f1bc9046d85306749e82c0342557b9f")
+            self.assertEqual(
+                pev.compute_set_digest_v1(pev.crl_observation_members(
+                    self.conn, ARTIFACT_ID)),
+                "55e7acc11e375c7a15f49e8a4505794a8d4683cfeec3c965eedeb25d89501a63")
+            self.assertNotIn(extra, pev.SUPPORTED_PREDICATES)
+            self.assertEqual(detail(), before)
+            self.assertEqual(self._level(), "L3")
+            self.assertEqual(self.conn.execute(
+                "SELECT COUNT(*) FROM evidence_verification_records "
+                "WHERE evidence_id = ?", ("evd-app-0001",)).fetchone()[0], 0)
+
+    def test_application_updates_leave_verified_base_at_l3(self) -> None:
+        from crl.assessment.facts import load_facts
+        from crl.assessment.state import evaluate
+        from crl.evidence_types import APPLICATION_OBSERVATION_PREDICATES
+
+        self._seed_current_chain()
+        self._add_path("platform-built", path_id="platform-1")
+        self.conn.commit()
+
+        def snapshot():
+            return load_facts(self.db_path, self.store, ARTIFACT_ID,
+                              tuple(BASIS.values()), False, False, False)
+
+        initial = snapshot()
+        with self.assertRaisesRegex(ValueError, "invalid_observation_group"):
+            evaluate(initial, observation_group="typo")
+        base = evaluate(initial)
+        self.assertEqual(self._level(), "L3")
+        self.assertEqual(evaluate(initial, observation_group="application")["members"], [])
+        predicate, = APPLICATION_OBSERVATION_PREDICATES
+        for index in (1, 2):
+            eid = f"evd-app-{index}"
+            self._seed_evidence(eid, predicate, f"2026-12-20T11:3{index}:00+00:00")
+            self.conn.commit()
+            current = snapshot()
+            app = evaluate(current, observation_group="application")
+            self.assertEqual([m["evidenceId"] for m in app["members"]], [eid])
+            self.assertEqual(app["manifest"]["status"], "missing")
+            self.assertEqual(evaluate(current), base)
+            self.assertEqual(self._level(), "L3")
 
     def test_l0_l1_l2_remain_unchanged_and_current_chain_reaches_l3(self) -> None:
         self.assertEqual(self._level(), "L0")

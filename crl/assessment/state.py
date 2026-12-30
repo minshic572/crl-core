@@ -4,15 +4,18 @@ import base64
 import binascii
 import hashlib
 import json
+from dataclasses import replace
 from typing import Any
 
+from ..evidence_types import (
+    APPLICATION_OBSERVATION_PREDICATES, BASE_OBSERVATION_PREDICATES, observation_group_for_target,
+)
 from .facts import AssessmentError, Facts, ObjectReader, is_hex64, is_timestamp
 
-SBOM_PRED = "https://cyclonedx.org/bom"
-VULN_PRED = "https://cosign.sigstore.dev/attestation/vuln/v1"
+SBOM_PRED, VULN_PRED = BASE_OBSERVATION_PREDICATES
 PRED_SHORT = {SBOM_PRED: "sbom", VULN_PRED: "vuln"}
+APPLICATION_SHORT = {p: "application" for p in APPLICATION_OBSERVATION_PREDICATES}
 PRED_ORDER = {"sbom": 0, "vuln": 1}
-SUPPORTED = (SBOM_PRED, VULN_PRED)
 EXTERNAL_KIND = "external-bundle"
 MANIFEST_KIND = "crl-observation-manifest"
 MANIFEST_PREDICATE = "https://cyberresilience.local/attestations/crl-observation-manifest/v1"
@@ -181,6 +184,7 @@ def _record_key(record: dict[str, Any]) -> tuple[str, str]:
 
 def _current_members(
     evidence: list[dict[str, Any]], repository_uri: str, digest_hex: str,
+    predicates: dict[str, str] = PRED_SHORT,
 ) -> list[dict[str, Any]]:
     selected: dict[str, dict[str, Any]] = {}
     for row in evidence:
@@ -191,7 +195,7 @@ def _current_members(
         if row.get("discovery_method") != "crl_observation":
             continue
         pred = row.get("predicate_type")
-        if pred not in PRED_SHORT:
+        if pred not in predicates:
             continue
         key = (str(row.get("last_seen_at") or ""), str(row.get("observed_at") or ""), str(row.get("id") or ""))
         old = selected.get(pred)
@@ -201,11 +205,7 @@ def _current_members(
             old_key = (str(old.get("last_seen_at") or ""), str(old.get("observed_at") or ""), str(old.get("id") or ""))
             if key > old_key:
                 selected[pred] = row
-    result: list[dict[str, Any]] = []
-    for pred in (SBOM_PRED, VULN_PRED):
-        if pred in selected:
-            result.append(selected[pred])
-    return result
+    return [selected[pred] for pred in predicates if pred in selected]
 
 
 def _set_digest(member_rows: list[dict[str, Any]]) -> str:
@@ -296,7 +296,8 @@ def _parse_precise_op(op: dict[str, Any]) -> dict[str, Any]:
     request, _ = _json_load(op.get("request_json"))
     result, result_ok = _json_load(op.get("result_json"))
     payload = result if isinstance(result, dict) else None
-    legacy = _has_manifest_snapshot(request)
+    group = request.get("observationGroup") if isinstance(request, dict) else None
+    legacy = group is None and _has_manifest_snapshot(request)
     damaged = not detail_ok(payload)
     basis = _basis_tuple(payload)
     set_digest = payload.get("setDigest") if isinstance(payload, dict) else None
@@ -306,7 +307,7 @@ def _parse_precise_op(op: dict[str, Any]) -> dict[str, Any]:
         "row": op, "id": str(op.get("id") or ""),
         "created_at": str(op.get("created_at") or ""),
         "status": str(op.get("status") or ""),
-        "legacy": legacy, "damaged": damaged, "payload": payload,
+        "legacy": legacy, "group": group, "damaged": damaged, "payload": payload,
         "result_ok": result_ok, "basis": basis,
         "set_digest": set_digest if isinstance(set_digest, str) and set_digest else None,
         "set_version": set_version if isinstance(set_version, str) and set_version else None,
@@ -1161,20 +1162,31 @@ def _member_outcome(
     }
 
 
-def evaluate(facts: Facts) -> dict[str, Any]:
+def evaluate(facts: Facts, *, observation_group: str = "base") -> dict[str, Any]:
+    if observation_group == "base":
+        predicates = PRED_SHORT
+    elif observation_group == "application":
+        predicates = APPLICATION_SHORT
+    else:
+        raise ValueError("invalid_observation_group")
     artifact = facts.artifact
     assert artifact is not None
     repository_uri = artifact["repository_uri"]
     digest_hex = artifact["digest_hex"]
-    evidence_rows = [
-        row for row in facts.evidence
-        if row.get("artifact_id") == artifact.get("id")
+    evidence_by_id = {
+        row["id"]: row for row in facts.evidence
+        if isinstance(row.get("id"), str)
+        and row.get("artifact_id") == artifact.get("id")
         and row.get("subject_uri") == repository_uri
         and row.get("subject_digest_hex") == digest_hex
-    ]
-    evidence_by_id = {
-        row["id"]: row for row in evidence_rows if isinstance(row.get("id"), str)
     }
+    evidence_groups = {
+        eid: observation_group_for_target(
+            row.get("predicate_type"), row.get("producer_id"), row.get("discovery_method"))
+        for eid, row in evidence_by_id.items()
+    }
+    evidence_rows = [row for eid, row in evidence_by_id.items()
+                     if evidence_groups[eid] == observation_group]
     records_idx: dict[tuple[Any, Any, Any], list[dict[str, Any]]] = {}
     for record in facts.records:
         records_idx.setdefault(
@@ -1184,16 +1196,16 @@ def evaluate(facts: Facts) -> dict[str, Any]:
             ),
             [],
         ).append(record)
-    members = _current_members(evidence_rows, repository_uri, digest_hex)
+    members = _current_members(evidence_rows, repository_uri, digest_hex, predicates)
     member_by_id = {row["id"]: row for row in members}
     current_set = _set_digest(members)
     basis = _basis_tuple(facts.basis)
     basis_usable = basis is not None
-    verify_ops: list[dict[str, Any]] = []
     manifest_candidates: list[dict[str, Any]] = []
     external_ops: dict[str, list[dict[str, Any]]] = {}
     member_ops: dict[str, list[dict[str, Any]]] = {}
     precise_ops: list[dict[str, Any]] = []
+    operation_groups: dict[str, str] = {}
     for op in facts.operations:
         op_type = op.get("operation_type")
         if op_type == "verify-evidence":
@@ -1205,9 +1217,12 @@ def evaluate(facts: Facts) -> dict[str, Any]:
                 evidence_by_id.get(target_eid)
                 if isinstance(target_eid, str) else None
             )
-            if not _verify_target_ok(parsed, artifact, target_row):
+            if target_row is None:
                 continue
-            verify_ops.append(parsed)
+            group = evidence_groups[target_eid]
+            operation_groups[parsed["id"]] = group
+            if group != observation_group or not _verify_target_ok(parsed, artifact, target_row):
+                continue
             kind = parsed["kind"]
             if kind == EXTERNAL_KIND:
                 if basis is not None and parsed["attempt_basis"] == basis:
@@ -1228,8 +1243,16 @@ def evaluate(facts: Facts) -> dict[str, Any]:
                     member_ops.setdefault(identity, []).append(parsed)
         elif op_type == "attest-crl-observation":
             parsed_precise = _parse_precise_op(op)
+            group = parsed_precise["group"] if parsed_precise["group"] is not None else "base"
+            operation_groups[parsed_precise["id"]] = group
+            if group != observation_group:
+                continue
             if not parsed_precise["legacy"] and _precise_target_ok(parsed_precise, artifact):
                 precise_ops.append(parsed_precise)
+    facts = replace(facts, manifests=[
+        row for row in facts.manifests
+        if operation_groups.get(row.get("created_by_operation"), "base") == observation_group
+    ])
     latest_man = max(manifest_candidates, key=_op_key) if manifest_candidates else None
     current_man_candidates = [
         op for op in manifest_candidates
@@ -1304,14 +1327,14 @@ def evaluate(facts: Facts) -> dict[str, Any]:
             attempt_id = outcome.get("attemptId")
         member_items.append({
             "evidenceId": row["id"],
-            "predicate": PRED_SHORT[row["predicate_type"]],
+            "predicate": predicates[row["predicate_type"]],
             "status": member_status,
             "observedAt": raw_observed,
             "attemptId": attempt_id,
         })
     deduped_evidence: dict[tuple[Any, ...], dict[str, Any]] = {}
     for row in evidence_rows:
-        if row.get("predicate_type") not in PRED_SHORT:
+        if row.get("predicate_type") not in predicates:
             continue
         identity = _evidence_identity(row)
         old = deduped_evidence.get(identity)
@@ -1334,7 +1357,7 @@ def evaluate(facts: Facts) -> dict[str, Any]:
         observed = effective_time(row)
         evidence_internal.append({
             "evidenceId": row.get("id"),
-            "predicate": PRED_SHORT[row["predicate_type"]],
+            "predicate": predicates[row["predicate_type"]],
             "status": merged["status"],
             "source": merged["source"],
             "observedAt": observed,
@@ -1350,8 +1373,8 @@ def evaluate(facts: Facts) -> dict[str, Any]:
         str(item["evidenceId"] or ""),
     ))
     observation_items: list[dict[str, Any]] = []
-    for pred in (SBOM_PRED, VULN_PRED):
-        short = PRED_SHORT[pred]
+    for pred in predicates:
+        short = predicates[pred]
         member_row = next(
             (row for row in members if row.get("predicate_type") == pred), None,
         )

@@ -18,6 +18,7 @@ from typing import Any, Iterable, Mapping, Sequence
 from urllib.parse import urlsplit
 
 from .database import _utcnow
+from .evidence_types import CYCLONEDX_PREDICATE, VULN_PREDICATE, observation_group_for_target
 from .shared import stable_id
 
 MAX_REQUEST_BYTES = 24 * 1024 * 1024
@@ -66,8 +67,8 @@ ORIGIN_ORDER = (
 )
 
 SUPPORTED_PREDICATES = (
-    "https://cyclonedx.org/bom",
-    "https://cosign.sigstore.dev/attestation/vuln/v1",
+    CYCLONEDX_PREDICATE,
+    VULN_PREDICATE,
     "https://slsa.dev/provenance/v1",
 )
 
@@ -514,9 +515,11 @@ def parse_manifest_snapshot(value: Any) -> dict[str, str]:
 
 def derive_manifest_snapshot(
     conn: sqlite3.Connection, artifact_id: str,
+    *, observation_group: str = "base",
 ) -> dict[str, str]:
     """Freeze the server-side signed set with the signer-path member filter."""
-    members = crl_observation_members(conn, artifact_id)
+    members = crl_observation_members(
+        conn, artifact_id, observation_group=observation_group)
     if not members:
         raise PerEvidenceRequestError(
             "manifest_snapshot_unavailable",
@@ -1460,6 +1463,7 @@ def _manifest_result_status(row: Mapping[str, Any]) -> str | None:
 
 def load_manifest_attempts(
     conn: sqlite3.Connection, artifact_id: str,
+    *, observation_group: str = "base",
 ) -> list[ManifestAttempt]:
     operations = conn.execute(
         """
@@ -1503,7 +1507,11 @@ def load_manifest_attempts(
         evidence_row = conn.execute(
             "SELECT * FROM evidence_records WHERE id = ?", (evidence_id,),
         ).fetchone()
-        if evidence_row is None:
+        if evidence_row is None or evidence_row["artifact_id"] != artifact_id:
+            continue
+        if observation_group_for_target(
+                evidence_row["predicate_type"], evidence_row["producer_id"],
+                evidence_row["discovery_method"]) != observation_group:
             continue
         try:
             metadata = parse_manifest_request_metadata(request)
@@ -1634,8 +1642,22 @@ def complete_basis(
     return values  # type: ignore[return-value]
 
 
+def signing_snapshot(request_json: str) -> tuple[str, BatchSnapshot | None]:
+    from .operations.crl_observation_manifest import observation_predicates
+
+    request = json.loads(request_json)
+    if not isinstance(request, dict):
+        raise ValueError("invalid_signing_request")
+    group = request.get("observationGroup", "base")
+    observation_predicates(group)
+    if "observationGroup" not in request and "manifestSnapshot" not in request:
+        return group, None
+    return group, parse_batch_snapshot(request.get("manifestSnapshot"))
+
+
 def crl_observation_members(
     conn: sqlite3.Connection, artifact_id: str,
+    *, observation_group: str = "base",
 ) -> list[ManifestMember]:
     """Select the signed-member set with the same filter as the signer path."""
     artifact = conn.execute(
@@ -1645,13 +1667,14 @@ def crl_observation_members(
     if artifact is None:
         return []
     from .operations.crl_observation_manifest import (
-        select_crl_observation_member_rows,
+        observation_predicates, select_crl_observation_member_rows,
     )
     rows = select_crl_observation_member_rows(
         conn,
         artifact_id=artifact_id,
         repository_uri=artifact["repository_uri"],
         digest_hex=artifact["digest_hex"],
+        predicate_types=observation_predicates(observation_group),
     )
     return normalize_members([
         ManifestMember(
@@ -1681,6 +1704,7 @@ def validate_batch_snapshot_current(
     artifact_id: str,
     snapshot: BatchSnapshot,
     expected_basis: Mapping[str, Any] | None,
+    *, observation_group: str = "base",
 ) -> None:
     """Reject a snapshot that is not the current server-side set/basis."""
     values = complete_basis(expected_basis)
@@ -1692,7 +1716,8 @@ def validate_batch_snapshot_current(
         raise PerEvidenceRequestError(
             "manifest_snapshot_required",
             "a server-side setDigest/basis snapshot is required")
-    members = crl_observation_members(conn, artifact_id)
+    members = crl_observation_members(
+        conn, artifact_id, observation_group=observation_group)
     current_set_digest = compute_set_digest_v1(members)
     if snapshot.set_digest != current_set_digest:
         raise PerEvidenceRequestError(
@@ -1708,8 +1733,10 @@ def derive_batch_snapshot(
     conn: sqlite3.Connection,
     artifact_id: str,
     basis: Mapping[str, Any] | Sequence[str | None],
+    *, observation_group: str = "base",
 ) -> BatchSnapshot | None:
-    members = crl_observation_members(conn, artifact_id)
+    members = crl_observation_members(
+        conn, artifact_id, observation_group=observation_group)
     values = complete_basis(basis)
     if values is None:
         return None
@@ -2143,6 +2170,7 @@ def _precise_attempt_basis(payload: Mapping[str, Any]) -> tuple[str, ...] | None
 
 def load_precise_attest_attempts(
     conn: sqlite3.Connection, artifact_id: str,
+    *, observation_group: str = "base",
 ) -> list[dict[str, Any]]:
     rows = conn.execute(
         """
@@ -2158,19 +2186,18 @@ def load_precise_attest_attempts(
     attempts: list[dict[str, Any]] = []
     for row in rows:
         raw_result = row["result_json"]
-        request_is_legacy = False
-        raw_request = row["request_json"]
-        if isinstance(raw_request, str) and raw_request:
-            try:
-                request_payload = json.loads(raw_request)
-            except (ValueError, TypeError):
-                request_payload = None
-            if isinstance(request_payload, dict):
-                target = request_payload.get("target")
-                request_is_legacy = (
-                    "manifestSnapshot" in request_payload
-                    or (isinstance(target, dict)
-                        and "manifestSnapshot" in target))
+        try:
+            request_payload = json.loads(row["request_json"])
+        except (ValueError, TypeError):
+            request_payload = None
+        if not isinstance(request_payload, dict):
+            request_payload = {}
+        if request_payload.get("observationGroup", "base") != observation_group:
+            continue
+        target = request_payload.get("target")
+        request_is_legacy = "observationGroup" not in request_payload and (
+            "manifestSnapshot" in request_payload
+            or (isinstance(target, dict) and "manifestSnapshot" in target))
         if not isinstance(raw_result, str) or not raw_result:
             continue
         try:
@@ -2258,6 +2285,7 @@ def crl_observation_attestation_projection(
     *,
     basis: Mapping[str, Any] | Sequence[str | None] | None = None,
     object_store: Any = None,
+    observation_group: str = "base",
 ) -> dict[str, Any]:
     result: dict[str, Any] = {
         "status": "missing",
@@ -2287,12 +2315,14 @@ def crl_observation_attestation_projection(
     ).fetchone()
     if artifact is None:
         return result
-    members = crl_observation_members(conn, artifact_id)
+    members = crl_observation_members(
+        conn, artifact_id, observation_group=observation_group)
     current_set = compute_set_digest_v1(members) if members else None
     result["setDigest"] = current_set
     result["setDigestVersion"] = (
         SET_DIGEST_VERSION_V1 if current_set is not None else None)
-    attempts = load_precise_attest_attempts(conn, artifact_id)
+    attempts = load_precise_attest_attempts(
+        conn, artifact_id, observation_group=observation_group)
     if not attempts:
         return result
     result["hasAttempt"] = True
@@ -2486,6 +2516,7 @@ def _project_per_evidence_gap(
     limit: int = 200,
     offset: int = 0,
     include_verification_summary: bool = False,
+    observation_group: str = "base",
 ) -> tuple[dict[str, Any], dict[str, Any] | None]:
     """Project the per-evidence verification slots and manifest slot.
 
@@ -2493,7 +2524,8 @@ def _project_per_evidence_gap(
     current manifest object; pagination only slices the returned member rows.
     """
     current_basis = complete_basis(basis)
-    members = crl_observation_members(conn, artifact_id)
+    members = crl_observation_members(
+        conn, artifact_id, observation_group=observation_group)
     set_digest = compute_set_digest_v1(members) if members else None
     member_keys = {
         (member.predicate_type, member.producer_id, member.statement_sha256)
@@ -2506,7 +2538,8 @@ def _project_per_evidence_gap(
         f"{artifact['repository_uri']}@sha256:{artifact['digest_hex']}"
         if artifact is not None else None)
 
-    single_attempts = load_manifest_attempts(conn, artifact_id)
+    single_attempts = load_manifest_attempts(
+        conn, artifact_id, observation_group=observation_group)
     single_target_ids = {attempt.evidence_id for attempt in single_attempts}
     target_attempts: dict[str, ManifestAttempt] = {}
     target_status: dict[str, str] = {}
@@ -2514,7 +2547,8 @@ def _project_per_evidence_gap(
         attempt for attempt in single_attempts
         if _manifest_candidate(attempt, set_digest, current_basis)]
     single_driven = bool(candidates)
-    precise_attempts = load_precise_attest_attempts(conn, artifact_id)
+    precise_attempts = load_precise_attest_attempts(
+        conn, artifact_id, observation_group=observation_group)
     precise_driven = False
     manifest_denominator_override: int | None = None
     single_object_valid = True
@@ -2625,7 +2659,7 @@ def _project_per_evidence_gap(
         precise_driven = True
         projection_state = crl_observation_attestation_projection(
             conn, artifact_id, basis=current_basis,
-            object_store=object_store)
+            object_store=object_store, observation_group=observation_group)
         manifest_status = {
             "available": MANIFEST_VERIFIED,
             "missing": MANIFEST_MISSING,
@@ -2657,9 +2691,11 @@ def _project_per_evidence_gap(
         evidence = conn.execute(
             "SELECT id, observed_at FROM evidence_records "
             "WHERE artifact_id = ? AND producer_id = ? "
-            "AND predicate_type = ? AND statement_sha256 = ? "
+            "AND discovery_method = 'crl_observation' AND subject_uri = ? "
+            "AND subject_digest_hex = ? AND predicate_type = ? AND statement_sha256 = ? "
             "ORDER BY last_seen_at DESC, observed_at DESC, id DESC LIMIT 1",
-            (artifact_id, member.producer_id, member.predicate_type,
+            (artifact_id, member.producer_id, artifact["repository_uri"],
+             artifact["digest_hex"], member.predicate_type,
              member.statement_sha256),
         ).fetchone()
         evidence_id = evidence["id"] if evidence else None
@@ -2798,10 +2834,11 @@ def compute_per_evidence_gap(
     object_store: Any = None,
     limit: int = 200,
     offset: int = 0,
+    observation_group: str = "base",
 ) -> dict[str, Any]:
     result, _summary = _project_per_evidence_gap(
         conn, artifact_id, basis=basis, object_store=object_store,
-        limit=limit, offset=offset)
+        limit=limit, offset=offset, observation_group=observation_group)
     return result
 
 

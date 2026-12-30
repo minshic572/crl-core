@@ -333,6 +333,7 @@ def _validate_target(
         digest_hex = digest[7:]
         row = conn.execute(
             "SELECT e.id, e.artifact_id, e.statement_sha256, "
+            "       e.predicate_type, e.producer_id, e.discovery_method, "
             "       a.repository_uri AS artifact_repository_uri, "
             "       a.digest_hex AS artifact_digest_hex "
             "FROM evidence_records e "
@@ -380,11 +381,14 @@ def _validate_target(
                     f"authoritative scope_repositories") from None
             raise ValueError(
                 f"{code}: operation target is not currently allowed") from None
+        from ..evidence_types import observation_group_for_target
         return {
             "target_kind": target_kind,
             "target_uri": repository_uri,
             "target_digest": digest,
             "target_id": artifact_id,
+            "observation_group": observation_group_for_target(
+                row["predicate_type"], row["producer_id"], row["discovery_method"]),
         }
 
     elif operation_type in ("scan-source", "trusted-build"):
@@ -1229,6 +1233,7 @@ def create_operation(
     selection_request: dict[str, Any] | None = None,
     selection_document: Any = None,
     batch_snapshot: dict[str, Any] | None = None,
+    observation_group: str = "base",
     expected_basis: dict[str, Any] | None = None,
     verification_request: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
@@ -1327,6 +1332,13 @@ def create_operation(
             raise ValueError(
                 f"{ERR_INVALID_TARGET}: verify-upstream requires upstreamId"
             )
+
+    if observation_group != "base":
+        if operation_type != "attest-crl-observation" or observation_group != "application":
+            raise ValueError("invalid_observation_group")
+        from ..per_evidence_verification import complete_basis
+        if batch_snapshot is None or complete_basis(expected_basis) is None:
+            raise ValueError("manifest_snapshot_required")
 
     batch_snapshot_payload: dict[str, str] | None = None
     parsed_batch_snapshot = None
@@ -1529,6 +1541,8 @@ def create_operation(
         seed_extra = f"{upstream_id}|{final_repository_path}"
     elif operation_type == "verify-evidence":
         seed_extra = canonical_target.get("evidenceId")
+    elif operation_type == "attest-crl-observation" and batch_snapshot_payload:
+        seed_extra = observation_group + "|" + json.dumps(batch_snapshot_payload, sort_keys=True)
     effective_key = _compose_idempotency_key(
         operation_type, target_kind, key_uri, key_digest,
         idempotency_key, seed_extra=seed_extra,
@@ -1585,6 +1599,7 @@ def create_operation(
                 or stored_target.get("evidenceId") != canonical_target.get("evidenceId")
                 or stored_request.get("resultObjectSha256") != result_object_sha256
                 or stored_request.get("upstreamId") != upstream_id
+                or stored_request.get("observationGroup", "base") != observation_group
                 or stored_request.get("manifestSnapshot") \
                     != batch_snapshot_payload
                 or (operation_type == "verify-evidence"
@@ -1651,7 +1666,7 @@ def create_operation(
         )
         try:
             manifest_snapshot_payload = derive_manifest_snapshot(
-                conn, validated["target_id"])
+                conn, validated["target_id"], observation_group=validated["observation_group"])
         except PerEvidenceRequestError as exc:
             raise ValueError(f"{exc.code}: {exc}") from None
         declared_manifest = verification_payload["manifest"]
@@ -1673,7 +1688,7 @@ def create_operation(
             try:
                 validate_batch_snapshot_current(
                     conn, validated["target_id"], parsed_batch_snapshot,
-                    expected_basis)
+                    expected_basis, observation_group=observation_group)
             except PerEvidenceRequestError as exc:
                 raise ValueError(f"{exc.code}: {exc}") from None
 
@@ -1748,6 +1763,7 @@ def create_operation(
         request_payload["request"] = validated["request"]
     if batch_snapshot_payload is not None:
         request_payload["manifestSnapshot"] = batch_snapshot_payload
+        request_payload["observationGroup"] = observation_group
     if verification_payload is not None:
         request_payload["verificationRequest"] = verification_payload
         request_payload["expectedBasis"] = stored_basis
@@ -1778,6 +1794,7 @@ def create_operation(
     created_details: dict[str, Any] = {}
     if batch_snapshot_payload is not None:
         created_details["manifestSnapshot"] = batch_snapshot_payload
+        created_details["observationGroup"] = observation_group
     conn.execute(
         """
         INSERT INTO operation_events (

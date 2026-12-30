@@ -159,7 +159,7 @@ crl.api_management crl.api_presentation crl.api_read_handlers crl.api_validation
 crl.artifact_evidence_batch_planner crl.artifact_runtime crl.config
 crl.config_facade crl.config_v2 crl.configured_oci_targets crl.database
 crl.evidence_discovery
-crl.evidence_importer crl.imports crl.legacy_022_single_source
+crl.evidence_importer crl.evidence_types crl.imports crl.legacy_022_single_source
 crl.operation_eligibility crl.operations.queue
 crl.operations.trusted_build_result crl.project_scope
 crl.registry_presence crl.scope_repositories crl.upstream_config

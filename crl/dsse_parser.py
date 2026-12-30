@@ -22,14 +22,17 @@ from dataclasses import dataclass, field
 from typing import Any
 from urllib.parse import urlsplit
 
+from . import evidence_types
+from .evidence_types import (
+    CYCLONEDX_PREDICATE,
+    EVIDENCE_MANIFEST_PREDICATE,
+    SLSA_PREDICATE,
+    VULN_PREDICATE,
+)
+
 # ---------------------------------------------------------------------------
 # Known predicate types (full URIs)
 # ---------------------------------------------------------------------------
-
-CYCLONEDX_PREDICATE = "https://cyclonedx.org/bom"
-SLSA_PREDICATE = "https://slsa.dev/provenance/v1"
-VULN_PREDICATE = "https://cosign.sigstore.dev/attestation/vuln/v1"
-EVIDENCE_MANIFEST_PREDICATE = "https://cyberresilience.local/attestations/evidence-manifest/v1"
 
 KNOWN_PREDICATE_TYPES = frozenset({
     CYCLONEDX_PREDICATE,
@@ -132,14 +135,6 @@ def classify_signature_profile(
 def signature_profile_display_name(profile: str) -> str:
     """Return a human-readable label for a signature profile value."""
     return _SIGNATURE_PROFILE_LABELS.get(profile, profile)
-
-# Predicate UI display names.
-_PREDICATE_NAMES: dict[str, str] = {
-    CYCLONEDX_PREDICATE: "CycloneDX SBOM",
-    SLSA_PREDICATE: "SLSA Provenance v1",
-    VULN_PREDICATE: "Vulnerability",
-    EVIDENCE_MANIFEST_PREDICATE: "Evidence Manifest",
-}
 
 # ---------------------------------------------------------------------------
 # Link-A: SourceArtifactCandidate — Commit ↔ Digest association
@@ -825,7 +820,7 @@ def parse_evidence(
         return result
 
     result.predicate_type = predicate_type
-    result.predicate_name = _PREDICATE_NAMES.get(predicate_type, predicate_type)
+    result.predicate_name = predicate_display_name(predicate_type)
 
     # 8. Validate subject.
     subject = statement.get("subject", [])
@@ -1130,4 +1125,4 @@ def is_known_predicate(predicate_type: str) -> bool:
 
 def predicate_display_name(predicate_type: str) -> str:
     """Return a human-readable name for a predicate type."""
-    return _PREDICATE_NAMES.get(predicate_type, predicate_type)
+    return evidence_types.PREDICATE_LABELS.get(predicate_type, predicate_type)

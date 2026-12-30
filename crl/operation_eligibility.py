@@ -34,6 +34,11 @@ from .artifact_runtime import (
     ERR_TARGET_NOT_FOUND as RUNTIME_ERR_TARGET_NOT_FOUND,
     load_validated_artifact,
 )
+from .evidence_types import (
+    BASE_OBSERVATION_PREDICATES,
+    CYCLONEDX_PREDICATE,
+    VULN_PREDICATE as VULNERABILITY_PREDICATE,
+)
 from .object_store import ObjectStore
 from .operations.crl_observation_manifest import (
     ERR_CRL_OBSERVATION_DIGEST_MISMATCH,
@@ -48,9 +53,6 @@ from .project_scope import managed_scope_for_repository
 # ---------------------------------------------------------------------------
 
 _ARTIFACT_ID_RE = re.compile(r"^art-[0-9a-f]{64}$")
-
-CYCLONEDX_PREDICATE = "https://cyclonedx.org/bom"
-VULNERABILITY_PREDICATE = "https://cosign.sigstore.dev/attestation/vuln/v1"
 
 # Fixed G5 Operation set and output order (contract §1 / §4).  The list is
 # hard-coded so the API can never be widened by database text or config.
@@ -192,14 +194,11 @@ def _select_observations(
     """Select and validate the current SBOM + Vulnerability CRL Observation
     objects exactly once per request.
 
-    Reuses the same per-predicate production selector the attestation
-    preflight uses (``select_crl_observation_evidence_by_predicate``), so the
-    gap calculator and the Worker can never drift on what counts as complete
-    observation evidence.  Each object is read from the local store and its
-    content SHA-256 is cross-checked at most once.
+    Shares row selection and object validation with the manifest preflight.
+    Each object is read and checked against its recorded digest at most once.
     """
     selected: dict[str, dict[str, Any]] = {}
-    for predicate_type in (CYCLONEDX_PREDICATE, VULNERABILITY_PREDICATE):
+    for predicate_type in BASE_OBSERVATION_PREDICATES:
         item, error_code, _failure = (
             select_crl_observation_evidence_by_predicate(
                 conn,
@@ -226,7 +225,7 @@ def _observations_complete(
     Repository/digest and the content SHA-256 must match.
     """
     failures: list[dict[str, Any]] = []
-    for predicate_type in (CYCLONEDX_PREDICATE, VULNERABILITY_PREDICATE):
+    for predicate_type in BASE_OBSERVATION_PREDICATES:
         entry = selected[predicate_type]
         if entry["item"] is None:
             failures.append({
@@ -295,7 +294,7 @@ def _attestation_gap(
 
     observation_items = [
         selected[predicate_type]["item"]
-        for predicate_type in (CYCLONEDX_PREDICATE, VULNERABILITY_PREDICATE)
+        for predicate_type in BASE_OBSERVATION_PREDICATES
     ]
     current_set_sha256 = compute_crl_observation_evidence_set_sha256(
         artifact["id"], artifact["repository_uri"], artifact["digest_hex"],

@@ -76,9 +76,9 @@ def _spki_sha256(public_key: Path) -> str:
     return hashlib.sha256(result.stdout).hexdigest()
 
 
-def _statement_bytes(tag: str) -> bytes:
+def _statement_bytes(tag: str, predicate: str = CDX) -> bytes:
     return json.dumps(
-        {"predicateType": CDX, "tag": tag, "subject": [{"name": "harbor.crl:5080/team/r"}]},
+        {"predicateType": predicate, "tag": tag, "subject": [{"name": "harbor.crl:5080/team/r"}]},
         sort_keys=True, separators=(",", ":")).encode("utf-8")
 
 
@@ -114,7 +114,7 @@ def _insert_observation(
     conn, store: ObjectStore, evidence_id: str, predicate: str,
     tag: str, *, observed_at: str = TS,
 ) -> str:
-    raw = _statement_bytes(tag)
+    raw = _statement_bytes(tag, predicate)
     sha = _sha256(raw)
     store.put(raw, sha)
     conn.execute(
@@ -611,6 +611,245 @@ class Phase5AttestationTests(unittest.TestCase):
         self.assertIn(payload.get("manifestStatus"),
                       ("rejected", "execution_error"))
         return payload
+
+    def test_application_report_cannot_replace_required_vulnerability(self) -> None:
+        self.conn.execute(
+            "UPDATE evidence_records SET predicate_type = ? WHERE id = ?",
+            ("https://example.org/app-analysis/v1", "ev-vuln"))
+        self.conn.commit()
+        claimed, _ = self._run_real_attest()
+        self.assertEqual(self._operation(claimed["id"])["error_code"],
+                         "incomplete_crl_observation_evidence")
+        self.assertEqual(self._calls(self.signer_calls, "POST", "/v1/sign-manifest"), [])
+        self.assertEqual(self._signed_rows(), [])
+
+    def _enqueue_group(self, group):
+        from crl.operations.queue import create_operation
+        snapshot = pev.derive_batch_snapshot(
+            self.conn, ARTIFACT_ID, self.basis, observation_group=group)
+        result = create_operation(
+            self.conn, operation_type="attest-crl-observation",
+            target={"kind": "ociArtifact", "artifactId": ARTIFACT_ID,
+                    "repositoryUri": REPOSITORY, "digest": "sha256:" + DIGEST_HEX},
+            requested_by="test", idempotency_key=None, ops_config={},
+            batch_snapshot=snapshot.to_json(), expected_basis=self.basis,
+            observation_group=group)
+        self.conn.commit()
+        return result["operation"]["id"]
+
+    def _claim_group(self, group):
+        from crl.operations.queue import claim_next
+        op_id = self._enqueue_group(group)
+        claimed = claim_next(self.conn, "phase5-worker", 120, operation_id=op_id)
+        self.conn.commit()
+        return claimed
+
+    def _add_app(self, tag="app"):
+        from crl.evidence_types import APPLICATION_OBSERVATION_PREDICATES
+        _insert_observation(
+            self.conn, self.store, "ev-" + tag, next(iter(APPLICATION_OBSERVATION_PREDICATES)),
+            tag, observed_at=TS_LATE if tag.startswith("new") else TS)
+        self.conn.commit()
+
+    def test_application_member_verification_is_isolated(self):
+        from crl.assessment.facts import load_facts
+        from crl.assessment.state import evaluate
+        from crl.operations.signer_client import SignerClient
+        from crl.operations.queue import claim_next, create_operation
+        from crl import assessment
+        from crl.assessment.batch import summaries
+        from crl.artifact_evidence_batch_planner import compute_batch_plan
+
+        def groups():
+            facts = load_facts(self.config.db_path, self.store, ARTIFACT_ID,
+                               tuple(self.basis.values()), False, False, False)
+            return {name: evaluate(facts, observation_group=name)
+                    for name in ("base", "application")}
+
+        def consumers():
+            evaluated_at = "2026-01-02T00:00:00.000Z"
+            detail = assessment.assess(
+                self.config.db_path, self.store, ARTIFACT_ID, evaluated_at, basis=self.basis)
+            summary = summaries(
+                self.config.db_path, self.store, [("artifactId", ARTIFACT_ID)], evaluated_at,
+                request_id="req-e25", basis=self.basis)["items"][0]
+            self.assertEqual(summary["status"], "available")
+            with mock.patch.multiple(self.config, ops_allow_tool_operations=True,
+                                     ops_refresh_crl_evidence_gate_open=lambda: True):
+                plans = [compute_batch_plan(self.conn, self.config, self.config.objects_dir,
+                                            mode, [ARTIFACT_ID])
+                         for mode in ("fill-gaps", "refresh-crl-evidence")]
+            self.assertEqual(len(plans[1]["items"][0]["steps"]), 3)
+            return detail, summary, plans
+
+        def gap(group):
+            return pev.compute_per_evidence_gap(
+                self.conn, ARTIFACT_ID, basis=tuple(self.basis.values()),
+                object_store=self.store, observation_group=group)
+
+        self.conn.execute(
+            "INSERT INTO repository_observations (id, repository_uri, adapter_id, "
+            "observed_at, completeness, baseline_advancing, source_operation_id) "
+            "VALUES ('ro-app', ?, 'oci.default', ?, 'complete', 1, 'op-scope')",
+            (REPOSITORY, TS))
+        self.conn.execute("UPDATE artifacts SET last_seen_at = ? WHERE id = ?",
+                          (TS_LATE, ARTIFACT_ID))
+        self.conn.commit()
+        initial = groups()
+        self.assertEqual(initial["application"]["manifest"]["status"], "missing")
+        self.assertEqual(initial["application"]["members"], [])
+        baseline = consumers()
+        self._add_app()
+        task = self._claim_group("application")
+        self.assertEqual(self._worker()._execute(task), 0)
+        payload = json.loads(self._operation(task["id"])["result_json"])
+        self.assertEqual(consumers(), baseline)
+        self.assertEqual(gap("base")["manifest"]["status"], "missing")
+        signed = groups()
+        self.assertEqual(signed["base"], initial["base"])
+        self.assertEqual(signed["application"]["currentSet"], payload["setDigest"])
+        self.assertEqual(signed["application"]["manifest"]["status"], "verified")
+        self.assertEqual(signed["application"]["members"][0]["status"], "unknown")
+        app = gap("application")
+        self.assertEqual(app["manifest"]["status"], "verified")
+        self.assertEqual(app["manifest"]["memberVerifiedCount"], 0)
+        self.assertEqual(app["members"]["items"][0]["status"], "unknown")
+        raw = self.store.get(payload["signatureObjectSha256"])
+        request = self._precise_verify_request(
+            raw, {}, manifest_sha=payload["manifestSha256"], set_digest=payload["setDigest"])
+        del request["object"]["encoding"], request["object"]["bytes"], request["statement"]["sha256"]
+
+        def enqueue(eid):
+            sha = self.conn.execute(
+                "SELECT statement_sha256 FROM evidence_records WHERE id = ?", (eid,)
+            ).fetchone()[0]
+            return create_operation(
+                self.conn, operation_type="verify-evidence", requested_by="test",
+                target={"kind": "evidence", "artifactId": ARTIFACT_ID, "evidenceId": eid,
+                        "repositoryUri": REPOSITORY, "digest": "sha256:" + sha},
+                idempotency_key="verify-" + eid, ops_config={}, expected_basis=self.basis,
+                verification_request=request)["operation"]["id"]
+
+        with self.assertRaisesRegex(ValueError, "manifest_snapshot_declared_mismatch"):
+            enqueue("ev-cdx")
+        op_id = enqueue("ev-app")
+        self.conn.commit()
+        claimed = claim_next(self.conn, "phase5-worker", 120, operation_id=op_id)
+        self.conn.commit()
+        self.assertEqual(self._worker()._execute(claimed), 0)
+        self.assertEqual(gap("application")["manifest"]["memberVerifiedCount"], 1)
+        self.assertEqual(gap("base")["manifest"]["status"], "missing")
+        self.assertEqual(consumers(), baseline)
+        base = self._claim_group("base")
+        self.assertEqual(self._worker()._execute(base), 0)
+        both = groups()
+        self.assertEqual(both["base"]["manifest"]["status"], "verified")
+        self.assertEqual({m["evidenceId"] for m in both["base"]["members"]}, {"ev-cdx", "ev-vuln"})
+        member, = both["application"]["members"]
+        self.assertEqual((member["evidenceId"], member["status"], member["attemptId"]),
+                         ("ev-app", "verified", op_id))
+        before = gap("base")["manifest"]
+        stable = consumers()
+        self._add_app("new")
+        failed = self._claim_group("application")
+        with mock.patch.object(SignerClient, "sign_manifest", return_value={"status": "failed"}):
+            self._worker()._execute(failed)
+        self.assertEqual(self._operation(failed["id"])["status"], "failed")
+        current = gap("application")["manifest"]
+        self.assertEqual(current["memberVerifiedCount"], 0)
+        self.assertIsNone(current["signatureObjectSha256"])
+        self.assertEqual(current["status"], "execution_error")
+        self.assertEqual(current["currentAttemptId"], failed["id"])
+        self.assertEqual(gap("base")["manifest"], before)
+        updated = groups()
+        self.assertEqual(updated["base"], both["base"])
+        self.assertEqual(updated["application"]["manifest"]["status"], "execution_error")
+        member, = updated["application"]["members"]
+        self.assertEqual((member["evidenceId"], member["status"]), ("ev-new", "unknown"))
+        self.assertEqual(consumers(), stable)
+
+    def test_independent_signing(self):
+        from crl.evidence_types import APPLICATION_OBSERVATION_PREDICATES
+        self._add_app()
+        app = self._claim_group("application")
+        base = self._claim_group("base")
+        self.assertNotEqual(app["id"], base["id"])
+        for task, expected in [(app, APPLICATION_OBSERVATION_PREDICATES), (base, [CDX, VULN])]:
+            self.assertEqual(self._worker()._execute(task), 0)
+            row = self._operation(task["id"])
+            self.assertEqual(row["status"], "succeeded", row["error_code"])
+            payload = json.loads(row["result_json"])
+            bundle = json.loads(self.store.get(payload["signatureObjectSha256"]))
+            statement = json.loads(base64.b64decode(bundle["dsseEnvelope"]["payload"]))
+            self.assertCountEqual(
+                [item["predicateType"] for item in statement["predicate"]["evidence"]], expected)
+        self.assertEqual([a["operation_id"] for a in pev.load_precise_attest_attempts(
+            self.conn, ARTIFACT_ID)], [base["id"]])
+        self.assertEqual(self._enqueue_group("application"), app["id"])
+        self.assertEqual(len(self._calls(self.signer_calls, "POST", "/v1/sign-manifest")), 2)
+
+    def test_invalid_signing_group_and_basis_blocked(self):
+        self._add_app()
+        for group in ("base", "application"):
+            with self.assertRaises(pev.PerEvidenceRequestError):
+                pev.signing_snapshot(json.dumps({"observationGroup": group}))
+        with self.assertRaisesRegex(ValueError, "invalid_observation_group"):
+            self._enqueue_group("unknown")
+        task = self._claim_group("application")
+        request = json.loads(self._operation(task["id"])["request_json"])
+        request["manifestSnapshot"]["trustAnchorDigest"] = "f" * 64
+        self.conn.execute("UPDATE operations SET request_json = ? WHERE id = ?",
+                          (json.dumps(request), task["id"]))
+        self.conn.commit()
+        self._worker()._execute(task)
+        self.assertEqual(self._operation(task["id"])["error_code"],
+                         "manifest_snapshot_basis_mismatch")
+        self.assertEqual(self._calls(self.signer_calls, "POST", "/v1/sign-manifest"), [])
+
+    def test_group_snapshot_changed_before_sign(self):
+        self._add_app()
+        task = self._claim_group("application")
+        self._add_app("new")
+        self._worker()._execute(task)
+        self.assertEqual(self._operation(task["id"])["error_code"],
+                         "manifest_snapshot_set_digest_mismatch")
+        self.assertEqual(self._calls(self.signer_calls, "POST", "/v1/sign-manifest"), [])
+
+    def test_group_change_during_sign(self):
+        self._add_app("race")
+        original = Worker._attest_precise_terminal
+        for group in ("application", "base"):
+            task = self._claim_group(group)
+
+            def change(worker, *args, **kwargs):
+                result = original(worker, *args, **kwargs)
+                self._add_app("new-" + group)
+                return result
+
+            with mock.patch.object(Worker, "_attest_precise_terminal", change):
+                self._worker()._execute(task)
+            row = self._operation(task["id"])
+            if group == "base":
+                self.assertEqual(row["status"], "succeeded", row["error_code"])
+            else:
+                self.assertEqual(row["error_code"], "manifest_set_digest_changed_in_flight")
+        self.assertEqual(len(self._signed_rows()), 1)
+
+    def test_base_signature_excludes_application_observation(self) -> None:
+        _insert_observation(
+            self.conn, self.store, "ev-app",
+            "https://cyberresilience.local/attestations/application-analysis/v1", "app")
+        self.conn.commit()
+        claimed, exit_code = self._run_real_attest()
+        self.assertEqual(exit_code, 0)
+        payload = json.loads(self._operation(claimed["id"])["result_json"])
+        self.assertEqual(payload["manifestStatus"], "verified")
+        raw = self.store.get(payload["signatureObjectSha256"])
+        bundle = json.loads(raw)
+        statement = json.loads(base64.b64decode(bundle["dsseEnvelope"]["payload"]))
+        self.assertCountEqual(
+            [item["predicateType"] for item in statement["predicate"]["evidence"]],
+            [CDX, VULN])
 
     def test_acceptance_n1_real_precise_attest_and_single_verify_chain(
             self) -> None:

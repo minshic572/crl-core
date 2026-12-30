@@ -40,6 +40,7 @@ from .config_facade import (
     require_config_facade,
 )
 from .database import connect, migrate, open_connection
+from .evidence_types import CYCLONEDX_PREDICATE, VULN_PREDICATE, observation_group_for_target
 from .shared import utcnow
 from .worker_management import apply_management_operation_tx
 from .worker_runtime import (
@@ -2434,11 +2435,21 @@ class Worker:
         raw = uri[len("objects://sha256/"):].replace("/", "")
         return raw if re.fullmatch(r"[0-9a-f]{64}", raw) else None
 
-    def _manifest_members_for_artifact(
-        self, conn: Any, artifact_id: str,
-    ) -> list[Any]:
-        from .per_evidence_verification import crl_observation_members
-        return crl_observation_members(conn, artifact_id)
+    @staticmethod
+    def _manifest_target_binding(
+        conn: Any, artifact_id: str, evidence: Any,
+    ) -> tuple[str | None, bool]:
+        from .per_evidence_verification import (
+            compute_set_digest_v1, crl_observation_members, evidence_identity,
+        )
+        group = observation_group_for_target(
+            evidence["predicate_type"], evidence["producer_id"], evidence["discovery_method"])
+        members = crl_observation_members(conn, artifact_id, observation_group=group)
+        if not members:
+            return None, False
+        target = evidence_identity(evidence)[1:]
+        return compute_set_digest_v1(members), any(
+            (m.predicate_type, m.producer_id, m.statement_sha256) == target for m in members)
 
     def _handle_verify_evidence(self, claimed: dict[str, Any]) -> dict[str, Any]:
         if claimed.get("precommit_error"):
@@ -2627,8 +2638,7 @@ class Worker:
         from .object_store import ObjectStore
         from .per_evidence_verification import (
             MANIFEST_PREDICATE, PerEvidenceRequestError,
-            build_manifest_request, compute_set_digest_v1,
-            crl_observation_members, derive_manifest_bundle, evidence_identity,
+            build_manifest_request, derive_manifest_bundle,
             member_identity, parse_manifest_request_metadata,
             parse_manifest_snapshot, select_signed_manifest_object,
         )
@@ -2659,7 +2669,7 @@ class Worker:
         with open_connection(self._db_path) as conn:
             evidence = conn.execute(
                 "SELECT id, artifact_id, subject_uri, subject_digest_hex, "
-                "       predicate_type, producer_id, envelope_sha256, "
+                "       predicate_type, producer_id, discovery_method, envelope_sha256, "
                 "       envelope_size_bytes, envelope_storage_uri, "
                 "       statement_sha256 "
                 "FROM evidence_records WHERE id = ?",
@@ -2709,12 +2719,8 @@ class Worker:
                 return self._manifest_precall_failure(
                     "manifest_object_mismatch", binding)
 
-            members = crl_observation_members(conn, artifact_id)
-            current_set_digest = compute_set_digest_v1(members) if members else None
-            member_keys = {
-                (member.predicate_type, member.producer_id,
-                 member.statement_sha256) for member in members}
-            in_set = evidence_identity(evidence)[1:] in member_keys
+            current_set_digest, in_set = self._manifest_target_binding(
+                conn, artifact_id, evidence)
 
         store = ObjectStore(self._config.objects_dir)
         object_sha = object_row["signature_object_sha256"]
@@ -2954,8 +2960,7 @@ class Worker:
         import hashlib as _hashlib
         from .object_store import ObjectStore
         from .per_evidence_verification import (
-            MANIFEST_PREDICATE, compute_set_digest_v1,
-            crl_observation_members, derive_manifest_bundle, evidence_identity,
+            MANIFEST_PREDICATE, derive_manifest_bundle,
             select_signed_manifest_object,
         )
 
@@ -3034,12 +3039,8 @@ class Worker:
                     or binding["subjectDigestHex"] != artifact["digest_hex"]:
                 code = "evidence_identity_changed_in_flight"
         if code is None:
-            members = crl_observation_members(conn, artifact_id)
-            current_set_digest = compute_set_digest_v1(members) if members else None
-            member_keys = {
-                (member.predicate_type, member.producer_id,
-                 member.statement_sha256) for member in members}
-            in_set = evidence_identity(evidence)[1:] in member_keys
+            current_set_digest, in_set = self._manifest_target_binding(
+                conn, artifact_id, evidence)
             if binding["setDigest"] != current_set_digest \
                     or binding["setDigestVersion"] != "v1":
                 code = "manifest_set_digest_changed_in_flight"
@@ -3531,34 +3532,6 @@ class Worker:
     # Handler: attest-crl-observation (Phase E)
     # ----------------------------------------------------------------
 
-    def _load_enqueue_batch_snapshot(
-        self, claimed: dict[str, Any],
-    ) -> Any:
-        from .per_evidence_verification import operation_snapshot
-        with open_connection(self._db_path) as conn:
-            row = conn.execute(
-                "SELECT request_json, result_json FROM operations WHERE id = ?",
-                (claimed["id"],),
-            ).fetchone()
-        if row is None:
-            return None
-        return operation_snapshot(row)
-
-    def _attest_snapshot_terminal(
-        self, claimed: dict[str, Any], snapshot: Any, code: str,
-        status: str = "blocked",
-    ) -> dict[str, Any]:
-        import json as _json
-        payload: dict[str, Any] = {"manifestStatus": "failed"}
-        if snapshot is not None:
-            payload["manifestSnapshot"] = snapshot.to_json()
-        return {
-            "status": status,
-            "error_code": code,
-            "error_message": _runtime_blocked_message(code),
-            "result_json": _json.dumps(payload, ensure_ascii=False),
-        }
-
     def _lease_still_held(
         self, claimed: dict[str, Any], owner_token: str,
     ) -> bool:
@@ -3619,7 +3592,7 @@ class Worker:
         self, claimed: dict[str, Any]
     ) -> dict[str, Any]:
         from .operations.crl_observation_manifest import (
-            select_crl_observation_evidence,
+            observation_predicates, select_crl_observation_evidence,
             build_crl_observation_manifest,
             ERR_INCOMPLETE_CRL_OBSERVATION_EVIDENCE,
             ERR_CRL_OBSERVATION_OBJECT_MISSING,
@@ -3628,7 +3601,7 @@ class Worker:
             ManifestMember,
             compute_manifest_sha256,
             compute_set_digest_v1,
-            normalize_members,
+            normalize_members, signing_snapshot, complete_basis,
         )
         from .object_store import ObjectStore
         from crl.shared import utcnow as _utcnow
@@ -3671,12 +3644,20 @@ class Worker:
                     if artifact is None else "subject_mismatch")
             if scope_row is None:
                 return build_attestation_failure_result("repository_not_in_scope")
+            request = conn.execute(
+                "SELECT request_json FROM operations WHERE id = ?", (claimed["id"],)
+            ).fetchone()
+            try:
+                group, snapshot = signing_snapshot(request["request_json"] if request else "")
+            except (TypeError, ValueError):
+                return build_attestation_failure_result(
+                    "manifest_snapshot_invalid", status="blocked", failure_stage="preflight")
             items, err_code, failures = select_crl_observation_evidence(
                 conn,
                 store,
                 artifact_id=artifact_id,
                 repository_uri=target_uri,
-                digest_hex=digest_hex,
+                digest_hex=digest_hex, group=observation_predicates(group),
             )
             if items is None:
                 error_code = err_code or ERR_INCOMPLETE_CRL_OBSERVATION_EVIDENCE
@@ -3742,12 +3723,19 @@ class Worker:
             return build_attestation_failure_result(
                 "verifier_basis_unavailable",
                 set_digest=set_digest, failure_stage="preflight")
+        if snapshot is not None:
+            if snapshot.set_digest != set_digest:
+                return build_attestation_failure_result(
+                    "manifest_snapshot_set_digest_mismatch", status="blocked", failure_stage="preflight")
+            if snapshot.basis != complete_basis(self._precise_expected_basis()):
+                return build_attestation_failure_result(
+                    "manifest_snapshot_basis_mismatch", status="blocked", failure_stage="preflight")
         config_digest = self._config.ops_observation_config_digest()
         manifest = build_crl_observation_manifest(
             artifact_id=artifact_id,
             repository_uri=target_uri,
             digest_hex=digest_hex,
-            items=items,
+            items=items, observation_group=group,
             config_digest=config_digest,
         )
         evidence_manifest_sha256 = compute_manifest_sha256(manifest)
@@ -4147,13 +4135,13 @@ class Worker:
         from .object_store import ObjectStore
         from .operations.crl_observation_manifest import (
             ERR_INCOMPLETE_CRL_OBSERVATION_EVIDENCE,
-            select_crl_observation_evidence,
+            observation_predicates, select_crl_observation_evidence,
         )
         from .per_evidence_verification import (
             MANIFEST_PREDICATE,
             SET_DIGEST_VERSION_V1,
             compute_set_digest_v1,
-            crl_observation_members,
+            crl_observation_members, signing_snapshot, complete_basis,
             derive_manifest_bundle,
         )
         from .shared import stable_id
@@ -4164,7 +4152,7 @@ class Worker:
             return "signed_manifest_object_conflict"
         operation = conn.execute(
             "SELECT operation_type, target_kind, target_id, target_uri, "
-            "target_digest, status, lease_token FROM operations WHERE id = ?",
+            "target_digest, status, lease_token, request_json FROM operations WHERE id = ?",
             (claimed["id"],),
         ).fetchone()
         artifact_id = info.get("artifactId")
@@ -4209,7 +4197,13 @@ class Worker:
                 or artifact["repository_uri"] != target_uri \
                 or artifact["digest_hex"] != digest_hex:
             return "attestation_target_changed_in_flight"
-        members = crl_observation_members(conn, artifact_id)
+        try:
+            group, snapshot = signing_snapshot(operation["request_json"])
+        except (TypeError, ValueError):
+            return "manifest_snapshot_invalid"
+        if snapshot and (snapshot.set_digest != set_digest or snapshot.basis != complete_basis(basis)):
+            return "manifest_snapshot_changed_in_flight"
+        members = crl_observation_members(conn, artifact_id, observation_group=group)
         if not members or compute_set_digest_v1(members) != set_digest:
             return "manifest_set_digest_changed_in_flight"
         store = ObjectStore(objects_dir)
@@ -4217,7 +4211,8 @@ class Worker:
             observation_items, observation_error, _failures = (
                 select_crl_observation_evidence(
                     conn, store, artifact_id=artifact_id,
-                    repository_uri=target_uri, digest_hex=digest_hex))
+                    repository_uri=target_uri, digest_hex=digest_hex,
+                    group=observation_predicates(group)))
         except (OSError, ValueError):
             observation_items = None
             observation_error = "crl_observation_object_missing"
@@ -4979,7 +4974,7 @@ class Worker:
             application_id=None,
             repository_uri=target_uri,
             digest_hex=target_digest[7:],
-            predicate_type="https://cyclonedx.org/bom",
+            predicate_type=CYCLONEDX_PREDICATE,
             statement_media_type=statement_media_type,
             envelope_storage_uri=evidence_storage_uri,
             statement_storage_uri=evidence_storage_uri,
@@ -5041,7 +5036,7 @@ class Worker:
                 "  AND statement_sha256 <> ? "
                 "  AND status <> 'execution_error' "
                 "ORDER BY last_seen_at DESC, id DESC LIMIT 50",
-                (artifact_id, "https://cyclonedx.org/bom", new_sha256),
+                (artifact_id, CYCLONEDX_PREDICATE, new_sha256),
             ).fetchall()
         corrupt: list[dict[str, Any]] = []
         for row in rows:
@@ -5208,7 +5203,7 @@ class Worker:
             application_id=None,
             repository_uri=target_uri,
             digest_hex=target_digest[7:],
-            predicate_type="https://cosign.sigstore.dev/attestation/vuln/v1",
+            predicate_type=VULN_PREDICATE,
             statement_media_type="application/json",
             envelope_storage_uri=evidence_storage_uri,
             statement_storage_uri=evidence_storage_uri,

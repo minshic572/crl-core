@@ -3,6 +3,7 @@ from __future__ import annotations
 from typing import Any
 
 from . import database
+from .evidence_types import VULN_PREDICATE
 from .api_presentation import (
     _build_crl_observation_attestation,
     _build_origin_response,
@@ -194,8 +195,7 @@ class ArtifactEndpoints:
                     "WHERE artifact_id = ? "
                     "AND predicate_type = ? "
                     "ORDER BY last_seen_at DESC, id DESC LIMIT 1",
-                    (artifact_id,
-                     "https://cosign.sigstore.dev/attestation/vuln/v1"),
+                    (artifact_id, VULN_PREDICATE),
                 ).fetchone()
 
                 if not ev:
@@ -731,15 +731,15 @@ class ArtifactEndpoints:
                     "er.signature_profile, er.signature_identity "
                     "FROM evidence_records er "
                     "WHERE er.artifact_id = ? "
-                    "AND er.predicate_type = 'https://cosign.sigstore.dev/attestation/vuln/v1' "
+                    "AND er.predicate_type = ? "
                     "AND er.status = 'verified' "
                     "AND er.last_seen_at = ("
                     "  SELECT MAX(last_seen_at) FROM evidence_records "
                     "  WHERE artifact_id = er.artifact_id "
-                    "  AND predicate_type = 'https://cosign.sigstore.dev/attestation/vuln/v1' "
+                    "  AND predicate_type = ? "
                     "  AND status = 'verified'"
                     ") LIMIT 1",
-                    (artifact_id,),
+                    (artifact_id, VULN_PREDICATE, VULN_PREDICATE),
                 ).fetchone()
                 if ev_row is not None:
                     store = _get_object_store(self)

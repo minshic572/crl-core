@@ -11,6 +11,7 @@ import sqlite3
 from typing import Any
 from urllib.parse import urlsplit
 
+from . import evidence_types
 from .provenance import summarize_provenance
 
 
@@ -357,13 +358,7 @@ def _build_upstream_declaration(row: sqlite3.Row) -> dict[str, Any]:
 
 def _predicate_short_name(predicate_type: str) -> str:
     """Return a human-readable short name for a predicate type URI."""
-    _labels = {
-        "https://cyclonedx.org/bom": "CycloneDX SBOM",
-        "https://slsa.dev/provenance/v1": "SLSA Provenance v1",
-        "https://cosign.sigstore.dev/attestation/vuln/v1": "Vulnerability",
-        "https://cyberresilience.local/attestations/evidence-manifest/v1": "Evidence Manifest",
-    }
-    return _labels.get(predicate_type, predicate_type)
+    return evidence_types.PREDICATE_LABELS.get(predicate_type, predicate_type)
 
 
 def _build_crl_observation(row: sqlite3.Row) -> dict[str, Any] | None:

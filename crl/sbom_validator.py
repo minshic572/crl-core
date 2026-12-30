@@ -33,10 +33,10 @@ import re
 import sqlite3
 from typing import Any
 
+from .evidence_types import CYCLONEDX_PREDICATE
+
 # Regex for ``objects://sha256/<2>/<62>`` storage URIs.
 _STORAGE_URI_RE = re.compile(r"^objects://sha256/([0-9a-f]{2})/([0-9a-f]{62})$")
-
-CYCLONEDX_PREDICATE = "https://cyclonedx.org/bom"
 
 
 class SbomEvidenceError(Exception):
