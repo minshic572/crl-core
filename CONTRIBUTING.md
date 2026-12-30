@@ -4,6 +4,8 @@ Thanks for your interest in CRL Core. The project is a small core implementation
 multi-source software supply chain security evidence management platform. Please keep
 changes focused, small, and backed by tests.
 
+Start with the [developer guide (中文)](docs/DEVELOPER-GUIDE.md) for a code map, a runnable example, and extension points.
+
 ## Development setup
 
 Requirements:

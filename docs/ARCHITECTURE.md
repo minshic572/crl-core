@@ -3,6 +3,8 @@
 状态：面向贡献者的公开架构说明；产品与领域的权威合同仍是 `PRODUCT-SCOPE.md` 与
 `CORE-DOMAIN-MODEL.md`。
 
+首次参与开发可先阅读[开发者指南](DEVELOPER-GUIDE.md)，从一次证据同步跟踪 API、Worker 和 Core。
+
 ## 1. 定位
 
 crl-core 是 CyberResilienceLaboratory（CRL）的最小核心实现：围绕不可变软件 Subject
@@ -110,7 +112,7 @@ API 与 Worker 不互相导入，跨进程通过 Operation 和持久化事实协
 - `assessment/` 只有 `http.py` 属于 API。证据判定、动作资格、批量摘要和分页都由 Core 维护。Web UI 与下游消费者共用 B2 合同。
 - `operations/queue.py` 和批量协调器由两端使用。API 创建请求、读取状态和受理取消，Worker 执行调度与终态写入。共用模块不表示 API 可以执行任务。
 - `scope_config_session.py` 的会话类型也由采集器使用。`/scope` 的服务端页面归 API，受限的只读 Provider 请求沿用 §3。范围写入只由 Worker 完成。
-- v1 兼容路径仍由 API 进程启动后台同步线程。它独立于 HTTP 请求处理，不能据此扩展 v2 请求线程的能力。
+- v2 的源码轮询和范围内 OCI 状态刷新均由 Worker 循环执行。API 不启动后台同步线程。
 
 ### 4.2 跨模块合同与协作
 

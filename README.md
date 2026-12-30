@@ -4,7 +4,7 @@
 
 CRL Core 是一个多源软件供应链安全证据管理平台。它从 OCI 镜像库和代码托管平台收集事实，保存原始证据，通过同一套评估结果为开发者、安全团队和下游系统提供查询。是否允许部署由下游策略决定。
 
-[接入 Harbor 或通用 OCI Registry](docs/REGISTRY-ONBOARDING.md) · [评估 API](docs/ARTIFACT-ASSESSMENT-API.md) · [架构](docs/ARCHITECTURE.md) · [参与开发](CONTRIBUTING.md)
+[接入 Harbor 或通用 OCI Registry](docs/REGISTRY-ONBOARDING.md) · [评估 API](docs/ARTIFACT-ASSESSMENT-API.md) · [开发者指南](docs/DEVELOPER-GUIDE.md) · [架构](docs/ARCHITECTURE.md) · [参与开发](CONTRIBUTING.md)
 
 ## 可以用它做什么
 
