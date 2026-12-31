@@ -22,7 +22,7 @@ A1.4 使用 Bandit 1.9.4 与 Semgrep CE 1.190.0 加 11 条本地规则。三份�
 | --- | --- |
 | 主体 | 规范 OCI 仓库 URI、完整根摘要、平台、实际扫描的 Manifest 摘要。索引须核对子清单关系，单镜像两摘要相同 |
 | 来源 | 生产者、实际工具与版本、规则及配置摘要、选择策略、起止时间。生产者由 CRL 按执行路径及认证身份核对，不能只信报告自述 |
-| 覆盖 | 选择清单摘要、选中数、成功检查数、出错数、跳过数、排除及限制。清单关联文件代号、内容摘要和逐文件状态，保留可核对的受控引用 |
+| 覆盖 | 选择清单摘要、应检查数、送检数、成功检查数、出错数、跳过数、排除及限制。清单关联文件代号、内容摘要和逐文件状态，保留可核对的受控引用 |
 | 发现 | 工具规则 ID、工具原始严重度与置信度、文件代号、起止行。可附 CWE。不同制品分别保留引用，不能只按起始行合并跨工具发现 |
 | 复核（后续） | 通过报告摘要和发现引用关联意见，保留工具原判。本期 Provider 无需输出复核结论 |
 
@@ -37,15 +37,41 @@ A1.4 使用 Bandit 1.9.4 与 Semgrep CE 1.190.0 加 11 条本地规则。三份�
 | 用例 | 期望结果 |
 | --- | --- |
 | 识别完成，无适用文件 | 工具未执行，覆盖不适用，发现数未知。记录选择原因，不能显示零风险 |
-| 选择 2 个文件，均成功，发现列表为空 | 完整覆盖，允许显示“检查范围内零发现” |
-| 选择 2 个文件，均列为已扫描，1 个解析错误 | 部分覆盖，成功 1、错误 1。保留另一文件的发现，不能报完整 |
+| 应检查 2 个文件，均送检且成功，发现列表为空 | 完整覆盖，允许显示“检查范围内零发现” |
+| 应检查 2 个文件，均列为已扫描，1 个解析错误 | 部分覆盖，成功 1、错误 1。保留另一文件的发现，不能报完整 |
+| 应检查 3 个文件，1 个成功、1 个读取失败、1 个超限 | 送检 1 个，覆盖 1/3，出错 1、跳过 1 |
+| 识别不充分，未选中任何文件 | 不启动工具，覆盖未知，不能判为不适用 |
 | 全部目标失败或跳过 | 覆盖为零，说明原因，不能用空列表表示已完成检查 |
 | 工具超时、报告损坏或清单不可核对 | 记录失败，覆盖未知，发现数未知。不生成成功报告，不把旧结果当成本次结果 |
 | 已有发现或待确认事项 | 保留全部工具发现。待确认不计作已证实，不要求实现复核流程 |
 | 仓库、摘要、平台、签名身份不匹配或引用越界 | 拒绝作为当前有效证据，不替换其他来源的报告 |
 | 独立测试 | 使用合成工作区和清单，无需网络、数据库或模型即可验证 Provider。基础组、L3、现有补全与 UI 保持原行为 |
 
-按文件逐项核对，成功、出错、跳过互斥且合计等于选中数，出错优先于工具的已扫描标记。只有清单一致、选中数大于零、全部成功且无影响范围的遗漏才能声明完整覆盖。失败或不适用时不要把未知发现数编码成 0。
+核心按冻结清单分两步核对。
+
+1. 应检查集合 `required_ids` 是覆盖分母。送检集合 `selected_ids` 是其中可交给工具的子集。仅对送检集合核对 Provider 返回值，出错优先于工具的已扫描标记。应检查但未送检的文件由核心按逐文件原因补记，读取失败计出错，超限计跳过。每个代号只计一次。清单中的未送检总数包含这些项，不能再从覆盖分母扣除。
+2. 可对账时，成功、出错、跳过互斥，合计等于应检查数。只有应检查数大于零、全部成功且 `scope_limitations` 为空才是完整覆盖。应检查集合为空时，只有确认识别完成且无范围限制才为不适用，否则覆盖未知。失败或不适用时不要把未知发现数编码成 0。
+
+清单保留入口缺失、未能解析启动命令等识别限制，即使通过常规目录找到了其他文件。所有未知归属均留痕，只有归属未知的非空、受支持 Python 源码候选影响本期覆盖。
+
+### 本地结果入口
+
+在准备好的工作区中调用 `assess_bandit`。核心对已核对摘要的送检副本用 Worker Python 独立解析 AST，不执行应用代码。解析进程与扫描共享截止时间。解析失败计入错误，文件头读取失败的应检查项阻止完整覆盖。解析器版本与应用目标版本可能不同，解析失败只说明本次检查受限。
+
+`coverage.status` 取 `complete`、`partial`、`zero`、`not_applicable` 或 `unknown`。只有 `complete` 且 `findings == []` 才能宣称声明范围内零发现。部分覆盖的空列表仅描述成功检查的子集。无成功检查时发现为 null。无法对账时只返回失败原因和未知覆盖。排除计数只包含应检查集合之外的文件。
+
+### A4.4 生成边界
+
+Worker 内部入口 `generate_bandit_evidence` 在同一个 `prepare_image` 上下文中识别、选择、检查和生成。调用者不能传入独立报告或指定子清单。沿用 in-toto Statement v1 主体格式，`name` 为规范 OCI URI 去掉 `oci://`，`digest.sha256` 为根摘要的十六进制值。实际平台及扫描清单写入 predicate。时间覆盖本地检查，使用 UTC。
+
+仅正常完成且至少成功检查一个文件时返回未签名 Statement 的 UTF-8 字节和对应 SHA-256。其余情况保留执行状态、覆盖与错误，准备阶段异常沿用工作区错误语义。逐文件列表仅包含应检查项，读取失败时内容摘要为 null。代号按冻结清单解释，可按同一不可变镜像和选择策略重建并核对清单摘要。A4.4 不写数据库或对象库，不授予验证状态。
+
+### A4.5 重试与追溯
+
+- 每次调用重新校验 Scope、拉取不可变输入并建立独立工作区。超时、报告无效或取消授权后不能沿用上一次成功原件。调用方决定何时重试，A4 没有新增自动重试或持久化任务。
+- 相同输入、工具、配置和起止时间应产生相同字节。真实重跑保留本次时间，原件摘要可以不同。比较复跑结果时单独核对时间，再比较其余内容。重复的工具发现按原顺序保留。
+- 追溯时先核对原件 SHA-256，再按主体仓库和根摘要重新准备指定平台，核对子清单摘要。按记录的策略重建清单并匹配 `coverage.manifestSha256` 后，才能用发现中的文件代号定位清单条目，核对文件内容摘要、检查状态和行号。文件代号仅在对应清单内有效。只改排除文件也会影响清单摘要。
+- 追溯依赖原镜像仍可读取及相应版本的选择策略可用。原件不包含文件路径、源码或工具原始输出。缺少输入或摘要不符时无法完成复核，不能改用同名 Tag 的最新镜像。
 
 ## 脱敏示例
 
@@ -53,29 +79,69 @@ A1.4 使用 Bandit 1.9.4 与 Semgrep CE 1.190.0 加 11 条本地规则。三份�
 
 ```json
 {
+  "_type": "https://in-toto.io/Statement/v1",
+  "subject": [
+    {
+      "name": "registry.example.org/team/service",
+      "digest": {
+        "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+      }
+    }
+  ],
   "predicateType": "https://cyberresilience.local/attestations/application-analysis/v1",
-  "subject": {
-    "repositoryUri": "oci://registry.example.org/team/service",
-    "digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+  "predicate": {
     "platform": "linux/arm64",
-    "manifestDigest": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
-  },
-  "producer": "crl-observation",
-  "tool": {"name": "bandit", "version": "1.9.4"},
-  "rulesAndConfigSha256": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
-  "selectionPolicy": "python-application-v1",
-  "startedAt": "2026-01-01T00:00:00Z",
-  "finishedAt": "2026-01-01T00:00:02Z",
-  "execution": "completed",
-  "coverage": {
-    "status": "partial",
-    "manifestSha256": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
-    "selected": 2, "checked": 1, "errors": 1, "skipped": 0,
-    "excluded": {"bytecode": 1},
-    "limitations": [{"file": "F2", "reason": "parse_error"}]
-  },
-  "findings": [
-    {"ruleId": "B110", "severity": "LOW", "confidence": "HIGH", "file": "F1", "startLine": 12, "endLine": 13}
-  ]
+    "manifestDigest": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+    "producer": "crl-observation",
+    "tool": {
+      "name": "bandit",
+      "version": "1.9.4"
+    },
+    "rulesAndConfigSha256": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+    "selectionPolicy": "python-application-v1",
+    "startedAt": "2026-01-01T00:00:00Z",
+    "finishedAt": "2026-01-01T00:00:02Z",
+    "execution": "completed",
+    "coverage": {
+      "status": "partial",
+      "manifestSha256": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+      "required": 2,
+      "selected": 2,
+      "checked": 1,
+      "errors": 1,
+      "skipped": 0,
+      "excluded": {
+        "python_bytecode": 1
+      },
+      "limitations": [
+        {
+          "file": "F2",
+          "reason": "parse_error"
+        }
+      ]
+    },
+    "findings": [
+      {
+        "ruleId": "B110",
+        "severity": "LOW",
+        "confidence": "HIGH",
+        "file": "F1",
+        "startLine": 12,
+        "endLine": 13
+      }
+    ],
+    "files": [
+      {
+        "file": "F1",
+        "status": "checked",
+        "sha256": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+      },
+      {
+        "file": "F2",
+        "status": "error",
+        "sha256": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+      }
+    ]
+  }
 }
 ```

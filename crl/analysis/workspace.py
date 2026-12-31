@@ -52,11 +52,21 @@ def _recover(directory: Path) -> None:
         if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid() or info.st_mode & 0o077:
             raise WorkspaceError("unsafe_workspace")
         files = []
+        tools = []
         for child in path.iterdir():
+            if path.name.startswith("crl-rootfs-") and re.fullmatch("crl-tool-[a-z0-9_]{8}", child.name):
+                tool = child.lstat()
+                if (not stat.S_ISDIR(tool.st_mode) or tool.st_uid != os.geteuid()
+                        or tool.st_mode & 0o077):
+                    raise WorkspaceError("unsafe_workspace")
+                tools.append(child)
+                continue
             if (not re.fullmatch("0|[1-9][0-9]{0,2}", child.name)
                     or int(child.name) >= MAX_LAYERS or not stat.S_ISREG(child.lstat().st_mode)):
                 raise WorkspaceError("unsafe_workspace")
             files.append(child)
+        for child in tools:
+            shutil.rmtree(child)
         for child in files:
             child.unlink()
         path.rmdir()

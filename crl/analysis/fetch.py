@@ -18,6 +18,7 @@ from ..oci_manifest_resolution import (
 )
 from ..oci_transport import OciTransport, OciTransportError
 from ..scope_repositories import ScopePersistenceError, repository_is_in_scope, scope_repository_uri
+from .identify import RuntimeConfig, parse_runtime_config
 
 _DIGEST = re.compile(r"sha256:[0-9a-f]{64}")
 _PART = r"[a-z0-9][a-z0-9_.-]{0,31}"
@@ -53,6 +54,7 @@ class Image:
     manifest_digest: str
     platform: str
     layers: tuple[Layer, ...]
+    runtime: RuntimeConfig = RuntimeConfig()
 
 
 def _bind(conn: sqlite3.Connection, doc: ValidatedConfigDocument, resolver: SecretResolver,
@@ -116,7 +118,8 @@ def _check(desc: dict, media: tuple[str, ...], limit: int) -> None:
         raise FetchError("invalid_descriptor")
 
 
-def _verify_config(client: OciTransport, desc: dict, platform: str, indexed: bool) -> str:
+def _verify_config(client: OciTransport, desc: dict, platform: str,
+                   indexed: bool) -> tuple[str, RuntimeConfig]:
     raw = client.get_blob(desc["digest"])
     if len(raw) != desc["size"]:
         raise FetchError("descriptor_mismatch")
@@ -127,15 +130,18 @@ def _verify_config(client: OciTransport, desc: dict, platform: str, indexed: boo
         raise FetchError("platform_mismatch")
     actual = image_config.get("variant")
     if actual is None and (indexed or not variant):
-        return platform
-    if (not isinstance(actual, str) or not re.fullmatch(_PART, actual)
-            or (variant and actual != variant[0])):
+        chosen = platform
+    elif (not isinstance(actual, str) or not re.fullmatch(_PART, actual)
+          or (variant and actual != variant[0])):
         raise FetchError("platform_mismatch")
-    return f"{os_name}/{arch}/{actual}"
+    else:
+        chosen = f"{os_name}/{arch}/{actual}"
+    return chosen, parse_runtime_config(image_config)
 
 
 def _download(client: OciTransport, directory: Path, root: str, platform: str,
-              limit: int, layer_limit: int, download_limit: int) -> tuple[str, str, tuple[Layer, ...]]:
+              limit: int, layer_limit: int, download_limit: int) -> tuple[
+                  str, str, tuple[Layer, ...], RuntimeConfig]:
     obj, chosen = _select(client, root, platform, limit)
     config_desc = obj.document.get("config")
     _check(config_desc, _CONFIG, client.max_blob_bytes)
@@ -146,14 +152,14 @@ def _download(client: OciTransport, directory: Path, root: str, platform: str,
     for desc in entries:
         _check(desc, _LAYERS, min(remaining, layer_limit))
         remaining -= desc["size"]
-    actual = _verify_config(client, config_desc, chosen, obj.digest != root)
+    actual, runtime = _verify_config(client, config_desc, chosen, obj.digest != root)
     layers = []
     for number, desc in enumerate(entries):
         path = directory / str(number)
         with path.open("xb") as output:
             client.stream_blob(desc["digest"], desc["size"], output)
         layers.append(Layer(path, desc["digest"], desc["mediaType"]))
-    return obj.digest, actual, tuple(layers)
+    return obj.digest, actual, tuple(layers), runtime
 
 
 @contextmanager
@@ -177,13 +183,14 @@ def fetch_image(conn: sqlite3.Connection, doc: ValidatedConfigDocument, resolver
         raise FetchError("workspace_error") from None
     with scratch as tmp:
         try:
-            manifest, actual, layers = _download(client, Path(tmp), root_digest, platform,
-                                                 doc.limits.max_response_bytes, max_layer_bytes,
-                                                 max_download_bytes)
+            manifest, actual, layers, runtime = _download(
+                client, Path(tmp), root_digest, platform, doc.limits.max_response_bytes,
+                max_layer_bytes, max_download_bytes,
+            )
         except (OciTransportError, OciManifestResolutionError) as exc:
             raise FetchError(exc.code) from None
         except (ValueError, RecursionError):
             raise FetchError("invalid_document") from None
         except OSError:
             raise FetchError("workspace_error") from None
-        yield Image(repository_uri, root_digest, manifest, actual, layers)
+        yield Image(repository_uri, root_digest, manifest, actual, layers, runtime)

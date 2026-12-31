@@ -145,3 +145,20 @@ with _slot(Path(sys.argv[1])) as directory:
                 pass
         finally:
             signal.signal(signal.SIGALRM, previous)
+
+    def test_reap_interrupted_tool_inside_rootfs_only(self):
+        with _slot(self.base) as directory:
+            pass
+        root = directory / "crl-rootfs-abcdefgh"
+        root.mkdir(mode=0o700)
+        tool = root / "crl-tool-abcdefgh"
+        tool.mkdir(mode=0o700)
+        inputs = tool / "input" / "app"
+        inputs.mkdir(parents=True)
+        (inputs / "one.py").write_bytes(b"synthetic")
+        keep = self.base / "keep"
+        keep.write_bytes(b"keep")
+        (tool / "link").symlink_to(keep)
+        with _slot(self.base):
+            self.assertFalse(root.exists())
+            self.assertEqual(keep.read_bytes(), b"keep")

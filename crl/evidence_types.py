@@ -15,9 +15,8 @@ PREDICATE_LABELS = MappingProxyType({
 })
 
 BASE_OBSERVATION_PREDICATES = (CYCLONEDX_PREDICATE, VULN_PREDICATE)
-APPLICATION_OBSERVATION_PREDICATES = frozenset({
-    "https://cyberresilience.local/attestations/application-analysis/v1",
-})
+APPLICATION_ANALYSIS_PREDICATE = "https://cyberresilience.local/attestations/application-analysis/v1"
+APPLICATION_OBSERVATION_PREDICATES = frozenset({APPLICATION_ANALYSIS_PREDICATE})
 
 
 def observation_group_for_target(predicate: str, producer: str, discovery: str) -> str:

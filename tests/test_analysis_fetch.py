@@ -2,6 +2,7 @@ import gzip
 import hashlib
 import io
 import json
+import os
 import sqlite3
 import threading
 import time
@@ -124,6 +125,156 @@ class FetchTest(unittest.TestCase):
             self.assertFalse(path.exists())
         run.assert_not_called()
         self.assertTrue(all("/sha256:" in path for path in self.requests))
+
+    def analysis_target(self, *files):
+        config = self.add(CONFIG, dict(PLATFORM, variant="v8", config={
+            "WorkingDir": "/app", "Env": ["PRIVATE=omit-me"]}))
+        layer = self.add(LAYER, archive(*files))
+        return self.add(MEDIA_TYPE_OCI_MANIFEST, dict(self.manifest, config=config, layers=[layer]))
+
+    def generate(self, root, **changes):
+        from crl.analysis.evidence import generate_bandit_evidence
+        with TemporaryDirectory() as tmp:
+            args = dict(repository_uri=self.uri, root_digest=root, platform="linux/arm64",
+                        executable=Path(os.environ.get("CRL_TEST_BANDIT", "/missing/bandit")))
+            args.update(changes)
+            result = generate_bandit_evidence(self.conn, self.doc, DictSecretResolver(),
+                                               workspace=Path(tmp), **args)
+            self.assertFalse(list(Path(tmp).rglob("crl-image-*")))
+            return result
+
+    @unittest.skipUnless(os.environ.get("CRL_TEST_BANDIT"), "requires isolated Bandit 1.9.4")
+    def test_analysis_statement_single_and_index(self):
+        from crl.analysis.bandit_binding import RULES_AND_CONFIG_SHA256
+        from crl.evidence_types import observation_group_for_target
+        child = self.analysis_target(("app/private.py", b"assert True, 'omit-me'"),
+                                     ("app/broken.py", b"def broken("))
+        for root in (child["digest"], self.index(dict(child, platform=PLATFORM))):
+            result = self.generate(root)
+            self.assertEqual(result.statement_sha256, hashlib.sha256(result.statement).hexdigest())
+            doc = json.loads(result.statement)
+            self.assertEqual(doc["_type"], "https://in-toto.io/Statement/v1")
+            self.assertEqual(doc["subject"], [{"name": self.uri[6:], "digest": {"sha256": root[7:]}}])
+            p = doc["predicate"]
+            self.assertEqual(observation_group_for_target(doc["predicateType"], p["producer"],
+                                                         "crl_observation"), "application")
+            self.assertEqual(p["platform"], "linux/arm64/v8")
+            self.assertEqual(p["manifestDigest"], child["digest"])
+            self.assertEqual(p["tool"], {"name": "bandit", "version": "1.9.4"})
+            self.assertEqual(p["rulesAndConfigSha256"], RULES_AND_CONFIG_SHA256)
+            self.assertLessEqual(p["startedAt"], p["finishedAt"])
+            self.assertEqual(p["coverage"]["status"], "partial")
+            self.assertEqual(p["findings"][0]["file"], "F2")
+            self.assertEqual([f["status"] for f in p["files"]], ["error", "checked"])
+            self.assertEqual(p["files"][1]["sha256"], digest(b"assert True, 'omit-me'")[7:])
+            for token in (b"omit-me", b"private.py", b"broken.py", b"assert True", b"PRIVATE"):
+                self.assertNotIn(token, result.statement)
+
+    @unittest.skipUnless(os.environ.get("CRL_TEST_BANDIT"), "requires isolated Bandit 1.9.4")
+    def test_analysis_clean_vs_unchecked(self):
+        clean = self.analysis_target(("app/main.py", b"pass"))["digest"]
+        result = self.generate(clean)
+        predicate = json.loads(result.statement)["predicate"]
+        self.assertEqual(predicate["coverage"]["status"], "complete")
+        self.assertEqual(predicate["findings"], [])
+        broken = self.analysis_target(("app/main.py", b"def broken("))["digest"]
+        result = self.generate(broken)
+        self.assertEqual(result.coverage["status"], "zero")
+        self.assertIsNone(result.statement)
+        with patch("crl.analysis.evidence._now", side_effect=["2026-01-02", "2026-01-01"]):
+            result = self.generate(clean)
+        self.assertEqual(result.error, "invalid_time")
+        self.assertIsNone(result.statement)
+
+    def test_analysis_no_false_evidence(self):
+        child = self.analysis_target(("app/main.py", b"pass"))
+        result = self.generate(child["digest"], executable=Path("/missing/bandit"))
+        self.assertEqual(result.error, "tool_error")
+        self.assertIsNone(result.statement)
+        self.assertIsNone(result.statement_sha256)
+        empty = self.generate(self.analysis_target(("app/main.py", b""))["digest"])
+        self.assertEqual(empty.execution, "not_run")
+        self.assertIsNone(empty.statement)
+        for changes in (dict(platform="linux/amd64"), dict(repository_uri=self.uri + "/other")):
+            with self.assertRaises(FetchError):
+                self.generate(child["digest"], **changes)
+
+    @unittest.skipUnless(os.environ.get("CRL_TEST_BANDIT"), "requires isolated Bandit 1.9.4")
+    def test_analysis_replay_after_failure(self):
+        from crl.analysis.evidence import generate_bandit_evidence
+        workspace = Path(self.enterContext(TemporaryDirectory()))
+        root = self.analysis_target(("app/main.py", b"assert True"))["digest"]
+
+        def run():
+            try:
+                return generate_bandit_evidence(
+                    self.conn, self.doc, DictSecretResolver(), workspace=workspace,
+                    executable=Path(os.environ["CRL_TEST_BANDIT"]), repository_uri=self.uri,
+                    root_digest=root, platform="linux/arm64")
+            finally:
+                self.assertEqual([p.name for p in (workspace / ".crl-analysis").iterdir()], ["lock"])
+
+        first = run()
+        self.assertIsNotNone(first.statement)
+        for failure, code in [(TimeoutError(), "timeout"), (ValueError(), "invalid_report")]:
+            with patch("crl.analysis.bandit_binding.executor.run_bandit", side_effect=failure):
+                failed = run()
+            self.assertEqual((failed.execution, failed.error, failed.coverage["status"]),
+                             ("failed", code, "unknown"))
+            self.assertIsNone(failed.statement)
+            self.assertIsNone(failed.statement_sha256)
+        with self.conn:
+            self.conn.execute("DELETE FROM scope_repositories")
+        count = len(self.requests)
+        with self.assertRaisesRegex(FetchError, "out_of_scope"):
+            run()
+        self.assertEqual(len(self.requests), count)
+        self.conn.execute("INSERT INTO scope_repositories VALUES (?, 'a')", (self.uri,))
+        times = json.loads(first.statement)["predicate"]
+        with patch("crl.analysis.evidence._now", side_effect=[times["startedAt"], times["finishedAt"]]):
+            self.assertEqual(run().statement, first.statement)
+        second = run()
+        self.assertNotEqual(first.statement_sha256, second.statement_sha256)
+        earlier, later = (json.loads(r.statement) for r in (first, second))
+        for key in ("startedAt", "finishedAt"):
+            self.assertLess(earlier["predicate"].pop(key), later["predicate"].pop(key))
+        self.assertEqual(earlier, later)
+
+    @unittest.skipUnless(os.environ.get("CRL_TEST_BANDIT"), "requires isolated Bandit 1.9.4")
+    def test_analysis_trace_by_content_not_file_id(self):
+        from crl.analysis.identify import identify_application
+        from crl.analysis.manifest import build_manifest
+        records = []
+        for source in (b"assert True", b"assert False"):
+            child = self.analysis_target(("app/main.py", source))
+            root = self.index(dict(child, platform=PLATFORM))
+            outcome = self.generate(root)
+            predicate = json.loads(outcome.statement)["predicate"]
+            with TemporaryDirectory() as tmp, self.prepare(Path(tmp), root) as (image, view):
+                identity = identify_application(view.entries, image.runtime, image.platform)
+                manifest = build_manifest(view, identity)
+                self.assertEqual(image.manifest_digest, predicate["manifestDigest"])
+                self.assertEqual(manifest.manifest_sha256, "sha256:" + predicate["coverage"]["manifestSha256"])
+                finding, = predicate["findings"]
+                entry, = (f for f in manifest.files if f.file_id == finding["file"])
+                self.assertEqual(view.read_bytes(entry.path, 1024), source)
+                self.assertEqual(predicate["files"], [
+                    {"file": entry.file_id, "sha256": digest(source)[7:], "status": "checked"}])
+                records.append((root, image.manifest_digest, manifest.manifest_sha256,
+                                entry.sha256, outcome.statement_sha256))
+        for old, new in zip(*records):
+            self.assertNotEqual(old, new)
+
+    @unittest.skipUnless(os.environ.get("CRL_TEST_BANDIT"), "requires isolated Bandit 1.9.4")
+    def test_analysis_excluded_content_bound_to_manifest(self):
+        reports = []
+        for data in (b"one", b"two"):
+            target = self.analysis_target(("app/main.py", b"pass"), ("app/z.pyc", data))
+            reports.append(json.loads(self.generate(target["digest"]).statement)["predicate"])
+        lhs, rhs = reports
+        self.assertEqual(lhs["files"], rhs["files"])
+        self.assertEqual(lhs["coverage"]["excluded"], {"python_bytecode": 1})
+        self.assertNotEqual(lhs["coverage"]["manifestSha256"], rhs["coverage"]["manifestSha256"])
 
     def test_index_to_merged_view(self):
         lower = self.add(LAYER, archive(("app/old", b"old"), ("app/keep", b"one")))
@@ -272,6 +423,21 @@ class FetchTest(unittest.TestCase):
                     "descriptor_mismatch")
         root = self.add(MEDIA_TYPE_OCI_MANIFEST, dict(self.manifest, config=dict(self.config, size=1)))
         self.reject(root["digest"], "descriptor_mismatch")
+
+    def test_sanitized_runtime_hints(self):
+        config = self.add(CONFIG, dict(
+            PLATFORM, config={
+                "WorkingDir": "/app",
+                "Entrypoint": ["/usr/local/bin/python", "-m", "app.main", "--token", "secret-value"],
+                "Cmd": ["--password=secret-value"], "Env": ["SECRET=secret-value"],
+            },
+        ))
+        root = self.add(MEDIA_TYPE_OCI_MANIFEST, dict(self.manifest, config=config))["digest"]
+        with self.fetch(root) as image:
+            self.assertEqual(image.runtime.working_dir, "/app")
+            self.assertEqual(image.runtime.entrypoint.modules, ("app.main",))
+            self.assertNotIn("secret-value", repr(image.runtime))
+            self.assertNotIn("SECRET", repr(image.runtime))
 
     def test_limits_and_unsupported_document(self):
         self.reject(self.child["digest"], "invalid_descriptor", limit=len(self.data)-1)

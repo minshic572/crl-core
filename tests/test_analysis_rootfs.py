@@ -169,6 +169,31 @@ class RootfsTests(unittest.TestCase):
             with self.assertRaisesRegex(RootfsError, "not_regular"):
                 view.read_bytes("../anything", 4)
 
+    def test_prefix_read_is_bounded_and_lifetime_scoped(self):
+        layer = self.layer(archive(("app/main.py", b"0123456789"), ("empty", b"")))
+        with self.merge(layer) as view:
+            self.assertEqual(view.read_prefix("app/main.py", 4), b"0123")
+            self.assertEqual(view.read_prefix("app/main.py", 100), b"0123456789")
+            self.assertEqual(view.read_prefix("empty", 4), b"")
+            for limit in (0, -1, True, 65537):
+                with self.assertRaisesRegex(RootfsError, "invalid_limit"):
+                    view.read_prefix("app/main.py", limit)
+            with self.assertRaisesRegex(RootfsError, "not_regular"):
+                view.read_prefix("missing", 4)
+        with self.assertRaises(RootfsError):
+            view.read_prefix("app/main.py", 4)
+
+    def test_streaming_digest_and_lifetime(self):
+        data = b"digest-me" * 1000
+        layer = self.layer(archive(("app/main.py", data), ("empty", b"")))
+        with self.merge(layer) as view:
+            self.assertEqual(view.sha256("app/main.py"), "sha256:" + hashlib.sha256(data).hexdigest())
+            self.assertEqual(view.sha256("empty"), "sha256:" + hashlib.sha256(b"").hexdigest())
+            with self.assertRaisesRegex(RootfsError, "not_regular"):
+                view.sha256("missing")
+        with self.assertRaises(RootfsError):
+            view.sha256("app/main.py")
+
     def test_dev_character_metadata_never_read_or_created(self):
         def device(path, major, minor):
             data = io.BytesIO()

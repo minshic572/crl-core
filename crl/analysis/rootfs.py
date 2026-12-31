@@ -17,6 +17,7 @@ from .fetch import GZIP_LAYERS, TAR_LAYER, Image, Layer
 
 MAX_EXPANDED_BYTES = 4 * 1024**3
 MAX_ENTRIES = 200_000
+MAX_PREFIX_BYTES = 65536
 _BLOCK = 65536
 _HEADER_LIMIT = 256 * 1024
 _KINDS = {
@@ -44,6 +45,7 @@ class Entry:
 class Rootfs:
     entries: Mapping[str, Entry]
     _directory: Path
+    staging_bytes: int = 0
 
     def read_bytes(self, name: str, limit: int) -> bytes:
         item = self.entries.get(name)
@@ -58,6 +60,42 @@ class Rootfs:
         except OSError:
             raise RootfsError("unavailable") from None
         if len(data) != item.size:
+            raise RootfsError("unavailable")
+        return data
+
+    def sha256(self, name: str) -> str:
+        item = self.entries.get(name)
+        if item is None or item.kind != "file":
+            raise RootfsError("not_regular")
+        digest = hashlib.sha256()
+        remaining = item.size
+        try:
+            with (self._directory / str(item._layer)).open("rb") as stream:
+                stream.seek(item._offset)
+                while remaining:
+                    chunk = stream.read(min(_BLOCK, remaining))
+                    if not chunk:
+                        raise RootfsError("unavailable")
+                    digest.update(chunk)
+                    remaining -= len(chunk)
+        except OSError:
+            raise RootfsError("unavailable") from None
+        return "sha256:" + digest.hexdigest()
+
+    def read_prefix(self, name: str, limit: int) -> bytes:
+        item = self.entries.get(name)
+        if item is None or item.kind != "file":
+            raise RootfsError("not_regular")
+        if type(limit) is not int or not 0 < limit <= MAX_PREFIX_BYTES:
+            raise RootfsError("invalid_limit")
+        size = min(item.size, limit)
+        try:
+            with (self._directory / str(item._layer)).open("rb") as stream:
+                stream.seek(item._offset)
+                data = stream.read(size)
+        except OSError:
+            raise RootfsError("unavailable") from None
+        if len(data) != size:
             raise RootfsError("unavailable")
         return data
 
@@ -203,4 +241,4 @@ def merged_rootfs(image: Image, *, workspace: Path | None = None, max_bytes: int
             raise RootfsError("invalid_archive") from None
         except OSError:
             raise RootfsError("workspace_error") from None
-        yield Rootfs(MappingProxyType(entries), directory)
+        yield Rootfs(MappingProxyType(entries), directory, max_bytes)
