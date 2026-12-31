@@ -2,6 +2,8 @@
 
 第一次改代码，建议从一个能跑通的测试开始。本文按开发任务导航，完整文件归属见[架构概览 §4](ARCHITECTURE.md#4-主要目录与组件)，实际接入镜像库见[Registry 接入指南](REGISTRY-ONBOARDING.md)。
 
+独立开发本地分析模块可从 [Bandit 任务书](contracts/bandit/README.md) 开始。只需 Python 标准库即可运行合成样例，无需启动 CRL。
+
 ## 先跑通一次证据同步
 
 在仓库根目录使用 Python 3.11 或 3.13。下面的测试使用临时数据库和本机模拟仓库，需要允许本机回环端口，无需真实 Harbor、凭据或常驻 Worker。

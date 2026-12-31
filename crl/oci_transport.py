@@ -22,7 +22,7 @@ import ssl
 import time
 import urllib.error
 import urllib.request
-from typing import Any, Callable
+from typing import Any, BinaryIO, Callable, Iterator
 
 from .adapters.oci_realm_contract import TokenRealmEntry
 
@@ -639,6 +639,15 @@ class OciTransport:
 
         return raw
 
+    def stream_blob(self, digest: str, size: int, output: BinaryIO) -> None:
+        """Stream into private scratch space. Only a successful return validates the file."""
+        if (not isinstance(digest, str) or not re.fullmatch(r"sha256:[0-9a-f]{64}", digest)
+                or type(size) is not int or size < 0):
+            raise OciTransportError(MALFORMED_DESCRIPTOR, "invalid blob descriptor")
+        url = f"{self._base}/v2/{self._repository}/blobs/{digest}"
+        self._verify_origin(url)
+        self._single_get_raw_with_headers(url, size, stream=(output, digest))
+
     # ------------------------------------------------------------------
     # Bearer token management
     # ------------------------------------------------------------------
@@ -940,13 +949,19 @@ class OciTransport:
         max_attempts: int = 3,
         retry_base_seconds: int = 1,
         retry_max_seconds: int = 30,
+        *, stream: tuple[BinaryIO, str] | None = None,
     ) -> tuple[bytes, dict[str, str]]:
         """GET with Bearer token, retry, and 401→Bearer challenge."""
+        def request() -> tuple[bytes, dict[str, str]]:
+            if stream is None:
+                return self._do_single_get(url, max_bytes)
+            return self._do_single_get(url, max_bytes, stream=stream)
+
         last_error: OciTransportError | None = None
 
         for attempt in range(1, max_attempts + 1):
             try:
-                return self._do_single_get(url, max_bytes)
+                return request()
             except OciTransportError as exc:
                 last_error = exc
                 if exc.code == "http_401":
@@ -970,7 +985,7 @@ class OciTransport:
                     if token:
                         # We have a token, retry immediately.
                         try:
-                            return self._do_single_get(url, max_bytes)
+                            return request()
                         except OciTransportError as inner_exc:
                             last_error = inner_exc
                             if not self._should_retry(inner_exc.code, inner_exc.status):
@@ -979,20 +994,19 @@ class OciTransport:
                                 # propagated as-is — never masked by the
                                 # original 401 challenge.
                                 raise
-                            # Otherwise fall through to normal retry.
-                    # No token available (no Bearer challenge) — don't retry
-                    # 401 beyond the first attempt.
-                    raise
-                if not self._should_retry(exc.code, exc.status):
-                    raise
+                    # Preserve buffered callers’ original 401 outcome after a transient retry.
+                    if not token or stream is None:
+                        raise
+                if not self._should_retry(last_error.code, last_error.status):
+                    raise last_error
                 if attempt >= max_attempts:
-                    raise
+                    raise last_error
 
                 delay = min(
                     retry_base_seconds * (2 ** (attempt - 1)),
                     retry_max_seconds,
                 )
-                retry_after = getattr(exc, "_retry_after", None)
+                retry_after = getattr(last_error, "_retry_after", None)
                 if retry_after is not None and 0 < retry_after <= retry_max_seconds:
                     delay = max(delay, retry_after)
                 if delay > 0:
@@ -1001,7 +1015,9 @@ class OciTransport:
         assert last_error is not None
         raise last_error
 
-    def _do_single_get(self, url: str, max_bytes: int) -> tuple[bytes, dict[str, str]]:
+    def _do_single_get(
+        self, url: str, max_bytes: int, *, stream: tuple[BinaryIO, str] | None = None,
+    ) -> tuple[bytes, dict[str, str]]:
         """Execute one GET request. Handles 401 challenge for Bearer token."""
         req = urllib.request.Request(url, method="GET")
         req.add_header("Accept", _OCI_ACCEPT)
@@ -1071,21 +1087,11 @@ class OciTransport:
                             f"Content-Length {cl} exceeds limit {max_bytes}",
                         )
 
-                chunks: list[bytes] = []
-                total = 0
-                while True:
-                    chunk = resp.read(min(65536, max_bytes - total + 1))
-                    if not chunk:
-                        break
-                    total += len(chunk)
-                    if total > max_bytes:
-                        raise OciTransportError(
-                            "response_too_large",
-                            f"response body exceeded limit of {max_bytes} bytes",
-                        )
-                    chunks.append(chunk)
-
-                return b"".join(chunks), headers_out
+                chunks = _bounded_chunks(resp, max_bytes)
+                if stream is None:
+                    return b"".join(chunks), headers_out
+                _write_verified_blob(chunks, max_bytes, *stream)
+                return b"", headers_out
         except OciTransportError:
             raise
         except Exception as exc:
@@ -1145,6 +1151,42 @@ class OciTransport:
     @property
     def max_blob_bytes(self) -> int:
         return self._max_blob_bytes
+
+
+def _bounded_chunks(response: http.client.HTTPResponse, limit: int) -> Iterator[bytes]:
+    remaining = limit
+    while chunk := response.read(min(65536, remaining + 1)):
+        remaining -= len(chunk)
+        if remaining < 0:
+            raise OciTransportError(
+                "response_too_large", f"response body exceeded limit of {limit} bytes",
+            )
+        yield chunk
+
+
+def _write_verified_blob(
+    chunks: Iterator[bytes], size: int, output: BinaryIO, digest: str,
+) -> None:
+    try:
+        output.seek(0)
+        output.truncate()
+    except OSError:
+        raise OciTransportError("write_failed", "cannot reset blob output") from None
+    checksum = hashlib.sha256()
+    total = 0
+    for chunk in chunks:
+        try:
+            written = output.write(chunk)
+        except OSError:
+            raise OciTransportError("write_failed", "blob write failed") from None
+        if written != len(chunk):
+            raise OciTransportError("write_failed", "short blob write")
+        total += written
+        checksum.update(chunk)
+    if total != size:
+        raise OciTransportError("size_mismatch", "blob size mismatch")
+    if "sha256:" + checksum.hexdigest() != digest:
+        raise OciTransportError(DIGEST_MISMATCH, "blob digest mismatch")
 
 
 # ---------------------------------------------------------------------------

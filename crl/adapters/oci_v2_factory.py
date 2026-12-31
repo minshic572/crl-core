@@ -127,6 +127,44 @@ def build_token_realm_entries(
     return tuple(entries)
 
 
+def build_registry_transport(
+    adapter_v2: AdapterV2, repository: str, limits: LimitsV2, resolver: SecretResolver,
+) -> OciTransport:
+    registry_credential = adapter_v2.registry_credential
+    assert registry_credential is not None  # config validator guarantees this
+    username: str | None = None
+    password: str | None = None
+    bearer: str | None = None
+    if registry_credential.type == "basic_env":
+        username = _resolve_secret(
+            resolver, registry_credential.username_env,
+            "registry username")
+        password = _resolve_secret(
+            resolver, registry_credential.password_env,
+            "registry password")
+    elif registry_credential.type == "bearer_env":
+        bearer = _resolve_secret(
+            resolver, registry_credential.token_env,
+            "registry bearer token")
+    # type == "none": deliberately no credential material at all.
+
+    realm_entries = build_token_realm_entries(adapter_v2, resolver)
+
+    max_object_bytes = limits.max_response_bytes
+    return OciTransport(
+        registry_base_url=adapter_v2.registry_origin or "",
+        registry_origin=adapter_v2.registry_origin or "",
+        repository=repository,
+        timeout_seconds=limits.request_timeout_seconds,
+        max_manifest_bytes=max_object_bytes,
+        max_blob_bytes=max_object_bytes,
+        username=username,
+        password=password,
+        bearer_token=bearer,
+        token_realm_entries=realm_entries,
+    )
+
+
 def build_generic_oci_binding(
     doc: ValidatedConfigDocument,
     adapter_v2: AdapterV2,
@@ -149,44 +187,13 @@ def build_generic_oci_binding(
         raise OciV2AssemblyError(
             "generic OCI bindings require builtin.oci-distribution.v1")
 
-    registry_credential = adapter_v2.registry_credential
-    assert registry_credential is not None  # config validator guarantees this
-    username: str | None = None
-    password: str | None = None
-    bearer: str | None = None
-    if registry_credential.type == "basic_env":
-        username = _resolve_secret(
-            resolver, registry_credential.username_env,
-            "registry username")
-        password = _resolve_secret(
-            resolver, registry_credential.password_env,
-            "registry password")
-    elif registry_credential.type == "bearer_env":
-        bearer = _resolve_secret(
-            resolver, registry_credential.token_env,
-            "registry bearer token")
-    # type == "none": deliberately no credential material at all.
-
-    realm_entries = build_token_realm_entries(adapter_v2, resolver)
-
     limits: LimitsV2 = doc.limits
     max_object_bytes = limits.max_response_bytes
     total_blob_bytes = min(
         max_object_bytes * _MAX_TOTAL_BLOB_FACTOR, _MAX_TOTAL_BLOB_CAP)
 
     repository = target_v2.oci_locator.repository
-    transport = OciTransport(
-        registry_base_url=adapter_v2.registry_origin or "",
-        registry_origin=adapter_v2.registry_origin or "",
-        repository=repository,
-        timeout_seconds=limits.request_timeout_seconds,
-        max_manifest_bytes=max_object_bytes,
-        max_blob_bytes=max_object_bytes,
-        username=username,
-        password=password,
-        bearer_token=bearer,
-        token_realm_entries=realm_entries,
-    )
+    transport = build_registry_transport(adapter_v2, repository, limits, resolver)
     client = OciEvidenceClient(
         transport=transport,
         max_referrers_pages=limits.max_pages,
