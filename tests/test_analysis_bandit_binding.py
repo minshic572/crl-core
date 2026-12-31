@@ -117,6 +117,24 @@ class BindingTests(unittest.TestCase):
         self.assertEqual(result["findings"], [])
         self.assertNotIn("app/", json.dumps(result))
 
+    def test_malformed_provider_fields_fail_before_statement(self):
+        from crl.analysis.result import normalize
+        _, manifest = self.prepare(("app/main.py", b"pass"))
+        finding = dict(file="F1", ruleId="B101", severity="LOW", confidence="HIGH",
+                       startLine=1, endLine=1)
+        for key in ("status", "file", "severity", "confidence"):
+            for bad in (None, [], {}):
+                with self.subTest(key=key, value=bad):
+                    report = dict(execution="completed", error=None, files={"F1": "checked"},
+                                  findings=[finding.copy()])
+                    if key == "status":
+                        report["files"]["F1"] = bad
+                    else:
+                        report["findings"][0][key] = bad
+                    result = normalize(manifest, report, parsed={"F1": True})
+                    self.assertEqual(result["error"], "invalid_report")
+                    self.assertIsNone(result["findings"])
+
     def test_summary_invalid_and_unchecked(self):
         from dataclasses import replace
         from crl.analysis.result import normalize

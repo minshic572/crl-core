@@ -146,6 +146,7 @@ V2_OPERATION_TYPES = frozenset({
     "scan-source", "trusted-build",
     "generate-artifact-sbom",
     "scan-artifact-vulnerabilities",
+    "analyze-artifact-application",
     "attest-crl-observation",
     "verify-upstream",
     "complete-artifact-evidence-batch",
@@ -1502,6 +1503,8 @@ def _validate_operations_cross(ops: OperationsV2) -> None:
             "config_v2.operations: listing 'verify-upstream' requires at "
             "least one operations.trusted_upstreams entry"
         )
+    if "analyze-artifact-application" in types and "attest-crl-observation" not in types:
+        raise ConfigV2Error("analyze-artifact-application requires attest-crl-observation")
     if "attest-crl-observation" in types and not ops.signing.enabled:
         raise ConfigV2Error(
             "config_v2.operations: listing 'attest-crl-observation' requires "

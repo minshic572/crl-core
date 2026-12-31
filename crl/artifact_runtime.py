@@ -82,7 +82,7 @@ def _load_artifact_row(
     """
     row = conn.execute(
         "SELECT id, repository_uri, digest_algorithm, digest_hex, "
-        "       application_id, last_seen_at, platform_os, platform_arch "
+        "       application_id, last_seen_at, artifact_kind, platform_os, platform_arch "
         "FROM artifacts WHERE id = ?",
         (artifact_id,),
     ).fetchone()
@@ -178,3 +178,13 @@ def revalidate_artifact_runtime(
     if check_scope:
         validate_artifact_scope(conn, artifact=artifact)
     return artifact
+
+
+def analysis_platform(artifact: Any) -> str | None:
+    if artifact["artifact_kind"] == "ociImageIndex":
+        return None
+    parts = (artifact["platform_os"], artifact["platform_arch"])
+    if any(not isinstance(p, str) or p == "unknown" or
+           not re.fullmatch(r"[a-z0-9][a-z0-9_.-]{0,31}", p) for p in parts):
+        return None
+    return "/".join(parts)

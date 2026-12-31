@@ -33,6 +33,21 @@ ArtifactAssessment 是面向单制品的**只读派生投影**，用于下游系
 - 批量端点只接受 `artifactId` 原始参数 1–20 次；去重后按 ID 升序返回可用项与不可用项的
   封闭联合，不按 `scope` 过滤。
 
+应用代码审计证据的独立只读缺口投影（不改变 b2 详情合同）：
+
+| 端点 | 方法 | 用途 |
+| --- | --- | --- |
+| `/api/v1/artifacts/{artifactId}/application-analysis-gap` | `GET`、`HEAD` | 按 `application` 观测组返回当前应用代码审计证据缺口 `gap`（状态、六类计数、非 verified 引用），只读零写入 |
+
+响应中的 `member` 返回当前应用证据的逐证据验证行，无当前成员时为 `null`。验证沿用管理员授权的 `verification-request` 和 `verify-evidence`。同一响应中的 `action` 提供 `analyze-artifact-application` 的 `qualified`、`suggested`、`cause`、`platform` 和 `inFlight`。`platform=null` 表示由 Worker 执行时解析，单凭此字段不能判断动作不可用。资格由服务端计算，保留原 assessment 四项动作合同。执行使用现有 `POST /api/v1/operations`、管理员令牌及 Idempotency-Key，target 仅含 kind=ociArtifact、artifactId、repositoryUri、digest。客户端不能提供平台、工具路径或分析报告。签名任务独立入队，分析成功不代表成员验证通过。详见[启用条件](APPLICATION-ANALYSIS-EVIDENCE.md#单制品补全)。
+
+Artifacts 列表 `GET /api/v1/artifacts` 对有可读摘要的制品附加 `applicationAnalysis`。按制品主体取最新 CRL 本地应用观测，显示平台、报告覆盖状态、已检查数、应检查数和已检查范围内发现数。缺项时不回退历史报告，不推导验证或信任状态。
+
+应用代码审计 Evidence 的只读内容投影
+`/api/v1/evidence/{evidenceId}/application-analysis`（`GET`、`HEAD`，零写入）返回脱敏原件字段；
+`files` 条目在存在绑定匹配的派生文件索引时附带可选 `path`（镜像内相对路径），否则只返回文件
+代号。路径不进入签名原件、`summary_json`、日志或错误，也不影响验证、L3 与 Assessment。
+
 错误响应固定为 `{"error":{"code","message","requestId"}}`，稳定错误码、状态与消息映射以
 `docs/contracts/artifact-assessment/b2-final-contract.json`、`error.json` 与 B2 集成为准；
 失败不返回部分 Assessment 或部分分页。

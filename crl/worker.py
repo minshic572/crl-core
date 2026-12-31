@@ -29,7 +29,7 @@ import sys
 from bisect import bisect_left
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 from .config import ConfigError, load_startup_config
 from .config_facade import (
@@ -81,6 +81,7 @@ _OCI_OPERATION_TYPES = frozenset({
     "scan-image", "generate-image-sbom",
     "verify-upstream",
     "generate-artifact-sbom", "scan-artifact-vulnerabilities",
+    "analyze-artifact-application",
     "attest-crl-observation", "verify-evidence",
 })
 
@@ -922,7 +923,7 @@ class Worker:
         with open_connection(self._db_path) as conn:
             conn.execute("BEGIN IMMEDIATE")
             try:
-                if op_type in ("verify-evidence", "attest-crl-observation") \
+                if op_type in ("verify-evidence", "attest-crl-observation", "analyze-artifact-application") \
                         and not self._lease_still_owned(conn, claimed):
                     raise _LeaseLostRollback()
                 event_count = get_event_count(conn, claimed["id"])
@@ -1248,6 +1249,8 @@ class Worker:
             return self._handle_scan_image(claimed)
         if op_type == "generate-image-sbom":
             return self._handle_generate_image_sbom(claimed)
+        if op_type == "analyze-artifact-application":
+            return self._handle_application_analysis(claimed)
         if op_type == "generate-artifact-sbom":
             return self._handle_generate_artifact_sbom(claimed)
         if op_type == "scan-artifact-vulnerabilities":
@@ -1452,7 +1455,12 @@ class Worker:
             self._config, "ops_operation_secret_available", None)
         if callable(secret_available) and not secret_available(op_type):
             return _runtime_blocked_result("operation_type_disabled")
-        if op_type in ("generate-artifact-sbom", "scan-artifact-vulnerabilities"):
+        if op_type == "analyze-artifact-application" and (
+                not self._config.ops_signing_enabled or
+                "attest-crl-observation" not in self._config.ops_allowed_operation_types):
+            return _runtime_blocked_result("signing_disabled")
+        if op_type in ("generate-artifact-sbom", "scan-artifact-vulnerabilities",
+                       "analyze-artifact-application"):
             if not self._config.ops_allow_tool_operations:
                 return _runtime_blocked_result("tool_operations_disabled")
         elif op_type == "attest-crl-observation":
@@ -3587,6 +3595,37 @@ class Worker:
                 conn.rollback()
                 raise
         return signing_request_id, request_digest, takeover
+
+    def _handle_application_analysis(self, claimed: dict[str, Any]) -> dict[str, Any]:
+        from .artifact_runtime import analysis_platform, load_validated_artifact
+
+        with open_connection(self._db_path) as conn:
+            platform = analysis_platform(load_validated_artifact(conn, claimed["target_id"]))
+        executable = Path(os.environ.get("CRL_BANDIT_EXECUTABLE", "/usr/local/bin/bandit"))
+        if not executable.is_absolute() or not executable.is_file() or not os.access(executable, os.X_OK):
+            return _runtime_blocked_result("analysis_tool_unavailable")
+        result = self.analyze_and_record_application(
+            artifact_id=claimed["target_id"], repository_uri=claimed["target_uri"],
+            root_digest=claimed["target_digest"], platform=platform, executable=executable,
+            lease_valid=lambda conn: self._lease_still_owned(conn, claimed))
+        if result["status"] != "recorded":
+            return {"status": result["status"], "error_code": result["errorCode"],
+                    "error_message": "Application analysis did not produce a new signing request."}
+        return {"status": "succeeded", "result_json": json.dumps(result, sort_keys=True)}
+
+    def analyze_and_record_application(
+        self, *, artifact_id: str, repository_uri: str, root_digest: str,
+        platform: str | None, executable: Path, lease_valid: Callable[[Any], bool] | None = None,
+    ) -> dict[str, Any]:
+        from .application_evidence import analyze_and_record_application
+
+        return analyze_and_record_application(
+            doc=self._config._doc, resolver=_EnvSecretResolver(),
+            workspace=Path(self._config.data_dir), executable=executable,
+            db_path=self._db_path, objects_dir=self._config.objects_dir,
+            basis=self._precise_expected_basis(), artifact_id=artifact_id,
+            repository_uri=repository_uri, root_digest=root_digest, platform=platform,
+            lease_valid=lease_valid)
 
     def _handle_attest_crl_observation(
         self, claimed: dict[str, Any]

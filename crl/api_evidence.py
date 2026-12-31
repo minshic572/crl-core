@@ -1,11 +1,17 @@
 from __future__ import annotations
 
 import json
+import re
+import sqlite3
 from typing import Any
 
 from . import database
+from .analysis.bandit_rules import RULE_DESCRIPTIONS, bandit_rule_description
 from .api_presentation import _build_crl_observation, _predicate_short_name
+from .api_queries import _get_object_store
 from .api_validation import _HttpError
+from .application_file_index import read_file_index, statement_file_binding
+from .evidence_types import APPLICATION_ANALYSIS_PREDICATE
 
 
 _EVIDENCE_SUMMARY_TEXT_KEYS = (
@@ -14,11 +20,169 @@ _EVIDENCE_SUMMARY_TEXT_KEYS = (
 )
 _EVIDENCE_SUMMARY_COUNT_KEYS = (
     "componentCount", "totalComponents", "critical", "high", "medium", "low",
-    "unknown", "artifactCount", "resultCount",
+    "unknown", "artifactCount", "resultCount", "findingCount",
 )
+_COVERAGE_COUNT_KEYS = ("required", "selected", "checked", "errors", "skipped")
+_COVERAGE_STATUSES = frozenset({
+    "complete", "partial", "zero", "not_applicable", "unknown",
+})
 _EVIDENCE_SUMMARY_MAX_RAW = 4096
 _EVIDENCE_SUMMARY_MAX_TEXT = 512
 _EVIDENCE_SUMMARY_MAX_COUNT = 1_000_000_000
+_ANALYSIS_FILE = re.compile(r"^F[1-9][0-9]{0,8}$")
+_ANALYSIS_RULE = re.compile(r"^B[0-9]{3}$")
+_ANALYSIS_CODE = re.compile(r"^[a-z0-9_]{1,64}$")
+_ANALYSIS_SHA256 = re.compile(r"^[0-9a-f]{64}$")
+_ANALYSIS_DIGEST = re.compile(r"^sha256:[0-9a-f]{64}$")
+_ANALYSIS_PLATFORM = re.compile(
+    r"^[a-z0-9][a-z0-9_.-]{0,31}(?:/[a-z0-9][a-z0-9_.-]{0,31}){1,2}$")
+_ANALYSIS_LEVELS = frozenset({"LOW", "MEDIUM", "HIGH", "UNDEFINED"})
+_ANALYSIS_FILE_STATUSES = frozenset({"checked", "error", "skipped"})
+_ANALYSIS_COVERAGE_STATUSES = frozenset({"complete", "partial"})
+
+
+def _analysis_text(value: Any, limit: int = 128) -> str:
+    if not isinstance(value, str) or not value or len(value) > limit:
+        raise ValueError("invalid analysis value")
+    if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in value):
+        raise ValueError("invalid analysis value")
+    return value
+
+
+def _analysis_count(value: Any) -> int:
+    if type(value) is not int or value < 0 or value > 1_000_000_000:
+        raise ValueError("invalid count")
+    return value
+
+
+def _application_analysis_projection(statement: Any) -> dict[str, Any]:
+    if not isinstance(statement, dict):
+        raise ValueError("invalid statement")
+    predicate = statement.get("predicate")
+    if not isinstance(predicate, dict):
+        raise ValueError("invalid predicate")
+    tool = predicate.get("tool")
+    if not isinstance(tool, dict):
+        raise ValueError("invalid tool")
+    platform = _analysis_text(predicate.get("platform"), 64)
+    if _ANALYSIS_PLATFORM.fullmatch(platform) is None:
+        raise ValueError("invalid platform")
+    manifest_digest = _analysis_text(predicate.get("manifestDigest"), 80)
+    if _ANALYSIS_DIGEST.fullmatch(manifest_digest) is None:
+        raise ValueError("invalid manifest digest")
+    selection_policy = _analysis_text(predicate.get("selectionPolicy"), 64)
+    started_at = _analysis_text(predicate.get("startedAt"), 64)
+    finished_at = _analysis_text(predicate.get("finishedAt"), 64)
+    coverage = predicate.get("coverage")
+    if not isinstance(coverage, dict):
+        raise ValueError("invalid coverage")
+    coverage_status = coverage.get("status")
+    if coverage_status not in _ANALYSIS_COVERAGE_STATUSES:
+        raise ValueError("invalid coverage status")
+    coverage_manifest = coverage.get("manifestSha256")
+    if not isinstance(coverage_manifest, str) or \
+            _ANALYSIS_SHA256.fullmatch(coverage_manifest) is None:
+        raise ValueError("invalid coverage manifest")
+    clean_coverage: dict[str, Any] = {
+        "status": coverage_status,
+        "manifestSha256": coverage_manifest,
+    }
+    for key in ("required", "selected", "checked", "errors", "skipped"):
+        clean_coverage[key] = _analysis_count(coverage.get(key))
+    excluded = coverage.get("excluded", {})
+    if not isinstance(excluded, dict) or len(excluded) > 64:
+        raise ValueError("invalid excluded")
+    clean_excluded = {}
+    for key, value in excluded.items():
+        if not isinstance(key, str) or _ANALYSIS_CODE.fullmatch(key) is None:
+            raise ValueError("invalid excluded key")
+        clean_excluded[key] = _analysis_count(value)
+    clean_coverage["excluded"] = clean_excluded
+    limitations = coverage.get("limitations", [])
+    if not isinstance(limitations, list) or len(limitations) > 4096:
+        raise ValueError("invalid limitations")
+    clean_limitations = []
+    for entry in limitations:
+        if not isinstance(entry, dict):
+            raise ValueError("invalid limitation")
+        reason = entry.get("reason")
+        if not isinstance(reason, str) or \
+                _ANALYSIS_CODE.fullmatch(reason) is None:
+            raise ValueError("invalid limitation")
+        item = {"reason": reason}
+        if "file" in entry:
+            file_id = entry.get("file")
+            if not isinstance(file_id, str) or \
+                    _ANALYSIS_FILE.fullmatch(file_id) is None:
+                raise ValueError("invalid limitation file")
+            item["file"] = file_id
+        clean_limitations.append(item)
+    clean_coverage["limitations"] = clean_limitations
+
+    files = predicate.get("files")
+    if not isinstance(files, list) or len(files) > 4096:
+        raise ValueError("invalid files")
+    clean_files = []
+    for entry in files:
+        if not isinstance(entry, dict):
+            raise ValueError("invalid file")
+        file_id = entry.get("file")
+        status = entry.get("status")
+        sha = entry.get("sha256")
+        if not isinstance(file_id, str) or \
+                _ANALYSIS_FILE.fullmatch(file_id) is None or \
+                status not in _ANALYSIS_FILE_STATUSES:
+            raise ValueError("invalid file")
+        if sha is not None and (
+                not isinstance(sha, str) or
+                _ANALYSIS_SHA256.fullmatch(sha) is None):
+            raise ValueError("invalid file sha")
+        clean_files.append(
+            {"file": file_id, "status": status, "sha256": sha})
+
+    findings = predicate.get("findings")
+    if not isinstance(findings, list) or len(findings) > 100000:
+        raise ValueError("invalid findings")
+    clean_findings = []
+    for entry in findings:
+        if not isinstance(entry, dict):
+            raise ValueError("invalid finding")
+        rule_id = entry.get("ruleId")
+        severity = entry.get("severity")
+        confidence = entry.get("confidence")
+        file_id = entry.get("file")
+        start = entry.get("startLine")
+        end = entry.get("endLine")
+        if not isinstance(rule_id, str) or \
+                _ANALYSIS_RULE.fullmatch(rule_id) is None or \
+                severity not in _ANALYSIS_LEVELS or \
+                confidence not in _ANALYSIS_LEVELS or \
+                not isinstance(file_id, str) or \
+                _ANALYSIS_FILE.fullmatch(file_id) is None:
+            raise ValueError("invalid finding")
+        if type(start) is not int or type(end) is not int or \
+                start < 1 or end < start:
+            raise ValueError("invalid finding lines")
+        clean_findings.append({
+            "ruleId": rule_id, "severity": severity,
+            "confidence": confidence, "file": file_id,
+            "startLine": start, "endLine": end,
+            "description": bandit_rule_description(rule_id),
+        })
+    return {
+        "platform": platform,
+        "manifestDigest": manifest_digest,
+        "selectionPolicy": selection_policy,
+        "startedAt": started_at,
+        "finishedAt": finished_at,
+        "tool": {
+            "name": _analysis_text(tool.get("name"), 64),
+            "version": _analysis_text(tool.get("version"), 64),
+        },
+        "coverage": clean_coverage,
+        "files": clean_files,
+        "findings": clean_findings,
+    }
 
 
 def _summary_text(value: Any) -> str | None:
@@ -69,7 +233,78 @@ def _build_evidence_summary(raw: Any) -> dict[str, Any]:
             clean_types[key_text] = count
         if clean_types:
             out["componentTypes"] = clean_types
+    coverage = payload.get("coverage")
+    if isinstance(coverage, dict):
+        clean_coverage: dict[str, Any] = {}
+        status = coverage.get("status")
+        if isinstance(status, str) and status in _COVERAGE_STATUSES:
+            clean_coverage["status"] = status
+        for key in _COVERAGE_COUNT_KEYS:
+            count = _summary_count(coverage.get(key))
+            if count is not None:
+                clean_coverage[key] = count
+        if clean_coverage:
+            out["coverage"] = clean_coverage
+    by_rule = payload.get("findingsByRule")
+    if isinstance(by_rule, list) and len(by_rule) <= 64:
+        clean_rules = []
+        for entry in by_rule:
+            if not isinstance(entry, dict):
+                continue
+            rule_id = entry.get("ruleId")
+            count = _summary_count(entry.get("count"))
+            if not isinstance(rule_id, str) or \
+                    rule_id not in RULE_DESCRIPTIONS or count is None:
+                continue
+            clean_rules.append({
+                "ruleId": rule_id,
+                "count": count,
+                "description": bandit_rule_description(rule_id),
+            })
+        if clean_rules:
+            out["findingsByRule"] = clean_rules
+    by_severity = payload.get("findingsBySeverity")
+    if isinstance(by_severity, dict):
+        clean_severity = {}
+        for level in ("HIGH", "MEDIUM", "LOW", "UNDEFINED"):
+            count = _summary_count(by_severity.get(level))
+            if count is not None and count > 0:
+                clean_severity[level] = count
+        if clean_severity:
+            out["findingsBySeverity"] = clean_severity
     return out
+
+
+def application_card_summaries(conn: sqlite3.Connection, artifact_ids: list[str]) -> dict[str, dict]:
+    if not artifact_ids:
+        return {}
+    placeholders = ",".join("?" for _ in artifact_ids)
+    rows = conn.execute(f"""
+        SELECT artifact_id, summary_json FROM (
+            SELECT e.artifact_id, e.summary_json,
+                   ROW_NUMBER() OVER (PARTITION BY e.artifact_id
+                     ORDER BY e.last_seen_at DESC, e.observed_at DESC, e.id DESC) AS rn
+            FROM evidence_records e JOIN artifacts a ON a.id = e.artifact_id
+            WHERE e.artifact_id IN ({placeholders}) AND e.predicate_type = ?
+              AND e.producer_id = 'crl-observation' AND e.discovery_method = 'crl_observation'
+              AND e.subject_uri = a.repository_uri AND e.subject_digest_hex = a.digest_hex
+              AND e.subject_digest_algorithm = a.digest_algorithm
+        ) WHERE rn = 1
+    """, (*artifact_ids, APPLICATION_ANALYSIS_PREDICATE))
+    result = {}
+    for row in rows:
+        summary = _build_evidence_summary(row["summary_json"])
+        coverage = summary.get("coverage", {})
+        checked, required = coverage.get("checked", 0), coverage.get("required", 0)
+        if (coverage.get("status") not in ("complete", "partial") or not 0 < checked <= required
+                or (coverage["status"] == "complete" and checked != required)
+                or "findingCount" not in summary or "platform" not in summary):
+            continue
+        result[row["artifact_id"]] = {
+            "platform": summary["platform"], "findingCount": summary["findingCount"],
+            "coverage": {"status": coverage["status"], "checked": checked, "required": required},
+        }
+    return result
 
 
 class EvidenceEndpoints:
@@ -238,6 +473,99 @@ class EvidenceEndpoints:
             })
 
         result = {"items": items, "limit": limit}
+        self._json_response(200, result, body)
+
+    # ---- application analysis evidence content ---------------------------
+
+    def _evidence_application_analysis(
+        self, evidence_id: str, body: bool,
+    ) -> None:
+        if not isinstance(evidence_id, str) or not evidence_id or \
+                len(evidence_id) > 128 or "/" in evidence_id or \
+                ".." in evidence_id or any(
+                    ord(ch) < 0x20 or ord(ch) == 0x7F
+                    for ch in evidence_id):
+            raise _HttpError(400, "bad_request", "invalid evidence ID")
+        try:
+            with database.open_connection(self.db_path) as conn:
+                row = conn.execute(
+                    "SELECT id, artifact_id, predicate_type, producer_id, "
+                    "       discovery_method, statement_sha256, "
+                    "       statement_size_bytes, statement_storage_uri "
+                    "FROM evidence_records WHERE id = ?",
+                    (evidence_id,),
+                ).fetchone()
+        except Exception:
+            raise _HttpError(
+                503, "database_unavailable", "could not query evidence")
+        if row is None:
+            raise _HttpError(404, "not_found", "evidence record not found")
+        if row["predicate_type"] != APPLICATION_ANALYSIS_PREDICATE or \
+                row["producer_id"] != "crl-observation" or \
+                row["discovery_method"] != "crl_observation":
+            raise _HttpError(
+                404, "not_found", "application analysis evidence not found")
+        storage_uri = row["statement_storage_uri"]
+        prefix = "objects://sha256/"
+        if not isinstance(storage_uri, str) or \
+                not storage_uri.startswith(prefix) or \
+                storage_uri[len(prefix):].replace("/", "") != \
+                row["statement_sha256"]:
+            raise _HttpError(
+                500, "invalid_storage_uri",
+                "application analysis statement storage URI is invalid")
+        try:
+            store = _get_object_store(self)
+            raw = store.get(row["statement_sha256"])
+        except Exception:
+            raise _HttpError(
+                503, "object_store_unavailable",
+                "could not read application analysis statement")
+        if raw is None:
+            raise _HttpError(
+                500, "object_not_found",
+                "application analysis statement object not found")
+        if len(raw) != row["statement_size_bytes"]:
+            raise _HttpError(
+                500, "invalid_statement",
+                "application analysis statement size does not match")
+        try:
+            statement = json.loads(raw.decode("utf-8"))
+            projection = _application_analysis_projection(statement)
+        except (ValueError, UnicodeDecodeError, RecursionError):
+            raise _HttpError(
+                500, "invalid_statement",
+                "application analysis statement is invalid") from None
+        try:
+            manifest_sha256, statement_files = statement_file_binding(statement)
+        except ValueError:
+            raise _HttpError(
+                500, "invalid_statement",
+                "application analysis statement is invalid") from None
+        try:
+            with database.open_connection(self.db_path) as conn:
+                index = read_file_index(
+                    conn,
+                    evidence_id=row["id"],
+                    statement_sha256=row["statement_sha256"],
+                    manifest_sha256=manifest_sha256,
+                    statement_files=statement_files,
+                )
+        except Exception:
+            raise _HttpError(
+                503, "database_unavailable", "could not query evidence")
+        if index is not None:
+            paths = {entry["file"]: entry["path"] for entry in index}
+            for file_entry in projection["files"]:
+                path = paths.get(file_entry["file"])
+                if path is not None:
+                    file_entry["path"] = path
+        result = {
+            "evidenceId": row["id"],
+            "artifactId": row["artifact_id"],
+            "predicateType": row["predicate_type"],
+            **projection,
+        }
         self._json_response(200, result, body)
 
     # ---- evidence detail (Slice 4) ----------------------------------------

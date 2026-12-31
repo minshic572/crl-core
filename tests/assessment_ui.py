@@ -29,9 +29,26 @@ const document = {getElementById:el,querySelector:el,querySelectorAll(){return [
 const winEvents = new Map();
 const window = {addEventListener(type,fn){winEvents.set(type,fn);},__CRL_TEST_MODE__:true,crypto:require("node:crypto").webcrypto};
 const pending = [];
+const applicationGapPattern = /^\/api\/v1\/artifacts\/([^/]+)\/application-analysis-gap$/;
+function applicationGapBody(artifactId) {
+  return {
+    artifactId, repositoryUri: detail.repositoryUri, digest: detail.digest,
+    evaluatedAt: detail.evaluatedAt,
+    gap: {status: "missing", counts: {
+      verified: 0, rejected: 0, execution_error: 0,
+      unknown: 0, not_covered: 0, unverified: 0},
+      nonVerifiedRefs: [], nonVerifiedTruncated: false}
+  };
+}
 function fetch(url, init) {
   if (url === "/api/v1/healthz" || url === "/api/v1/summary") {
     return Promise.resolve({ok:true, json:async()=>({})});
+  }
+  const gapMatch = applicationGapPattern.exec(String(url));
+  if (gapMatch && !window.__CRL_TEST_APP_GAP_PENDING__) {
+    const body = applicationGapBody(gapMatch[1]);
+    return Promise.resolve({ok:true, status:200,
+      headers:{get:()=>null}, json:async()=>structuredClone(body)});
   }
   return new Promise((resolve,reject)=>pending.push({url,init,resolve,reject}));
 }

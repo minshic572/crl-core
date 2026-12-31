@@ -55,6 +55,7 @@ from .validation import ERR_OPERATION_TYPE_RETIRED, RETIRED_OPERATION_TYPES
 _G5_EVIDENCE_COMPLETION_TYPES = frozenset({
     "generate-artifact-sbom",
     "scan-artifact-vulnerabilities",
+    "analyze-artifact-application",
     "attest-crl-observation",
     "verify-upstream",
     "verify-evidence",
@@ -70,6 +71,7 @@ _G5_TARGET_KEYS = frozenset({
 _TOOL_OPERATION_TYPES = frozenset({
     "scan-image", "generate-image-sbom",
     "generate-artifact-sbom", "scan-artifact-vulnerabilities",
+    "analyze-artifact-application",
 })
 
 ENQUEUE_TOTAL_DEADLINE_SECONDS = 30.0
@@ -273,6 +275,8 @@ def _create_operation(self, body: bool) -> None:  # type: ignore[no-untyped-def]
                 raise _HttpError(
                     400, "bad_request",
                     f"unknown top-level field for {operation_type}")
+        if operation_type == "analyze-artifact-application" and "evidenceId" in target:
+            raise _HttpError(400, "bad_request", "unexpected evidence selector")
         for key in target:
             if key not in _G5_TARGET_KEYS:
                 raise _HttpError(
@@ -340,6 +344,7 @@ def _create_operation(self, body: bool) -> None:  # type: ignore[no-untyped-def]
             "verify-upstream",
             # Phase D — CRL Observation Evidence generation.
             "generate-artifact-sbom", "scan-artifact-vulnerabilities",
+            "analyze-artifact-application",
             # Phase E — CRL Observation Attestation.
             "attest-crl-observation",
             # Per-evidence verification (external bundle / internal manifest).
@@ -361,7 +366,7 @@ def _create_operation(self, body: bool) -> None:  # type: ignore[no-untyped-def]
 
         # Phase E: attest-crl-observation requires signing enabled too (it calls
         # the independent Signer), but not allow_tool_operations (no local tools).
-        if operation_type == "attest-crl-observation":
+        if operation_type in ("attest-crl-observation", "analyze-artifact-application"):
             if not self.config.ops_crl_observation_attestation_allowed():
                 raise _HttpError(503, ERR_SIGNING_DISABLED,
                                 "CRL observation attestation is disabled in local config")

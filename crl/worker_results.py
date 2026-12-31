@@ -20,6 +20,7 @@ from typing import Any
 
 def _runtime_blocked_message(code: str) -> str:
     _messages = {
+        "analysis_tool_unavailable": "Bandit is unavailable on the Worker",
         "operation_type_disabled": (
             "operation type is no longer allowed by config"
         ),

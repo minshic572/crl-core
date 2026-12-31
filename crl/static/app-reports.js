@@ -130,6 +130,8 @@ window.createReportsPage = function (pages, deps) {
     VULN: "https://cosign.sigstore.dev/attestation/vuln/v1",
     SLSA: "https://slsa.dev/provenance/v1",
     MANIFEST: "https://cyberresilience.local/attestations/evidence-manifest/v1",
+    APPLICATION_ANALYSIS:
+      "https://cyberresilience.local/attestations/application-analysis/v1",
   };
 
   function evidenceCount(value) {
@@ -257,6 +259,49 @@ window.createReportsPage = function (pages, deps) {
         add(escHtml(s.artifactCount + " artifacts"));
       }
       textFact("", s.schemaVersion);
+    } else if (predicate === EVIDENCE_PREDICATE.APPLICATION_ANALYSIS) {
+      var coverage = s.coverage && typeof s.coverage === "object" &&
+        !Array.isArray(s.coverage) ? s.coverage : null;
+      if (coverage && typeof coverage.status === "string") {
+        var coverageLabel = coverage.status === "complete"
+          ? "Complete coverage" : coverage.status === "partial"
+            ? "Partial coverage" : coverage.status + " coverage";
+        add(escHtml(coverageLabel));
+        if (evidenceCount(coverage.checked) &&
+            evidenceCount(coverage.required)) {
+          add(escHtml(coverage.checked + "/" + coverage.required + " checked"));
+        }
+      }
+      if (evidenceCount(s.findingCount)) {
+        add(escHtml(s.findingCount +
+          (s.findingCount === 1 ? " finding" : " findings")));
+      }
+      if (s.findingsBySeverity && typeof s.findingsBySeverity === "object" &&
+          !Array.isArray(s.findingsBySeverity)) {
+        var severityParts = [];
+        ["HIGH", "MEDIUM", "LOW", "UNDEFINED"].forEach(function (level) {
+          if (evidenceCount(s.findingsBySeverity[level]) &&
+              s.findingsBySeverity[level] > 0) {
+            severityParts.push(escHtml(s.findingsBySeverity[level] + " " + level));
+          }
+        });
+        if (severityParts.length) add(severityParts.join(" · "));
+      }
+      if (Array.isArray(s.findingsByRule) && s.findingsByRule.length) {
+        var rules = s.findingsByRule.slice().sort(function (a, b) {
+          return (b.count - a.count) || String(a.ruleId).localeCompare(String(b.ruleId));
+        });
+        rules.slice(0, 3).forEach(function (rule) {
+          var text = rule.ruleId + " ×" + rule.count;
+          if (typeof rule.description === "string" && rule.description) {
+            text += " — " + rule.description;
+          }
+          add(escHtml(text));
+        });
+        if (rules.length > 3) {
+          add(escHtml("+" + (rules.length - 3) + " more rule(s)"));
+        }
+      }
     }
     textFact("Platform ", typeof s.platform === "string" ? s.platform : null);
     if (!facts.length) return '<span class="obs-note">—</span>';
@@ -317,6 +362,113 @@ window.createReportsPage = function (pages, deps) {
 
   function evidenceContentHtml(id, state) {
     var html = '<div class="evidence-content">';
+    if (state.kind === "application") {
+      var data = state.data || {};
+      var coverage = data.coverage && typeof data.coverage === "object"
+        ? data.coverage : {};
+      var findings = Array.isArray(data.findings) ? data.findings : [];
+      var files = Array.isArray(data.files) ? data.files : [];
+      var filePaths = Object.create(null);
+      var hasFilePaths = false;
+      files.forEach(function (file) {
+        if (file && typeof file.file === "string" &&
+            typeof file.path === "string" && file.path) {
+          filePaths[file.file] = file.path;
+          hasFilePaths = true;
+        }
+      });
+      function fileLabel(code) {
+        if (typeof code !== "string" || !code) return "—";
+        return filePaths[code] ? code + " — " + filePaths[code] : code;
+      }
+      var severityCounts = {HIGH: 0, MEDIUM: 0, LOW: 0, UNDEFINED: 0};
+      findings.forEach(function (finding) {
+        if (finding && typeof finding.severity === "string" &&
+            Object.prototype.hasOwnProperty.call(severityCounts, finding.severity)) {
+          severityCounts[finding.severity] += 1;
+        }
+      });
+      var severitySummary = ["HIGH", "MEDIUM", "LOW", "UNDEFINED"].filter(
+        function (level) { return severityCounts[level] > 0; }
+      ).map(function (level) {
+        return severityCounts[level] + " " + level;
+      }).join(", ");
+      html += '<p class="obs-note" data-application-coverage="1">Coverage: ' +
+        escHtml(coverage.status || "unknown") +
+        " · " + escHtml(String(coverage.checked)) + "/" +
+        escHtml(String(coverage.required)) + " checked · " +
+        escHtml(String(coverage.errors)) + " errors · " +
+        escHtml(String(coverage.skipped)) + " skipped · " +
+        escHtml(String(findings.length)) +
+        (findings.length === 1 ? " finding" : " findings") +
+        (severitySummary ? " (" + escHtml(severitySummary) + ")" : "") + "</p>";
+      html += '<p class="obs-note" data-application-file-codes="1">' +
+        "File codes (F1, F2, …) refer to entries in the frozen analysis " +
+        "manifest. " +
+        (hasFilePaths
+          ? "Relative in-image paths come from a derived index bound to this " +
+            "evidence, not from the signed statement."
+          : "Source file paths are not included in this evidence; showing " +
+            "file codes only.") + "</p>";
+      var limitations = Array.isArray(coverage.limitations)
+        ? coverage.limitations : [];
+      if (limitations.length) {
+        var limitParts = limitations.slice(0, 20).map(function (item) {
+          if (!item || typeof item !== "object") return "";
+          var part = typeof item.reason === "string" ? item.reason : "unknown";
+          if (typeof item.file === "string" && item.file) {
+            part = item.file + ":" + part;
+          }
+          return escHtml(part);
+        }).filter(Boolean);
+        if (limitParts.length) {
+          html += '<p class="obs-note" data-application-limitations="1">' +
+            "Limitations: " + limitParts.join(" · ") + "</p>";
+        }
+      }
+      if (!findings.length) {
+        html += '<p class="obs-note">No findings in checked files.</p>';
+      } else {
+        html += '<div class="table-scroll"><table class="matrix-table evidence-content-table">';
+        html += "<thead><tr><th>Rule</th><th>Issue</th><th>Severity</th><th>Confidence</th>" +
+          "<th>File</th><th>Lines</th></tr></thead><tbody>";
+        findings.forEach(function (finding) {
+          html += "<tr>";
+          html += '<td><code class="mono-small">' +
+            escHtml(finding.ruleId || "—") + "</code></td>";
+          html += "<td>" + escHtml(finding.description || "Bandit security rule.") + "</td>";
+          html += "<td>" + badge(finding.severity || "UNKNOWN",
+            evidenceSeverityBadgeClass(finding.severity)) + "</td>";
+          html += "<td>" + escHtml(finding.confidence || "—") + "</td>";
+          html += "<td>" + escHtml(fileLabel(finding.file)) + "</td>";
+          html += "<td>" + escHtml(String(finding.startLine)) +
+            (finding.endLine !== finding.startLine
+              ? "–" + escHtml(String(finding.endLine)) : "") + "</td>";
+          html += "</tr>";
+        });
+        html += "</tbody></table></div>";
+      }
+      if (files.length) {
+        var shownFiles = files.slice(0, 200);
+        html += '<details class="application-files"><summary>Files (' +
+          escHtml(String(files.length)) + ")</summary>";
+        html += '<div class="table-scroll"><table class="matrix-table evidence-content-table">';
+        html += "<thead><tr><th>File</th><th>Status</th><th>SHA-256</th></tr></thead><tbody>";
+        shownFiles.forEach(function (file) {
+          html += "<tr><td>" + escHtml(fileLabel(file.file)) + "</td><td>" +
+            escHtml(file.status || "—") + "</td><td><code class=\"mono-small break-all\">" +
+            escHtml(file.sha256 || "—") + "</code></td></tr>";
+        });
+        html += "</tbody></table></div>";
+        if (files.length > shownFiles.length) {
+          html += '<p class="obs-note">Showing first ' +
+            escHtml(String(shownFiles.length)) + " files.</p>";
+        }
+        html += "</details>";
+      }
+      html += "</div>";
+      return html;
+    }
     var kindLabel = state.kind === "sbom" ? "components" : "vulnerabilities";
     html += '<p class="obs-note">Showing ' + state.items.length + " of " +
       state.total + " " + kindLabel + "</p>";
@@ -399,6 +551,20 @@ window.createReportsPage = function (pages, deps) {
     });
   }
 
+  function loadApplicationAnalysisContent(id) {
+    return fetchJSON(
+      "/api/v1/evidence/" + encodeURIComponent(id) + "/application-analysis"
+    ).then(function (data) {
+      if (!data || typeof data !== "object" ||
+          data.evidenceId !== id || !data.coverage ||
+          typeof data.coverage !== "object" ||
+          !Array.isArray(data.findings) || !Array.isArray(data.files)) {
+        throw new Error("invalid");
+      }
+      return data;
+    });
+  }
+
   function loadMoreEvidenceContent(id) {
     var state = evidenceContentCache[id];
     var cell = evidenceContentCell(id);
@@ -457,12 +623,33 @@ window.createReportsPage = function (pages, deps) {
     }
     var kind = btn.getAttribute("data-evidence-content-kind");
     var artifactId = btn.getAttribute("data-evidence-content-artifact");
-    if ((kind !== "sbom" && kind !== "vuln") || !artifactId) {
+    if (!artifactId) {
       cell.innerHTML = '<p class="obs-note">Content is not available for this evidence type.</p>';
       return;
     }
     if (cell.setAttribute) cell.setAttribute("data-evidence-loading", "1");
     cell.innerHTML = '<p class="obs-note">Loading evidence content&hellip;</p>';
+    if (kind === "application") {
+      loadApplicationAnalysisContent(id).then(function (data) {
+        var state = {
+          kind: kind, artifactId: artifactId, data: data,
+          items: [], total: 0, nextOffset: 0,
+          loadingMore: false, error: null,
+        };
+        evidenceContentCache[id] = state;
+        if (cell.setAttribute) cell.setAttribute("data-evidence-loading", "0");
+        cell.innerHTML = evidenceContentHtml(id, state);
+      }).catch(function () {
+        if (cell.setAttribute) cell.setAttribute("data-evidence-loading", "0");
+        cell.innerHTML = '<p class="obs-note">Failed to load evidence content.</p>';
+      });
+      return;
+    }
+    if (kind !== "sbom" && kind !== "vuln") {
+      if (cell.setAttribute) cell.setAttribute("data-evidence-loading", "0");
+      cell.innerHTML = '<p class="obs-note">Content is not available for this evidence type.</p>';
+      return;
+    }
     fetchEvidenceContentPage(id, kind, artifactId, 0).then(function (data) {
       var state = {
         kind: kind,
@@ -527,7 +714,7 @@ window.createReportsPage = function (pages, deps) {
     groups.forEach(function (group) {
       var crlCount = 0;
       var externalCount = 0;
-      var latestByKind = { sbom: null, vuln: null };
+      var latestByKind = { sbom: null, vuln: null, application: null };
       group.items.forEach(function (ev) {
         if (evidenceSource(ev).kind === "crl") crlCount += 1;
         else externalCount += 1;
@@ -536,6 +723,9 @@ window.createReportsPage = function (pages, deps) {
             latestByKind.sbom = ev.id;
           } else if (ev.predicateType === EVIDENCE_PREDICATE.VULN && !latestByKind.vuln) {
             latestByKind.vuln = ev.id;
+          } else if (ev.predicateType === EVIDENCE_PREDICATE.APPLICATION_ANALYSIS &&
+                     !latestByKind.application) {
+            latestByKind.application = ev.id;
           }
         }
       });
@@ -571,6 +761,9 @@ window.createReportsPage = function (pages, deps) {
           } else if (ev.predicateType === EVIDENCE_PREDICATE.VULN &&
                      evidenceId === latestByKind.vuln) {
             contentKind = "vuln";
+          } else if (ev.predicateType === EVIDENCE_PREDICATE.APPLICATION_ANALYSIS &&
+                     evidenceId === latestByKind.application) {
+            contentKind = "application";
           }
         }
         html += '<tr data-evidence-id="' + escHtml(evidenceId) + '">';

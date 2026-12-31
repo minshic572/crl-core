@@ -391,9 +391,13 @@ EXPECTED_CONFIG_RECEIVER_FUNCTIONS_BY_MODULE: dict[str, tuple[str, ...]] = {
         "_common_gate",
         "_gate",
         "_project",
+        "application_action",
         "project_actions",
     ),
-    "assessment/http.py": ("_load_detail",),
+    "assessment/http.py": (
+        "_load_application_gap",
+        "_load_detail",
+    ),
     "per_evidence_verification.py": (
         "expected_basis_from_config",
     ),
@@ -461,6 +465,7 @@ EXPECTED_CONFIG_RECEIVER_FUNCTIONS_BY_MODULE: dict[str, tuple[str, ...]] = {
         "_verify_evidence_manifest_terminal_recheck",
         "_verify_evidence_terminal_recheck",
         "_write_result_object_with_lease",
+        "analyze_and_record_application",
         "recover_stale",
     ),
 }

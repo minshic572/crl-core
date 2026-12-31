@@ -222,6 +222,7 @@ _VULNERABILITIES_SUFFIX = "/vulnerabilities"
 _SBOM_COMPONENTS_SUFFIX = "/sbom/components"
 # Phase G5 — read-only Artifact Operation eligibility snapshot.
 _OPERATION_ELIGIBILITY_SUFFIX = "/operation-eligibility"
+_APPLICATION_ANALYSIS_GAP_SUFFIX = "/application-analysis-gap"
 # External-Origin Phase 3 — read-only append-only upstream declaration history.
 _UPSTREAM_ORIGIN_DECLARATIONS_SUFFIX = "/upstream-origin-declarations"
 # External-Origin Phase 6 — read-only Origin path history.
@@ -229,6 +230,7 @@ _ORIGIN_PATHS_SUFFIX = "/origin-paths"
 # v0.1 scope-discovery-sync — Artifact-level external-evidence sync (write).
 _SYNC_EVIDENCE_SUFFIX = "/sync-evidence"
 _MATERIAL_REQUEST_SUFFIX = "/verification-request"
+_EVIDENCE_APPLICATION_ANALYSIS_SUFFIX = "/application-analysis"
 
 
 def _material_route_segment(path: str) -> str | None:
@@ -466,7 +468,9 @@ class _Handler(
         path = raw_path.rstrip("/") or "/"
 
         if path == "/api/v1/artifact-assessment-summaries" or (
-            path.startswith(_ARTIFACTS_SUB_ROUTES_PREFIX) and path.endswith("/assessment")
+            path.startswith(_ARTIFACTS_SUB_ROUTES_PREFIX)
+            and (path.endswith("/assessment")
+                 or path.endswith(_APPLICATION_ANALYSIS_GAP_SUFFIX))
         ):
             from .assessment.http import dispatch
             if dispatch(self, method, path, _expected_basis_for_attestation(self.config)):
@@ -559,6 +563,15 @@ class _Handler(
                 if material_segment is not None:
                     self._evidence_verification_request(
                         material_segment, body)
+                elif raw_path.endswith(_EVIDENCE_APPLICATION_ANALYSIS_SUFFIX):
+                    segment = path[
+                        _EVIDENCE_SUB_ROUTES_PREFIX_LEN:
+                        -len(_EVIDENCE_APPLICATION_ANALYSIS_SUFFIX)]
+                    if not segment or "/" in segment:
+                        raise _HttpError(
+                            404, "not_found",
+                            "the requested path was not found")
+                    self._evidence_application_analysis(segment, body)
                 else:
                     self._evidence_detail(
                         path[_EVIDENCE_SUB_ROUTES_PREFIX_LEN:], body)
@@ -992,9 +1005,6 @@ class _Handler(
         self, evidence_id: str, deadline_at: float,
     ) -> dict[str, Any]:
         from . import per_evidence_verification as pev
-        from .operations.crl_observation_manifest import (
-            CRL_OBSERVATION_PREDICATES,
-        )
 
         objects_dir = getattr(self, "objects_dir", "") \
             or getattr(self.config, "objects_dir", "")
@@ -1108,7 +1118,7 @@ class _Handler(
             try:
                 return _prepare_material_snapshot(
                     conn, store, evidence_id, deadline_at, pev,
-                    CRL_OBSERVATION_PREDICATES, _db, _read_object,
+                    _db, _read_object,
                     _unavailable, _row_dict, basis_available)
             finally:
                 set_progress = getattr(
@@ -1269,7 +1279,7 @@ def _new_material_request_id() -> str:
 
 def _prepare_material_snapshot(
     conn, store, evidence_id: str, deadline_at: float, pev,
-    CRL_OBSERVATION_PREDICATES, _db, _read_object, _unavailable, _row_dict,
+    _db, _read_object, _unavailable, _row_dict,
     basis_available: bool,
 ) -> dict[str, Any]:
     def _check():
@@ -1311,17 +1321,21 @@ def _prepare_material_snapshot(
         raise _HttpError(
             403, "target_not_allowed",
             "repository is not in the authoritative scope")
-    members = _db(lambda: pev.crl_observation_members(
-        conn, artifact["id"]))
+    from .evidence_types import observation_group_for_target
+    from .operations.crl_observation_manifest import observation_predicates
+
     predicate = evidence.get("predicate_type")
     producer = evidence.get("producer_id")
     discovery = evidence.get("discovery_method")
     statement_sha = evidence.get("statement_sha256")
+    group = observation_group_for_target(predicate, producer, discovery)
+    members = _db(lambda: pev.crl_observation_members(
+        conn, artifact["id"], observation_group=group))
     crl_shape = (
         producer == "crl-observation"
         and discovery == "crl_observation"
         and isinstance(predicate, str)
-        and predicate in CRL_OBSERVATION_PREDICATES)
+        and predicate in observation_predicates(group))
     if predicate == pev.MANIFEST_PREDICATE:
         return _unavailable("unsupported_route")
     if crl_shape:

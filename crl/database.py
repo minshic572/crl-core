@@ -132,6 +132,10 @@ def _migrations() -> list[tuple[int, str, str]]:
          _read_migration("004_operations_management.sql")),
         (5, "005_per_evidence_verification",
          _read_migration("005_per_evidence_verification.sql")),
+        (6, "006_application_analysis_file_index",
+         _read_migration("006_application_analysis_file_index.sql")),
+        (7, "007_application_analysis_operation",
+         _read_migration("007_application_analysis_operation.sql")),
     ]
 
 

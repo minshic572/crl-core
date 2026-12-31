@@ -23,6 +23,23 @@ def _memory_conn() -> sqlite3.Connection:
 
 
 class BaselineMigrationTests(unittest.TestCase):
+    def test_analysis_operation_migration_preserves_existing_queue(self):
+        conn = _memory_conn()
+        self.addCleanup(conn.close)
+        baseline = database._migrations()
+        with unittest.mock.patch.object(database, "_migrations", return_value=baseline[:6]):
+            database.migrate(conn)
+        conn.execute("""INSERT INTO operations
+            (id,operation_type,target_kind,target_uri,request_json,requested_by,
+             idempotency_key,status,created_at,queued_at,updated_at)
+            VALUES ('op-old','sync-repository-selection','ociRepository','selection',
+                    '{}','fixture','old','queued','2026-01-01','2026-01-01','2026-01-01')""")
+        conn.commit()
+        before = tuple(conn.execute("SELECT * FROM operations").fetchone())
+        self.assertEqual(database.migrate(conn), ["007_application_analysis_operation"])
+        self.assertEqual(tuple(conn.execute("SELECT * FROM operations").fetchone()), before)
+        self.assertEqual(conn.execute("PRAGMA foreign_key_check").fetchall(), [])
+
     def test_empty_database_migrates(self) -> None:
         conn = _memory_conn()
         try:
@@ -32,7 +49,9 @@ class BaselineMigrationTests(unittest.TestCase):
                 ["001_crl_core_baseline_v2", "002_application_identity",
                  "003_scope_repository_status",
                  "004_operations_management",
-                 "005_per_evidence_verification"])
+                 "005_per_evidence_verification",
+                 "006_application_analysis_file_index",
+                 "007_application_analysis_operation"])
             tables = {
                 row["name"]
                 for row in conn.execute(
@@ -51,6 +70,7 @@ class BaselineMigrationTests(unittest.TestCase):
                 "operations",
                 "signed_manifest_objects",
                 "evidence_verification_records",
+                "application_analysis_file_index",
             ):
                 self.assertIn(required, tables)
         finally:

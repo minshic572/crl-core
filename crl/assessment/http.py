@@ -15,6 +15,7 @@ from .pagination import Pager
 _BATCH_PATH = "/api/v1/artifact-assessment-summaries"
 _DETAIL_PREFIX = "/api/v1/artifacts/"
 _DETAIL_SUFFIX = "/assessment"
+_APPLICATION_GAP_SUFFIX = "/application-analysis-gap"
 _PAGER = Pager()
 
 
@@ -126,6 +127,69 @@ def _handle_batch(
     )
 
 
+def _load_application_gap(
+    config: Any,
+    db_path: str,
+    store: Any,
+    artifact_id: str,
+    basis: Any,
+    evaluated_at: str,
+) -> dict[str, Any]:
+    basis_tuple = _request_basis(basis)
+    try:
+        upstream_configured = bool(getattr(config, "trusted_upstreams", ()))
+        vendor_configured = bool(getattr(config, "trusted_vendors", ()))
+        conn = facts._connect_readonly(db_path)
+    except Exception:
+        raise AssessmentError("assessment_unavailable") from None
+    with closing(conn):
+        loaded = facts.load_facts(
+            db_path,
+            store,
+            artifact_id,
+            basis_tuple,
+            upstream_configured=upstream_configured,
+            selector_matches=False,
+            vendor_configured=vendor_configured,
+            connection=conn,
+        )
+        if loaded.artifact is None:
+            raise AssessmentError("artifact_not_found")
+        evaluated = state.evaluate(loaded, observation_group="application")
+        gap = aggregate.application_evidence_gap(evaluated)
+        return {
+            "artifactId": artifact_id,
+            "repositoryUri": loaded.artifact["repository_uri"],
+            "digest": f"sha256:{loaded.artifact['digest_hex']}",
+            "evaluatedAt": evaluated_at,
+            "gap": gap,
+            "member": next((aggregate.evidence_item(item) for item in evaluated["evidence"]
+                            if item["isMember"] and item["predicate"] == "application"), None),
+            "action": actions.application_action(conn, config, loaded, gap),
+        }
+
+
+def _handle_application_gap(
+    handler: Any, artifact_id: str, basis: Any,
+) -> dict[str, Any]:
+    db_path = handler.db_path
+    if db_path is None:
+        raise QueryError("request_failed")
+    now = _utc_now()
+    evaluated_at = _utc_timestamp(now)
+    try:
+        return _load_application_gap(
+            handler.config,
+            db_path,
+            ObjectStore(handler.objects_dir),
+            artifact_id,
+            basis,
+            evaluated_at,
+        )
+    except AssessmentError as exc:
+        raise QueryError(exc.code) from None
+
+
 def _handle_detail(
     handler: Any, artifact_id: str, basis: Any
 ) -> tuple[dict[str, Any], dict[str, str]]:
@@ -167,6 +231,12 @@ def dispatch(handler: Any, method: str, path: str, basis: Any) -> bool:
         if not artifact_id or "/" in artifact_id:
             return False
         route = "detail"
+    elif path.startswith(_DETAIL_PREFIX) and path.endswith(_APPLICATION_GAP_SUFFIX):
+        artifact_id = path[
+            len(_DETAIL_PREFIX):-len(_APPLICATION_GAP_SUFFIX)]
+        if not artifact_id or "/" in artifact_id:
+            return False
+        route = "application_gap"
     else:
         return False
 
@@ -181,6 +251,11 @@ def dispatch(handler: Any, method: str, path: str, basis: Any) -> bool:
             )
         elif route == "batch":
             payload = _handle_batch(handler, basis, request_id)
+            status = 200
+        elif route == "application_gap":
+            if not facts.is_artifact_id(artifact_id):
+                raise QueryError("invalid_artifact_id")
+            payload = _handle_application_gap(handler, artifact_id, basis)
             status = 200
         else:
             payload, headers = _handle_detail(handler, artifact_id, basis)

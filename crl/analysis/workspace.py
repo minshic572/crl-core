@@ -139,7 +139,7 @@ def _available(directory: Path, remaining: int) -> int:
 
 @contextmanager
 def prepare_image(conn: sqlite3.Connection, doc: ValidatedConfigDocument, resolver: SecretResolver,
-                  *, workspace: Path, repository_uri: str, root_digest: str, platform: str,
+                  *, workspace: Path, repository_uri: str, root_digest: str, platform: str | None,
                   limits: Limits = Limits()) -> Iterator[tuple[Image, Rootfs]]:
     """Keep cleanup outside the task timer and inside the exclusive slot."""
     with _slot(workspace) as directory, ExitStack() as stack, _deadline(limits.seconds):

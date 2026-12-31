@@ -53,6 +53,22 @@ def _evidence_gap(items: list[dict[str, Any]]) -> dict[str, Any]:
     return {"status": status, "counts": counts, "nonVerifiedRefs": refs}
 
 
+def evidence_gap(items: list[dict[str, Any]]) -> dict[str, Any]:
+    return _evidence_gap(items)
+
+
+def application_evidence_gap(evaluated: dict[str, Any]) -> dict[str, Any]:
+    items = [
+        item for item in evaluated.get("evidence", [])
+        if item.get("predicate") == "application"
+    ]
+    gap = _evidence_gap(items)
+    refs = gap["nonVerifiedRefs"]
+    gap["nonVerifiedRefs"] = refs[:64]
+    gap["nonVerifiedTruncated"] = len(refs) > 64
+    return gap
+
+
 def _manifest_gap(manifest: dict[str, Any]) -> dict[str, Any]:
     status = manifest["status"]
     currentness = manifest["currentness"]
@@ -337,6 +353,11 @@ def _origins(facts: Facts, state: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def evidence_item(item: dict[str, Any]) -> dict[str, Any]:
+    return {key: item.get(key) for key in (
+        "evidenceId", "predicate", "status", "source", "observedAt", "verifiedAt", "attemptId")}
+
+
 def aggregate(facts: Facts, state: dict[str, Any]) -> dict[str, Any]:
     artifact = facts.artifact
     assert artifact is not None
@@ -344,17 +365,7 @@ def aggregate(facts: Facts, state: dict[str, Any]) -> dict[str, Any]:
     evidence_counts = _counts(evidence_full)
     verified_count = evidence_counts["verified"]
     candidate_count = len(evidence_full)
-    evidence_items: list[dict[str, Any]] = []
-    for item in evidence_full:
-        evidence_items.append({
-            "evidenceId": item.get("evidenceId"),
-            "predicate": item.get("predicate"),
-            "status": item.get("status"),
-            "source": item.get("source"),
-            "observedAt": item.get("observedAt"),
-            "verifiedAt": item.get("verifiedAt"),
-            "attemptId": item.get("attemptId"),
-        })
+    evidence_items = [evidence_item(item) for item in evidence_full]
     sbom_items = [item for item in evidence_full if item.get("predicate") == "sbom"]
     vuln_items = [item for item in evidence_full if item.get("predicate") == "vuln"]
     evidence_gaps = {

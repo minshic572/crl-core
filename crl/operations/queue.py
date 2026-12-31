@@ -65,6 +65,7 @@ _VALID_OPERATION_TYPES = frozenset({
     "verify-upstream",
     # CRL Observation Evidence generation.
     "generate-artifact-sbom", "scan-artifact-vulnerabilities",
+    "analyze-artifact-application",
     # CRL Observation Attestation.
     "attest-crl-observation",
     # Artifact Evidence Batch Completion — parent batch Operation created by
@@ -234,6 +235,7 @@ def _validate_target(
     if operation_type in ("scan-image", "generate-image-sbom",
                           "verify-upstream",
                           "generate-artifact-sbom", "scan-artifact-vulnerabilities",
+                          "analyze-artifact-application",
                           "attest-crl-observation"):
         if target_kind != "ociArtifact":
             raise ValueError(
@@ -274,7 +276,7 @@ def _validate_target(
             revalidate_artifact_runtime,
         )
         try:
-            revalidate_artifact_runtime(
+            artifact = revalidate_artifact_runtime(
                 conn,
                 artifact_id=artifact_id,
                 claimed_repository_uri=repository_uri,
@@ -1726,7 +1728,7 @@ def create_operation(
     # not create an overlapping row.  This check runs on the same write
     # connection/lock as the INSERT below; an eligibility snapshot or UI guard
     # is never a substitute.
-    if operation_type == "verify-upstream":
+    if operation_type in ("verify-upstream", "analyze-artifact-application"):
         active = conn.execute(
             "SELECT id FROM operations "
             "WHERE operation_type = ? AND target_id = ? "
@@ -1735,7 +1737,7 @@ def create_operation(
         ).fetchone()
         if active is not None:
             raise ValueError(
-                f"{ERR_OPERATION_ALREADY_RUNNING}: a verify-upstream "
+                f"{ERR_OPERATION_ALREADY_RUNNING}: a {operation_type} "
                 f"operation for this artifact is already queued or running"
             )
 

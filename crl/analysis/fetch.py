@@ -14,7 +14,7 @@ from ..config_v2 import ValidatedConfigDocument
 from ..config_v2_assembly import SecretResolver
 from ..oci_manifest_resolution import (
     HARD_MAX_INDEX_CHILDREN, TOP_LEVEL_MEDIA_TYPES, OciManifestResolutionError,
-    ResolvedOciObject, expand_index_children, resolve_manifest_response,
+    IndexChild, ResolvedOciObject, expand_index_children, resolve_manifest_response,
 )
 from ..oci_transport import OciTransport, OciTransportError
 from ..scope_repositories import ScopePersistenceError, repository_is_in_scope, scope_repository_uri
@@ -84,10 +84,14 @@ def _manifest(client: OciTransport, digest: str, limit: int) -> ResolvedOciObjec
     return result
 
 
-def _select(client: OciTransport, root: str, platform: str, limit: int) -> tuple[ResolvedOciObject, str]:
-    obj = _manifest(client, root, limit)
-    if obj.kind == "manifest":
-        return obj, platform
+def _platform_name(os_name: object, arch: object) -> str:
+    if any(not isinstance(part, str) or part == "unknown" or not re.fullmatch(_PART, part)
+           for part in (os_name, arch)):
+        raise FetchError("platform_unresolved")
+    return f"{os_name}/{arch}"
+
+
+def _index_child(obj: ResolvedOciObject, platform: str | None, limit: int) -> IndexChild:
     entries = obj.document["manifests"]
     if len(entries) > HARD_MAX_INDEX_CHILDREN or any(
         not isinstance(e, dict) or not isinstance(e.get("mediaType"), str) or "urls" in e
@@ -95,20 +99,40 @@ def _select(client: OciTransport, root: str, platform: str, limit: int) -> tuple
     ):
         raise FetchError("invalid_index")
     index = expand_index_children(obj.document, include_children=True, max_children=HARD_MAX_INDEX_CHILDREN)
-    if index.problems or any(not c.os or not c.architecture for c in index.children):
+    if index.problems:
         raise FetchError("invalid_index")
-    os_name, arch, *variant = platform.split("/")
-    matches = [c for c in index.children if (c.os, c.architecture) == (os_name, arch)
-               and (not variant or c.variant == variant[0])]
+    proofs = {e["digest"] for e in entries if isinstance(e.get("annotations"), dict)
+              and e["annotations"].get("vnd.docker.reference.type") == "attestation-manifest"}
+    matches = [c for c in index.children if c.digest not in proofs]
+    if platform is None:
+        for candidate in matches:
+            _platform_name(candidate.os, candidate.architecture)
+        if len(matches) > 1:
+            raise FetchError("platform_ambiguous")
+    else:
+        if any(not c.os or not c.architecture for c in matches):
+            raise FetchError("invalid_index")
+        os_name, arch, *variant = platform.split("/")
+        matches = [c for c in matches if (c.os, c.architecture) == (os_name, arch)
+                   and (not variant or c.variant == variant[0])]
     if len(matches) != 1:
         raise FetchError("platform_unresolved")
     child = matches[0]
     if child.size_bytes > limit or (child.variant is not None and not re.fullmatch(_PART, child.variant)):
         raise FetchError("invalid_index")
+    return child
+
+
+def _select(client: OciTransport, root: str, platform: str | None, limit: int) -> tuple[ResolvedOciObject, str | None]:
+    obj = _manifest(client, root, limit)
+    if obj.kind == "manifest":
+        return obj, platform
+    child = _index_child(obj, platform, limit)
     obj = _manifest(client, child.digest, limit)
     if obj.kind != "manifest" or obj.size_bytes != child.size_bytes or obj.media_type != child.media_type:
         raise FetchError("descriptor_mismatch")
-    return obj, "/".join([os_name, arch] + ([child.variant] if child.variant else []))
+    chosen = _platform_name(child.os, child.architecture)
+    return obj, chosen + (f"/{child.variant}" if child.variant else "")
 
 
 def _check(desc: dict, media: tuple[str, ...], limit: int) -> None:
@@ -118,15 +142,19 @@ def _check(desc: dict, media: tuple[str, ...], limit: int) -> None:
         raise FetchError("invalid_descriptor")
 
 
-def _verify_config(client: OciTransport, desc: dict, platform: str,
+def _verify_config(client: OciTransport, desc: dict, platform: str | None,
                    indexed: bool) -> tuple[str, RuntimeConfig]:
     raw = client.get_blob(desc["digest"])
     if len(raw) != desc["size"]:
         raise FetchError("descriptor_mismatch")
     image_config = json.loads(raw.decode("utf-8"))
-    os_name, arch, *variant = platform.split("/")
-    if (not isinstance(image_config, dict)
-            or (image_config.get("os"), image_config.get("architecture")) != (os_name, arch)):
+    if not isinstance(image_config, dict):
+        raise FetchError("platform_mismatch")
+    os_name, arch = image_config.get("os"), image_config.get("architecture")
+    if platform is None:
+        platform = _platform_name(os_name, arch)
+    expected_os, expected_arch, *variant = platform.split("/")
+    if (os_name, arch) != (expected_os, expected_arch):
         raise FetchError("platform_mismatch")
     actual = image_config.get("variant")
     if actual is None and (indexed or not variant):
@@ -139,7 +167,7 @@ def _verify_config(client: OciTransport, desc: dict, platform: str,
     return chosen, parse_runtime_config(image_config)
 
 
-def _download(client: OciTransport, directory: Path, root: str, platform: str,
+def _download(client: OciTransport, directory: Path, root: str, platform: str | None,
               limit: int, layer_limit: int, download_limit: int) -> tuple[
                   str, str, tuple[Layer, ...], RuntimeConfig]:
     obj, chosen = _select(client, root, platform, limit)
@@ -164,13 +192,13 @@ def _download(client: OciTransport, directory: Path, root: str, platform: str,
 
 @contextmanager
 def fetch_image(conn: sqlite3.Connection, doc: ValidatedConfigDocument, resolver: SecretResolver,
-                *, repository_uri: str, root_digest: str, platform: str,
+                *, repository_uri: str, root_digest: str, platform: str | None,
                 max_layer_bytes: int, workspace: Path | None = None,
                 max_download_bytes: int = MAX_DOWNLOAD_BYTES) -> Iterator[Image]:
     """Use only server-owned limits and workspace. Paths expire on context exit."""
     if (not isinstance(root_digest, str) or not _DIGEST.fullmatch(root_digest)
-            or not isinstance(platform, str) or not _PLATFORM.fullmatch(platform)
-            or "unknown" in platform.split("/")
+            or (platform is not None and (not isinstance(platform, str)
+                or not _PLATFORM.fullmatch(platform) or "unknown" in platform.split("/")))
             or type(max_download_bytes) is not int or not 0 < max_download_bytes <= MAX_DOWNLOAD_BYTES
             or type(max_layer_bytes) is not int or not 0 < max_layer_bytes <= MAX_DOWNLOAD_BYTES):
         raise FetchError("invalid_request")

@@ -90,8 +90,9 @@ def _detail_view(
 def _active_operations(
     conn: sqlite3.Connection,
     artifact_id: str,
+    types: tuple[str, ...] = ACTIONS,
 ) -> dict[str, dict[str, str]]:
-    sql = """
+    sql = f"""
         SELECT id, operation_type, status
         FROM (
             SELECT id, operation_type, status,
@@ -101,14 +102,14 @@ def _active_operations(
                    ) AS rn
             FROM operations
             WHERE target_id = ?
-              AND operation_type IN (?, ?, ?, ?)
+              AND operation_type IN ({",".join("?" for _ in types)})
               AND status IN ('queued', 'running')
         )
         WHERE rn = 1
-        LIMIT 4
+        LIMIT {len(types)}
     """
     try:
-        rows = conn.execute(sql, (artifact_id, *ACTIONS)).fetchall()
+        rows = conn.execute(sql, (artifact_id, *types)).fetchall()
     except Exception:
         raise AssessmentError("assessment_unavailable") from None
     active: dict[str, dict[str, str]] = {}
@@ -119,7 +120,7 @@ def _active_operations(
             raise _invalid() from None
         if (
             not _valid_op_id(op_id)
-            or action not in ACTIONS
+            or action not in types
             or status not in ("queued", "running")
         ):
             raise _invalid()
@@ -295,3 +296,19 @@ def project_actions(
         raise
     except Exception:
         raise AssessmentError("assessment_unavailable") from None
+
+
+def application_action(conn: sqlite3.Connection, config: Any, loaded: Any, gap: dict) -> dict:
+    from ..artifact_runtime import analysis_platform
+
+    kind = "analyze-artifact-application"
+    active = _active_operations(conn, loaded.artifact["id"], (kind,)).get(kind)
+    cause = _gate(kind, config, loaded.scope_status == "active", True, "", None)
+    if not cause:
+        cause = _gate(_ATTEST, config, True, True, "", None)
+    platform = analysis_platform(loaded.artifact)
+    if active:
+        cause = "operation_already_running"
+    return {"actionType": kind, "qualified": cause is None, "cause": cause,
+            "suggested": cause is None and gap["status"] == "missing",
+            "platform": platform, "inFlight": active}

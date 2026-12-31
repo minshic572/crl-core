@@ -231,6 +231,18 @@ window.createArtifactsPage = function (pages, deps) {
         html += "</dd>";
       }
 
+      var analysis = art.applicationAnalysis;
+      if (analysis && analysis.coverage) {
+        var coverage = analysis.coverage;
+        html += "<dt>Application Code Analysis</dt><dd>" +
+          badge(coverage.status, coverage.status === "complete" ? "info" : "warning") +
+          " " + escHtml(String(coverage.checked)) + " / " + escHtml(String(coverage.required)) +
+          " files checked · " + escHtml(String(analysis.findingCount)) +
+          (analysis.findingCount === 1 ? " finding" : " findings") +
+          " in checked files<br><small class='obs-note'>Latest CRL observation · " +
+          escHtml(analysis.platform) + "</small></dd>";
+      }
+
       // Accessory observations (unverified metadata).
       if (art.accessories && art.accessories.length) {
         html += "<dt>Accessories</dt><dd>";

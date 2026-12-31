@@ -342,6 +342,25 @@ class FetchTest(unittest.TestCase):
             with self.prepare(workspace, root) as (_, view):
                 self.assertEqual(view.read_bytes("a", 3), b"one")
 
+    def test_auto_platform(self):
+        proof = self.add(MEDIA_TYPE_OCI_MANIFEST, dict(self.manifest, annotations={}))
+        proof["platform"] = dict(os="unknown", architecture="unknown")
+        self.reject(self.index(self.child, proof), "platform_unresolved", platform=None)
+        proof["annotations"] = {"vnd.docker.reference.type": "attestation-manifest"}
+        for root in (self.child["digest"], self.index(proof, self.child)):
+            with self.fetch(root, platform=None) as image:
+                self.assertEqual(image.platform, "linux/arm64")
+                self.assertEqual(image.root_digest, root)
+                self.assertEqual(image.manifest_digest, self.child["digest"])
+        self.assertFalse(any(proof["digest"] in path for path in self.requests))
+        self.reject(self.index(proof), "platform_unresolved", platform=None)
+        other = dict(proof, annotations={}, platform=dict(PLATFORM, architecture="amd64"))
+        self.reject(self.index(self.child, other), "platform_ambiguous", platform=None)
+        bad = self.add(CONFIG, dict(PLATFORM, architecture="unknown"))
+        child = self.add(MEDIA_TYPE_OCI_MANIFEST, dict(self.manifest, config=bad))
+        self.reject(child["digest"], "platform_unresolved", platform=None)
+        self.reject(self.index(dict(child, platform=PLATFORM)), "platform_mismatch", platform=None)
+
     def test_platform_selection(self):
         other = self.add(MEDIA_TYPE_OCI_MANIFEST, dict(self.manifest, annotations={}))
         other["platform"] = dict(PLATFORM, variant="v9")

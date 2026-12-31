@@ -6,6 +6,7 @@ from urllib.parse import parse_qs
 
 from . import database
 from .evidence_types import VULN_PREDICATE
+from .api_evidence import application_card_summaries
 from .api_presentation import (
     _build_crl_observation_attestation,
     _build_origin_response,
@@ -323,6 +324,7 @@ class CatalogEndpoints:
                 # Harbor native vulnerability observations are NOT used — all
                 # vulnerability data must come from signed evidence attestations.
                 art_ids = [r["id"] for r in rows]
+                analysis_map = application_card_summaries(conn, art_ids)
                 vuln_map: dict[str, Any] = {}
                 acc_map: dict[str, list[dict[str, Any]]] = {}
                 origin_map: dict[str, dict[str, Any]] = {}
@@ -542,6 +544,8 @@ class CatalogEndpoints:
             art["registryPresence"] = _registry_presence_from_baseline(
                 last_seen, repo_baseline_map.get(row["repository_uri"]))
             aid = row["id"]
+            if aid in analysis_map:
+                art["applicationAnalysis"] = analysis_map[aid]
             if aid in vuln_map:
                 art["vulnerability"] = vuln_map[aid]
             if aid in acc_map:

@@ -1802,6 +1802,47 @@ def build_crl_observation_entry(
     }
 
 
+def insert_crl_observation_evidence(conn: sqlite3.Connection, ee: dict[str, Any]) -> None:
+    conn.execute(
+        "INSERT INTO evidence_records "
+        "(id, artifact_id, application_id, subject_kind, subject_uri, "
+        "subject_digest_algorithm, subject_digest_hex, predicate_type, "
+        "producer_id, producer_name, producer_version, discovery_method, "
+        "referrer_digest, referrer_media_type, "
+        "envelope_sha256, envelope_size_bytes, envelope_storage_uri, "
+        "statement_sha256, statement_size_bytes, statement_storage_uri, "
+        "statement_media_type, observed_at, last_seen_at, status, "
+        "summary_json, signature_profile, signature_identity, "
+        "crl_tool_name, crl_tool_version, crl_vuln_db_version, "
+        "crl_scan_db_ref, crl_config_digest, crl_started_at, crl_finished_at) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "
+        "ON CONFLICT(artifact_id, predicate_type, producer_id, statement_sha256) "
+        "DO NOTHING",
+        (
+            ee["id"], ee["artifact_id"],
+            ee.get("application_id"),
+            ee["subject_kind"], ee["subject_uri"],
+            ee["subject_digest_algorithm"], ee["subject_digest_hex"],
+            ee["predicate_type"], ee["producer_id"],
+            ee.get("producer_name"), ee.get("producer_version"),
+            ee["discovery_method"],
+            ee.get("referrer_digest"), ee.get("referrer_media_type"),
+            ee["envelope_sha256"], ee["envelope_size_bytes"],
+            ee["envelope_storage_uri"],
+            ee["statement_sha256"], ee["statement_size_bytes"],
+            ee["statement_storage_uri"], ee["statement_media_type"],
+            ee["observed_at"], ee["last_seen_at"],
+            ee.get("status", "discovered_unverified"),
+            ee["summary_json"], ee["signature_profile"],
+            ee.get("signature_identity"),
+            ee.get("crl_tool_name"), ee.get("crl_tool_version"),
+            ee.get("crl_vuln_db_version"), ee.get("crl_scan_db_ref"),
+            ee.get("crl_config_digest"),
+            ee.get("crl_started_at"), ee.get("crl_finished_at"),
+        ),
+    )
+
+
 def upsert_crl_observation_record(
     db_path: str,
     entry: dict[str, Any],

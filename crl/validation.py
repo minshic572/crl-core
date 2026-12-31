@@ -130,6 +130,7 @@ _VALID_OPERATION_TYPES = frozenset(
         # Phase D — CRL Observation Evidence generation.
         "generate-artifact-sbom",
         "scan-artifact-vulnerabilities",
+        "analyze-artifact-application",
         # Phase E — CRL Observation Attestation.
         "attest-crl-observation",
         # Per-evidence verification.

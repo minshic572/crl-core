@@ -235,6 +235,33 @@ class _V2ApiHarness:
 # CE1 — absent operations block means all-off
 # ---------------------------------------------------------------------------
 
+class ApplicationAnalysisEnablementTests(unittest.TestCase):
+    def test_requires_attestation_and_allows_platform_resolution(self):
+        kind = "analyze-artifact-application"
+        with self.assertRaisesRegex(ConfigV2Error, "requires attest-crl-observation"):
+            validate_and_build_config_v2(_raw_doc(_tool_ops(allowed_operation_types=[kind])))
+        raw = _raw_doc(_attest_ops(allowed_operation_types=[kind, "attest-crl-observation"],
+                                   allow_tool_operations=True))
+        harness = _V2ApiHarness(self, raw, CRL_ADMIN_TOKEN=_ADMIN_TOKEN)
+        self.addCleanup(harness.close)
+        with database.open_connection(harness.db_path) as conn:
+            _seed_scope(conn, _URI, _seed_operation(conn))
+            aid = _seed_artifact(conn)
+            conn.commit()
+            path = f"/api/v1/artifacts/{aid}/application-analysis-gap"
+            status, body, _ = harness.request("GET", path)
+            self.assertEqual(status, 200, body)
+            self.assertIsNone(body["action"]["platform"])
+            self.assertTrue(body["action"]["qualified"])
+            conn.execute("UPDATE artifacts SET platform_os='linux', platform_arch='amd64' WHERE id=?", (aid,))
+            conn.commit()
+            self.assertEqual(harness.request("GET", path)[1]["action"]["platform"], "linux/amd64")
+            conn.execute("UPDATE artifacts SET artifact_kind='ociImageIndex' WHERE id=?", (aid,))
+            conn.commit()
+            self.assertIsNone(harness.request("GET", path)[1]["action"]["platform"])
+            self.assertEqual(harness.post_operation(aid, op_type=kind)[0], 201)
+
+
 class CE1DefaultOffTests(unittest.TestCase):
     def test_absent_operations_all_off_and_uncorrelated_with_secrets(self):
         doc = validate_and_build_config_v2(_raw_doc())
@@ -1036,6 +1063,7 @@ class CE18VerifyUpstreamTests(unittest.TestCase):
 # ---------------------------------------------------------------------------
 
 EXPECTED_V2_OPERATION_TYPES = frozenset({
+    "analyze-artifact-application",
     "scan-source", "trusted-build",
     "generate-artifact-sbom",
     "scan-artifact-vulnerabilities",

@@ -40,6 +40,35 @@ class EvidenceSummaryProjectionTests(unittest.TestCase):
             "scannerName": "bad\nvalue",
             "componentTypes": {"a": 1, "b": -1, "c": True},
         })), {"componentTypes": {"a": 1}})
+        self.assertEqual(_build_evidence_summary(json.dumps({
+            "platform": "linux/arm64/v8",
+            "findingCount": 2,
+            "findingsByRule": [
+                {"ruleId": "B110", "count": 2},
+                {"ruleId": "B999", "count": 1},
+                {"ruleId": "bad", "count": 1},
+            ],
+            "findingsBySeverity": {"LOW": 2, "HIGH": 0, "secret": 4},
+            "coverage": {
+                "status": "partial", "required": 3, "selected": 2,
+                "checked": 1, "errors": 1, "skipped": 1,
+                "excluded": {"python_bytecode": 1},
+                "limitations": [{"file": "F2", "reason": "parse_error"}],
+            },
+            "secret": "do-not-expose",
+        })), {
+            "platform": "linux/arm64/v8",
+            "findingCount": 2,
+            "findingsByRule": [{
+                "ruleId": "B110", "count": 2,
+                "description": "Exception is caught and silently ignored with pass.",
+            }],
+            "findingsBySeverity": {"LOW": 2},
+            "coverage": {
+                "status": "partial", "required": 3, "selected": 2,
+                "checked": 1, "errors": 1, "skipped": 1,
+            },
+        })
         too_many = {str(i): i for i in range(33)}
         self.assertEqual(
             _build_evidence_summary(json.dumps({"componentTypes": too_many})),
@@ -72,6 +101,7 @@ function makeCell() {
 detailCells["evidence-detail-ev-vuln"] = makeCell();
 detailCells["evidence-detail-ev-ext-sbom"] = makeCell();
 detailCells["evidence-detail-ev-c-sbom"] = makeCell();
+detailCells["evidence-detail-ev-app"] = makeCell();
 const document = {
   getElementById(id) { return detailCells[id] || null; },
 };
@@ -116,6 +146,36 @@ const responses = {
     evidenceId: "ev-c-old-sbom",
     items: [{name: "WRONG_COMPONENT", version: "0", type: "library"}],
     total: 1, limit: 25, offset: 0,
+  },
+  "/api/v1/evidence/ev-app/application-analysis": {
+    evidenceId: "ev-app",
+    artifactId: "art-b",
+    predicateType:
+      "https://cyberresilience.local/attestations/application-analysis/v1",
+    platform: "linux/arm64/v8",
+    manifestDigest: "sha256:" + "9".repeat(64),
+    selectionPolicy: "python-application-v1",
+    startedAt: "2026-12-28T07:00:00.000000Z",
+    finishedAt: "2026-12-28T07:00:01.000000Z",
+    tool: {name: "bandit", version: "1.9.4"},
+    coverage: {
+      status: "partial",
+      manifestSha256: "8".repeat(64),
+      required: 2, selected: 2, checked: 1, errors: 1, skipped: 0,
+      excluded: {python_bytecode: 1},
+      limitations: [{file: "F2", reason: "parse_error"}],
+    },
+    files: [
+      {file: "F1", status: "checked", sha256: "a".repeat(64),
+       path: "app/main.py"},
+      {file: "F2", status: "error", sha256: "b".repeat(64),
+       path: "app/<b>broken</b>.py"},
+    ],
+    findings: [{
+      ruleId: "B101", severity: "LOW", confidence: "HIGH",
+      file: "F1", startLine: 3, endLine: 3,
+      description: "Use of assert; assert statements are removed in optimized builds.",
+    }],
   },
 };
 const requestedUrls = [];
@@ -233,10 +293,31 @@ const items = [
       schemaVersion: "cybersupplychain/evidence-manifest/v1",
     },
   }),
+  item("art-b", "oci://harbor.example/team/build", digestB, {
+    id: "ev-app",
+    predicateType:
+      "https://cyberresilience.local/attestations/application-analysis/v1",
+    predicateName: "Application Code Analysis",
+    producer: {id: "crl-observation", name: "crl-observation", version: "1.9.4"},
+    crlObservation: {toolName: "bandit", toolVersion: "1.9.4"},
+    summary: {
+      platform: "linux/arm64/v8",
+      findingCount: 1,
+      findingsByRule: [{
+        ruleId: "B101", count: 1,
+        description: "Use of assert; assert statements are removed in optimized builds.",
+      }],
+      findingsBySeverity: {LOW: 1},
+      coverage: {
+        status: "partial", required: 2, selected: 2,
+        checked: 1, errors: 1, skipped: 0,
+      },
+    },
+  }),
 ];
 page.renderEvidence(items);
 const html = list.innerHTML;
-assert.ok(html.includes("2 artifacts · 5 evidence items"));
+assert.ok(html.includes("2 artifacts · 6 evidence items"));
 assert.ok(html.includes("matrix-table evidence-table"));
 assert.ok(html.includes('data-evidence-signature-note="1"'));
 assert.ok(html.includes("CRL raw observations are unsigned"));
@@ -284,8 +365,17 @@ assert.ok(groupB.includes("Build type docker-buildx"));
 assert.ok(groupB.includes("Platform linux/amd64"));
 assert.ok(groupB.includes("3 artifacts"));
 assert.ok(groupB.includes("cybersupplychain/evidence-manifest/v1"));
+assert.ok(groupB.includes("Application Code Analysis"));
+assert.ok(groupB.includes("Partial coverage"));
+assert.ok(groupB.includes("1/2 checked"));
+assert.ok(groupB.includes("1 finding"));
+assert.ok(groupB.includes("1 LOW"));
+assert.ok(groupB.includes("B101 ×1 — Use of assert"));
+assert.ok(groupB.includes("Platform linux/arm64/v8"));
+assert.ok(groupB.includes("Tool: bandit 1.9.4"));
 assert.ok(html.includes('data-evidence-toggle="ev-vuln"'));
 assert.ok(html.includes('data-evidence-toggle="ev-ext-sbom"'));
+assert.ok(html.includes('data-evidence-toggle="ev-app"'));
 assert.ok(!html.includes('data-evidence-toggle="ev-old-vuln"'));
 assert.ok(!html.includes('data-evidence-toggle="ev-slsa"'));
 assert.ok(!html.includes('data-evidence-toggle="ev-manifest"'));
@@ -342,6 +432,30 @@ assert.ok(sbomCell.innerHTML.includes("3.14.5"));
 assert.ok(sbomCell.innerHTML.includes("Apache-2.0, MIT"));
 assert.ok(sbomCell.innerHTML.includes("pkg:pypi/aiohttp@3.14.5"));
 assert.ok(sbomCell.innerHTML.includes("Vendor X"));
+
+const appButton = button(toggleAttrs("ev-app", "application", "art-b"));
+click(appButton);
+assert.equal(requestedUrls[3], "/api/v1/evidence/ev-app/application-analysis");
+const appCell = detailCells["evidence-detail-ev-app"];
+assert.ok(appCell.innerHTML.includes("Coverage: partial"));
+assert.ok(appCell.innerHTML.includes("1/2 checked"));
+assert.ok(appCell.innerHTML.includes("1 finding (1 LOW)"));
+assert.ok(appCell.innerHTML.includes("B101"));
+assert.ok(appCell.innerHTML.includes(
+  "Use of assert; assert statements are removed in optimized builds."));
+assert.ok(appCell.innerHTML.includes("LOW"));
+assert.ok(appCell.innerHTML.includes("HIGH"));
+assert.ok(appCell.innerHTML.includes("F1 — app/main.py"));
+assert.ok(appCell.innerHTML.includes(
+  "F2 — app/&lt;b&gt;broken&lt;/b&gt;.py"));
+assert.ok(!appCell.innerHTML.includes("app/<b>broken</b>.py"));
+assert.ok(appCell.innerHTML.includes("F2:parse_error"));
+assert.ok(appCell.innerHTML.includes("Files (2)"));
+assert.ok(appCell.innerHTML.includes("derived index bound to this evidence"));
+assert.ok(appCell.innerHTML.includes("not from the signed statement"));
+assert.ok(!appCell.innerHTML.includes("app/private.py"));
+click(appButton);
+assert.equal(appCell.hiddenClasses.has("hidden"), true);
 
 page.renderEvidence([item("art-c", "oci://harbor.example/team/c", digestC, {
   id: "ev-c-sbom",

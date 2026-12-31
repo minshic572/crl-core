@@ -10,6 +10,7 @@ from urllib.parse import urlencode
 
 from crl.api import _load_static_files, create_server
 from crl.assessment import actions, facts
+from crl.evidence_types import APPLICATION_ANALYSIS_PREDICATE
 from crl.operations.upstream_verifier import record_upstream_origin
 from crl.shared import stable_id
 from tests.test_w3_batch import project_summary
@@ -253,6 +254,64 @@ class AssessmentHTTPTests(unittest.TestCase):
                 attest = next(a for a in detail["actions"]["items"]
                               if a["actionType"] == "attest-crl-observation")
                 self.assertIs(attest["qualified"], expected)
+
+    def test_application_analysis_gap_read_only_projection(self) -> None:
+        path = f"/api/v1/artifacts/{t.ARTIFACT_ID}/application-analysis-gap"
+        before = t._db_snapshot(self.case.db_path)
+        status, headers, body = self._request("GET", path)
+        self.assertEqual(status, 200, body[:200])
+        self.assertEqual(headers.get("cache-control"), "no-store")
+        payload = json.loads(body)
+        self.assertEqual(payload["artifactId"], t.ARTIFACT_ID)
+        self.assertEqual(payload["repositoryUri"], t.REPOSITORY)
+        self.assertEqual(payload["digest"], t.DIGEST)
+        self.assertRegex(payload["evaluatedAt"], r"^\d{4}-\d{2}-\d{2}T")
+        self.assertIsNone(payload["member"])
+        self.assertEqual(payload["gap"], {
+            "status": "missing",
+            "counts": {
+                "verified": 0, "rejected": 0, "execution_error": 0,
+                "unknown": 0, "not_covered": 0, "unverified": 0,
+            },
+            "nonVerifiedRefs": [],
+            "nonVerifiedTruncated": False,
+        })
+        status, head_headers, head_body = self._request("HEAD", path)
+        self.assertEqual((status, head_body), (200, b""))
+        self.assertEqual(
+            head_headers.get("content-type"), headers.get("content-type"))
+        self.assertEqual(
+            head_headers.get("content-length"),
+            headers.get("content-length"))
+        self.assertEqual(t._db_snapshot(self.case.db_path), before)
+
+        t._seed_evidence(
+            self.case.conn, self.case.store, "evd-app-0001",
+            predicate=APPLICATION_ANALYSIS_PREDICATE,
+            observed_at="2026-12-20T11:30:00+00:00")
+        self.case.conn.commit()
+        after = t._db_snapshot(self.case.db_path)
+        status, _, body = self._request("GET", path)
+        self.assertEqual(status, 200)
+        payload = json.loads(body)
+        self.assertEqual(payload["gap"]["status"], "unverified")
+        self.assertEqual(payload["gap"]["counts"]["unverified"], 1)
+        self.assertEqual(payload["gap"]["nonVerifiedRefs"], ["evd-app-0001"])
+        self.assertEqual(t._db_snapshot(self.case.db_path), after)
+
+        self._expect_error(
+            "/api/v1/artifacts/not-valid/application-analysis-gap",
+            400, "invalid_artifact_id", "Invalid artifact identifier.")
+        self._expect_error(
+            "/api/v1/artifacts/art-" + "0" * 64 + "/application-analysis-gap",
+            404, "artifact_not_found", "Artifact not found.")
+        self.assertEqual(
+            self._request(
+                "POST",
+                f"/api/v1/artifacts/{t.ARTIFACT_ID}/application-analysis-gap",
+            )[0],
+            405,
+        )
 
     def test_http_contract(self) -> None:
         before = t._db_snapshot(self.case.db_path)

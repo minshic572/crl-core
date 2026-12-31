@@ -107,6 +107,17 @@
         "The same idempotency key was reused with a different request.",
       target_not_allowed:
         "The target repository is not in the authoritative scope.",
+      analysis_tool_unavailable: "Bandit is unavailable on the Worker.",
+      analysis_platform_unknown: "Cannot determine the image platform from OCI metadata.",
+      analysis_platform_ambiguous: "Multiple image platforms found. Select a platform-specific artifact.",
+      analysis_platform_mismatch: "The image does not match the selected platform.",
+      analysis_scope_unknown: "CRL could not identify the application code to analyze. Check the image working directory and entrypoint. Bandit did not run.",
+      analysis_not_applicable: "No supported Python files were found in the application code. Bandit did not run.",
+      analysis_no_files_checked: "Application files were found, but none could be checked. Check file readability, size and Python syntax.",
+      analysis_execution_failed: "Application analysis failed. Check the Bandit configuration and Worker resource limits.",
+      analysis_outcome_incomplete: "No report was generated. The analysis result is incomplete.",
+      analysis_fetch_failed: "The Worker could not retrieve the image.",
+      analysis_preparation_failed: "The Worker could not prepare the image for analysis.",
       admin_token_required:
         "An admin token is required. Connect with the admin token bar.",
       admin_token_invalid:
@@ -167,6 +178,7 @@
   var G5_OPERATION_TYPES = [
     "generate-artifact-sbom",
     "scan-artifact-vulnerabilities",
+    "analyze-artifact-application",
     "attest-crl-observation",
     "verify-upstream",
   ];
@@ -174,6 +186,7 @@
   var G5_OPERATION_LABELS = {
     "generate-artifact-sbom": "Generate CRL SBOM observation",
     "scan-artifact-vulnerabilities": "Scan artifact vulnerabilities (CRL observation)",
+    "analyze-artifact-application": "Analyze application code (Bandit)",
     "attest-crl-observation": "Attest CRL observations",
     "verify-upstream": "Verify upstream origin",
   };
@@ -181,6 +194,7 @@
   var G5_GAP_LABELS = {
     crlSbomObservation: "CRL SBOM observation",
     crlVulnerabilityObservation: "CRL vulnerability observation",
+    artifactApplicationAnalysis: "Artifact application code analysis",
     crlObservationAttestation: "CRL observation manifest signature",
     upstreamOriginVerification: "Upstream origin verification",
     vendorOriginVerification: "Vendor origin verification",

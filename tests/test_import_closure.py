@@ -155,7 +155,7 @@ crl.assessment.batch crl.assessment.facts crl.assessment.http
 crl.assessment.pagination crl.assessment.state
 crl.api_artifacts crl.api_catalog crl.api_config crl.api_evidence
 crl.api_operations crl.api_provenance crl.api_queries
-crl.api_management crl.api_presentation crl.api_read_handlers crl.api_validation crl.application_identity crl.artifact_evidence_batch_coordinator
+crl.api_management crl.api_presentation crl.api_read_handlers crl.api_validation crl.application_evidence crl.application_file_index crl.application_identity crl.artifact_evidence_batch_coordinator
 crl.artifact_evidence_batch_planner crl.artifact_runtime crl.config
 crl.config_facade crl.config_v2 crl.configured_oci_targets crl.database
 crl.evidence_discovery
@@ -164,6 +164,11 @@ crl.operation_eligibility crl.operations.queue
 crl.operations.trusted_build_result crl.project_scope
 crl.registry_presence crl.scope_repositories crl.upstream_config
 crl.worker crl.worker_management crl.worker_results crl.worker_runtime crl.worker_terminal
+crl.analysis crl.analysis.analyzability crl.analysis.bandit_binding
+crl.analysis.bandit_executor crl.analysis.bandit_provider crl.analysis.bandit_rules crl.analysis.classify
+crl.analysis.evidence crl.analysis.fetch crl.analysis.identify
+crl.analysis.manifest crl.analysis.result
+crl.analysis.rootfs crl.analysis.runtime crl.analysis.workspace
 """.split())
 
 _C = frozenset("""

@@ -2499,7 +2499,7 @@ class MaterialR2RemediationTests(_MaterialHarness):
         real_members = pev.crl_observation_members
         records: list[dict] = []
 
-        def _spy_members(conn, artifact_id):
+        def _spy_members(conn, artifact_id, *, observation_group):
             query_only = conn.execute("PRAGMA query_only").fetchone()[0]
             busy_timeout = conn.execute("PRAGMA busy_timeout").fetchone()[0]
             write_error = None
@@ -2512,7 +2512,7 @@ class MaterialR2RemediationTests(_MaterialHarness):
                 "busy_timeout": busy_timeout,
                 "write_error": write_error,
             })
-            return real_members(conn, artifact_id)
+            return real_members(conn, artifact_id, observation_group=observation_group)
 
         before_db = self._db_snapshot()
         before_obj = self._object_snapshot()
@@ -2537,14 +2537,14 @@ class MaterialR2RemediationTests(_MaterialHarness):
 
         records2: list[dict] = []
 
-        def _spy_members2(conn, artifact_id):
+        def _spy_members2(conn, artifact_id, *, observation_group):
             query_only = conn.execute("PRAGMA query_only").fetchone()[0]
             busy_timeout = conn.execute("PRAGMA busy_timeout").fetchone()[0]
             records2.append({
                 "query_only": query_only,
                 "busy_timeout": busy_timeout,
             })
-            return real_members(conn, artifact_id)
+            return real_members(conn, artifact_id, observation_group=observation_group)
 
         with mock.patch.object(
                 api, "MATERIAL_TOTAL_DEADLINE_SECONDS", 0.7, create=True), \
@@ -2595,12 +2595,12 @@ class MaterialR2RemediationTests(_MaterialHarness):
         self._external_fixture("ev-r2-long-query", nonce="r2-long")
         real_members = pev.crl_observation_members
 
-        def _long_query(conn, artifact_id):
+        def _long_query(conn, artifact_id, *, observation_group):
             conn.execute(
                 "WITH RECURSIVE cnt(x) AS (VALUES(1) UNION ALL "
                 "SELECT x + 1 FROM cnt WHERE x < 30000000) "
                 "SELECT sum(x) FROM cnt").fetchone()
-            return real_members(conn, artifact_id)
+            return real_members(conn, artifact_id, observation_group=observation_group)
 
         with mock.patch.object(
                 api, "MATERIAL_TOTAL_DEADLINE_SECONDS", 0.2, create=True), \

@@ -59,11 +59,27 @@ const window = {
 const navigator = {clipboard:{writeText(){return Promise.resolve();}}};
 const pending = [];
 const requests = [];
+const applicationGapPattern = /^\/api\/v1\/artifacts\/([^/]+)\/application-analysis-gap$/;
+function applicationGapBody(artifactId) {
+  return {
+    artifactId, repositoryUri: detail.repositoryUri, digest: detail.digest,
+    evaluatedAt: detail.evaluatedAt,
+    gap: {status: "missing", counts: {
+      verified: 0, rejected: 0, execution_error: 0,
+      unknown: 0, not_covered: 0, unverified: 0},
+      nonVerifiedRefs: [], nonVerifiedTruncated: false}
+  };
+}
 function fetch(url, init) {
   const method = (init && init.method) || "GET";
   requests.push({method, url:String(url), headers:(init&&init.headers)||{}, body:init&&init.body});
   if (url === "/api/v1/healthz" || url === "/api/v1/summary") {
     return Promise.resolve(new Response(JSON.stringify({}), {status:200}));
+  }
+  const gapMatch = applicationGapPattern.exec(String(url));
+  if (gapMatch && !window.__CRL_TEST_APP_GAP_PENDING__) {
+    return Promise.resolve(new Response(
+      JSON.stringify(applicationGapBody(gapMatch[1])), {status:200}));
   }
   return new Promise((resolve,reject)=>pending.push({
     method, url:String(url), init, resolve, reject,
@@ -293,6 +309,7 @@ BODY_RENDER = r"""
   for (const [key,label] of [
     ["crlSbomObservation","CRL SBOM observation"],
     ["crlVulnerabilityObservation","CRL vulnerability observation"],
+    ["artifactApplicationAnalysis","Artifact application code analysis"],
     ["crlObservationAttestation","CRL observation manifest signature"],
     ["upstreamOriginVerification","Upstream origin verification"],
     ["vendorOriginVerification","Vendor origin verification"]]) {
