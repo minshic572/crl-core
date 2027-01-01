@@ -6,6 +6,7 @@ import json
 import unittest
 
 from crl import per_evidence_verification as pev
+from crl.evidence_types import SLSA_PREDICATE
 
 try:
     from tests import test_assessment_core
@@ -404,6 +405,42 @@ class AssessmentSourceTests(unittest.TestCase):
         self.core.store = {}
         object_result = self._assess()
         self.assertEqual(object_result["manifest"], binding_result["manifest"])
+
+    def test_provenance_gap_tracks_external_attempts_only(self) -> None:
+        self._full_current()
+        base = self._assess()
+
+        def detail() -> dict:
+            return self._assess(include_provenance=True)
+
+        self.assertEqual(detail()["gaps"]["evidence"]["provenance"]["status"], "missing")
+        eid = "evd-prov-0001"
+        _, envelope = _seed_evidence(
+            self.conn, self.store, eid, predicate=SLSA_PREDICATE,
+            observed_at="2026-12-20T10:00:00+00:00",
+            producer="ci", discovery="oci_referrers")
+        self.assertEqual(detail()["gaps"]["evidence"]["provenance"]["status"], "unverified")
+        op = self._external(eid, status="verified", verified_at="2026-12-20T11:00:00+00:00")
+        result = detail()
+        row = self._item(result, eid)
+        self.assertEqual((row["predicate"], row["source"], row["status"], row["attemptId"]),
+                         ("provenance", "external", "verified", op))
+        self.assertEqual(result["gaps"]["evidence"]["provenance"]["status"], "verified")
+        self.assertEqual(result["evidence"]["verifiedCount"], base["evidence"]["verifiedCount"] + 1)
+        for key in ("members", "observations", "manifest"):
+            self.assertEqual(result[key], base[key])
+        self.assertEqual(self._assess(), base)
+        changed = self._assess(include_provenance=True, basis=None)
+        self.assertNotEqual(self._item(changed, eid)["status"], "verified")
+        other = "evd-prov-0002"
+        _seed_evidence(self.conn, self.store, other, predicate=SLSA_PREDICATE,
+                       observed_at="2026-12-20T10:00:00+00:00",
+                       producer="ci", discovery="oci_referrers")
+        self._external(other, status="rejected", verified_at="2026-12-20T11:00:00+00:00")
+        gap = detail()["gaps"]["evidence"]["provenance"]
+        self.assertEqual((gap["status"], gap["nonVerifiedRefs"]), ("mixed", [other]))
+        self.core._object_path(envelope).unlink()
+        self.assertEqual(self._item(detail(), eid)["status"], "unknown")
 
     def test_external_verified_does_not_promote_members_or_observations(self) -> None:
         _seed_evidence(

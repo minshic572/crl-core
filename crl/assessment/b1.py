@@ -3,6 +3,7 @@ from __future__ import annotations
 import re
 from typing import Any
 
+from .state import PRED_ORDER, PRED_SHORT
 from .facts import (
     AssessmentError, is_artifact_id, is_attempt_id, is_b1_id,
     is_evidence_id, is_hex64, is_source_key, is_timestamp,
@@ -138,11 +139,11 @@ def _counts(value: Any) -> dict[str, int]:
     return result
 
 
-def _evidence_item(item: Any) -> dict[str, Any]:
+def _evidence_item(item: Any, predicates: frozenset[str] = frozenset(PRED_SHORT.values())) -> dict[str, Any]:
     _require(isinstance(item, dict))
     return {
         "evidenceId": _evidence_id(item.get("evidenceId")),
-        "predicate": _enum(item.get("predicate"), frozenset(("sbom", "vuln"))),
+        "predicate": _enum(item.get("predicate"), predicates),
         "status": _enum(item.get("status"), EVIDENCE_STATUS),
         "source": _enum(item.get("source"), EVIDENCE_SOURCE),
         "observedAt": _nullable_timestamp(item.get("observedAt")),
@@ -151,7 +152,7 @@ def _evidence_item(item: Any) -> dict[str, Any]:
     }
 
 
-def _evidence_section(section: Any) -> dict[str, Any]:
+def _evidence_section(section: Any, predicates: frozenset[str]) -> dict[str, Any]:
     _require(isinstance(section, dict))
     counts = _counts(section.get("counts"))
     verified_count = _int_bound(section.get("verifiedCount"), 4096)
@@ -160,7 +161,7 @@ def _evidence_section(section: Any) -> dict[str, Any]:
     full = section.get("items")
     _require(isinstance(full, list) and len(full) == candidate_count)
     _require(sum(counts.values()) == candidate_count)
-    items = [_evidence_item(item) for item in full[:256]]
+    items = [_evidence_item(item, predicates) for item in full[:256]]
     return {
         "items": items,
         "verifiedCount": verified_count,
@@ -255,8 +256,8 @@ def _gaps_section(section: Any) -> dict[str, Any]:
     _require(isinstance(upstream, dict) and isinstance(vendor, dict) and isinstance(manifest, dict))
     return {
         "evidence": {
-            "sbom": _evidence_gap(evidence.get("sbom")),
-            "vuln": _evidence_gap(evidence.get("vuln")),
+            name: _evidence_gap(evidence.get(name)) for name in PRED_ORDER
+            if name != "provenance" or name in evidence
         },
         "upstream": {
             "status": _enum(upstream.get("status"), UPSTREAM_STATUS),
@@ -343,6 +344,7 @@ def serialize(aggregate: Any, evaluated_at: str) -> dict[str, Any]:
     digest = "sha256:" + digest_hex
     _require(bool(_DIGEST_RE.match(digest)))
     _require(is_timestamp(evaluated_at))
+    gaps = _gaps_section(aggregate.get("gaps"))
     scope_status = _enum(aggregate.get("scopeStatus"), SCOPE_STATUS)
     result = {
         "artifactId": artifact_id,
@@ -350,11 +352,11 @@ def serialize(aggregate: Any, evaluated_at: str) -> dict[str, Any]:
         "digest": digest,
         "evaluatedAt": evaluated_at,
         "scope": {"status": scope_status},
-        "evidence": _evidence_section(aggregate.get("evidence")),
+        "evidence": _evidence_section(aggregate.get("evidence"), frozenset(gaps["evidence"])),
         "manifest": _manifest_section(aggregate.get("manifest")),
         "members": _members_section(aggregate.get("members")),
         "observations": _observations_section(aggregate.get("observations")),
-        "gaps": _gaps_section(aggregate.get("gaps")),
+        "gaps": gaps,
         "origins": _origins_section(aggregate.get("origins")),
         "legacy": _legacy_section(aggregate.get("legacy")),
         "actions": {},

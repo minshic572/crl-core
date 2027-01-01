@@ -10,6 +10,7 @@ from ..object_store import ObjectStore
 from . import _request_basis, actions, aggregate, b1, facts, state
 from .batch import QueryError, summaries
 from .facts import AssessmentError
+from .material import MaterialIndex, add_material_issues, material_index
 from .pagination import Pager
 
 _BATCH_PATH = "/api/v1/artifact-assessment-summaries"
@@ -17,6 +18,8 @@ _DETAIL_PREFIX = "/api/v1/artifacts/"
 _DETAIL_SUFFIX = "/assessment"
 _APPLICATION_GAP_SUFFIX = "/application-analysis-gap"
 _PAGER = Pager()
+_VERSION_HEADER = "X-Assessment-Version"
+_B3 = "b3-artifact-assessment-v1"
 
 
 def _utc_now() -> datetime:
@@ -71,7 +74,8 @@ def _load_detail(
     artifact_id: str,
     basis: Any,
     evaluated_at: str,
-) -> dict[str, Any]:
+    *, include_provenance: bool = False,
+) -> tuple[dict[str, Any], MaterialIndex]:
     basis_tuple = _request_basis(basis)
     try:
         upstream_configured = bool(getattr(config, "trusted_upstreams", ()))
@@ -100,12 +104,12 @@ def _load_detail(
                 loaded.selector_matches = bool(options)
             except Exception:
                 raise AssessmentError("assessment_unavailable") from None
-        evaluated = state.evaluate(loaded)
+        evaluated = state.evaluate(loaded, include_provenance=include_provenance)
         raw = aggregate.aggregate(loaded, evaluated)
         raw["evaluatedAt"] = evaluated_at
         detail = b1.serialize(raw, evaluated_at)
         raw["actions"] = actions.project_actions(conn, detail, config)
-        return raw
+        return raw, material_index(conn, loaded, "base") if include_provenance else {}
 
 
 def _handle_batch(
@@ -157,14 +161,17 @@ def _load_application_gap(
             raise AssessmentError("artifact_not_found")
         evaluated = state.evaluate(loaded, observation_group="application")
         gap = aggregate.application_evidence_gap(evaluated)
+        member = next((aggregate.evidence_item(item) for item in evaluated["evidence"]
+                       if item["isMember"] and item["predicate"] == "application"), None)
+        if member:
+            add_material_issues([member], material_index(conn, loaded, "application"), store)
         return {
             "artifactId": artifact_id,
             "repositoryUri": loaded.artifact["repository_uri"],
             "digest": f"sha256:{loaded.artifact['digest_hex']}",
             "evaluatedAt": evaluated_at,
             "gap": gap,
-            "member": next((aggregate.evidence_item(item) for item in evaluated["evidence"]
-                            if item["isMember"] and item["predicate"] == "application"), None),
+            "member": member,
             "action": actions.application_action(conn, config, loaded, gap),
         }
 
@@ -200,24 +207,37 @@ def _handle_detail(
     now = _utc_now()
     evaluated_at = _utc_timestamp(now)
     config = handler.config
+    versions = handler.headers.get_all(_VERSION_HEADER, [])
+    if versions and versions != [_B3]:
+        raise QueryError("invalid_assessment_request")
+
+    store = ObjectStore(handler.objects_dir)
+    materials: MaterialIndex = {}
 
     def load() -> dict[str, Any]:
-        store = ObjectStore(handler.objects_dir)
-        return _load_detail(
+        nonlocal materials
+        raw, materials = _load_detail(
             config,
             db_path,
             store,
             artifact_id,
             basis,
             evaluated_at,
+            include_provenance=bool(versions),
         )
+        return raw
 
-    return _PAGER.page(
+    detail, headers = _PAGER.page(
         artifact_id,
         pairs,
         load,
         now_ms=_datetime_ms(now),
     )
+    headers["Vary"] = _VERSION_HEADER
+    if versions:
+        add_material_issues(detail["evidence"]["items"], materials, store)
+        headers[_VERSION_HEADER] = _B3
+    return detail, headers
 
 
 def dispatch(handler: Any, method: str, path: str, basis: Any) -> bool:

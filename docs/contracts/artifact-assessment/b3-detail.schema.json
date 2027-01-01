@@ -1,0 +1,190 @@
+{
+  "$defs": {
+    "evidence": {
+      "additionalProperties": false,
+      "properties": {
+        "candidateCount": {
+          "$ref": "detail.schema.json#/$defs/evidence/properties/candidateCount"
+        },
+        "counts": {
+          "$ref": "detail.schema.json#/$defs/statusCounts"
+        },
+        "items": {
+          "items": {
+            "$ref": "#/$defs/evidenceItem"
+          },
+          "maxItems": 100,
+          "type": "array"
+        },
+        "latestObservedAt": {
+          "$ref": "detail.schema.json#/$defs/evidence/properties/latestObservedAt"
+        },
+        "latestVerifiedObservedAt": {
+          "$ref": "detail.schema.json#/$defs/evidence/properties/latestVerifiedObservedAt"
+        },
+        "truncated": {
+          "$ref": "detail.schema.json#/$defs/evidence/properties/truncated"
+        },
+        "verifiedCount": {
+          "$ref": "detail.schema.json#/$defs/evidence/properties/verifiedCount"
+        }
+      },
+      "required": [
+        "items",
+        "verifiedCount",
+        "candidateCount",
+        "counts",
+        "latestObservedAt",
+        "latestVerifiedObservedAt",
+        "truncated"
+      ],
+      "type": "object"
+    },
+    "evidenceItem": {
+      "type": "object",
+      "properties": {
+        "materialIssue": {
+          "enum": ["manifest_object_missing", "manifest_member_not_current", "evidence_object_missing"]
+        },
+        "evidenceId": {
+          "$ref": "detail.schema.json#/$defs/evidenceId"
+        },
+        "predicate": {
+          "enum": [
+            "sbom",
+            "vuln",
+            "provenance"
+          ]
+        },
+        "status": {
+          "$ref": "detail.schema.json#/$defs/sixStatus"
+        },
+        "source": {
+          "$ref": "detail.schema.json#/$defs/evidenceSource"
+        },
+        "observedAt": {
+          "$ref": "detail.schema.json#/$defs/nullableTimestamp"
+        },
+        "verifiedAt": {
+          "$ref": "detail.schema.json#/$defs/nullableTimestamp"
+        },
+        "attemptId": {
+          "$ref": "detail.schema.json#/$defs/attemptId"
+        }
+      },
+      "required": [
+        "evidenceId",
+        "predicate",
+        "status",
+        "source",
+        "observedAt",
+        "verifiedAt",
+        "attemptId"
+      ],
+      "additionalProperties": false
+    },
+    "gaps": {
+      "type": "object",
+      "properties": {
+        "evidence": {
+          "type": "object",
+          "properties": {
+            "sbom": {
+              "$ref": "detail.schema.json#/$defs/evidenceGap"
+            },
+            "vuln": {
+              "$ref": "detail.schema.json#/$defs/evidenceGap"
+            },
+            "provenance": {
+              "$ref": "detail.schema.json#/$defs/evidenceGap"
+            }
+          },
+          "required": [
+            "sbom",
+            "vuln",
+            "provenance"
+          ],
+          "additionalProperties": false
+        },
+        "upstream": {
+          "$ref": "detail.schema.json#/$defs/upstreamGap"
+        },
+        "vendor": {
+          "$ref": "detail.schema.json#/$defs/vendorGap"
+        },
+        "manifest": {
+          "$ref": "detail.schema.json#/$defs/manifestGap"
+        }
+      },
+      "required": [
+        "evidence",
+        "upstream",
+        "vendor",
+        "manifest"
+      ],
+      "additionalProperties": false
+    }
+  },
+  "$id": "https://contracts.example.invalid/artifact-assessment/b3-detail.schema.json",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "B3 detail with external SLSA Provenance. Inherits B2 actions and pagination.",
+  "properties": {
+    "actions": {
+      "$ref": "b2-final-detail.schema.json#/properties/actions"
+    },
+    "artifactId": {
+      "$ref": "b2-final-detail.schema.json#/properties/artifactId"
+    },
+    "digest": {
+      "$ref": "b2-final-detail.schema.json#/properties/digest"
+    },
+    "evaluatedAt": {
+      "$ref": "b2-final-detail.schema.json#/properties/evaluatedAt"
+    },
+    "evidence": {
+      "$ref": "#/$defs/evidence"
+    },
+    "gaps": {
+      "$ref": "#/$defs/gaps"
+    },
+    "legacy": {
+      "$ref": "b2-final-detail.schema.json#/properties/legacy"
+    },
+    "manifest": {
+      "$ref": "b2-final-detail.schema.json#/properties/manifest"
+    },
+    "members": {
+      "$ref": "b2-final-detail.schema.json#/properties/members"
+    },
+    "observations": {
+      "$ref": "b2-final-detail.schema.json#/properties/observations"
+    },
+    "origins": {
+      "$ref": "b2-final-detail.schema.json#/properties/origins"
+    },
+    "repositoryUri": {
+      "$ref": "b2-final-detail.schema.json#/properties/repositoryUri"
+    },
+    "scope": {
+      "$ref": "b2-final-detail.schema.json#/properties/scope"
+    }
+  },
+  "required": [
+    "artifactId",
+    "repositoryUri",
+    "digest",
+    "evaluatedAt",
+    "scope",
+    "evidence",
+    "manifest",
+    "members",
+    "observations",
+    "gaps",
+    "origins",
+    "legacy",
+    "actions"
+  ],
+  "title": "ArtifactAssessment B3 single-artifact detail",
+  "type": "object"
+}

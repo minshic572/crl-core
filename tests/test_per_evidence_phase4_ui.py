@@ -164,6 +164,9 @@ async function exerciseActions() {
   await reply(take("unavailable material"), {available:false, reasonCode:"manifest_object_missing"});
   const notice = panel("per-evidence").innerHTML;
   assert.ok(notice.includes("pev-notice"));
+  assert.ok(notice.includes("Attest CRL observations"));
+  delegated("artifact-evidence-per-evidence", "click", pevTarget("evidence", 0));
+  await flushMany();
   assert.ok(notice.includes("Material unavailable: The signed manifest object is missing. (manifest_object_missing)"));
   assert.equal(pending.length, 0);
   assert.ok(!panel("per-evidence").innerHTML.includes("Retry original request"));

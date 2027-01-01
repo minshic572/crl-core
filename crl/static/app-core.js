@@ -192,6 +192,7 @@
   };
 
   var G5_GAP_LABELS = {
+    slsaProvenance: "SLSA Provenance",
     crlSbomObservation: "CRL SBOM observation",
     crlVulnerabilityObservation: "CRL vulnerability observation",
     artifactApplicationAnalysis: "Artifact application code analysis",

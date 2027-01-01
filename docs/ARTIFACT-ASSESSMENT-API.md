@@ -111,3 +111,40 @@ Artifacts 列表 `GET /api/v1/artifacts` 对有可读摘要的制品附加 `appl
 - 四动作闭集、旧 `verify-artifact` 不出现、`legacy` 不改变当前计数；
 - 同版本封闭 schema 正反例及新版本兼容扩展保留旧版本断言的回归；
 - 不将 gaps/actions/legacy 解释为 Policy/部署授权。
+
+## 7. B3 单制品详情扩展
+
+补全页在 `GET /api/v1/artifacts/{artifactId}/assessment` 的每一页请求中发送
+`X-Assessment-Version: b3-artifact-assessment-v1`。成功时响应回显版本，并按该头区分缓存。
+缺省仍返回 B2。未知或重复版本返回 400。切换版本须从第一页读取，跨版本续页返回 409。
+[B3 详情 schema](contracts/artifact-assessment/b3-detail.schema.json) 继承 B2 的动作、分页上限和错误语义。
+
+- `evidence.items[].predicate` 增加 `provenance`（SLSA Provenance v1）。按 SBOM、漏洞、Provenance 排序，各类内按证据 ID 排序。总数、分状态计数、最近观测时间及缺口都基于完整集合。
+- `gaps.evidence.provenance` 必返。无记录为 `missing`。可读但未验证为 `unverified`。按当前外部逐证据验证依据计算，依据失效或对象不可用时不能沿用旧的 verified。沿用已有冲突规则，已验证和被拒绝并存为 `mixed`，已验证和未验证并存仍为 `verified`，保留未验证计数与引用。
+- 验签结果与发现状态、主源码识别、下游策略分开。Provenance 不加入 CRL 观测、签名成员或 L3 条件。批量摘要仍按 B2 计数，不能拿它与 B3 详情总数直接比较。
+
+单条有效验签时，`gaps.evidence.provenance` 示例为
+
+```json
+{
+  "status": "verified",
+  "counts": {"verified": 1, "unverified": 0, "rejected": 0, "execution_error": 0, "unknown": 0, "not_covered": 0},
+  "nonVerifiedRefs": [],
+  "nonVerifiedTruncated": false
+}
+```
+
+### 验证材料提示
+
+B3 当前页的 `evidence.items[]` 和应用分析缺口接口的非空 `member` 可带
+`materialIssue`。补全页据此禁用该行的 Verify、Re-verify 或 Retry，保留评估结果和时间。
+
+| 值 | 含义与下一步 |
+| --- | --- |
+| `manifest_object_missing` | 当前分组没有对应签名记录或对象。基础组先补齐缺少的观测，再执行 Attest CRL observations。应用分析组等待自动签名，失败后重新运行 Analyze application code (Bandit)。 |
+| `manifest_member_not_current` | 该记录已不属于当前签名集合，选择同类型的最新观测。 |
+| `evidence_object_missing` | 外部证据的签名包缺失，确认上游已发布后执行 Sync evidence。 |
+
+提示使用与验证材料接口相同的成员选择、集合摘要及最新签名记录规则。基础组与应用组互不代替。
+对象是否存在按请求时检查，提示不参与游标指纹、缺口计数或信任判断。字段缺省只表示预检未发现上述阻断。
+无需先验证 Manifest。点击后仍由验证材料接口检查内容、绑定和执行条件，Worker 执行实际验签。

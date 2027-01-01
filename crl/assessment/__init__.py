@@ -42,6 +42,7 @@ def assess(
     upstream_configured: bool = False,
     selector_matches: bool = False,
     vendor_configured: bool = False,
+    include_provenance: bool = False,
 ) -> dict[str, Any]:
     try:
         if not isinstance(artifact_id, str) or not facts.is_artifact_id(artifact_id):
@@ -53,6 +54,7 @@ def assess(
         _request_scalar(upstream_configured, bool)
         _request_scalar(selector_matches, bool)
         _request_scalar(vendor_configured, bool)
+        _request_scalar(include_provenance, bool)
         clean_basis = _request_basis(basis)
         loaded = facts.load_facts(
             db_path,
@@ -65,7 +67,7 @@ def assess(
         )
         if loaded.artifact is None:
             raise AssessmentError("artifact_not_found")
-        evaluated = state.evaluate(loaded)
+        evaluated = state.evaluate(loaded, include_provenance=include_provenance)
         aggregated = aggregate.aggregate(loaded, evaluated)
         return b1.serialize(aggregated, evaluated_at)
     except AssessmentError as exc:

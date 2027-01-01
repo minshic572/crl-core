@@ -10,7 +10,7 @@ from urllib.parse import urlencode
 
 from crl.api import _load_static_files, create_server
 from crl.assessment import actions, facts
-from crl.evidence_types import APPLICATION_ANALYSIS_PREDICATE
+from crl.evidence_types import APPLICATION_ANALYSIS_PREDICATE, SLSA_PREDICATE
 from crl.operations.upstream_verifier import record_upstream_origin
 from crl.shared import stable_id
 from tests.test_w3_batch import project_summary
@@ -68,10 +68,10 @@ class AssessmentHTTPTests(unittest.TestCase):
             self.thread.join(timeout=2)
         self.server.server_close()
 
-    def _request(self, method: str, path: str):
+    def _request(self, method: str, path: str, headers=None):
         conn = http.client.HTTPConnection(self.host, self.port, timeout=10)
         try:
-            conn.request(method, path)
+            conn.request(method, path, headers=headers or {})
             resp = conn.getresponse()
             body = resp.read()
             headers = {k.lower(): v for k, v in resp.getheaders()}
@@ -106,6 +106,95 @@ class AssessmentHTTPTests(unittest.TestCase):
                 replacement = "A" if token[i] != "A" else "B"
                 return token[:i] + replacement + token[i + 1:]
         raise AssertionError("cursor has no mutable character")
+
+    def test_material_presence_is_group_and_evidence_specific(self) -> None:
+        path = f"/api/v1/artifacts/{t.ARTIFACT_ID}/assessment"
+        headers = {"X-Assessment-Version": "b3-artifact-assessment-v1"}
+
+        def rows():
+            status, _, body = self._request("GET", path, headers)
+            self.assertEqual(status, 200)
+            return json.loads(body)["evidence"]["items"]
+
+        first = rows()
+        self.assertNotIn("materialIssue", first[0])
+        external = next(item for item in first if item["evidenceId"].startswith("ev-"))
+        envelope = self.case.conn.execute(
+            "SELECT envelope_sha256 FROM evidence_records WHERE id = ?",
+            (external["evidenceId"],)).fetchone()[0]
+        self.case._object_path(envelope).unlink()
+        issues = {item["evidenceId"]: item.get("materialIssue") for item in rows()}
+        self.assertEqual(issues[external["evidenceId"]], "evidence_object_missing")
+        self.assertIsNone(issues["evd-sbom-0001"])
+        signature = self.case.conn.execute(
+            "SELECT signature_object_sha256 FROM signed_manifest_objects "
+            "ORDER BY created_at DESC, id DESC LIMIT 1").fetchone()[0]
+        self.case._object_path(signature).unlink()
+        self.assertEqual(rows()[0]["materialIssue"], "manifest_object_missing")
+        self.assertNotIn("materialIssue", self._request("GET", path)[2].decode())
+
+    def test_application_signature_does_not_cover_changed_base_set(self) -> None:
+        conn, store = self.case.conn, self.case.store
+        at = "2026-12-21T10:00:00+00:00"
+        sha, _ = t._seed_evidence(
+            conn, store, "evd-app-0002", predicate=APPLICATION_ANALYSIS_PREDICATE,
+            observed_at=at)
+        raw, manifest, digest = t._bundle([t._member(sha, APPLICATION_ANALYSIS_PREDICATE)])
+        t._insert_signed_object(
+            conn, store, raw, manifest_sha=manifest, set_digest=digest,
+            created_by_operation="att-sbom-0001", created_at=at)
+        t._seed_evidence(conn, store, "evd-sbom-0002", predicate=t.CDX, observed_at=at)
+        conn.commit()
+        prefix = f"/api/v1/artifacts/{t.ARTIFACT_ID}/"
+        status, _, body = self._request("GET", prefix + "application-analysis-gap")
+        self.assertEqual(status, 200)
+        member = json.loads(body)["member"]
+        self.assertEqual(member["status"], "unverified")
+        self.assertNotIn("materialIssue", member)
+        status, _, body = self._request("GET", prefix + "assessment", {
+            "X-Assessment-Version": "b3-artifact-assessment-v1"})
+        self.assertEqual(status, 200)
+        issues = {item["evidenceId"]: item.get("materialIssue")
+                  for item in json.loads(body)["evidence"]["items"]}
+        self.assertEqual(issues["evd-sbom-0002"], "manifest_object_missing")
+        self.assertEqual(issues["evd-sbom-0001"], "manifest_member_not_current")
+
+    def test_provenance_detail_version(self) -> None:
+        path = f"/api/v1/artifacts/{t.ARTIFACT_ID}/assessment"
+        version = "b3-artifact-assessment-v1"
+        _, _, old = self._request("GET", path)
+        status, headers, body = self._request("GET", path, {"X-Assessment-Version": version})
+        self.assertEqual(status, 200)
+        self.assertEqual(headers["x-assessment-version"], version)
+        self.assertIn("X-Assessment-Version", headers["vary"])
+        detail = json.loads(body)
+        self.assertEqual(detail["gaps"]["evidence"].pop("provenance")["status"], "missing")
+        original = json.loads(old)
+        detail.pop("evaluatedAt")
+        original.pop("evaluatedAt")
+        self.assertEqual(detail, original)
+        cursor_path = path + "?" + urlencode({"evidenceCursor": headers[NEXT_CURSOR]})
+        self.assertEqual(json.loads(self._request("GET", cursor_path)[2])["error"]["code"],
+                         "context_mismatch")
+        eid = stable_id("ev", "provenance")
+        t._seed_evidence(self.case.conn, self.case.store, eid, predicate=SLSA_PREDICATE,
+                         producer="ci", discovery="oci_referrers",
+                         observed_at="2026-12-20T13:00:00+00:00")
+        self.case.conn.commit()
+        page = path + "?evidenceLimit=100"
+        ids = []
+        while page:
+            status, headers, body = self._request("GET", page, {"X-Assessment-Version": version})
+            self.assertEqual(status, 200)
+            detail = json.loads(body)
+            self.assertEqual(detail["gaps"]["evidence"]["provenance"]["status"], "unverified")
+            self.assertEqual(detail["evidence"]["candidateCount"], 263)
+            self.assertEqual(detail['actions'], original['actions'])
+            ids.extend(row["evidenceId"] for row in detail["evidence"]["items"])
+            cursor = headers.get(NEXT_CURSOR)
+            page = cursor and path + "?" + urlencode({"evidenceCursor": cursor})
+        self.assertEqual((len(ids), ids.count(eid), ids[-1]), (263, 1, eid))
+        self.assertEqual(self._request("GET", path, {"X-Assessment-Version": "bad"})[0], 400)
 
     def test_detail_uses_one_read_transaction(self) -> None:
         path = f"/api/v1/artifacts/{t.ARTIFACT_ID}/assessment"
@@ -297,6 +386,7 @@ class AssessmentHTTPTests(unittest.TestCase):
         self.assertEqual(payload["gap"]["status"], "unverified")
         self.assertEqual(payload["gap"]["counts"]["unverified"], 1)
         self.assertEqual(payload["gap"]["nonVerifiedRefs"], ["evd-app-0001"])
+        self.assertEqual(payload["member"]["materialIssue"], "manifest_object_missing")
         self.assertEqual(t._db_snapshot(self.case.db_path), after)
 
         self._expect_error(

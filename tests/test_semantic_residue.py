@@ -47,7 +47,7 @@ crl.adapters.oci_v2_factory crl.adapters.registry
 crl.adapters.repository_inventory crl.adapters.v2_capability_matrix crl.api
 crl.assessment crl.assessment.actions crl.assessment.aggregate crl.assessment.b1
 crl.assessment.batch crl.assessment.facts crl.assessment.http
-crl.assessment.pagination crl.assessment.state
+crl.assessment.material crl.assessment.pagination crl.assessment.state
 crl.api_artifacts crl.api_catalog crl.api_config crl.api_evidence
 crl.api_operations crl.api_provenance crl.api_queries crl.source_trace crl.source_resolver
 crl.analysis crl.analysis.analyzability crl.analysis.bandit_binding

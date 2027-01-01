@@ -8,14 +8,16 @@ from dataclasses import replace
 from typing import Any
 
 from ..evidence_types import (
-    APPLICATION_OBSERVATION_PREDICATES, BASE_OBSERVATION_PREDICATES, observation_group_for_target,
+    APPLICATION_OBSERVATION_PREDICATES, BASE_OBSERVATION_PREDICATES,
+    SLSA_PREDICATE, observation_group_for_target,
 )
 from .facts import AssessmentError, Facts, ObjectReader, is_hex64, is_timestamp
 
 SBOM_PRED, VULN_PRED = BASE_OBSERVATION_PREDICATES
 PRED_SHORT = {SBOM_PRED: "sbom", VULN_PRED: "vuln"}
 APPLICATION_SHORT = {p: "application" for p in APPLICATION_OBSERVATION_PREDICATES}
-PRED_ORDER = {"sbom": 0, "vuln": 1}
+DETAIL_PREDICATES = {**PRED_SHORT, SLSA_PREDICATE: "provenance"}
+PRED_ORDER = {name: index for index, name in enumerate(DETAIL_PREDICATES.values())}
 EXTERNAL_KIND = "external-bundle"
 MANIFEST_KIND = "crl-observation-manifest"
 MANIFEST_PREDICATE = "https://cyberresilience.local/attestations/crl-observation-manifest/v1"
@@ -1162,7 +1164,8 @@ def _member_outcome(
     }
 
 
-def evaluate(facts: Facts, *, observation_group: str = "base") -> dict[str, Any]:
+def evaluate(facts: Facts, *, observation_group: str = "base",
+             include_provenance: bool = False) -> dict[str, Any]:
     if observation_group == "base":
         predicates = PRED_SHORT
     elif observation_group == "application":
@@ -1332,9 +1335,10 @@ def evaluate(facts: Facts, *, observation_group: str = "base") -> dict[str, Any]
             "observedAt": raw_observed,
             "attemptId": attempt_id,
         })
+    evidence_types = DETAIL_PREDICATES if include_provenance and observation_group == "base" else predicates
     deduped_evidence: dict[tuple[Any, ...], dict[str, Any]] = {}
     for row in evidence_rows:
-        if row.get("predicate_type") not in predicates:
+        if row.get("predicate_type") not in evidence_types:
             continue
         identity = _evidence_identity(row)
         old = deduped_evidence.get(identity)
@@ -1357,7 +1361,7 @@ def evaluate(facts: Facts, *, observation_group: str = "base") -> dict[str, Any]
         observed = effective_time(row)
         evidence_internal.append({
             "evidenceId": row.get("id"),
-            "predicate": predicates[row["predicate_type"]],
+            "predicate": evidence_types[row["predicate_type"]],
             "status": merged["status"],
             "source": merged["source"],
             "observedAt": observed,
@@ -1410,6 +1414,7 @@ def evaluate(facts: Facts, *, observation_group: str = "base") -> dict[str, Any]
         "currentSet": current_set,
         "members": member_items,
         "evidence": evidence_internal,
+        "evidencePredicates": tuple(evidence_types.values()),
         "observations": {
             "items": observation_items,
             "complete": observations_complete,

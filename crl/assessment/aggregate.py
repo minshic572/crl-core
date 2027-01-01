@@ -366,11 +366,9 @@ def aggregate(facts: Facts, state: dict[str, Any]) -> dict[str, Any]:
     verified_count = evidence_counts["verified"]
     candidate_count = len(evidence_full)
     evidence_items = [evidence_item(item) for item in evidence_full]
-    sbom_items = [item for item in evidence_full if item.get("predicate") == "sbom"]
-    vuln_items = [item for item in evidence_full if item.get("predicate") == "vuln"]
     evidence_gaps = {
-        "sbom": _evidence_gap(sbom_items),
-        "vuln": _evidence_gap(vuln_items),
+        name: _evidence_gap([item for item in evidence_full if item["predicate"] == name])
+        for name in state["evidencePredicates"]
     }
     manifest = state["manifest"]
     member_items = state["members"]

@@ -155,6 +155,19 @@ function provPage(d, items=[], extra={}) {
     quality:{partial:false, invalidCandidateCount:0, unavailableCandidateCount:0, warnings:[]}
   }, extra);
 }
+function addProvenance(d, id, status="unverified") {
+  const verified = status === "verified";
+  const observedAt = slsaItem(d,id).observedAt;
+  const item = {evidenceId:id,predicate:"provenance",status,observedAt,
+    source:verified?"external":null,verifiedAt:verified?observedAt:null,attemptId:verified?"attempt":null};
+  d.evidence.items.push(item);
+  d.evidence.candidateCount++;
+  d.evidence.counts[status]++;
+  if (verified) d.evidence.verifiedCount++;
+  const counts = {verified:0,rejected:0,execution_error:0,unknown:0,not_covered:0,unverified:0};
+  counts[status]++;
+  d.gaps.evidence.provenance = {status,counts,nonVerifiedRefs:verified?[]:[id],nonVerifiedTruncated:false};
+}
 function slsaItem(d, id="ev-slsa-1", status="discovered_unverified") {
   return {
     evidenceId:id, predicateType:"https://slsa.dev/provenance/v1",
@@ -289,6 +302,8 @@ BODY_RENDER = r"""
   const b2 = openPanel();
   assert.equal(b2.method, "GET");
   assert.equal(b2.url, "/api/v1/artifacts/"+detail.artifactId+"/assessment");
+  assert.equal(b2.headers["X-Assessment-Version"],"b3-artifact-assessment-v1");
+  addProvenance(detail,"ev-slsa-render");
   await respond(b2, detail);
   const prov = take("provenance");
   assert.equal(prov.method, "GET");
@@ -306,6 +321,7 @@ BODY_RENDER = r"""
   assert.ok(identity.includes("active"));
   assert.equal(panel("scope").innerHTML, "");
   const gaps = panel("gaps").innerHTML;
+  assert.ok(gaps.includes("SLSA Provenance"));
   for (const [key,label] of [
     ["crlSbomObservation","CRL SBOM observation"],
     ["crlVulnerabilityObservation","CRL vulnerability observation"],
@@ -332,10 +348,23 @@ BODY_RENDER = r"""
   for (const item of detail.evidence.items) {
     assert.ok(pev.split(item.evidenceId).length-1 >= 2, "evidence row "+item.evidenceId);
   }
+  const rows = pev.split('data-pev-row="evidence"').slice(1);
+  for (const [index, row] of rows.entries()) {
+    const item = detail.evidence.items[index];
+    const type = {sbom:"SBOM",vuln:"Vulnerability report",provenance:"SLSA Provenance"}[item.predicate];
+    assert.ok(row.includes("Evidence "+(index+1)+" · "+type));
+    const labels = Array.from(row.matchAll(/<dt>([^<]+)<\/dt>/g), m=>m[1]);
+    assert.deepEqual(labels.slice(0,6),["Evidence source","Evidence type","Verification status",
+      "Observed at","Verified at","Evidence ID"]);
+    assert.ok(row.includes('data-pev-action-target="'+item.evidenceId+'"'));
+    assert.ok(row.includes('data-pev-status="'+item.status+'"'));
+    const action = item.status === "verified" ? "reverify" : "verify";
+    assert.ok(row.includes('data-pev-action-label="'+action+'"'));
+  }
   assert.ok(pev.includes("ev-slsa-render"));
   assert.ok(pev.includes("https://slsa.dev/provenance/v1"));
   assert.ok(pev.includes("vendor-slsa"));
-  assert.ok(pev.includes("discovered_unverified"));
+  assert.ok(!pev.includes("discovered_unverified"));
   assert.ok(pev.includes(slsa.observedAt));
   assert.ok(pev.includes(">Verify<"));
   assert.ok(!pev.includes("Advanced details"));
@@ -567,6 +596,7 @@ BODY_SLSA_MATERIAL = r"""
   data.evidence.verifiedCount = 1;
   data.evidence.candidateCount = 2;
   data.members.items[0].status = "verified";
+  addProvenance(data,"ev-slsa-1");
   const slsa = slsaItem(data, "ev-slsa-1", "discovered_unverified");
   async function open() {
     const b2 = openPanel();
@@ -605,10 +635,15 @@ BODY_SLSA_MATERIAL = r"""
   await respond(opGet, opDetail({id:opId, type:"verify-evidence", status:"succeeded", targetUri:data.repositoryUri, targetDigest:material.target.digest}));
   const reload = take("assessment reload");
   assert.equal(reload.url, "/api/v1/artifacts/"+detail.artifactId+"/assessment");
-  await respond(reload, data);
+  const verified = structuredClone(data);
+  verified.evidence.items.pop();
+  verified.evidence.candidateCount--; verified.evidence.counts.unverified--;
+  addProvenance(verified,"ev-slsa-1","verified");
+  await respond(reload, verified);
   await respond(take("provenance reload"), provPage(data, [slsa]));
   assert.equal(pending.length, 0);
-  assert.ok(panel("per-evidence").innerHTML.includes("discovered_unverified"));
+  assert.ok(!panel("per-evidence").innerHTML.includes("discovered_unverified"));
+  assert.ok(panel("per-evidence").innerHTML.split("ev-slsa-1").pop().includes("Re-verify"));
   assert.ok(panel("per-evidence").innerHTML.includes("Re-verify"));
   assert.ok(!requests.some(r=>r.url === "/api/v1/artifacts/"+detail.artifactId));
   assert.ok(!requests.some(r=>r.url.includes("/operation-eligibility")));
@@ -627,7 +662,7 @@ BODY_SLSA_MATERIAL = r"""
   assert.ok(pev.includes("not in the authoritative scope"));
   assert.ok(!pev.includes("RAW_SECRET_MESSAGE"));
   assert.ok(!pev.includes("/internal/path"));
-  assert.ok(pev.includes("discovered_unverified"));
+  assert.ok(!pev.includes("discovered_unverified"));
 })().catch(e=>{console.error(e);process.exitCode=1;});
 """
 
@@ -650,6 +685,11 @@ BODY_MATERIAL = r"""
   assert.ok(pev.includes("pev-notice"));
   assert.ok(pev.includes("Material unavailable: The signed manifest object is missing. (manifest_object_missing)"));
   assert.equal(requests.filter(r=>r.method==="POST").length, 0);
+  triggerDelegated("artifact-evidence-per-evidence", "click", evidenceTarget);
+  await flush();
+  assert.equal(pending.length, 0, "missing signature blocks a second attempt");
+  await respond(openPanel(), data);
+  await respond(take("provenance"), provPage(data, []));
   triggerDelegated("artifact-evidence-per-evidence", "click", evidenceTarget);
   await flush();
   await respond(take("material unknown"), {available:false, reasonCode:"UNKNOWN_CANARY_MARKER"});
@@ -906,6 +946,7 @@ BODY_FAILURE = r"""
   assert.equal(requests.filter(r=>r.method!=="GET").length, 0);
   // partial provenance shows stable notice and valid rows
   const b2c = openPanel();
+  addProvenance(detail,"ev-slsa-partial");
   await respond(b2c, detail);
   const partial = provPage(detail, [slsaItem(detail, "ev-slsa-partial")], {quality:{partial:true,invalidCandidateCount:1,unavailableCandidateCount:0,warnings:["provenance_candidate_invalid"]}});
   await respond(take("prov partial"), partial);
@@ -1036,6 +1077,8 @@ BODY_VERIFY_POLL_STATUS = r"""
   await respond(take("failed provenance"), provPage(rejected, []));
   assert.equal(pending.length, 0);
   assert.match(panel("per-evidence").innerHTML, /data-pev-field="evidence\.items\[0\]\.status">.*?rejected/s);
+  assert.ok(panel("per-evidence").innerHTML.split('data-pev-row="evidence"')[1]
+    .includes('data-pev-action-label="retry"'));
   assert.equal(requests.filter(r=>r.method==="POST").length, 1);
   // invalid POST self link: no poll GET and no refresh; stable unknown only
   const secondData = structuredClone(detail);
@@ -1316,11 +1359,137 @@ class UiReuseBaselineTests(unittest.TestCase):
 })().catch(e=>{console.error(e);process.exitCode=1;});
 """)
 
+    def test_missing_material_blocks_only_affected_rows(self) -> None:
+        run_ui(NODE_HARNESS + r"""
+(async function(){
+  await flush();
+  ui.setAdminTokenSession("fixture-token",false);
+  const data = structuredClone(detail);
+  addProvenance(data,"ev-slsa-missing","verified");
+  data.observations.complete = false;
+  data.observations.items[1].status = "missing";
+  data.evidence.items[1].source = "external";
+  data.evidence.items[0].materialIssue = "manifest_object_missing";
+  data.evidence.items[2].materialIssue = "evidence_object_missing";
+  await respond(openPanel(),data);
+  await respond(take("provenance"),provPage(data,[]));
+  const panelEl = panel("per-evidence");
+  const rows = panelEl.innerHTML.split('data-pev-row="evidence"').slice(1);
+  assert.ok(rows[0].includes("Scan artifact vulnerabilities (CRL observation), then Attest CRL observations"));
+  assert.ok(rows[1].includes('aria-disabled="false"'));
+  assert.ok(rows[2].includes("Sync evidence"));
+  for (const i of [0,2]) {
+    assert.ok(rows[i].includes('aria-disabled="true"'));
+    const button = {getAttribute:n=>n==="data-pev-action"?"evidence:"+i:null,parentNode:panelEl};
+    triggerDelegated("artifact-evidence-per-evidence","click",button);
+    await flush();
+    assert.equal(pending.length,0);
+  }
+  data.actions.items[2].cause = "signing_disabled";
+  data.actions.items[2].qualified = false;
+  await respond(openPanel(), data);
+  await respond(take("provenance"), provPage(data, []));
+  assert.ok(panelEl.innerHTML.includes("Ask an administrator to enable signing"));
+  data.evidence.items[0].materialIssue = "manifest_member_not_current";
+  await respond(openPanel(), data);
+  await respond(take("provenance"), provPage(data, []));
+  assert.ok(panelEl.innerHTML.includes("Select the latest observation"));
+})().catch(e=>{console.error(e);process.exitCode=1;});
+""")
+
     def test_old_panel_render_b2_and_provenance_slsa(self) -> None:
         run_ui(NODE_HARNESS + BODY_RENDER)
 
     def test_actions_no_confirm_upstream_prefill_and_poll_identity(self) -> None:
         run_ui(NODE_HARNESS + BODY_ACTIONS_UPSTREAM)
+
+    def test_background_attestation_refreshes_current_panel_only(self) -> None:
+        run_ui(NODE_HARNESS + r"""
+(async function(){
+  await flush();
+  ui.setAdminTokenSession("fixture-token", false);
+  const timers = new Map();
+  let seq = 0;
+  ctx.setTimeout = (fn, delay) => { timers.set(++seq, fn); return seq; };
+  ctx.clearTimeout = id => timers.delete(id);
+  const id = "op-" + "a".repeat(64), type = "attest-crl-observation";
+  const button = 'data-evidence-op="' + type + '"';
+  const active = structuredClone(detail), ready = structuredClone(detail);
+  Object.assign(active.actions.items[2], {qualified:false, suggested:false,
+    cause:"operation_already_active", inFlight:{id,status:"running"}});
+  Object.assign(ready.actions.items[2], {qualified:true, suggested:true,
+    cause:"evidence_missing", inFlight:null});
+  async function openActive() {
+    await respond(openPanel(), active);
+    await respond(take("provenance"), provPage(active));
+    assert.ok(panel("operations").innerHTML.includes(id));
+    assert.ok(!panel("operations").innerHTML.includes(button));
+    const poll = take("automatic signing status");
+    assert.equal(poll.url, "/api/v1/operations/"+id);
+    return poll;
+  }
+  function tick() {
+    assert.equal(timers.size, 1);
+    const [key,fn] = timers.entries().next().value;
+    timers.delete(key);
+    fn();
+  }
+  for (const status of ["succeeded","failed"]) {
+    const poll = await openActive();
+    const historySize = historyCalls.length;
+    await respond(poll, opDetail({id,type,status:"running"}));
+    tick();
+    await respond(take(), opDetail({id,type,status}));
+    const reload = take("post-signing assessment");
+    assert.equal(reload.url, "/api/v1/artifacts/"+detail.artifactId+"/assessment");
+    await respond(reload, ready);
+    await respond(take("updated provenance"), provPage(ready));
+    assert.ok(panel("operations").innerHTML.includes(button));
+    assert.ok(!panel("operations").innerHTML.includes(id));
+    if (status === "failed") assert.ok(panel("status").innerHTML.includes("Failed"));
+    assert.equal(historyCalls.length, historySize);
+    assert.equal(timers.size, 0);
+    assert.equal(pending.length, 0);
+  }
+  const late = await openActive();
+  ui.backToArtifactsList();
+  await respond(late, opDetail({id,type,status:"succeeded"}));
+  assert.equal(pending.length, 0);
+  await respond(await openActive(), opDetail({id,type,status:"queued"}));
+  ui.backToArtifactsList();
+  assert.equal(timers.size, 0);
+  await respond(await openActive(), opDetail({id,type:"verify-evidence",status:"succeeded"}));
+  assert.equal(pending.length, 0);
+  assert.ok(panel("operations").innerHTML.includes("unknown"));
+  let req = await openActive();
+  for (let i=0; i<60; i++) {
+    await respond(req, opDetail({id,type,status:"running"}));
+    tick();
+    if (i<59) req = take("next poll");
+  }
+  assert.equal(pending.length, 0);
+  assert.equal(timers.size, 0);
+  assert.ok(panel("operations").innerHTML.includes("unknown"));
+  assertNoPost();
+
+  await respond(openPanel(), ready);
+  await respond(take("provenance"), provPage(ready));
+  const analyze = "analyze-artifact-application";
+  ui.submitEvidenceCompletionOperation(analyze);
+  await flush();
+  const post = take("analysis");
+  assert.equal(post.method, "POST");
+  await respond(post, opResponse({id:"op-"+"b".repeat(64),type:analyze,status:"succeeded"}));
+  await respond(take("after analysis"), active);
+  await respond(take("provenance"), provPage(active));
+  await respond(take("automatic signing"), opDetail({id,type,status:"succeeded"}));
+  await respond(take("after signing"), ready);
+  await respond(take("provenance"), provPage(ready));
+  assert.ok(panel("operations").innerHTML.includes(button));
+  assert.equal(requests.filter(r=>r.method==="POST").length, 1);
+  assert.equal(pending.length, 0);
+})().catch(e=>{console.error(e);process.exitCode=1;});
+""")
 
     def test_actions_mapping_active_and_not_eligible(self) -> None:
         run_ui(NODE_HARNESS + BODY_ACTIONS_MAPPING)

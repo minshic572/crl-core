@@ -13,6 +13,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Any, Callable
 
 from . import b1
+from .state import PRED_ORDER
 from .batch import QueryError
 from .facts import (
     AssessmentError,
@@ -47,7 +48,6 @@ _CAUSES = frozenset((
     "evidence_missing",
     "up_to_date",
 ))
-_PREDICATE_RANK = {"sbom": 0, "vuln": 1}
 _ACTION_TYPES = (
     "generate-artifact-sbom",
     "scan-artifact-vulnerabilities",
@@ -287,7 +287,7 @@ def _normalize_item(item: Any) -> dict[str, Any]:
     source = item.get("source")
     if not is_evidence_id(evidence_id):
         raise QueryError("invalid_assessment_projection")
-    if not isinstance(predicate, str) or predicate not in ("sbom", "vuln"):
+    if not isinstance(predicate, str) or predicate not in PRED_ORDER:
         raise QueryError("invalid_assessment_projection")
     if not isinstance(status, str) or status not in b1.EVIDENCE_STATUS:
         raise QueryError("invalid_assessment_projection")
@@ -320,7 +320,7 @@ def _full_facts(raw: dict[str, Any]) -> list[dict[str, Any]]:
     if type(candidate) is not int or candidate != len(full):
         raise QueryError("invalid_assessment_projection")
     facts = [_normalize_item(item) for item in full]
-    facts.sort(key=lambda item: (_PREDICATE_RANK[item["predicate"]], item["evidenceId"]))
+    facts.sort(key=lambda item: (PRED_ORDER[item["predicate"]], item["evidenceId"]))
     return facts
 
 
@@ -412,6 +412,8 @@ def _normalize_snapshot(
         raise QueryError("invalid_assessment_projection")
     facts = _full_facts(raw)
     detail = _b1_detail(raw, raw.get("evaluatedAt"))
+    if any(item["predicate"] not in detail["gaps"]["evidence"] for item in facts):
+        raise QueryError("invalid_assessment_projection")
     if detail["artifactId"] != artifact_id:
         raise QueryError("invalid_assessment_projection")
     detail["actions"] = _normalize_actions(raw)

@@ -38,11 +38,11 @@ window.createCompletionPage = function (pages, deps) {
   var pevConfirmations = [];
   var pevNotice = null;
   var pevActivePoll = null;
-  var PEV_SUPPORTED_EXTERNAL_PREDICATES = [
-    "https://cyclonedx.org/bom",
-    "https://cosign.sigstore.dev/attestation/vuln/v1",
-    "https://slsa.dev/provenance/v1",
-  ];
+  const PEV_TYPES = new Map([
+    ["sbom", {label: "SBOM", uri: "https://cyclonedx.org/bom"}],
+    ["vuln", {label: "Vulnerability report", uri: "https://cosign.sigstore.dev/attestation/vuln/v1"}],
+    ["provenance", {label: G5_GAP_LABELS.slsaProvenance, uri: "https://slsa.dev/provenance/v1"}],
+  ]);
   var PEV_EXECUTABLE_STATUSES = {
     unverified: true,
     rejected: true,
@@ -240,7 +240,7 @@ window.createCompletionPage = function (pages, deps) {
   function assessmentRequest(artifactId, cursor) {
     var url = "/api/v1/artifacts/" + encodeURIComponent(String(artifactId)) + "/assessment";
     if (cursor) url += "?evidenceCursor=" + encodeURIComponent(cursor);
-    return fetch(url, {headers: {"Accept": "application/json"}, cache: "no-store", redirect: "error"})
+    return fetch(url, {headers: {"Accept": "application/json", "X-Assessment-Version": "b3-artifact-assessment-v1"}, cache: "no-store", redirect: "error"})
       .then(function (res) {
         if (!res.ok) {
           return res.json().then(function (body) {
@@ -256,6 +256,12 @@ window.createCompletionPage = function (pages, deps) {
         var next = res.headers.get("X-Assessment-Evidence-Next-Cursor");
         return res.json().then(function (data) { return {data: data, cursor: next}; });
       });
+  }
+  function setAssessmentState(state) {
+    if (assessmentReadState && assessmentReadState.signingPoll) {
+      assessmentReadState.signingPoll.stop();
+    }
+    assessmentReadState = state;
   }
   function assessmentCurrent(state) {
     return assessmentReadState === state &&
@@ -279,6 +285,7 @@ window.createCompletionPage = function (pages, deps) {
   }
   function assessmentFail(state, invalid, message) {
     if (!assessmentCurrent(state)) return;
+    if (state.signingPoll) state.signingPoll.stop();
     state.loading = false; state.error = true; state.finished = false;
     state.cursor = null; state.items = []; state.snapshot = null;
     state.stableKey = null; state.seen = Object.create(null);
@@ -338,6 +345,7 @@ window.createCompletionPage = function (pages, deps) {
       startAssessmentProvenance(state);
       startAssessmentCompat(state);
       startApplicationGap(state);
+      followPendingAttestation(state);
     } else {
       renderAssessmentEvidence(state);
     }
@@ -373,15 +381,16 @@ window.createCompletionPage = function (pages, deps) {
       compat: null, clearSubmitOnApply: !!seed.clearSubmitOnApply
     };
   }
-  function startAssessmentReloadInPlace(oldState, clearSubmit) {
+  function startAssessmentReloadInPlace(oldState, clearSubmit, completedSigningId) {
     if (!assessmentReadState || assessmentReadState !== oldState) return;
     var nextState = newAssessmentState(oldState.artifactId, oldState.gen, {
       slsaItems: oldState.slsaItems,
       provenanceNotice: oldState.provenanceNotice,
       clearSubmitOnApply: clearSubmit
     });
+    nextState.completedSigningId = completedSigningId;
     oldState.provenanceGeneration += 1;
-    assessmentReadState = nextState;
+    setAssessmentState(nextState);
     assessmentLoadPage(nextState, null, true);
   }
   function parseProvenancePage(data, state, expectedOffset) {
@@ -401,7 +410,7 @@ window.createCompletionPage = function (pages, deps) {
     for (var i = 0; i < data.items.length; i++) {
       var raw = data.items[i];
       if (!assessmentObj(raw) || typeof raw.predicateType !== "string") return null;
-      if (raw.predicateType !== "https://slsa.dev/provenance/v1") continue;
+      if (raw.predicateType !== PEV_TYPES.get("provenance").uri) continue;
       if (typeof raw.evidenceId !== "string" || !raw.evidenceId ||
           !assessmentObj(raw.producer) || typeof raw.producer.id !== "string" || !raw.producer.id ||
           typeof raw.evidenceStatus !== "string" || !raw.evidenceStatus ||
@@ -631,6 +640,9 @@ window.createCompletionPage = function (pages, deps) {
     var html = "<dl>";
     html += entry("crlSbomObservation", G5_GAP_LABELS.crlSbomObservation, gaps.evidence.sbom);
     html += entry("crlVulnerabilityObservation", G5_GAP_LABELS.crlVulnerabilityObservation, gaps.evidence.vuln);
+    if (gaps.evidence.provenance) {
+      html += entry("slsaProvenance", G5_GAP_LABELS.slsaProvenance, gaps.evidence.provenance);
+    }
     html += applicationGapEntry();
     html += entry("crlObservationAttestation", G5_GAP_LABELS.crlObservationAttestation, gaps.manifest);
     html += entry("upstreamOriginVerification", G5_GAP_LABELS.upstreamOriginVerification, gaps.upstream);
@@ -892,7 +904,9 @@ window.createCompletionPage = function (pages, deps) {
         }
         rowHtml += "</dd>";
       }
-      if (op.activeOperation) {
+      if (op.activeOperation && op.activeOperation.id === state.unknownSigningId) {
+        rowHtml += "<dt>Operation status</dt><dd>unknown — reopen the panel to refresh.</dd>";
+      } else if (op.activeOperation) {
         rowHtml += "<dt>Active operation</dt><dd>";
         rowHtml += badge(operationStatusLabel(op.activeOperation.status) || "Active",
                          operationStatusBadgeClass(op.activeOperation.status));
@@ -1009,37 +1023,63 @@ window.createCompletionPage = function (pages, deps) {
   }
   function assessmentEvidenceRows(state) {
     var rows = [], seen = Object.create(null);
+    var members = new Set(state.snapshot.members.items.map(function (x) { return x.evidenceId; }));
+    var metadata = new Map((state.slsaItems || []).map(function (x) { return [x.evidenceId, x]; }));
     (state.items || []).forEach(function (item) {
       if (!item || typeof item.evidenceId !== "string" || seen[item.evidenceId]) return;
       seen[item.evidenceId] = true;
-      rows.push({source: "b2", item: item, evidenceId: item.evidenceId});
-    });
-    (state.slsaItems || []).forEach(function (item) {
-      if (!item || typeof item.evidenceId !== "string" || seen[item.evidenceId]) return;
-      seen[item.evidenceId] = true;
-      rows.push({source: "slsa", item: item, evidenceId: item.evidenceId});
+      var source = item.predicate === "provenance" ? "external" :
+        item.source || (members.has(item.evidenceId) ? "member" : null);
+      rows.push({source: "b2", item: item, evidenceSource: source,
+        provenance: item.predicate === "provenance" && metadata.get(item.evidenceId)});
     });
     var member = state.applicationGap && state.applicationGap.member;
     if (assessmentObj(member) && member.predicate === "application" &&
         typeof member.evidenceId === "string" && member.evidenceId && !seen[member.evidenceId]) {
-      rows.push({source: "application", item: member, evidenceId: member.evidenceId});
+      rows.push({source: "application", item: member, evidenceSource: "member"});
     }
     return rows;
   }
-  function pevEvaluateAction(box, index, item, state, rowInfo) {
-    var isSlsa = rowInfo && rowInfo.source === "slsa";
-    var status = isSlsa ? (item && item.evidenceStatus) : (item && item.status);
-    var label = isSlsa ? {kind: "verify", text: "Verify"} : pevActionLabelForStatus(status);
+  function pevMaterialGuidance(issue, item, snapshot) {
+    if (issue === "manifest_member_not_current") {
+      return "This observation is no longer current. Select the latest observation.";
+    }
+    if (issue === "evidence_object_missing") {
+      return "External signature bundle missing. Run Sync evidence after the publisher supplies the signed evidence.";
+    }
+    if (issue !== "manifest_object_missing") return "";
+    var attest = snapshot.actions.items.find(function (a) { return a.actionType === "attest-crl-observation"; });
+    if (attest && attest.cause === "signing_disabled") {
+      return "Signature missing. Ask an administrator to enable signing before retrying.";
+    }
+    if (item.predicate === "application") {
+      return "Application signature missing. Wait for automatic signing. If it failed, run " +
+        G5_OPERATION_LABELS[applicationActionType] + " again.";
+    }
+    if (attest && attest.inFlight) return "Signing in progress. Wait for completion.";
+    var observations = snapshot.observations;
+    var steps = observations && Array.isArray(observations.items) ? observations.items
+      .filter(function (o) { return o.status !== "available"; })
+      .map(function (o) { return G5_OPERATION_LABELS[o.predicate === "sbom" ?
+        "generate-artifact-sbom" : "scan-artifact-vulnerabilities"]; }) : [];
+    steps.push(G5_OPERATION_LABELS["attest-crl-observation"]);
+    return "Current observation signature missing. Run " + steps.join(", then ") + ".";
+  }
+  function pevEvaluateAction(item, state) {
+    var status = item && item.status;
+    var label = pevActionLabelForStatus(status);
     var evidenceId = item ? item.evidenceId : null;
     if (typeof evidenceId !== "string" || evidenceId.length === 0) {
-      return {omit: false, hasControl: false, evidenceId: null,
+      return {hasControl: false, evidenceId: null,
         labelKind: label.kind, buttonText: label.text,
         disabled: true, reason: "evidence not linked"};
     }
     function disabled(reason) {
-      return {omit: false, hasControl: true, evidenceId: evidenceId,
+      return {hasControl: true, evidenceId: evidenceId,
         labelKind: label.kind, buttonText: label.text, disabled: true, reason: reason};
     }
+    var guidance = pevMaterialGuidance(item.materialIssue, item, state.snapshot);
+    if (guidance) return disabled(guidance);
     var lock = pevPageLockReason();
     if (lock) return disabled(lock);
     if (!adminTokenHas()) return disabled("Admin Token required");
@@ -1047,21 +1087,16 @@ window.createCompletionPage = function (pages, deps) {
     if (!assessmentObj(scope) || scope.status !== "active") {
       return disabled("repository not in scope");
     }
-    if (isSlsa) {
-      if (typeof status !== "string" || !status) return disabled("status unavailable");
-    } else {
-      if (status === null || status === undefined) return disabled("status unavailable");
-      if (status === "missing") return disabled("status missing");
-      if (status !== "verified" && !pevOwnTrue(PEV_EXECUTABLE_STATUSES, status)) {
-        return disabled("unrecognized status");
-      }
+    if (status === null || status === undefined) return disabled("status unavailable");
+    if (status === "missing") return disabled("status missing");
+    if (status !== "verified" && !pevOwnTrue(PEV_EXECUTABLE_STATUSES, status)) {
+      return disabled("unrecognized status");
     }
-    return {omit: false, hasControl: true, evidenceId: evidenceId,
+    return {hasControl: true, evidenceId: evidenceId,
       labelKind: label.kind, buttonText: label.text, disabled: false, reason: null};
   }
-  function pevActionBlockHtml(box, index, item, state, rowInfo) {
-    var evaluation = pevEvaluateAction(box, index, item, state, rowInfo);
-    if (evaluation.omit) return "";
+  function pevActionBlockHtml(box, index, item, state) {
+    var evaluation = pevEvaluateAction(item, state);
     var html = '<div class="pev-action" data-pev-action-box="' +
       escHtml(box) + '" data-pev-action-index="' + index + '">';
     if (evaluation.hasControl) {
@@ -1466,14 +1501,12 @@ window.createCompletionPage = function (pages, deps) {
     }
     return null;
   }
-  function pevExpectedPredicateForRow(box, item, rowInfo) {
-    if (rowInfo && rowInfo.source === "slsa") return "https://slsa.dev/provenance/v1";
-    var predicate = item && item.predicate;
-    if (rowInfo && rowInfo.source === "application") return PEV_MANIFEST_PREDICATE;
-    if (predicate === "sbom") return PEV_CRL_MEMBER_PREDICATES[0];
-    if (predicate === "vuln") return PEV_CRL_MEMBER_PREDICATES[1];
-    if (typeof predicate === "string" && PEV_SUPPORTED_EXTERNAL_PREDICATES.indexOf(predicate) !== -1) {
-      return predicate;
+  function pevExpectedPredicateForRow(item, rowInfo) {
+    if (rowInfo.source === "application") return PEV_MANIFEST_PREDICATE;
+    var type = PEV_TYPES.get(item.predicate);
+    if (type) return type.uri;
+    for (const known of PEV_TYPES.values()) {
+      if (known.uri === item.predicate) return known.uri;
     }
     return null;
   }
@@ -1484,10 +1517,10 @@ window.createCompletionPage = function (pages, deps) {
     var lookup = pevLookupRow(box, index);
     if (!lookup) return;
     var item = lookup.item, rowInfo = lookup.rowInfo;
-    var evaluation = pevEvaluateAction(box, index, item, state, rowInfo);
-    if (evaluation.omit || !evaluation.hasControl || evaluation.disabled) return;
+    var evaluation = pevEvaluateAction(item, state);
+    if (!evaluation.hasControl || evaluation.disabled) return;
     var snap = state.snapshot;
-    var expectedPredicate = pevExpectedPredicateForRow(box, item, rowInfo);
+    var expectedPredicate = pevExpectedPredicateForRow(item, rowInfo);
     if (!expectedPredicate || typeof item.evidenceId !== "string" || !item.evidenceId) {
       pevNotice = {kind: "stale", message: "material incompatible/stale"};
       refreshPevActionState();
@@ -1503,7 +1536,7 @@ window.createCompletionPage = function (pages, deps) {
       artifactDigest: snap.digest,
       evidenceId: item.evidenceId,
       expectedPredicate: expectedPredicate,
-      isSlsa: rowInfo.source === "slsa",
+      isSlsa: item.predicate === "provenance",
       isApplication: rowInfo.source === "application",
       box: box,
       index: index,
@@ -1545,6 +1578,9 @@ window.createCompletionPage = function (pages, deps) {
         return;
       }
       if (material.available === false) {
+        if (assessmentReadState === state && pevMaterialGuidance(material.reasonCode, item, snap)) {
+          item.materialIssue = material.reasonCode;
+        }
         pevFinishMaterialFailure(record, {
           kind: "unavailable",
           message: pevMaterialUnavailableText(material.reasonCode),
@@ -1557,7 +1593,7 @@ window.createCompletionPage = function (pages, deps) {
       }
       var currentLookup = pevLookupRow(record.box, record.index);
       var currentPredicate = currentLookup
-        ? pevExpectedPredicateForRow(record.box, currentLookup.item, currentLookup.rowInfo)
+        ? pevExpectedPredicateForRow(currentLookup.item, currentLookup.rowInfo)
         : null;
       if (!currentLookup ||
           currentLookup.item.evidenceId !== record.evidenceId ||
@@ -1742,6 +1778,27 @@ window.createCompletionPage = function (pages, deps) {
       }),
     };
   }
+  function pevEvidenceRowHtml(row, index, state) {
+    var item = row.item;
+    var known = PEV_TYPES.get(item.predicate);
+    var type = row.source === "application" ? G5_GAP_LABELS.artifactApplicationAnalysis :
+      known ? known.label : item.predicate;
+    var path = "evidence.items[" + index + "].";
+    var html = '<details class="pev-row" open data-pev-row="evidence" ' +
+      'data-pev-row-index="' + index + '" data-evidence-kind="' + row.source +
+      '"><summary>Evidence ' + (index + 1) + " · " + escHtml(type) + "</summary><dl>";
+    html += pevField("Evidence source", path + "source", pevEvidenceSourceHtml(row.evidenceSource));
+    html += pevField("Evidence type", path + "predicate", pevText(type));
+    html += pevField("Verification status", path + "status", pevStatusHtml(item.status));
+    html += pevField("Observed at", path + "observedAt", pevText(item.observedAt));
+    html += pevField("Verified at", path + "verifiedAt", pevText(item.verifiedAt));
+    html += pevField("Evidence ID", path + "evidenceId", pevText(item.evidenceId));
+    if (row.provenance) {
+      html += pevField("Predicate URI", path + "predicateType", pevText(row.provenance.predicateType));
+      html += pevField("Producer ID", path + "producer.id", pevText(row.provenance.producer.id));
+    }
+    return html + "</dl></details>" + pevActionBlockHtml("evidence", index, item, state);
+  }
   function renderPerEvidenceVerification(state) {
     if (!artifactEvidencePerEvidence) return;
     if (!state || !state.snapshot) return;
@@ -1762,50 +1819,17 @@ window.createCompletionPage = function (pages, deps) {
     html += "<h5>Evidence</h5>";
     if (state.provenanceNotice === "partial") {
       html += '<p class="obs-note" data-provenance-notice="partial">' +
-        "Some SLSA provenance candidates are unreadable or invalid; valid SLSA rows are shown.</p>";
+        "Some SLSA provenance details are unreadable or invalid.</p>";
     } else if (state.provenanceNotice === "error") {
       html += '<p class="obs-note" data-provenance-notice="error">' +
-        "SLSA provenance could not be loaded.</p>";
+        "Additional SLSA provenance details could not be loaded.</p>";
     }
     if (rows.length === 0) {
       html += '<p class="pev-empty" data-pev-empty="evidence">Empty set: evidence.items is empty (candidateCount: ' +
         pevText(d.evidence.candidateCount) + ").</p>";
     } else {
       rows.forEach(function (row, index) {
-        var item = row.item;
-        html += '<details class="pev-row" open data-pev-row="evidence" ' +
-          'data-pev-row-index="' + index + '" data-evidence-kind="' +
-          row.source + '"><summary>Evidence ' +
-          (index + 1) + "</summary><dl>";
-        if (row.source === "slsa") {
-          html += pevField("evidenceId", "evidence.items[" + index + "].evidenceId",
-            pevText(item.evidenceId));
-          html += pevField("Evidence source", "evidence.items[" + index + "].source",
-            pevEvidenceSourceHtml("external"));
-          html += pevField("predicateType", "evidence.items[" + index + "].predicateType",
-            pevText(item.predicateType));
-          html += pevField("producer.id", "evidence.items[" + index + "].producer.id",
-            pevText(item.producer && item.producer.id));
-          html += pevField("evidenceStatus", "evidence.items[" + index + "].evidenceStatus",
-            pevStatusHtml(item.evidenceStatus));
-          html += pevField("observedAt", "evidence.items[" + index + "].observedAt",
-            pevText(item.observedAt));
-        } else {
-          html += pevField("status", "evidence.items[" + index + "].status",
-            pevStatusHtml(item.status));
-          html += pevField("Evidence source", "evidence.items[" + index + "].source",
-            pevEvidenceSourceHtml(item.source));
-          html += pevField("predicate", "evidence.items[" + index + "].predicate",
-            pevText(item.predicate));
-          html += pevField("observedAt", "evidence.items[" + index + "].observedAt",
-            pevText(item.observedAt));
-          html += pevField("verifiedAt", "evidence.items[" + index + "].verifiedAt",
-            pevText(item.verifiedAt));
-          html += pevField("evidenceId", "evidence.items[" + index + "].evidenceId",
-            pevText(item.evidenceId));
-        }
-        html += "</dl></details>";
-        html += pevActionBlockHtml("evidence", index, item, state, {source: row.source});
+        html += pevEvidenceRowHtml(row, index, state);
       });
     }
     if (state.loading) {
@@ -1839,7 +1863,7 @@ window.createCompletionPage = function (pages, deps) {
   }
   function openAssessment(artifactId, gen) {
     var state = newAssessmentState(artifactId, gen, null);
-    assessmentReadState = state;
+    setAssessmentState(state);
     assessmentLoadPage(state, null, true);
   }
   function renderAssessmentDetails(state) {
@@ -1914,7 +1938,34 @@ window.createCompletionPage = function (pages, deps) {
       artifactEvidenceStatus.innerHTML = renderOperationStatusUnknown(op);
     }
   }
-  function startEvidenceOperationPolling(operation, statusEl, handlers) {
+  function followPendingAttestation(state) {
+    var action = state.snapshot.actions.items.find(function (item) {
+      return item.actionType === "attest-crl-observation";
+    });
+    var flight = action && action.inFlight;
+    if (!flight || (flight.status !== "queued" && flight.status !== "running")) return;
+    function unknown() {
+      if (!assessmentCurrent(state)) return;
+      state.unknownSigningId = flight.id;
+      renderEvidenceOperations(state);
+    }
+    if (!PEV_OP_ID_RE.test(flight.id) || flight.id === state.completedSigningId) return unknown();
+    state.signingPoll = startEvidenceOperationPolling({
+      id: flight.id, operationType: action.actionType
+    }, {
+      deferDone: function () { return evidenceSubmit || pevPageLockReason() || state.loading; },
+      onDone: function (op) {
+        if (!assessmentCurrent(state)) return;
+        if (op.status !== "succeeded" && artifactEvidenceStatus) {
+          artifactEvidenceStatus.innerHTML = evidenceOperationStatusHtml(op);
+        }
+        startAssessmentReloadInPlace(state, false, flight.id);
+      },
+      onTimeout: unknown,
+      onUnknown: unknown
+    });
+  }
+  function startEvidenceOperationPolling(operation, handlers) {
     handlers = handlers || {};
     var stopped = false, timer = null, pollCount = 0;
     var MAX_POLLS = 60, INTERVAL_MS = 2000;
@@ -1952,6 +2003,7 @@ window.createCompletionPage = function (pages, deps) {
         if (!validDetail(op)) { unknown(); return; }
         if (handlers.onUpdate) handlers.onUpdate(op);
         if (isOperationTerminal(op.status)) {
+          if (handlers.deferDone && handlers.deferDone()) return scheduleNext();
           stop();
           if (handlers.onDone) handlers.onDone(op);
           return;
@@ -1985,7 +2037,7 @@ window.createCompletionPage = function (pages, deps) {
       return;
     }
     if (submit.polling && submit.polling.stop) submit.polling.stop();
-    submit.polling = startEvidenceOperationPolling(operation, artifactEvidenceStatus, {
+    submit.polling = startEvidenceOperationPolling(operation, {
       onUpdate: function (op) {
         if (!isEvidenceSubmitCurrent(submit)) return;
         artifactEvidenceStatus.innerHTML = evidenceOperationStatusHtml(op);
@@ -2189,7 +2241,7 @@ window.createCompletionPage = function (pages, deps) {
   }
 
   function openArtifactEvidenceCompletion(artifactId) {
-    assessmentReadState = null;
+    setAssessmentState(null);
     clearEvidenceSubmit();
     releasePevMaterial();
     stopPevPolling();
@@ -2294,7 +2346,7 @@ window.createCompletionPage = function (pages, deps) {
     pevNotice = null;
     evidenceIdempotencyKeys = Object.create(null);
     evidenceUpstream = null;
-    assessmentReadState = null;
+    setAssessmentState(null);
     assessmentView.artifactId = null;
     nextAssessmentGeneration();
     if (artifactEvidencePanel) artifactEvidencePanel.className = "hidden";
@@ -2307,10 +2359,6 @@ window.createCompletionPage = function (pages, deps) {
     "application/vnd.dev.sigstore.bundle.v0.3+json";
   var PEV_MANIFEST_PREDICATE =
     "https://cyberresilience.local/attestations/crl-observation-manifest/v1";
-  var PEV_CRL_MEMBER_PREDICATES = [
-    "https://cyclonedx.org/bom",
-    "https://cosign.sigstore.dev/attestation/vuln/v1",
-  ];
   var PEV_CONFIRMED_STATUSES = {
     queued: true,
     running: true,
@@ -2798,7 +2846,7 @@ window.createCompletionPage = function (pages, deps) {
     releasePevMaterial();
     stopPevPolling();
     if (assessmentReadState) {
-      assessmentReadState = null;
+      setAssessmentState(null);
       assessmentView.artifactId = null;
       nextAssessmentGeneration();
       artifactEvidencePanel.className = "hidden";
@@ -2807,7 +2855,7 @@ window.createCompletionPage = function (pages, deps) {
   }
 
   function invalidateAssessment() {
-    assessmentReadState = null;
+    setAssessmentState(null);
     assessmentView.artifactId = null;
     nextAssessmentGeneration();
   }

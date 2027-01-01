@@ -136,7 +136,7 @@ def reconcile_adapter_declaration(
 _B = frozenset("""
 crl.api crl.assessment crl.assessment.actions crl.assessment.aggregate crl.assessment.b1
 crl.assessment.batch crl.assessment.facts crl.assessment.http
-crl.assessment.pagination crl.assessment.state
+crl.assessment.material crl.assessment.pagination crl.assessment.state
 crl.api_artifacts crl.api_catalog crl.api_config crl.api_evidence
 crl.api_operations crl.api_provenance crl.api_queries crl.source_trace crl.source_resolver
 crl.api_management crl.api_presentation crl.api_read_handlers crl.api_validation crl.application_evidence crl.application_file_index crl.application_identity crl.artifact_evidence_batch_coordinator
