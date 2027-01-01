@@ -516,7 +516,6 @@ class VerifierSettingsV2:
     expected_signer_id: str | None = None
     expected_public_key_sha256: str | None = None
     expected_trust_anchor_digest: str | None = None
-    trusted_buildx_v2_builder_id: str | None = None
 
 
 @dataclass(slots=True, frozen=True)
@@ -1269,7 +1268,7 @@ _TOOL_KNOWN_KEYS = frozenset({
 _VERIFIER_SETTINGS_KNOWN_KEYS = frozenset({
     "verifier_url", "timeout_seconds", "expected_precise_policy_digest",
     "expected_signer_id", "expected_public_key_sha256",
-    "expected_trust_anchor_digest", "trusted_buildx_v2_builder_id",
+    "expected_trust_anchor_digest",
 })
 _SIGNING_KNOWN_KEYS = frozenset({
     "enabled", "signer_id", "signer_url", "timeout_seconds",
@@ -1352,15 +1351,7 @@ def _parse_verifier_settings(value: Any) -> VerifierSettingsV2:
         value.get("timeout_seconds", 30), "operations.verifier.timeout_seconds",
         lo=1, hi=300,
     )
-    builder = value.get("trusted_buildx_v2_builder_id")
-    if builder is not None:
-        field = "operations.verifier.trusted_buildx_v2_builder_id"
-        canonical = _require_completion_base_url(builder, field)
-        if (canonical != builder or not builder.startswith("https://")
-                or any(c.isspace() or c in "*?#" for c in builder)):
-            raise ConfigV2Error(f"config_v2.{field} must be an exact canonical HTTPS URI")
     return VerifierSettingsV2(
-        trusted_buildx_v2_builder_id=builder,
         verifier_url=verifier_url,
         timeout_seconds=timeout,
         expected_precise_policy_digest=_optional_basis_string(

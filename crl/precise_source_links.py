@@ -95,7 +95,7 @@ def _complete_revision(
 def reconcile_provenance(
     conn: sqlite3.Connection, artifact_id: str, evidence_id: str,
     basis: Sequence[str] | None,
-    store: Any, adapters: Sequence[Any], *, trusted_builder: str | None = None,
+    store: Any, adapters: Sequence[Any],
 ) -> None:
     origins = source_origins(adapters)
     links = conn.execute("""
@@ -142,8 +142,7 @@ def reconcile_provenance(
         repo_id, revision, provider = link["repo_id"], link["revision"], link["repo_provider"]
         if not revision:
             if trace is None:
-                trace = source_trace(conn, artifact_id, store, basis, origins,
-                                     trusted_builder=trusted_builder)
+                trace = source_trace(conn, artifact_id, store, basis, origins)
             if not trace:
                 continue
             completed = _complete_revision(conn, link, trace, adapters)

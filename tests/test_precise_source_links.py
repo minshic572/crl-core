@@ -11,7 +11,7 @@ from crl.evidence_level import compute_evidence_level
 from crl.dsse_parser import SLSA_PREDICATE, SIGSTORE_BUNDLE_MEDIA_TYPE
 from crl.evidence_importer import _upsert_source_artifact_links
 from crl.per_evidence_verification import append_verification_record
-from tests.test_source_resolver import BUILDER, SAMPLE
+from tests.test_source_resolver import SAMPLE
 from tests.test_build_data_integrity import (
     _candidate, _seed_base, OCI_REPO, DIGEST_1, SOURCE_URI, COMMIT_A,
 )
@@ -90,14 +90,14 @@ class PreciseSourceLinks(unittest.TestCase):
             public_key_sha256=self.basis[2], trust_anchor_digest=self.basis[3],
             verified_at="2026-12-28T01:00:00+00:00")
 
-    def refresh(self, builder=BUILDER, adapters=None):
+    def refresh(self, adapters=None):
         from crl.precise_source_links import reconcile_provenance
 
         if adapters is None:
             adapters = [SimpleNamespace(kind="gitea", ui_origin="http://gitea.example:3000",
                                         api_origin="http://gitea.example:3000")]
         reconcile_provenance(self.db, "art-1", "ev-1", self.basis, self.store,
-                             adapters, trusted_builder=builder)
+                             adapters)
         return self.q("SELECT * FROM source_artifact_links").fetchone()
 
     def unsynced(self, *, buildx=True, uri=SOURCE_URI, run=True, extra=()):
@@ -153,7 +153,6 @@ class PreciseSourceLinks(unittest.TestCase):
 
     def test_invalid_source_proof_never_creates_repository(self):
         self.unsynced()
-        self.refresh(builder=None)
         self.q("UPDATE source_artifact_links SET external_run_id='different'")
         self.refresh()
         self.q("UPDATE source_artifact_links SET external_run_id='run-42'")
@@ -320,11 +319,10 @@ class PreciseSourceLinks(unittest.TestCase):
         self.q("UPDATE operations SET status='failed' WHERE id='build'")
         self.assertEqual(self.level(), "L2")
 
-    def trace(self, origins=("http://gitea.example:3000",), *, builder=None):
+    def trace(self, origins=("http://gitea.example:3000",)):
         from crl.source_trace import source_trace
         before = self.db.total_changes
-        result = source_trace(self.db, "art-1", self.store, self.basis, list(origins),
-                              trusted_builder=builder)
+        result = source_trace(self.db, "art-1", self.store, self.basis, list(origins))
         self.assertEqual(before, self.db.total_changes)
         return result
 
@@ -422,7 +420,7 @@ class PreciseSourceLinks(unittest.TestCase):
         from crl.config_v2 import ConfigV2Error
         with self.assertRaises(ConfigV2Error):
             _parse_adapter(dict(raw_adapter, allow_source_archive="true"))
-        verifier = VerifierSettingsV2(None, 5, *self.basis, BUILDER)
+        verifier = VerifierSettingsV2(None, 5, *self.basis)
         doc = SimpleNamespace(operations=SimpleNamespace(verifier=verifier), adapters=[adapter],
                               limits=SimpleNamespace(request_timeout_seconds=3, max_response_bytes=4096))
         self.bind_statement([{"uri": SOURCE_URI, "digest": {"gitCommit": COMMIT_A}}], buildx=True)
@@ -454,7 +452,7 @@ class PreciseSourceLinks(unittest.TestCase):
                              (SOURCE_URI, COMMIT_A, buf.getvalue()))
             get.assert_called_once_with("http://gitea.example:3000/api/v1/repos/admin/"
                                         "target-v3-cicd/archive/"+COMMIT_A+".zip")
-            doc.operations.verifier = replace(verifier, trusted_buildx_v2_builder_id=None)
+            doc.operations.verifier = replace(verifier, expected_signer_id="different-signer")
             with self.assertRaisesRegex(SourceReadError, "source_unverified"):
                 read()
             self.assertEqual(get.call_count, 1)
@@ -473,18 +471,17 @@ class PreciseSourceLinks(unittest.TestCase):
         dep = {"uri": SOURCE_URI, "digest": {"gitCommit": COMMIT_A}}
         self.bind_statement([dep], buildx=True)
         self.attempt("op1")
-        self.assertEqual(self.trace()["primarySource"]["status"], "candidate")
-        self.assertEqual(self.trace(builder=BUILDER)["primarySource"]["status"], "verified")
+        self.assertEqual(self.trace()["primarySource"]["status"], "verified")
         original = self.basis
         for index in range(4):
             self.basis = tuple("other" if i == index else v for i, v in enumerate(original))
-            self.assertIsNone(self.trace(builder=BUILDER)["primarySource"])
+            self.assertIsNone(self.trace()["primarySource"])
         self.basis = original
         self.attempt("op2", "rejected")
-        self.assertIsNone(self.trace(builder=BUILDER)["primarySource"])
+        self.assertIsNone(self.trace()["primarySource"])
         self.attempt("op3")
         self.store.clear()
-        self.assertIsNone(self.trace(builder=BUILDER)["primarySource"])
+        self.assertIsNone(self.trace()["primarySource"])
 
     def test_trace_http(self):
         import http.client
@@ -503,7 +500,6 @@ class PreciseSourceLinks(unittest.TestCase):
         self.db.commit()
         with tempfile.TemporaryDirectory() as tmp:
             config = TestConfig(tmp)
-            config.trusted_buildx_v2_builder_id = BUILDER
             config._doc = SimpleNamespace(adapters=[
                 SimpleNamespace(kind="gitea", api_origin="http://gitea.example:3000",
                                 ui_origin="https://ui.example")])
@@ -534,7 +530,7 @@ class PreciseSourceLinks(unittest.TestCase):
                                 self.assertEqual(data, b"")
                             elif expected == 200:
                                 payload = json.loads(data)
-                                self.assertEqual(payload, self.trace(builder=BUILDER))
+                                self.assertEqual(payload, self.trace())
                                 self.assertEqual(payload["status"], "ambiguous")
                                 self.assertEqual(payload["primarySource"], {
                                     "status": "verified", "repositoryUri": SOURCE_URI,

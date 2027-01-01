@@ -58,6 +58,12 @@ v2 API 只监听回环地址。容器需要访问宿主机 API 时，请单独�
 
 `operations.trusted_vendors` 配置供应商公钥，要求唯一注册表来源。
 
+### Provenance 构建者信任
+
+升级前移除 `operations.verifier.trusted_buildx_v2_builder_id`，旧字段会导致配置校验失败。Verifier 的受信签名身份为构建声明背书。共用签名密钥的作业共享此信任，部署方需控制签名权限。Builder ID 仍保存在证据中。
+
+签名通过后，CRL 按 [Buildx v2 规则](contracts/docker-buildx-v2/README.md)识别主源码。Scope 和 `allow_source_archive` 仍独立控制按需取源。
+
 ### 从预置源码仓库配置升级
 
 启动新版前，从 `targets` 中删除所有 `kind: source_repository` 项，保留 OCI 项。删除 `operations.gitea_dispatch`，从 `operations.allowed_operation_types` 移除 `scan-source` 和 `trusted-build`。旧配置会被拒绝。可撤下 CRL 专用的 `GITEA_DISPATCH_TOKEN`。

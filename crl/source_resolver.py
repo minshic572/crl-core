@@ -36,13 +36,12 @@ def _source_repository(params: Any) -> str | None:
     return repo if isinstance(repo, str) and repo else None
 
 
-def buildx_claim(statement: dict[str, Any], trusted_builder: str | None,
+def buildx_claim(statement: dict[str, Any],
                  candidates: set[tuple[str, str]]) -> tuple[str, str] | str | None:
     """Return a verified dependency identity, a blocking reason, or no applicable rule."""
     predicate = statement["predicate"]
     build = predicate["buildDefinition"]
-    if (not trusted_builder or build["buildType"] != BUILDX_V2
-            or predicate["runDetails"]["builder"]["id"] != trusted_builder):
+    if build["buildType"] != BUILDX_V2:
         return None
     repo = _source_repository(build.get("externalParameters"))
     if (not repo or statement["_type"] not in INTOTO_STATEMENT_TYPES

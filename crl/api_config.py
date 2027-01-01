@@ -101,7 +101,6 @@ class _V2ReadOnlyConfig:
         self.expected_precise_policy_digest = (
             ops.verifier.expected_precise_policy_digest)
         self.expected_signer_id = ops.verifier.expected_signer_id
-        self.trusted_buildx_v2_builder_id = ops.verifier.trusted_buildx_v2_builder_id
         self.expected_public_key_sha256 = (
             ops.verifier.expected_public_key_sha256)
         self.expected_trust_anchor_digest = (

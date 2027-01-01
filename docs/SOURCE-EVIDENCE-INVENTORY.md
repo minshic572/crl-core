@@ -54,7 +54,7 @@
 
 ### 判定顺序
 
-1. **核对依据。** 沿用 P1.1 的当前验证、原件及精确制品绑定。只对服务端认可的签名身份、构建者和 buildType 组合应用角色规则。原件中的 builder.id 自述不能建立信任。验证失效后重新计算，不沿用旧结论。
+1. **核对依据。** 复用当前逐证据验签结果，核对原件及精确制品绑定。受信签名方为构建声明背书。保留 builder.id 作为可追溯事实，不按其值筛选声明。验证失效后重新计算，不沿用旧结论。
 2. **在同一份声明内匹配。** 首期仅支持 CRL Docker Buildx v2。由构建端核对实际 checkout，签名声明明确主仓库。按该版本约定将仓库 URI 与 resolvedDependencies 精确匹配，取 digest.gitCommit 的完整 40 或 64 位小写十六进制值。相同仓库和提交去重。其他仓库的依赖不参与该仓库的提交选择。禁止跨声明拼接仓库和提交，禁止使用名称、顺序、分支、Tag、工作目录或 sourceTree 猜测。
 3. **合并结论。** 同一制品的有效主源码声明须指向同一仓库和提交。保留各自的证据 ID、Statement 摘要和当前验证任务引用。主仓库缺少对应依赖、匹配多个提交、有效声明互相冲突或输入不完整时不输出已确认主源码。不得用最新一条覆盖冲突。派生自同一原件的 Build 和 Source Link 不构成独立佐证。缺少本地 Revision 或 Build 不阻止判定。
 4. **独立授权。** 只有当前主源码为 verified 才可进入 P1.2 的授权检查。来源确认本身不授予下载权限。Worker 在取源前须重新校验依据和服务端授权。
@@ -72,7 +72,7 @@ P1.1 的 status 描述依赖候选集合。下表描述主源码角色，不替�
 
 ### 验收样例
 
-以下是 P1.1.3 的合成输入。基准 F 为同一制品、当前验证通过且构建者受认可的自有 v2 声明，明确主仓库 A。A、B 分别为固定来源下的 app、tools 仓库，a、b 分别为 40 个 a、40 个 b 组成的完整提交。默认依赖为 A@a 和 B@b。各行独立改变基准。
+以下合成输入以当前验签通过的自有 v2 声明 F 为基准。F 明确主仓库 A，默认依赖为 A@a 和 B@b。A、B 分别代表固定来源下的 app、tools 仓库，a、b 分别代表由 40 个 a、40 个 b 组成的完整提交。各行独立改变基准。
 
 | 断言 | 夹具或输入 | 期望值 | 真理源 |
 | --- | --- | --- | --- |
@@ -82,15 +82,15 @@ P1.1 的 status 描述依赖候选集合。下表描述主源码角色，不替�
 | 同仓多提交 | F 再加 A@b | candidate，无选中提交 | 规则 3 |
 | 缺失匹配 | F 仅留下 B@b | candidate，不选 B | 规则 2 |
 | 跨声明冲突 | F 加另一份有效声明指定 B@b | candidate，不按时间择一 | 规则 3 |
-| 构建者不受认可 | F 签名有效，构建者不在角色规则认可范围 | candidate，不确认主源码 | 规则 1 |
+| 不同构建者 | 另一份有效签名的 F 使用不同 builder.id，主仓库和提交相同 | verified A@a，保留两份证据 | 规则 1、3 |
 | 验证失效 | F 最新验证为 rejected，无其他原件 | unverified，无主源码 | 规则 1 |
 | 零副作用 | F，未授权读取源码 | 角色仍为 verified，Git 请求、入队、数据库写入均为 0 | 规则 4 |
 
-**P1.1.2 已完成[自有构建声明规范](contracts/docker-buildx-v2/README.md)。** 实际受信任的签名身份与构建者组合需在部署环境确认。独立构建记录、其他来源证明和人工确认的接入留待真实样本出现后决定。
+**P1.1.2 已完成[自有构建声明规范](contracts/docker-buildx-v2/README.md)。** 部署方负责选择可信签名身份。
 
 ## P1.1.3 主源码解析
 
-**正式收口。** verified 表示管理员认可的签发者和构建者对主源码作出了经验证的一致声明。实际构建过程及声明真实性由外部生产方负责，详见[责任边界](../PRODUCT-SCOPE.md#外部证据生产方与-crl-的责任)。本地 Gitea CI/CD 只是联调样例。
+**主源码信任边界。** verified 表示受信签名方对主源码作出了经验证的一致声明。实际构建过程及声明真实性由外部生产方负责，详见[责任边界](../PRODUCT-SCOPE.md#外部证据生产方与-crl-的责任)。
 
 `GET /api/v1/artifacts/{artifactId}/source-trace` 保留原有候选列表及顶层状态，新增 `primarySource`。例如应用仓库与工具仓库同时存在时，顶层仍为 `ambiguous`，主源码可以是 `verified`。
 
@@ -98,9 +98,9 @@ P1.1 的 status 描述依赖候选集合。下表描述主源码角色，不替�
 - `candidate` 仅返回状态和原因。没有适用的可信声明为 `no_trusted_declaration`，声明格式错误为 `invalid_declaration`，依赖不匹配为 `source_mismatch`，身份冲突为 `conflicting_sources`。
 - 无候选或输入不完整时返回 `null`，原因见顶层状态。
 
-**启用条件。** 在 v2 服务端配置的 `operations.verifier.trusted_buildx_v2_builder_id` 填写与自有流水线 `runDetails.builder.id` 完全一致的规范 HTTPS URI。默认省略，不信任任何构建者。管理员结合签发方保障决定是否授信。CRL 仍检查当前策略、签名身份、公钥和信任锚。v1 和通用声明只提供候选。
+**验证条件。** 必须匹配当前策略摘要、签名身份、公钥指纹和信任锚。仅 Buildx v2 适用主源码规则。Buildx v1 和通用声明只提供候选。
 
-解析复用当前逐证据验证结果，不写库、不入队、不访问 Git，也不授予源码读取权限或改变 L3。Python 3.11、3.13 定向测试各 445 项通过。本机临时 API 只读复核 44 个制品，43 个 missing，1 个 single_candidate 仍为候选。后续[真实 v2 隔离联调](contracts/docker-buildx-v2/README.md#5-隔离联调)已通过，未开启常驻实例的构建者信任。
+解析不写库、不入队、不访问 Git，也不授予读取权限。详见[真实 v2 隔离联调](contracts/docker-buildx-v2/README.md#5-隔离联调)。
 
 ## P1.2 按需取源
 
@@ -114,7 +114,7 @@ P1.1 的 status 描述依赖候选集合。下表描述主源码角色，不替�
 
 ### P1.2.2 Gitea 取源联调
 
-Python 3.11 和 3.13 均通过。沿用[真实构建的镜像和签名原件](contracts/docker-buildx-v2/README.md#5-隔离联调)，按当前策略核对四项验证依据，调用逐证据验签函数复验。临时数据库中的验证任务记录与 Scope 由测试夹具建立。仅在隔离配置中启用测试构建者与归档读取，不使用预置源码 targets。
+以下记录为 P1.2.2 当时的隔离联调。临时数据库中的验证任务记录与 Scope 由测试夹具建立。旧版的构建者白名单已移除，现行验证结果见[真实制品复核](contracts/docker-buildx-v2/README.md#5-隔离联调)。
 
 Worker.read_source_archive 按完整提交 `9d1d6f2679e5b0706ff1bba8b5afc21513b58de4` 读取 Gitea 私有仓库 `admin/target-v3-cicd`。ZIP 共 49,322 字节，40 个条目。提交注释完全匹配。去掉 Gitea 外层目录后，30 个文件的相对路径及内容 SHA-256 均与本地同提交 git archive 一致。逐文件比对仅用于本次验收。
 
@@ -122,7 +122,7 @@ Worker.read_source_archive 按完整提交 `9d1d6f2679e5b0706ff1bba8b5afc21513b5
 | --- | --- |
 | 制品仓库不在 Scope | out_of_scope，未请求归档 |
 | 未开启源码读取 | source_access_denied，未请求归档 |
-| 未授信测试构建者 | source_unverified，未请求归档 |
+| 旧版构建者白名单未命中（已退役） | 当时返回 source_unverified |
 | 匿名访问私有仓库 | Gitea 返回 HTTP 404，Worker 返回 source_read_failed |
 | 将真实父提交归档替换为本次请求的返回值 | archive_mismatch，拒绝错版 |
 

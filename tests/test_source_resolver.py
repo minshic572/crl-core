@@ -3,6 +3,7 @@ import unittest
 from pathlib import Path
 
 from crl.config_v2 import ConfigV2Error, validate_and_build_config_v2
+from crl.provenance import project_provenance, summarize_provenance
 from tests.test_v2_completion_enablement import _attest_ops, _raw_doc
 
 SAMPLE = Path(__file__).resolve().parents[1] / "docs/contracts/docker-buildx-v2/statement.json"
@@ -17,13 +18,13 @@ class SourceResolverTests(unittest.TestCase):
         self.params = self.build["externalParameters"]
         self.deps = self.build["resolvedDependencies"]
 
-    def resolve(self, *docs, builder=BUILDER):
+    def resolve(self, *docs):
         from crl.source_resolver import buildx_claim, resolve_primary_source
         claims = {}
         for i, doc in enumerate(docs or [self.doc]):
             deps = doc["predicate"]["buildDefinition"]["resolvedDependencies"]
             candidates = {(d["uri"], d["digest"]["gitCommit"]) for d in deps}
-            claims[f"ev-{i}"] = buildx_claim(doc, builder, candidates)
+            claims[f"ev-{i}"] = buildx_claim(doc, candidates)
         return resolve_primary_source(claims)
 
     def test_unique_primary_even_with_tools_and_duplicates(self):
@@ -37,6 +38,7 @@ class SourceResolverTests(unittest.TestCase):
 
     def test_conflict_never_uses_order(self):
         other = json.loads(SAMPLE.read_bytes())
+        other["predicate"]["runDetails"]["builder"]["id"] = "https://ci.example/other"
         other["predicate"]["buildDefinition"]["externalParameters"]["source"]["repository"] = self.deps[0]["uri"]
         for docs in ((other, self.doc), (self.doc, other)):
             self.assertEqual(self.resolve(*docs), dict(status="candidate", reason="conflicting_sources"))
@@ -50,9 +52,13 @@ class SourceResolverTests(unittest.TestCase):
         self.deps[0]["uri"] = APP
         self.assertEqual(self.resolve(), dict(status="candidate", reason="conflicting_sources"))
 
-    def test_v1_unknown_and_untrusted(self):
-        self.assertEqual(self.resolve(builder=None)["status"], "candidate")
-        self.assertEqual(self.resolve(builder=BUILDER+"2")["status"], "candidate")
+    def test_builder_is_a_fact_not_a_selector(self):
+        builder = "https://ci.example/other"
+        self.doc["predicate"]["runDetails"]["builder"]["id"] = builder
+        self.assertEqual(summarize_provenance(project_provenance(self.doc))["builderId"], builder)
+        self.assertEqual(self.resolve()["status"], "verified")
+
+    def test_v1_and_unknown_build_types_remain_candidates(self):
         self.deps.pop(0)
         for build_type in (self.build["buildType"][:-1]+"1", "https://example.org/other"):
             self.build["buildType"] = build_type
@@ -61,7 +67,6 @@ class SourceResolverTests(unittest.TestCase):
     def test_cosign_statement_version_is_independent_of_build_type(self):
         self.doc["_type"] = "https://in-toto.io/Statement/v0.1"
         self.assertEqual(self.resolve()["status"], "verified")
-        self.assertEqual(self.resolve(builder=None)["status"], "candidate")
         self.doc["_type"] = "https://in-toto.io/Statement/v2"
         self.assertEqual(self.resolve()["status"], "candidate")
 
@@ -76,12 +81,10 @@ class SourceResolverTests(unittest.TestCase):
         self.deps[-1]["digest"]["gitCommit"] = "a"*12
         self.assertEqual(self.resolve()["status"], "candidate")
 
-    def test_config_explicit_builder_only(self):
+    def test_retired_builder_setting_rejected(self):
         def config(**options):
             return validate_and_build_config_v2(_raw_doc(_attest_ops(verifier={
                 "verifier_url": "https://verifier.example", **options}))).operations.verifier
-        self.assertIsNone(config().trusted_buildx_v2_builder_id)
-        self.assertEqual(config(trusted_buildx_v2_builder_id=BUILDER).trusted_buildx_v2_builder_id, BUILDER)
-        for invalid in (False, "", "*", "https://user@example.org", BUILDER+"?q=1", BUILDER+"/../x"):
-            with self.assertRaises(ConfigV2Error):
-                config(trusted_buildx_v2_builder_id=invalid)
+        self.assertFalse(hasattr(config(), "trusted_buildx_v2_builder_id"))
+        with self.assertRaises(ConfigV2Error):
+            config(trusted_buildx_v2_builder_id=BUILDER)

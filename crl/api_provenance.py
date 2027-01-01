@@ -98,8 +98,7 @@ class ProvenanceEndpoints:
             conn.execute("PRAGMA query_only=ON")
             conn.execute("BEGIN")
             result = source_trace(
-                conn, artifact_id, _get_object_store(self), basis, origins,
-                trusted_builder=getattr(self.config, "trusted_buildx_v2_builder_id", None))
+                conn, artifact_id, _get_object_store(self), basis, origins)
         if result is None:
             raise _HttpError(404, "artifact_not_found", "artifact not found")
         self._json_response(200, result, body)

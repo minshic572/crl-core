@@ -79,8 +79,7 @@ def _dependencies(row: sqlite3.Row, store: Any, artifact: ArtifactContext,
 
 
 def source_trace(conn: sqlite3.Connection, artifact_id: str, store: Any,
-                 basis: Sequence[str] | None, origins: list[str], *,
-                 trusted_builder: str | None = None) -> dict[str, Any] | None:
+                 basis: Sequence[str] | None, origins: list[str]) -> dict[str, Any] | None:
     try:
         row = load_validated_artifact(conn, artifact_id)
     except ArtifactRuntimeError as exc:
@@ -130,7 +129,7 @@ def source_trace(conn: sqlite3.Connection, artifact_id: str, store: Any,
         if statement is None:
             incomplete = True
         else:
-            claims[eid] = buildx_claim(statement, trusted_builder, {
+            claims[eid] = buildx_claim(statement, {
                 (dep.source_repository_uri, dep.commit_sha) for dep in deps
             })
         for dep in deps:

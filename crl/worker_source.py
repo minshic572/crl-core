@@ -36,8 +36,7 @@ def read_source_archive(conn: sqlite3.Connection, artifact_id: str, store: Any,
     basis = complete_basis(expected_basis_from_config(verifier))
     conn.execute("BEGIN")
     try:
-        trace = source_trace(conn, artifact_id, store, basis, origins,
-                             trusted_builder=verifier.trusted_buildx_v2_builder_id)
+        trace = source_trace(conn, artifact_id, store, basis, origins)
         if not trace or not repository_is_in_scope(conn, trace["repositoryUri"]):
             raise SourceReadError("out_of_scope")
         primary = trace["primarySource"]

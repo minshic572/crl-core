@@ -2034,11 +2034,9 @@ class Worker:
             return
         basis = complete_basis(self._precise_expected_basis())
         doc = getattr(self._config, "_doc", None)
-        verifier = getattr(getattr(doc, "operations", None), "verifier", None)
         reconcile_provenance(
             conn, target["artifactId"], target["evidenceId"], basis,
-            ObjectStore(self._config.objects_dir), getattr(doc, "adapters", ()),
-            trusted_builder=getattr(verifier, "trusted_buildx_v2_builder_id", None))
+            ObjectStore(self._config.objects_dir), getattr(doc, "adapters", ()))
 
     def _precise_expected_basis(self) -> dict[str, str] | None:
         values = {
