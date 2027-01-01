@@ -48,7 +48,6 @@ BATCH_FAMILY_CONFIG_ATTRS: frozenset[str] = frozenset({
     "ops_refresh_crl_evidence_gate_open",
     "ops_signing_enabled",
     "request_timeout_seconds",
-    "sync_applications",
     "sync_max_response_bytes",
     "trusted_upstream_options_for_repository",
     "trusted_upstreams",

@@ -54,7 +54,7 @@ class LoadStartupConfigTests(unittest.TestCase):
 
 
 class RuntimeMigrationTests(unittest.TestCase):
-    def test_dispatch_and_vendor_reach_runtime(self):
+    def test_vendor_reaches_runtime(self):
         from crl.api_config import _V2ReadOnlyConfig
         from crl.worker import _V2WorkerConfig
         from tests.test_vendor_config import EC_P256_PUB, EC_P256_DER_DIGEST
@@ -70,13 +70,6 @@ class RuntimeMigrationTests(unittest.TestCase):
         worker = _V2WorkerConfig(doc, data_dir=".", admin_token="", raw_config_sha256="a" * 64)
         self.assertEqual(worker.trusted_vendors[0]["id"], "acme")
         self.assertEqual(worker.trusted_vendors_config_sha256, api.trusted_vendors_config_sha256)
-        self.assertTrue(worker.ops_gitea_dispatch_enabled)
-        self.assertEqual(api.sync_applications[0]["gitea_repositories"][0]["repository_uri"],
-                         "http://gitea.example:3000/admin/target-v3-cicd")
-        raw["adapters"].pop()
-        raw["adapters"].pop()
-        with self.assertRaises(ValueError):
-            config.validate_and_build_config_v2(raw)
 
     def test_retired_scheduler_options_are_rejected(self):
         path = Path(__file__).resolve().parents[1] / "config.v2.developer-alpha.example.json"

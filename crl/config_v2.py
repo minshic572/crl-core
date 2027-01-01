@@ -104,8 +104,6 @@ _MAX_TAGS_PER_TARGET = 64
 _MAX_TOKEN_REALMS_PER_ADAPTER = 4
 _MAX_LOCATOR_SEGMENTS = 8
 _MAX_ENV_SELECTORS_TOTAL = 256
-_MAX_OWNER_LENGTH = 64
-_MAX_REPOSITORY_LENGTH = 128
 _MAX_TAG_LENGTH = 64
 _MAX_POLICY_ID_LENGTH = 128
 _MAX_SIGNER_WORKFLOW_LENGTH = 512
@@ -143,7 +141,6 @@ _REALM_CREDENTIAL_TYPES = frozenset({"none", "basic_env"})
 # type (including the selector-controlled ``sync-repository-selection`` and the
 # excluded legacy image types) is an unknown type and fails closed.
 V2_OPERATION_TYPES = frozenset({
-    "scan-source", "trusted-build",
     "generate-artifact-sbom",
     "scan-artifact-vulnerabilities",
     "analyze-artifact-application",
@@ -251,18 +248,6 @@ def _require_segment(value: Any, field: str) -> str:
     if any(part in ("", ".", "..") for part in text.split(".")):
         raise ConfigV2Error(f"config_v2.{field} contains an empty or dot segment")
     return text
-
-
-def _require_owner_repository(owner: Any, repository: Any, field: str) -> tuple[str, str]:
-    o = _require_str(owner, f"{field}.owner", max_length=_MAX_OWNER_LENGTH)
-    r = _require_str(
-        repository, f"{field}.repository", max_length=_MAX_REPOSITORY_LENGTH,
-    )
-    if not _IDENTIFIER_RE.match(o) or not _IDENTIFIER_RE.match(r):
-        raise ConfigV2Error(f"config_v2.{field} owner/repository has invalid characters")
-    if "/" in r:
-        raise ConfigV2Error(f"config_v2.{field}.repository must not contain '/'")
-    return o, r
 
 
 def _require_tag(value: Any, field: str) -> str:
@@ -451,12 +436,7 @@ class AdapterV2:
     registry_credential: CredentialConfig | None
     token_realms: tuple[RealmConfig, ...]
     attestation_bundle_origins: tuple[str, ...]
-
-
-@dataclass(slots=True, frozen=True)
-class SourceRepositoryLocator:
-    owner: str
-    repository: str
+    allow_source_archive: bool = False
 
 
 @dataclass(slots=True, frozen=True)
@@ -487,8 +467,7 @@ class TargetV2:
     kind: str
     application: str
     adapter: str
-    source_locator: SourceRepositoryLocator | None
-    oci_locator: OciRepositoryLocator | None
+    oci_locator: OciRepositoryLocator
     evidence_sources: tuple[EvidenceSourceRef, ...]
     verification_bindings: tuple[VerificationBindingRef, ...]
 
@@ -537,6 +516,7 @@ class VerifierSettingsV2:
     expected_signer_id: str | None = None
     expected_public_key_sha256: str | None = None
     expected_trust_anchor_digest: str | None = None
+    trusted_buildx_v2_builder_id: str | None = None
 
 
 @dataclass(slots=True, frozen=True)
@@ -576,8 +556,6 @@ class OperationsV2:
     # config spelling is validated and renamed by the shared pure validator.
     trusted_upstreams: tuple[dict[str, Any], ...] = ()
     trusted_vendors: tuple[dict[str, Any], ...] = ()
-    dispatch_repositories: tuple[dict[str, Any], ...] = ()
-    dispatch_timeout_seconds: int = 30
 
     @property
     def declares_completion(self) -> bool:
@@ -814,7 +792,7 @@ def _parse_adapter(raw: Any) -> AdapterV2:
         raw,
         (
             "id", "implementation", "api_origin", "ui_origin", "registry_origin",
-            "allow_http", "credential", "registry_credential", "token_realms",
+            "allow_http", "credential", "registry_credential", "token_realms", "allow_source_archive",
         ),
         "adapters[]",
     )
@@ -833,6 +811,9 @@ def _parse_adapter(raw: Any) -> AdapterV2:
             "config_v2.adapters[].implementation is not an allowed built-in "
             "selector"
         )
+
+    if "allow_source_archive" in raw and implementation != "builtin.gitea.v1":
+        raise ConfigV2Error("allow_source_archive requires builtin.gitea.v1")
 
     if implementation == "builtin.github.v1":
         api_origin = _require_https_exact_origin(
@@ -880,6 +861,8 @@ def _parse_adapter(raw: Any) -> AdapterV2:
                 raise ConfigV2Error(f"config_v2.adapters[] gitea must not carry '{key}'")
         return AdapterV2(
             id=adapter_id, implementation=implementation, kind="gitea",
+            allow_source_archive=_require_bool(raw.get("allow_source_archive", False),
+                                               "adapters[].allow_source_archive"),
             api_origin=api_origin, ui_origin=ui_origin, registry_origin=None,
             allow_http=False, credential=credential, registry_credential=None,
             token_realms=(), attestation_bundle_origins=(),
@@ -923,18 +906,9 @@ def _require_identifier(value: Any, field: str) -> str:
     return text
 
 
-def _parse_locator(raw: Any, field: str) -> tuple[str, Any]:
+def _parse_locator(raw: Any, field: str) -> OciRepositoryLocator:
     if not isinstance(raw, dict):
         raise ConfigV2Error(f"config_v2.{field}.locator must be an object")
-    keys = set(raw)
-    if "owner" in keys:
-        _validate_no_unknown_keys(
-            raw, ("owner", "repository"), f"{field}.locator",
-        )
-        owner, repository = _require_owner_repository(
-            raw.get("owner"), raw.get("repository"), f"{field}.locator",
-        )
-        return "source_repository", SourceRepositoryLocator(owner=owner, repository=repository)
     # OCI repository locator.
     _validate_no_unknown_keys(
         raw,
@@ -980,7 +954,7 @@ def _parse_locator(raw: Any, field: str) -> tuple[str, Any]:
             f"config_v2.{field}.locator: follow_repository_tags requires "
             "empty tags and digests"
         )
-    return "oci_repository", OciRepositoryLocator(
+    return OciRepositoryLocator(
         repository=repo_path, tags=tags, digests=digests,
         include_index_children=include_index_children,
         max_index_children=max_index_children,
@@ -1045,7 +1019,7 @@ def _parse_target(raw: Any) -> TargetV2:
     except AdapterContractError:
         raise ConfigV2Error("config_v2.targets[].key is invalid")
     kind = _require_str(raw.get("kind"), "targets[].kind", max_length=64)
-    if kind not in ("source_repository", "oci_repository"):
+    if kind != "oci_repository":
         raise ConfigV2Error("config_v2.targets[].kind is invalid")
     try:
         application = normalize_application_reference(raw.get("application"))
@@ -1054,15 +1028,7 @@ def _parse_target(raw: Any) -> TargetV2:
             f"config_v2.targets[].application {exc.code}") from None
     adapter = _require_identifier(raw.get("adapter"), "targets[].adapter")
 
-    locator_kind, locator = _parse_locator(raw.get("locator"), "targets[]")
-    if kind == "source_repository" and locator_kind != "source_repository":
-        raise ConfigV2Error(
-            "config_v2.targets[] kind=source_repository requires owner/repository locator"
-        )
-    if kind == "oci_repository" and locator_kind != "oci_repository":
-        raise ConfigV2Error(
-            "config_v2.targets[] kind=oci_repository requires an OCI repository locator"
-        )
+    locator = _parse_locator(raw.get("locator"), "targets[]")
 
     sources_raw = _require_list(
         raw.get("evidence_sources", []), "targets[].evidence_sources",
@@ -1083,8 +1049,7 @@ def _parse_target(raw: Any) -> TargetV2:
 
     return TargetV2(
         key=key, kind=kind, application=application, adapter=adapter,
-        source_locator=locator if locator_kind == "source_repository" else None,
-        oci_locator=locator if locator_kind == "oci_repository" else None,
+        oci_locator=locator,
         evidence_sources=evidence_sources,
         verification_bindings=verification_bindings,
     )
@@ -1271,13 +1236,6 @@ def _cross_reference(
                     f"config_v2.targets[{target.key}] kind=oci_repository requires "
                     "an OCI adapter"
                 )
-        else:
-            adapter = next(a for a in adapters if a.id == target.adapter)
-            if adapter.kind not in ("github", "gitea"):
-                raise ConfigV2Error(
-                    f"config_v2.targets[{target.key}] kind=source_repository "
-                    "requires a github/gitea adapter"
-                )
 
 
 def _validate_and_collect_env_selectors(
@@ -1303,7 +1261,7 @@ def _validate_and_collect_env_selectors(
 
 _OPERATIONS_KNOWN_KEYS = frozenset({
     "allowed_operation_types", "allow_tool_operations", "tool", "verifier",
-    "signing", "artifact_evidence_batches", "trusted_upstreams", "trusted_vendors", "gitea_dispatch",
+    "signing", "artifact_evidence_batches", "trusted_upstreams", "trusted_vendors",
 })
 _TOOL_KNOWN_KEYS = frozenset({
     "trivy_server_url", "timeout_seconds", "output_max_bytes",
@@ -1311,7 +1269,7 @@ _TOOL_KNOWN_KEYS = frozenset({
 _VERIFIER_SETTINGS_KNOWN_KEYS = frozenset({
     "verifier_url", "timeout_seconds", "expected_precise_policy_digest",
     "expected_signer_id", "expected_public_key_sha256",
-    "expected_trust_anchor_digest",
+    "expected_trust_anchor_digest", "trusted_buildx_v2_builder_id",
 })
 _SIGNING_KNOWN_KEYS = frozenset({
     "enabled", "signer_id", "signer_url", "timeout_seconds",
@@ -1394,7 +1352,15 @@ def _parse_verifier_settings(value: Any) -> VerifierSettingsV2:
         value.get("timeout_seconds", 30), "operations.verifier.timeout_seconds",
         lo=1, hi=300,
     )
+    builder = value.get("trusted_buildx_v2_builder_id")
+    if builder is not None:
+        field = "operations.verifier.trusted_buildx_v2_builder_id"
+        canonical = _require_completion_base_url(builder, field)
+        if (canonical != builder or not builder.startswith("https://")
+                or any(c.isspace() or c in "*?#" for c in builder)):
+            raise ConfigV2Error(f"config_v2.{field} must be an exact canonical HTTPS URI")
     return VerifierSettingsV2(
+        trusted_buildx_v2_builder_id=builder,
         verifier_url=verifier_url,
         timeout_seconds=timeout,
         expected_precise_policy_digest=_optional_basis_string(
@@ -1496,8 +1462,6 @@ def _parse_batch_settings(value: Any) -> ArtifactEvidenceBatchSettingsV2:
 
 def _validate_operations_cross(ops: OperationsV2) -> None:
     types = set(ops.allowed_operation_types)
-    if types & {"scan-source", "trusted-build"} and not ops.dispatch_repositories:
-        raise ConfigV2Error("source workflows require enabled operations.gitea_dispatch")
     if "verify-upstream" in types and not ops.trusted_upstreams:
         raise ConfigV2Error(
             "config_v2.operations: listing 'verify-upstream' requires at "
@@ -1552,20 +1516,13 @@ def _validate_operations_cross(ops: OperationsV2) -> None:
             )
 
 
-def _parse_operations(value: Any, adapters: tuple, targets: tuple) -> OperationsV2:
+def _parse_operations(value: Any, adapters: tuple) -> OperationsV2:
     if value is None:
         return disabled_operations_v2()
     if not isinstance(value, dict):
         raise ConfigV2Error("config_v2.operations must be an object")
     _validate_no_unknown_keys(value, _OPERATIONS_KNOWN_KEYS, "operations")
-    from .dispatch_config import validate_dispatch
     from .vendor_config import validate_trusted_vendors
-
-    dispatch = value.get("gitea_dispatch")
-    try:
-        repositories = validate_dispatch(dispatch, adapters, targets)
-    except ValueError:
-        raise ConfigV2Error("invalid operations.gitea_dispatch") from None
 
     try:
         vendors = validate_trusted_vendors(value.get("trusted_vendors"))
@@ -1591,8 +1548,6 @@ def _parse_operations(value: Any, adapters: tuple, targets: tuple) -> Operations
             value.get("artifact_evidence_batches")),
         trusted_upstreams=trusted_upstreams,
         trusted_vendors=tuple(vendors),
-        dispatch_repositories=repositories,
-        dispatch_timeout_seconds=dispatch["timeout_seconds"] if repositories else 30,
     )
     _validate_operations_cross(ops)
     return ops
@@ -1705,7 +1660,7 @@ def validate_and_build_config_v2(raw: dict[str, Any]) -> ValidatedConfigDocument
     _cross_reference(adapters, targets, policies)
     _validate_and_collect_env_selectors(adapters)
 
-    operations = _parse_operations(raw.get("operations"), adapters, targets)
+    operations = _parse_operations(raw.get("operations"), adapters)
     if operations.trusted_vendors and len({a.registry_origin for a in adapters if a.registry_origin}) != 1:
         raise ConfigV2Error("trusted vendors require a unique registry origin")
 

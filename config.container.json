@@ -48,18 +48,7 @@
       "token_realms": []
     }
   ],
-  "targets": [
-    {
-      "key": "gitea:target-v3-cicd",
-      "kind": "source_repository",
-      "application": "default",
-      "adapter": "gitea.default",
-      "locator": {
-        "owner": "admin",
-        "repository": "target-v3-cicd"
-      }
-    }
-  ],
+  "targets": [],
   "verification_policies": [],
   "operations": {
     "allowed_operation_types": [
@@ -102,11 +91,6 @@
     "artifact_evidence_batches": {
       "enabled": false,
       "max_active_child_operations": 10
-    },
-    "gitea_dispatch": {
-      "enabled": false,
-      "timeout_seconds": 30,
-      "repositories": []
     },
     "trusted_vendors": []
   }

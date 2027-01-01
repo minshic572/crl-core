@@ -36,7 +36,6 @@ class TestConfig:
         self.operation_timeout_seconds = 3600
         self.admin_token = ""
         self.gitea_read_token = ""
-        self.gitea_dispatch_token = ""
         self.harbor_username = ""
         self.harbor_password = ""
         self.signer_token = ""
@@ -339,10 +338,6 @@ class Slice3SyncStatusRecentRunTests(unittest.TestCase):
         conn.close()
 
         # Configure targets.
-        cls.config.sync_gitea_targets = {
-            "gitea:admin/test-z": {},
-            "gitea:admin/test-tie": {},
-        }
         cls.config.sync_harbor_targets = {
             "harbor:proj/repo1": {},
             "harbor:proj/repo2": {},

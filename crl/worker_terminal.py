@@ -18,27 +18,6 @@ def persist_terminal_handler_records(
     """Write handler-produced records inside the terminal transaction."""
     if "verification_record" in result or "signature_record" in result:
         raise ValueError("operation_type_retired")
-    # If the handler produced a dispatch record, write it now inside the
-    # same transaction.
-    if "dispatch_record" in result:
-        dr = result["dispatch_record"]
-        conn.execute(
-            """INSERT OR IGNORE INTO operation_dispatch_records
-               (id, operation_id, provider, repository_id, workflow_id,
-                ref, commit_sha, request_sha256, status, external_run_id,
-                external_url, dispatched_at, error_code, error_message,
-                response_summary_json)
-               VALUES (?, ?, 'gitea', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-            (
-                dr["id"], dr["operation_id"],
-                dr["repository_id"], dr["workflow_id"],
-                dr["ref"], dr["commit_sha"], dr["request_sha256"],
-                dr["status"], dr["external_run_id"],
-                dr["external_url"], dr["dispatched_at"],
-                dr["error_code"], dr["error_message"],
-                dr["response_summary_json"],
-            ),
-        )
     if "result_object_record" in result:
         ro = result["result_object_record"]
         conn.execute(
@@ -137,99 +116,6 @@ def persist_terminal_handler_records(
                 details=record.get("details"),
                 verified_at=record.get("verified_at"),
             )
-
-
-def persist_source_link_result(
-    conn: Any, claimed: dict[str, Any], result: dict[str, Any],
-    harbor_origin: Any,
-) -> None:
-    """Persist the trusted-build source-link outcome inside the terminal transaction."""
-    # Link-D: trusted-build source link.  The candidate was parsed
-    # from the result object by the handler; the authoritative DB
-    # cross-checks run here, inside the terminal transaction, so a
-    # verified link and the operation terminal state are atomic.
-    if "source_link_candidate" in result or "source_link_issue" in result:
-        from .operations.trusted_build_result import (
-            write_trusted_build_source_link,
-        )
-        from .imports import _upsert_data_quality_issue
-
-        dq_entries: list[dict[str, object]] = []
-        link_outcome: dict[str, object] = {
-            "written": False, "reason": "missing_result_digest",
-        }
-        if "source_link_candidate" in result:
-            link_outcome = write_trusted_build_source_link(
-                conn,
-                operation_id=claimed["id"],
-                target_uri=claimed["target_uri"],
-                target_digest=claimed["target_digest"],
-                candidate=result["source_link_candidate"],
-                dq_entries=dq_entries,
-                harbor_origin=harbor_origin,
-            )
-        else:
-            issue_code, issue_message = result["source_link_issue"]
-            link_outcome["reason"] = issue_code
-            dq_entries.append({
-                "collector": "trusted-build",
-                "target_key": claimed["target_uri"] or claimed["id"],
-                "resource_kind": "source_artifact_link",
-                "external_ref": claimed["id"],
-                "issue_code": issue_code,
-                "message": str(issue_message)[:1024],
-            })
-
-        now = utcnow()
-        for dq in dq_entries:
-            _upsert_data_quality_issue(conn, dq, now)
-
-        # Backfill the result object record with the resolved
-        # artifact once the link is verified.
-        if (link_outcome["written"]
-                and link_outcome.get("artifact_id")
-                and "result_object_record" in result):
-            conn.execute(
-                "UPDATE operation_result_objects SET artifact_id = ? "
-                "WHERE id = ?",
-                (link_outcome["artifact_id"],
-                 result["result_object_record"]["id"]),
-            )
-
-        # A dedicated audit event for the source-link outcome.
-        max_seq = conn.execute(
-            "SELECT COALESCE(MAX(sequence), 0) as mx "
-            "FROM operation_events WHERE operation_id = ?",
-            (claimed["id"],),
-        ).fetchone()["mx"]
-        if link_outcome["written"]:
-            link_msg = "trusted-build source link verified"
-            link_details = {
-                "linkId": link_outcome.get("link_id"),
-                "artifactId": link_outcome.get("artifact_id"),
-                "linkSource": "trusted-build-result",
-                "linkStatus": "verified",
-            }
-        else:
-            link_msg = (
-                f"trusted-build source link not written: "
-                f"{link_outcome.get('reason', 'missing_result_digest')}"
-            )
-            link_details = {
-                "linkSource": "trusted-build-result",
-                "linkStatus": "not_verified",
-                "reason": link_outcome.get("reason"),
-            }
-        conn.execute(
-            """INSERT INTO operation_events
-               (operation_id, sequence, event_type, status, message,
-                details_json, created_at)
-               VALUES (?, ?, 'external_result', ?, ?, ?, ?)""",
-            (claimed["id"], max_seq + 1, "succeeded",
-             link_msg[:2048],
-             json.dumps(link_details, ensure_ascii=False)[:65536],
-             now),
-        )
 
 
 def persist_upstream_origin_result(

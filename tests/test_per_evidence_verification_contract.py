@@ -276,7 +276,6 @@ def _formal_worker(tmp_dir: str, db_path: str, **overrides):
         ops_allowed_operation_types=["verify-evidence"],
         ops_allow_tool_operations=False,
         ops_signing_enabled=False,
-        ops_gitea_dispatch_enabled=False,
         ops_operation_secret_available=None,
         trusted_vendors=[],
         verifier_url="https://verifier.internal:4961",
@@ -2169,7 +2168,6 @@ class ApiEnqueueTests(unittest.TestCase):
         self.config.ops_allowed_operation_types = ["verify-evidence"]
         self.config.ops_operation_type_allowed = lambda _t: True
         self.config.evidence_oci_repositories = []
-        self.config.sync_applications = []
         self.config.trusted_upstreams = {}
         self.config.user_declared_upstreams_enabled = False
         self.config.expected_precise_policy_digest = "p"
@@ -3417,7 +3415,6 @@ class ProductVerticalPathRealTests(unittest.TestCase):
         self.config.ops_allow_tool_operations = False
         self.config.ops_signing_enabled = False
         self.config.evidence_oci_repositories = []
-        self.config.sync_applications = []
         self.config.trusted_upstreams = {}
         self.config.trusted_vendors = []
         self.config.user_declared_upstreams_enabled = False

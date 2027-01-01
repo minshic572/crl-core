@@ -1,6 +1,6 @@
 """Production entry-point import closure (design §3.7.0 / §7).
 
-The closure is computed by pure static AST parsing from the four retained
+The closure is computed by pure static AST parsing from the two retained
 production entry points.  crl-core requires the closure to be exactly the
 A ∪ B set: zero unclassified modules, zero retired (C) modules.
 """
@@ -16,54 +16,39 @@ from typing import Iterable
 _REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 _CRL_ROOT = os.path.join(_REPO_ROOT, "crl")
 
-# crl-core carries four retained production entry points.  The legacy
+# crl-core carries two retained production entry points.  The legacy
 # ``crl.legacy_config_report`` module is NOT part of crl-core (user ruling):
 # it reports on migration from the archived A lineage, which crl-core
 # explicitly refuses; B9's "retain" is satisfied by the archived repo.
 _ROOTS = (
     "crl.api",
     "crl.worker",
-    # Retained Source/CI collector-role production surfaces (Task B2).  The
-    # container launcher that wires them is not part of the crl-core package,
-    # so these are the package-level entry points of the GitHub/Gitea v2
-    # collector path.  The declaration-reconciliation test below ties them (and
-    # every §3.7.4 adapter module) to this closure so they can never be
-    # silently dropped again.
-    "crl.github_source_sync",
-    "crl.adapters.gitea_v2_factory",
 )
 
 # The design baseline classification (appendix D).  A = reused as-is,
 # B = transformed.  C modules must never appear in the crl-core closure.
 _A = frozenset("""
 crl crl.adapters.capabilities crl.adapters.contracts
-crl.adapters.gitea crl.adapters.oci_distribution
+crl.adapters.gitea_v2_factory crl.adapters.oci_distribution
 crl.adapters.oci_realm_contract
 crl.adapters.oci_v2_factory crl.adapters.registry
 crl.adapters.repository_inventory crl.adapters.v2_capability_matrix
-crl.collectors.gitea crl.collectors.gitea_client
+crl.collectors.gitea_client
 crl.collectors.harbor_client
 crl.collectors.harbor_inventory crl.collectors.oci_catalog_inventory
 crl.collectors.oci_named_resolve
 crl.config_v2_assembly crl.dsse_parser
 crl.evidence_level crl.http_transport crl.models crl.normalized_imports
 crl.object_store crl.oci_client crl.oci_manifest_resolution crl.oci_transport
-crl.operations.crl_observation_manifest crl.operations.dispatch_client
+crl.operations.crl_observation_manifest
 crl.operations.scan_resolver
 crl.operations.signer_client crl.operations.tool_handlers
-crl.operations.upstream_verifier crl.origin_paths crl.per_evidence_verification crl.precise_source_links crl.vendor_config crl.dispatch_config
+crl.operations.upstream_verifier crl.origin_paths crl.per_evidence_verification crl.precise_source_links crl.vendor_config
 crl.provenance crl.sbom_validator
 crl.scope_config_inventory crl.scope_config_operator crl.scope_config_pages
 crl.scope_config_render crl.scope_config_session crl.shared crl.spki
 crl.sync_state crl.validation crl.vendor_background crl.vendor_verifier
 crl.verifier_client
-""".split())
-
-# Task B2 — Source/CI migration (design §3.7.4 / D-14).
-_A = _A | frozenset("""
-crl.adapters.github crl.adapters.github_v2_factory
-crl.adapters.gitea_v2_factory crl.collectors.github
-crl.collectors.github_client crl.github_source_sync
 """.split())
 
 # §3.7.4 explicit adapter-module declaration (authoritative "reused as-is" set).
@@ -74,9 +59,9 @@ DECLARED_ADAPTER_MODULES: frozenset[str] = frozenset("""
 crl.adapters.capabilities
 crl.adapters.contracts crl.adapters.registry
 crl.adapters.v2_capability_matrix crl.adapters.oci_realm_contract
-crl.adapters.oci_distribution crl.adapters.gitea
-crl.adapters.github crl.adapters.oci_v2_factory
-crl.adapters.gitea_v2_factory crl.adapters.github_v2_factory
+crl.adapters.oci_distribution
+crl.adapters.oci_v2_factory
+crl.adapters.gitea_v2_factory
 crl.adapters.repository_inventory
 """.split())
 
@@ -84,13 +69,12 @@ crl.adapters.repository_inventory
 # a production authorization source, so it must never enter the closure.
 DECLARED_LIMITED_ADAPTER_MODULES: frozenset[str] = frozenset({
     "crl.adapters.evidence_target_source",
+    "crl.adapters.gitea", "crl.adapters.github",
 })
 
-# The Source/CI collector modules whose absence caused the Task A gap.
-DECLARED_SOURCE_CI_MODULES: frozenset[str] = frozenset({
-    "crl.collectors.github",
-    "crl.collectors.github_client",
-    "crl.github_source_sync",
+# On-demand archive client.
+DECLARED_SOURCE_MODULES: frozenset[str] = frozenset({
+    "crl.collectors.gitea_client",
 })
 
 
@@ -112,7 +96,7 @@ def reconcile_adapter_declaration(
     modules = _module_index() if index is None else index
     reachable = compute_closure() if closure is None else closure
 
-    declared = DECLARED_ADAPTER_MODULES | DECLARED_SOURCE_CI_MODULES
+    declared = DECLARED_ADAPTER_MODULES | DECLARED_SOURCE_MODULES
     missing = sorted(name for name in declared if name not in modules)
     if missing:
         raise DeclarationReconciliationFailure(
@@ -154,16 +138,16 @@ crl.api crl.assessment crl.assessment.actions crl.assessment.aggregate crl.asses
 crl.assessment.batch crl.assessment.facts crl.assessment.http
 crl.assessment.pagination crl.assessment.state
 crl.api_artifacts crl.api_catalog crl.api_config crl.api_evidence
-crl.api_operations crl.api_provenance crl.api_queries
+crl.api_operations crl.api_provenance crl.api_queries crl.source_trace crl.source_resolver
 crl.api_management crl.api_presentation crl.api_read_handlers crl.api_validation crl.application_evidence crl.application_file_index crl.application_identity crl.artifact_evidence_batch_coordinator
 crl.artifact_evidence_batch_planner crl.artifact_runtime crl.config
 crl.config_facade crl.config_v2 crl.configured_oci_targets crl.database
 crl.evidence_discovery
 crl.evidence_importer crl.evidence_types crl.imports crl.legacy_022_single_source
 crl.operation_eligibility crl.operations.queue
-crl.operations.trusted_build_result crl.project_scope
+crl.project_scope
 crl.registry_presence crl.scope_repositories crl.upstream_config
-crl.worker crl.worker_management crl.worker_results crl.worker_runtime crl.worker_terminal
+crl.worker crl.worker_management crl.worker_results crl.worker_runtime crl.worker_source crl.worker_terminal
 crl.analysis crl.analysis.analyzability crl.analysis.bandit_binding
 crl.analysis.bandit_executor crl.analysis.bandit_provider crl.analysis.bandit_rules crl.analysis.classify
 crl.analysis.evidence crl.analysis.fetch crl.analysis.identify
@@ -280,11 +264,8 @@ _API_MODULES = frozenset({
     "crl.scope_config_render",
 })
 _WORKER_MODULES = frozenset({
-    "crl.github_source_sync",
-    "crl.operations.dispatch_client",
     "crl.operations.signer_client",
     "crl.operations.tool_handlers",
-    "crl.operations.trusted_build_result",
     "crl.operations.upstream_verifier",
 })
 
@@ -447,10 +428,10 @@ class DeclarationReconciliationTests(unittest.TestCase):
     def test_declaration_reconciles_with_closure(self) -> None:
         reconcile_adapter_declaration()
 
-    def test_all_source_ci_modules_are_present_and_reachable(self) -> None:
+    def test_source_archive_client_is_present_and_reachable(self) -> None:
         mods = _module_index()
         closure = compute_closure()
-        for name in DECLARED_SOURCE_CI_MODULES:
+        for name in DECLARED_SOURCE_MODULES:
             self.assertIn(name, mods)
             self.assertIn(name, closure)
 
@@ -459,7 +440,7 @@ class DeclarationReconciliationTests(unittest.TestCase):
     def test_control_declared_module_absent_fails(self) -> None:
         original = globals()["_module_index"]
         index = dict(original())
-        index.pop("crl.adapters.github", None)
+        index.pop("crl.adapters.gitea_v2_factory", None)
         globals()["_module_index"] = lambda: dict(index)
         try:
             with self.assertRaises(DeclarationReconciliationFailure):

@@ -998,13 +998,8 @@ def run_generic_oci_single_source_discovery(
         allow_referrers_tag_fallback=allow_referrers_tag_fallback,
     )
 
-    source_origins = tuple(
-        adapter.ui_origin
-        for adapter in doc.adapters
-        if adapter.kind == "gitea"
-        and isinstance(adapter.ui_origin, str)
-        and adapter.ui_origin
-    )
+    from .source_trace import source_origins
+
     settings = OciDiscoverySettings(
         db_path=db_path,
         evidence_lock_path=str(Path(evidence_lock_dir) / "evidence.lock"),
@@ -1017,7 +1012,7 @@ def run_generic_oci_single_source_discovery(
         target_source=source,
         bindings_by_adapter_id={subject_adapter: binding},
         verifier_client=verifier_client,
-        source_origins=source_origins,
+        source_origins=tuple(source_origins(doc.adapters)),
     )
 
     # One generic OCI binding per run: canonical Artifact/Tag import first,

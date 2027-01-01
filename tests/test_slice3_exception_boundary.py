@@ -46,7 +46,6 @@ class SyncStatusRunningTests(unittest.TestCase):
         conn.commit()
         conn.close()
 
-        cls.config.sync_gitea_targets = {}
         cls.config.sync_harbor_targets = {"harbor:test/r": {}}
 
         from crl.api import _load_static_files, create_server

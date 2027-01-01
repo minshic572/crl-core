@@ -40,8 +40,8 @@ _API_PY = os.path.join(_REPO_ROOT, "crl", "api.py")
 
 EXPECTED_CLOSURE: frozenset[str] = frozenset("""
 crl crl.adapters.capabilities crl.adapters.contracts
-crl.adapters.gitea crl.adapters.gitea_v2_factory crl.adapters.github
-crl.adapters.github_v2_factory crl.adapters.oci_distribution
+crl.adapters.gitea_v2_factory
+crl.adapters.oci_distribution
 crl.adapters.oci_realm_contract
 crl.adapters.oci_v2_factory crl.adapters.registry
 crl.adapters.repository_inventory crl.adapters.v2_capability_matrix crl.api
@@ -49,7 +49,7 @@ crl.assessment crl.assessment.actions crl.assessment.aggregate crl.assessment.b1
 crl.assessment.batch crl.assessment.facts crl.assessment.http
 crl.assessment.pagination crl.assessment.state
 crl.api_artifacts crl.api_catalog crl.api_config crl.api_evidence
-crl.api_operations crl.api_provenance crl.api_queries
+crl.api_operations crl.api_provenance crl.api_queries crl.source_trace crl.source_resolver
 crl.analysis crl.analysis.analyzability crl.analysis.bandit_binding
 crl.analysis.bandit_executor crl.analysis.bandit_provider crl.analysis.bandit_rules
 crl.analysis.classify crl.analysis.evidence crl.analysis.fetch crl.analysis.identify
@@ -63,23 +63,23 @@ crl.application_evidence
 crl.application_file_index
 crl.application_identity
 crl.artifact_evidence_batch_coordinator crl.artifact_evidence_batch_planner
-crl.artifact_runtime crl.collectors.gitea
-crl.collectors.gitea_client crl.collectors.github
-crl.collectors.github_client
+crl.artifact_runtime
+crl.collectors.gitea_client
+
 crl.collectors.harbor_client crl.collectors.harbor_inventory
 crl.collectors.oci_catalog_inventory crl.collectors.oci_named_resolve crl.config
 crl.config_facade crl.config_v2
 crl.config_v2_assembly crl.configured_oci_targets crl.database crl.dsse_parser
 crl.evidence_discovery crl.evidence_importer crl.evidence_types crl.evidence_level
-crl.github_source_sync crl.http_transport crl.imports
+crl.http_transport crl.imports
 crl.legacy_022_single_source crl.models crl.normalized_imports
 crl.object_store crl.oci_client crl.oci_manifest_resolution crl.oci_transport
 crl.operation_eligibility crl.operations.crl_observation_manifest
-crl.operations.dispatch_client
+
 crl.operations.queue crl.operations.scan_resolver crl.operations.signer_client
-crl.operations.tool_handlers crl.operations.trusted_build_result
+crl.operations.tool_handlers
 crl.operations.upstream_verifier crl.origin_paths crl.per_evidence_verification crl.precise_source_links
-crl.vendor_config crl.dispatch_config
+crl.vendor_config
 crl.project_scope crl.provenance crl.registry_presence
 crl.sbom_validator crl.scope_config_inventory crl.scope_config_operator
 crl.scope_config_pages crl.scope_config_render crl.scope_config_session
@@ -89,7 +89,7 @@ crl.verifier_client
 crl.worker
 crl.worker_management
 crl.worker_results
-crl.worker_runtime
+crl.worker_runtime crl.worker_source
 crl.worker_terminal
 """.split())
 

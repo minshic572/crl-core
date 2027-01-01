@@ -315,13 +315,10 @@ class Phase5AttestationTests(unittest.TestCase):
         config.ops_max_events_per_operation = 100
         config.ops_max_result_json_bytes = 65536
         config.ops_max_event_message_bytes = 2048
-        config.ops_gitea_dispatch_enabled = False
-        config.gitea_dispatch_token = None
         config.ops_artifact_evidence_batches_max_active_child_operations = 1
         config.ops_refresh_crl_evidence_gate_open = lambda: False
         config.ops_artifact_evidence_batches_allowed = lambda: False
         config.evidence_oci_repositories = []
-        config.sync_applications = []
         config.trusted_upstreams = {}
         config.trusted_vendors = []
         config.user_declared_upstreams_enabled = False

@@ -133,12 +133,12 @@ class OperationTypeTests(unittest.TestCase):
 
     def test_valid_types(self):
         from crl.validation import validate_operation_type
-        for t in ("sync-gitea", "verify-evidence", "scan-image"):
+        for t in ("sync-harbor", "verify-evidence", "scan-image"):
             self.assertEqual(validate_operation_type(t), t)
 
     def test_retired_types_rejected(self):
         from crl.validation import validate_operation_type
-        for t in ("verify-artifact", "sign-evidence"):
+        for t in ("verify-artifact", "sign-evidence", "trusted-build", "scan-source"):
             with self.subTest(type=t):
                 with self.assertRaises(ValueError) as ctx:
                     validate_operation_type(t)

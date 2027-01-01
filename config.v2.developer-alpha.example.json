@@ -36,16 +36,6 @@
   ],
   "targets": [
     {
-      "key": "github:source",
-      "kind": "source_repository",
-      "application": "default",
-      "adapter": "github.default",
-      "locator": {
-        "owner": "octocat",
-        "repository": "Hello-World"
-      }
-    },
-    {
       "key": "oci:app",
       "kind": "oci_repository",
       "application": "default",

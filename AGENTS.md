@@ -47,7 +47,7 @@ crl-core 是 CyberResilienceLaboratory（CRL）的**最小核心**实现：多�
 
 - 唯一配置格式为 v2（`config_version: 2`）。拒绝无版本、混合配置及其他版本，禁止回退到 v1。
   Tier 2 补全由顶层 `operations` 声明，默认全关。
-- 运行入口为 `python -m crl.api` 和 `python -m crl.worker`。同步和证据发现由 Worker 执行，独立同步 CLI 和旧定时同步已退役。保留源码轮询与 Scope 内 OCI 周期刷新。
+- 运行入口为 `python -m crl.api` 和 `python -m crl.worker`。同步和证据发现由 Worker 执行，独立同步 CLI 和旧定时同步已退役。仅保留 Scope 内 OCI 周期刷新。源码从制品 Provenance 溯源，按需取源。首次构建及外部工作流触发由 CI/CD 负责。
 - 8090 单一监听提供 `/api/v1/*` 和 `/scope`，移除独立 8081 启动桩。HTTP 版本独立于配置版本。
 - crl-core **不携带** `crl.legacy_config_report`：该工具用于从归档 A 遗留配置/数据库迁移
   的报告，而 crl-core 明确拒绝 A lineage，故在 crl-core 无对象；B9 的"保留"由 A 归档满足。

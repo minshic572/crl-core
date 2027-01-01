@@ -34,8 +34,6 @@ def _runtime_config(tmp: Path, *, vendors: bool) -> SimpleNamespace:
         data_dir=str(tmp / "data"),
         db_path=str(tmp / "data" / "crl.db"),
         ops_enabled=True,
-        ops_gitea_dispatch_enabled=False,
-        gitea_dispatch_token=None,
         ops_allowed_operation_types=[],
         signer_token=None,
         verifier_token=None,

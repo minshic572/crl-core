@@ -172,7 +172,6 @@ class LeaseLostFinalizeTests(unittest.TestCase):
             ops_allowed_operation_types=["verify-evidence"],
             ops_allow_tool_operations=False,
             ops_signing_enabled=False,
-            ops_gitea_dispatch_enabled=False,
             trusted_vendors=[],
             ops_worker_id="w1",
             ops_lease_seconds=300,

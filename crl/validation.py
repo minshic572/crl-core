@@ -115,15 +115,20 @@ def validate_predicate_type(value: str) -> str:
 # Operation type
 # ---------------------------------------------------------------------------
 
-RETIRED_OPERATION_TYPES = frozenset({"verify-artifact", "sign-evidence"})
+RETIRED_OPERATION_TYPES = frozenset({"verify-artifact", "sign-evidence", "scan-source", "trusted-build"})
+
+
+def retired_operation_message(operation_type: str) -> str:
+    if operation_type in ("verify-artifact", "sign-evidence"):
+        return "operation type is retired; use verify-evidence"
+    return "operation type is retired"
+
+
 ERR_OPERATION_TYPE_RETIRED = "operation_type_retired"
 
 _VALID_OPERATION_TYPES = frozenset(
     {
-        "sync-gitea",
         "sync-harbor",
-        "scan-source",
-        "trusted-build",
         "scan-image",
         "generate-image-sbom",
         "verify-upstream",
@@ -153,7 +158,7 @@ def validate_operation_type(value: str) -> str:
 # Target kind
 # ---------------------------------------------------------------------------
 
-_VALID_TARGET_KINDS = frozenset({"ociArtifact", "sourceRevision", "evidence"})
+_VALID_TARGET_KINDS = frozenset({"ociArtifact", "evidence"})
 
 
 def validate_target_kind(value: str) -> str:

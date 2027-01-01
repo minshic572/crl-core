@@ -129,7 +129,6 @@ class _WorkerHarness:
             ops_allowed_operation_types=list(allowed),
             ops_allow_tool_operations=True,
             ops_signing_enabled=False,
-            ops_gitea_dispatch_enabled=False,
             trusted_vendors=[],
             ops_worker_id="w1",
             ops_lease_seconds=300,
@@ -212,7 +211,7 @@ class SideEffectCounterexampleTests(unittest.TestCase):
                     },
                     requested_by="test",
                     idempotency_key="ze1",
-                    ops_config={"sync_applications": []},
+                    ops_config={},
                 )
             self.assertIn("target_not_allowed", str(ctx.exception))
             self.assertEqual(

@@ -105,7 +105,7 @@ ArtifactAssessment 只读投影 → API → Web UI / 下游消费者
 | --- | --- | --- |
 | Web UI | `static/` | 展示、导航、确认及请求生命周期。通过 HTTP 消费 API，不能据展示状态自行授权 |
 | API | `api.py`、`api_*.py`、`assessment/http.py`、`scope_config_{operator,inventory,pages,render}.py` | 路由、身份与输入校验、只读查询、入队和静态资源发布。可导入 Core |
-| Worker | `worker.py`、`worker_*.py`、`github_source_sync.py`、`operations/{dispatch_client,signer_client,tool_handlers,trusted_build_result,upstream_verifier}.py` | 认领、租约、执行、执行前复核和终态事务。可导入 Core |
+| Worker | `worker.py`、`worker_*.py`、`operations/{signer_client,tool_handlers,upstream_verifier}.py` | 认领、租约、执行、执行前复核和终态事务。可导入 Core |
 | Core | 其余生产 Python 模块及仓库根目录的 `migrations/` | 领域规则及共享基础设施，包括配置、存储、队列、适配器和读模型。不能反向导入 API 或 Worker |
 
 API 与 Worker 不互相导入，跨进程通过 Operation 和持久化事实协作。Core 是代码归属，不是独立服务。按调用点区分以下共享能力。
@@ -113,7 +113,7 @@ API 与 Worker 不互相导入，跨进程通过 Operation 和持久化事实协
 - `assessment/` 只有 `http.py` 属于 API。证据判定、动作资格、批量摘要和分页都由 Core 维护。Web UI 与下游消费者共用 B2 合同。
 - `operations/queue.py` 和批量协调器由两端使用。API 创建请求、读取状态和受理取消，Worker 执行调度与终态写入。共用模块不表示 API 可以执行任务。
 - `scope_config_session.py` 的会话类型也由采集器使用。`/scope` 的服务端页面归 API，受限的只读 Provider 请求沿用 §3。范围写入只由 Worker 完成。
-- v2 的源码轮询和范围内 OCI 状态刷新均由 Worker 循环执行。API 不启动后台同步线程。
+- Worker 循环刷新 Scope 内 OCI 状态。源码按制品 Provenance 关联，按需取源。API 不启动后台同步线程。
 
 ### 4.2 跨模块合同与协作
 
@@ -153,7 +153,7 @@ Assessment 事实满足：CRL 观测完整、Manifest 为当前且 verified、�
 
 读取等级时，平台路径须关联同一制品的已验证 Source Link 和成功的来源操作。
 SLSA 路径还须匹配当前验证配置下最新的验证操作，并可读取摘要、声明与镜像主体均匹配的原件。
-独立有效的 trusted-build-result 路径不依赖 SLSA 原件。路径不满足条件时按其余有效路径和证据
+历史有效的 trusted-build-result 路径不依赖 SLSA 原件。路径不满足条件时按其余有效路径和证据
 计算等级。该检查不改写历史或持久化的来源状态。
 
 ### SLSA Provenance 与构建关联
@@ -170,7 +170,7 @@ SLSA 路径还须匹配当前验证配置下最新的验证操作，并可读取
 
 ## 6. 当前能力边界
 
-已具备：Scope 纳管与 `/scope` 读取/确认、Gitea/GitHub 源码与构建同步、Harbor/OCI
+已具备：Scope 纳管与 `/scope` 读取/确认、从 Provenance 关联提交与构建、Gitea 按需取源、Harbor/OCI
 发现与解析、原始 Evidence 内容寻址保存、逐证据验证、CRL 观测补全（SBOM/漏洞扫描）、
 CRL 观测清单精确签名/验证、缺口与只读 API/UI。
 

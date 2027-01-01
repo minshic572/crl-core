@@ -347,7 +347,6 @@ def _worker(tmp_dir: str, db_path: str) -> object:
         ops_allowed_operation_types=["verify-evidence"],
         ops_allow_tool_operations=False,
         ops_signing_enabled=False,
-        ops_gitea_dispatch_enabled=False,
         ops_operation_secret_available=None,
         trusted_vendors=[],
         verifier_url="https://verifier.internal:4961",
@@ -1466,7 +1465,6 @@ def _configure_api(config) -> None:
     config.ops_allowed_operation_types = ["verify-evidence"]
     config.ops_operation_type_allowed = lambda _t: True
     config.evidence_oci_repositories = []
-    config.sync_applications = []
     config.trusted_upstreams = {}
     config.user_declared_upstreams_enabled = False
     config.expected_precise_policy_digest = "p"

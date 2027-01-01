@@ -16,6 +16,7 @@ Implements::
     GET  /api/v1/provenance                — SLSA Provenance by repositoryUri+digest
     GET  /api/v1/provenance/{id}           — single structured Provenance detail
     GET  /api/v1/provenance/{id}/statement — raw in-toto Statement bytes
+    GET  /api/v1/artifacts/{artifactId}/source-trace — verified Git dependency candidates
     GET  /api/v1/artifacts/{artifactId}/provenance — Provenance by Artifact ID
     GET  /api/v1/source-artifact-links      — Link-B Commit ↔ Digest query
     GET  /api/v1/operations
@@ -618,6 +619,8 @@ class _Handler(
                 art_id = path[_ARTIFACTS_SUB_ROUTES_PREFIX_LEN:
                               -len(_ORIGIN_PATHS_SUFFIX)]
                 self._artifact_origin_paths(art_id, body)
+            elif path.startswith(_ARTIFACTS_SUB_ROUTES_PREFIX) and path.endswith("/source-trace"):
+                self._source_trace(path[_ARTIFACTS_SUB_ROUTES_PREFIX_LEN:-len("/source-trace")], body)
             # SLSA Provenance by Artifact ID:
             # /api/v1/artifacts/{artifactId}/provenance
             elif (path.startswith(_ARTIFACTS_SUB_ROUTES_PREFIX)

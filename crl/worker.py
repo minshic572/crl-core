@@ -27,7 +27,6 @@ import re
 import signal
 import sys
 from bisect import bisect_left
-from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable
 
@@ -42,6 +41,7 @@ from .config_facade import (
 from .database import connect, migrate, open_connection
 from .evidence_types import CYCLONEDX_PREDICATE, VULN_PREDICATE, observation_group_for_target
 from .shared import utcnow
+from .worker_source import SourceArchive, read_source_archive
 from .worker_management import apply_management_operation_tx
 from .worker_runtime import (
     _EnvSecretResolver,
@@ -51,7 +51,6 @@ from .worker_runtime import (
     _release_file_lock,
 )
 from .worker_terminal import (
-    persist_source_link_result,
     persist_terminal_handler_records,
     persist_upstream_origin_result,
 )
@@ -95,74 +94,6 @@ _OCI_OPERATION_TYPES = frozenset({
 _TIER0_PERIODIC_REFRESH_INTERVAL_SECONDS = 3600.0
 _TIER0_PERIODIC_REFRESH_MAX_REPOSITORIES = 256
 
-# v2 Source sync scheduling (design R4 §2): fixed, non-configurable in-memory
-# cadence.  Only the v2 Worker --loop starts it; a restart resets the round
-# cursor, backoff and due timer to "startup complete + 900s" with no catch-up.
-_SOURCE_SYNC_INTERVAL_SECONDS = 900.0
-_SOURCE_SYNC_MAX_TARGETS_PER_ROUND = 8
-_SOURCE_SYNC_BACKOFF_BASE_SECONDS = 900.0
-_SOURCE_SYNC_BACKOFF_MAX_SECONDS = 3600.0
-# 900 → 1800 → 3600; later failures stay capped rather than growing an
-# unbounded integer exponent (audit B4).
-_SOURCE_SYNC_BACKOFF_MAX_DOUBLINGS = 2
-_SOURCE_SYNC_COLLECTORS = ("source-gitea", "source-github")
-_SOURCE_SYNC_SKIP_STATUSES = frozenset({
-    "skipped_backoff",
-    "skipped_busy",
-    "skipped_duplicate_repository",
-    "skipped_application_missing",
-    "skipped_unattributable_running",
-})
-
-
-@dataclass(slots=True, frozen=True)
-class _SourceSyncTarget:
-    target_key: str
-    repository_uri: str
-    collector: str
-    application: str
-
-
-@dataclass(slots=True)
-class _SourceSyncRound:
-    start: int
-    targets: list[_SourceSyncTarget]
-    index: int = 0
-    attempts: int = 0
-    op_credit_used: bool = False
-    tier0_credit_used: bool = False
-
-
-def _collect_source_sync_targets(config: Any) -> list[_SourceSyncTarget]:
-    """Read configured Source targets without resolving any secret."""
-    from .config_v2 import ValidatedConfigDocument
-    from .github_source_sync import canonical_source_repository_uri
-
-    doc = getattr(config, "_doc", None)
-    if not isinstance(doc, ValidatedConfigDocument):
-        return []
-    targets: list[_SourceSyncTarget] = []
-    for target in doc.targets:
-        if target.kind != "source_repository" or target.source_locator is None:
-            continue
-        adapter = doc.adapter_by_id.get(target.adapter)
-        if adapter is None:
-            continue
-        if adapter.kind == "gitea":
-            collector = "source-gitea"
-        elif adapter.kind == "github":
-            collector = "source-github"
-        else:
-            continue
-        targets.append(_SourceSyncTarget(
-            target_key=target.key,
-            repository_uri=canonical_source_repository_uri(doc, target),
-            collector=collector,
-            application=target.application,
-        ))
-    targets.sort(key=lambda t: (t.repository_uri, t.target_key))
-    return targets
-
 
 class _LeaseLostRollback(Exception):
     """Roll back the transaction if the Worker loses its lease before completion."""
@@ -196,8 +127,7 @@ class Worker:
         self._config = config
         self._db_path = config.db_path
         doc = getattr(config, "_doc", None)
-        if isinstance(config, _V2WorkerConfig) and doc is not None \
-                and getattr(doc, "targets", ()):
+        if isinstance(config, _V2WorkerConfig) and doc is not None and doc.targets:
             from .config_v2 import ConfigV2Error
             from .config_v2_assembly import require_target_applications
             with open_connection(self._db_path) as conn:
@@ -218,40 +148,10 @@ class Worker:
         self._tier0_periodic_last_refresh = _time.monotonic()
         self._tier0_periodic_resume: str | None = None
 
-        # v2 Source sync schedule/backoff state is process-memory only.  The
-        # first due time is stamped when ``run_loop`` starts, never derived
-        # from the database, and a restart simply resets it (design R4 §2).
-        from .config_v2 import ValidatedConfigDocument
-        self._source_sync_supported = isinstance(
-            getattr(config, "_doc", None), ValidatedConfigDocument)
-        self._source_sync_targets = _collect_source_sync_targets(config)
-        self._source_sync_now = _time.monotonic
-        self._source_sync_started = False
-        self._source_sync_next_due: float | None = None
-        self._source_sync_cursor = 0
-        self._source_sync_round: _SourceSyncRound | None = None
-        self._source_sync_backoff_until: dict[str, float] = {}
-        self._source_sync_failure_counts: dict[str, int] = {}
-        self._source_sync_runner = self._run_source_target
-        duplicate_counts: dict[str, int] = {}
-        for target in self._source_sync_targets:
-            duplicate_counts[target.repository_uri] = (
-                duplicate_counts.get(target.repository_uri, 0) + 1
-            )
-        self._source_sync_duplicate_uris = frozenset(
-            uri for uri, count in duplicate_counts.items() if count > 1
-        )
-
         # Validate required env vars.
         if not config.ops_enabled:
             raise ConfigError("operations.enabled is not set to true")
 
-        # Verify worker-only secrets.
-        if config.ops_gitea_dispatch_enabled:
-            if not config.gitea_dispatch_token:
-                raise ConfigError(
-                    "GITEA_DISPATCH_TOKEN must be set when gitea_dispatch is enabled"
-                )
         # Phase E: attest-crl-observation also calls the independent Signer.
         if "attest-crl-observation" in config.ops_allowed_operation_types:
             if not config.signer_token:
@@ -342,7 +242,7 @@ class Worker:
 
         Returns ``(claimed, exit_code)``.  The idle side effects
         (reconciliation and the periodic Tier 0 trigger) are the caller's
-        responsibility so the loop can interleave source-sync credits.
+        responsibility.
         """
         from .operations.queue import claim_next, start_worker_run
 
@@ -412,10 +312,7 @@ class Worker:
             self._current_operation = None
 
     def run_once(self, operation_id: str | None = None) -> int:
-        """Claim and execute one operation. Returns exit code.
-
-        Single-shot/default/recover modes never execute source sync.
-        """
+        """Claim and execute one operation. Returns exit code."""
         claimed, exit_code = self._run_cycle(operation_id)
         if claimed:
             return exit_code
@@ -470,9 +367,6 @@ class Worker:
         """Continuously claim and execute operations. Returns exit code."""
         # Register signal handlers for clean shutdown.
         self._setup_signal_handlers()
-        # Source sync exists only in the v2 --loop path.  Startup/default/
-        # --run-once/--recover-stale never reach this method.
-        self._source_sync_start()
 
         while self._running:
             self._run_loop_iteration()
@@ -502,24 +396,23 @@ class Worker:
         return 0
 
     # ----------------------------------------------------------------
-    # v2 Source sync scheduling (design R4 §2)
+    # Operation queue and Scope OCI refresh
     # ----------------------------------------------------------------
 
     def _should_idle_wait(self) -> bool:
         """Whether this decision point has no claimable work and no due timer.
 
         Read-only: it must not claim, create a Worker run, or mutate the
-        queue.  Only a claimable Operation, a due source round, or a due
+        queue.  Only a claimable Operation, or a due
         Tier 0 sweep bypasses the idle wait.
         """
         return (
             not self._has_claimable_work()
-            and not self._source_sync_pending_now()
             and not self._tier0_periodic_due()
         )
 
     def _run_loop_iteration(self) -> int:
-        """One serial decision point of the source/Tier 0/Operation table."""
+        """One serial decision point of the Operation and Tier 0 loop."""
         if self._should_idle_wait():
             # Preserve the existing idle Artifact Evidence Batch recovery even
             # though the idle path no longer claims or writes a Worker run.
@@ -534,287 +427,21 @@ class Worker:
             import time as _time
             _time.sleep(5)
             return 0
-        now = self._source_sync_now()
-        if self._source_sync_pending(now):
-            round_state = self._source_sync_round
-            assert round_state is not None
-            # Tier 0 already used its one credit for this target: the source
-            # target must be serviced next, with no Operation inserted.
-            if round_state.tier0_credit_used:
-                self._source_sync_attempt_next_target(now)
-                return 0
-            if not round_state.op_credit_used:
-                claimed, exit_code = self._run_cycle()
-                if claimed:
-                    round_state.op_credit_used = True
-                    return exit_code
-            if not round_state.tier0_credit_used \
-                    and self._tier0_periodic_due():
-                self._maybe_run_tier0_periodic_refresh()
-                round_state.tier0_credit_used = True
-                return 0
-            self._source_sync_attempt_next_target(now)
-            return 0
 
         claimed, exit_code = self._run_cycle()
         if claimed:
-            # The Operation may have spanned the source due point.  Its
-            # terminal work consumes this target's Operation credit, so the
-            # next decision services a source target and never claims the next
-            # queued Operation first.
-            self._source_sync_mark_crossed_due(op_used=True)
             return exit_code
         self._reconcile_artifact_evidence_batches()
-        tier0_ran = self._maybe_run_tier0_periodic_refresh()
-        if tier0_ran:
-            # A Tier 0 sweep that spans the due point consumes its credit; the
-            # next decision services the source target before any Operation.
-            self._source_sync_mark_crossed_due(tier0_used=True)
+        self._maybe_run_tier0_periodic_refresh()
         return exit_code
 
-    def _source_sync_mark_crossed_due(
-        self, *, op_used: bool = False, tier0_used: bool = False,
-    ) -> None:
-        """Count an in-flight task against the source due point it crossed.
+    def read_source_archive(self, artifact_id: str) -> SourceArchive:
+        from .object_store import ObjectStore
 
-        The just-finished Operation/Tier 0 started while source was not
-        pending.  If the clock has now crossed the due point, create the round
-        once and mark the task's credit so the next decision services exactly
-        one source target before any further Operation claim.
-        """
-        now = self._source_sync_now()
-        if not self._source_sync_pending(now):
-            return
-        round_state = self._source_sync_round
-        if round_state is None:
-            return
-        if op_used:
-            round_state.op_credit_used = True
-        if tier0_used:
-            round_state.tier0_credit_used = True
-
-    def _source_sync_start(self) -> None:
-        if not self._source_sync_supported:
-            self._source_sync_started = False
-            return
-        now = self._source_sync_now()
-        self._source_sync_started = True
-        self._source_sync_next_due = now + _SOURCE_SYNC_INTERVAL_SECONDS
-        self._source_sync_cursor = 0
-        self._source_sync_round = None
-        self._source_sync_backoff_until.clear()
-        self._source_sync_failure_counts.clear()
-
-    def _source_sync_pending_now(self) -> bool:
-        if not self._source_sync_started:
-            return False
-        if self._source_sync_round is not None:
-            return True
-        next_due = self._source_sync_next_due
-        return next_due is not None and self._source_sync_now() >= next_due
-
-    def _source_sync_pending(self, now: float) -> bool:
-        if not self._source_sync_started:
-            return False
-        if self._source_sync_round is not None:
-            return True
-        if self._source_sync_next_due is None or now < self._source_sync_next_due:
-            return False
-        total = len(self._source_sync_targets)
-        if total == 0:
-            # A zero-target round completes immediately and reschedules.
-            self._source_sync_next_due = now + _SOURCE_SYNC_INTERVAL_SECONDS
-            self._source_sync_cursor = 0
-            return False
-        if self._source_sync_cursor >= total:
-            self._source_sync_cursor = 0
-        start = self._source_sync_cursor
-        window = self._source_sync_targets[
-            start:start + _SOURCE_SYNC_MAX_TARGETS_PER_ROUND
-        ]
-        self._source_sync_round = _SourceSyncRound(start=start, targets=window)
-        return True
-
-    def _source_sync_attempt_next_target(self, now: float) -> None:
-        round_state = self._source_sync_round
-        if round_state is None:
-            return
-        now = self._source_sync_now()
-        if round_state.index >= len(round_state.targets):
-            self._source_sync_complete_round(now)
-            return
-        target = round_state.targets[round_state.index]
-        round_state.index += 1
-        round_state.attempts += 1
-        self._source_sync_service_target(target, now)
-        round_state.op_credit_used = False
-        round_state.tier0_credit_used = False
-        if round_state.attempts >= _SOURCE_SYNC_MAX_TARGETS_PER_ROUND \
-                or round_state.index >= len(round_state.targets):
-            self._source_sync_complete_round(self._source_sync_now())
-
-    def _source_sync_complete_round(self, now: float) -> None:
-        round_state = self._source_sync_round
-        total = len(self._source_sync_targets)
-        if round_state is not None and total:
-            self._source_sync_cursor = (
-                round_state.start + round_state.attempts
-            ) % total
-        else:
-            self._source_sync_cursor = 0
-        self._source_sync_round = None
-        self._source_sync_next_due = now + _SOURCE_SYNC_INTERVAL_SECONDS
-
-    def _source_sync_service_target(
-        self, target: _SourceSyncTarget, now: float,
-    ) -> None:
-        if target.repository_uri in self._source_sync_duplicate_uris:
-            self._source_sync_log(
-                target, "skipped_duplicate_repository",
-                "source_sync_duplicate_repository",
-            )
-            return
-        if not self._source_application_available(target.application):
-            self._source_sync_log(
-                target, "skipped_application_missing")
-            return
-        if self._source_sync_backoff_until.get(
-                target.repository_uri, 0.0) > now:
-            self._source_sync_log(target, "skipped_backoff")
-            return
-        preflight, expected_stale_run_id = self._source_running_preflight(target)
-        if preflight is not None:
-            self._source_sync_log(target, preflight)
-            return
-
-        from .github_source_sync import expected_stale_source_run
-
-        try:
-            with expected_stale_source_run(expected_stale_run_id):
-                result = self._source_sync_runner(target, now)
-        except Exception as exc:
-            text = str(exc)
-            code = (
-                "source_credentials_missing"
-                if "secret is missing" in text
-                else "source_sync_failed"
-            )
-            result = {
-                "status": "failed",
-                "errorCode": code,
-                "errorMessage": "source sync failed",
-            }
-
-        status = str(result.get("status", "failed"))
-        if status == "succeeded" or status == "succeeded_with_warnings":
-            self._source_sync_backoff_until.pop(target.repository_uri, None)
-            self._source_sync_failure_counts.pop(target.repository_uri, None)
-            self._source_sync_log(target, status)
-            return
-        if status in _SOURCE_SYNC_SKIP_STATUSES:
-            self._source_sync_log(target, status)
-            return
-
-        failures = self._source_sync_failure_counts.get(
-            target.repository_uri, 0) + 1
-        self._source_sync_failure_counts[target.repository_uri] = failures
-        exponent = min(
-            failures - 1, _SOURCE_SYNC_BACKOFF_MAX_DOUBLINGS)
-        delay = min(
-            _SOURCE_SYNC_BACKOFF_BASE_SECONDS * (2 ** exponent),
-            _SOURCE_SYNC_BACKOFF_MAX_SECONDS,
-        )
-        self._source_sync_backoff_until[target.repository_uri] = now + delay
-        code = result.get("errorCode")
-        if not isinstance(code, str) or not re.match(
-                r"^[a-z][a-z0-9_]{0,63}$", code):
-            code = "source_sync_failed"
-        self._source_sync_log(target, "failed", code)
-
-    def _source_application_available(self, application: str) -> bool:
-        from .application_identity import DEFAULT_APPLICATION
-
-        if application == DEFAULT_APPLICATION:
-            return True
         with open_connection(self._db_path) as conn:
-            row = conn.execute(
-                "SELECT 1 FROM applications WHERE slug = ?",
-                (application,),
-            ).fetchone()
-        return row is not None
-
-    def _source_running_preflight(
-        self, target: _SourceSyncTarget,
-    ) -> tuple[str | None, str | None]:
-        """Return ``(skip_status, expected_stale_run_id)``.
-
-        No running row means a normal claim.  A single attributable stale
-        running row returns its identity so the claim transaction can prove it
-        is still the same running/stale owner before taking over.  A non-stale
-        or unattributable running row is a skip.
-        """
-        rows = self._source_running_rows(target.repository_uri)
-        if not rows:
-            return None, None
-        if len(rows) != 1:
-            return "skipped_unattributable_running", None
-
-        from datetime import datetime, timezone
-
-        from .imports import (
-            _is_stale_started,
-            SOURCE_STALE_AFTER_SECONDS,
-        )
-
-        # Ownership is per canonical URI across BOTH source collectors; a
-        # running row owned by the other provider is the same busy/stale
-        # owner, not an unrelated row.
-        started = _is_stale_started(
-            rows[0]["started_at"],
-            datetime.now(timezone.utc),
-            SOURCE_STALE_AFTER_SECONDS,
-        )
-        if started:
-            return None, rows[0]["id"]
-        return "skipped_busy", None
-
-    def _source_running_rows(self, repository_uri: str) -> list[Any]:
-        placeholders = ",".join("?" for _ in _SOURCE_SYNC_COLLECTORS)
-        with open_connection(self._db_path) as conn:
-            rows = conn.execute(
-                "SELECT id, collector, started_at FROM sync_runs "
-                "WHERE target_key = ? AND status = 'running' "
-                f"AND collector IN ({placeholders}) "
-                "ORDER BY started_at ASC, id ASC",
-                (repository_uri, *_SOURCE_SYNC_COLLECTORS),
-            ).fetchall()
-        return rows
-
-    def _source_sync_log(
-        self, target: _SourceSyncTarget, status: str,
-        error_code: str | None = None,
-    ) -> None:
-        payload: dict[str, Any] = {
-            "event": "source_sync",
-            "collector": target.collector,
-            "targetKey": target.target_key,
-            "repositoryUri": target.repository_uri,
-            "status": status,
-        }
-        if error_code is not None:
-            payload["errorCode"] = error_code
-        print(json.dumps(payload, ensure_ascii=False), file=sys.stdout)
-
-    def _run_source_target(
-        self, target: _SourceSyncTarget, now: float,
-    ) -> dict[str, Any]:
-        from .github_source_sync import run_source_ci_sync
-
-        doc = getattr(self._config, "_doc", None)
-        resolver = _EnvSecretResolver()
-        return run_source_ci_sync(
-            doc, target.target_key, self._db_path, resolver,
-        )
+            conn.execute("PRAGMA query_only=ON")
+            return read_source_archive(conn, artifact_id, ObjectStore(self._config.objects_dir),
+                                       self._config._doc, _EnvSecretResolver())
 
     def recover_stale(self) -> int:
         """Recover stale operations only. Returns exit code."""
@@ -1060,11 +687,6 @@ class Worker:
 
                 persist_terminal_handler_records(conn, claimed, result)
 
-                if "source_link_candidate" in result \
-                        or "source_link_issue" in result:
-                    persist_source_link_result(
-                        conn, claimed, result, self._config.harbor_origin)
-
                 persist_upstream_origin_result(conn, claimed, result)
 
                 # v0.1 Slice 2: persist the authoritative managed-repository
@@ -1158,8 +780,6 @@ class Worker:
                                 if op_type in MANAGEMENT_OPERATION_TYPES
                                 else "external_result"
                                 if op_type in ("verify-evidence",
-                                               "scan-source",
-                                               "trusted-build",
                                                "verify-upstream",
                                                "attest-crl-observation",
                                                )
@@ -1172,7 +792,7 @@ class Worker:
                     # The lease was lost (or the operation is no longer running)
                     # before the Operation terminal state could be written.  Any
                     # projection/audit row written earlier in this transaction
-                    # (verification, dispatch, result object, evidence,
+                    # (verification, result object, evidence,
                     # signature, source link, upstream declaration/origin,
                     # managed project or policy config) must NEVER be committed
                     # without its terminal state: roll the WHOLE transaction
@@ -1217,14 +837,14 @@ class Worker:
         from .operations.queue import MANAGEMENT_OPERATION_TYPES
         from .validation import (
             ERR_OPERATION_TYPE_RETIRED,
-            RETIRED_OPERATION_TYPES,
+            RETIRED_OPERATION_TYPES, retired_operation_message,
         )
 
         if op_type in RETIRED_OPERATION_TYPES:
             return {
                 "status": "blocked",
                 "error_code": ERR_OPERATION_TYPE_RETIRED,
-                "error_message": "operation type is retired; use verify-evidence",
+                "error_message": retired_operation_message(op_type),
             }
 
         # Phase G2: re-validate the managed project scope for OCI
@@ -1243,8 +863,6 @@ class Worker:
         scope_block = self._managed_scope_preflight(claimed, op_type)
         if scope_block is not None:
             return scope_block
-        if op_type in ("scan-source", "trusted-build"):
-            return self._handle_gitea_dispatch(claimed, op_type)
         if op_type == "scan-image":
             return self._handle_scan_image(claimed)
         if op_type == "generate-image-sbom":
@@ -2416,11 +2034,11 @@ class Worker:
             return
         basis = complete_basis(self._precise_expected_basis())
         doc = getattr(self._config, "_doc", None)
-        origins = [a.ui_origin for a in getattr(doc, "adapters", ())
-                   if a.kind == "gitea" and a.ui_origin]
+        verifier = getattr(getattr(doc, "operations", None), "verifier", None)
         reconcile_provenance(
             conn, target["artifactId"], target["evidenceId"], basis,
-            ObjectStore(self._config.objects_dir), origins)
+            ObjectStore(self._config.objects_dir), getattr(doc, "adapters", ()),
+            trusted_builder=getattr(verifier, "trusted_buildx_v2_builder_id", None))
 
     def _precise_expected_basis(self) -> dict[str, str] | None:
         values = {
@@ -4383,261 +4001,6 @@ class Worker:
         }
 
     # ----------------------------------------------------------------
-    # Handler: Gitea Dispatch (scan-source / trusted-build)
-    # ----------------------------------------------------------------
-
-    def _handle_gitea_dispatch(
-        self, claimed: dict[str, Any], op_type: str
-    ) -> dict[str, Any]:
-        """Dispatch a Gitea workflow."""
-        from .operations.dispatch_client import GiteaDispatchClient
-
-        target_uri = claimed["target_uri"]
-        commit_sha = claimed["target_digest"]  # For sourceRevision, digest=commit_sha
-
-        # Find the matching dispatch config.
-        # Derive owner/repo from target_uri.
-        if op_type not in self._config.ops_allowed_operation_types:
-            return {"status": "blocked", "error_code": "target_not_allowed"}
-        repo_path = target_uri.split("/")
-        if len(repo_path) < 2:
-            return {
-                "status": "failed",
-                "error_code": "invalid_target",
-                "error_message": "cannot derive owner/repo from repository URI",
-            }
-        owner = repo_path[-2]
-        repo_name = repo_path[-1]
-
-        dispatch_repo = self._config.ops_gitea_dispatch_repo_for(owner, repo_name)
-        if dispatch_repo is None or target_uri != (
-                f"{self._config.gitea_base_url}/{owner}/{repo_name}"):
-            return {
-                "status": "blocked",
-                "error_code": "target_not_allowed",
-                "error_message": "repository not in gitea dispatch allowlist",
-                "status_reason": "Repository is not configured for Gitea dispatch",
-            }
-
-        if op_type == "scan-source":
-            workflow_file = dispatch_repo["source_security_workflow"]
-        else:
-            workflow_file = dispatch_repo["trusted_build_workflow"]
-
-        ref = dispatch_repo["ref"]
-        with open_connection(self._db_path) as conn:
-            revision = conn.execute(
-                "SELECT s.repository_id, s.ref FROM source_revisions s "
-                "JOIN repositories r ON r.id = s.repository_id "
-                "WHERE r.canonical_uri = ? AND s.commit_sha = ? AND r.provider = 'gitea'",
-                (target_uri, commit_sha),
-            ).fetchone()
-        if revision is None:
-            return {"status": "blocked", "error_code": "target_not_allowed"}
-        repository_id = revision["repository_id"]
-        if dispatch_repo.get("use_revision_ref") and revision["ref"]:
-            ref = revision["ref"]
-
-        inputs = {
-            "commit_sha": commit_sha,
-            "repository_uri": target_uri,
-            "operation_id": claimed["id"],
-        }
-
-        # Dispatch.
-        client = GiteaDispatchClient(
-            gitea_base_url=self._config.gitea_base_url,
-            dispatch_token=self._config.gitea_dispatch_token,
-            timeout_seconds=self._config.ops_gitea_dispatch_timeout_seconds,
-        )
-
-        import json as _json
-        import hashlib as _hashlib
-        request_body = _json.dumps({"ref": ref, "inputs": inputs})
-        request_sha256 = _hashlib.sha256(request_body.encode("utf-8")).hexdigest()
-        dispatch_result = client.dispatch(
-            owner=owner,
-            repo=repo_name,
-            workflow_file=workflow_file,
-            ref=ref,
-            inputs=inputs,
-        )
-
-        from crl.shared import stable_id as _stable_id, utcnow as _utcnow
-        dispatch_record_id = _stable_id(
-            "dsp",
-            f"{claimed['id']}|gitea|{workflow_file}|{request_sha256}",
-        )
-        dispatch_now = _utcnow()
-
-        # Build dispatch record data — caller writes it in a single
-        # transaction together with the Operation terminal state.
-        dispatch_record = {
-            "id": dispatch_record_id,
-            "operation_id": claimed["id"],
-            "repository_id": repository_id,
-            "workflow_id": workflow_file,
-            "ref": ref,
-            "commit_sha": commit_sha,
-            "request_sha256": request_sha256,
-            "status": dispatch_result["status"],
-            "external_run_id": dispatch_result.get("external_run_id"),
-            "external_url": dispatch_result.get("external_url"),
-            "dispatched_at": dispatch_now,
-            "error_code": dispatch_result.get("error_code"),
-            "error_message": dispatch_result.get("error_message"),
-            "response_summary_json": _json.dumps(
-                dispatch_result.get("response_summary", {}),
-                ensure_ascii=False,
-            ),
-        }
-
-        # Map to operation status.
-        _map = {
-            "dispatched": "succeeded",
-            "capability_missing": "blocked",
-            "rejected": "failed",
-            "execution_error": "failed",
-        }
-        op_status = _map.get(dispatch_result["status"], "failed")
-
-        # Link-D: for a successfully dispatched trusted-build operation, read
-        # and validate the structured result object referenced by the request.
-        # The terminal transaction only writes a verified source link when the
-        # candidate passes every DB/config cross-check there.
-        extra: dict[str, Any] = {}
-        if op_type == "trusted-build" and dispatch_result["status"] == "dispatched":
-            extra = self._handle_trusted_build_result(claimed)
-
-        event_msg = f"Gitea dispatch {dispatch_result['status']}"
-        if "source_link_issue" in extra:
-            issue_code, _ = extra["source_link_issue"]
-            event_msg = (
-                f"Gitea dispatch {dispatch_result['status']}; "
-                f"trusted-build result not verified ({issue_code})"
-            )
-        elif "source_link_candidate" in extra:
-            event_msg = (
-                f"Gitea dispatch {dispatch_result['status']}; "
-                f"trusted-build result object validated"
-            )
-
-        result: dict[str, Any] = {
-            "status": op_status,
-            "error_code": dispatch_result.get("error_code"),
-            "error_message": dispatch_result.get("error_message"),
-            "event_message": event_msg,
-            "event_details_json": _json.dumps(
-                {"dispatchStatus": dispatch_result["status"],
-                 "dispatchId": dispatch_record_id,
-                 "externalRunId": dispatch_result.get("external_run_id")},
-                ensure_ascii=False,
-            ),
-            # Pass the dispatch record for atomic write in the finish transaction.
-            "dispatch_record": dispatch_record,
-        }
-        result.update(extra)
-        return result
-
-    def _handle_trusted_build_result(self, claimed: dict[str, Any]) -> dict[str, Any]:
-        """Read and validate the trusted-build result object (Link-D).
-
-        The result object digest is fixed by ``request_json.resultObjectSha256``
-        — the Worker never guesses, fabricates, or polls for it.  The object is
-        read through ``ObjectStore.get`` (strict SHA-256 verification) and parsed
-        against the controlled contract.  The terminal transaction performs the
-        authoritative DB cross-checks and writes the verified source link only
-        when every field matches.
-
-        Returns worker-result additions:
-        - ``source_link_candidate`` + ``result_object_record`` on a parsed object;
-        - ``source_link_issue`` ``(code, message)`` when the object is missing,
-          corrupt, or does not satisfy the contract (no verified link).
-        """
-        from .operations.trusted_build_result import (
-            parse_trusted_build_result,
-            TRUSTED_BUILD_RESULT_KIND,
-        )
-        from .object_store import ObjectStore
-        from crl.shared import stable_id as _stable_id, utcnow as _utcnow
-
-        # 1. Find the referenced result object digest in the operation request.
-        result_object_sha256: str | None = None
-        with open_connection(self._db_path) as conn:
-            row = conn.execute(
-                "SELECT request_json FROM operations WHERE id = ?",
-                (claimed["id"],),
-            ).fetchone()
-        if row and row["request_json"]:
-            try:
-                req = json.loads(row["request_json"])
-            except (json.JSONDecodeError, TypeError):
-                req = {}
-            ros = req.get("resultObjectSha256")
-            if isinstance(ros, str) and ros:
-                result_object_sha256 = ros
-
-        if not result_object_sha256:
-            return {
-                "source_link_issue": (
-                    "missing_result_digest",
-                    "trusted-build operation has no resultObjectSha256 in its request",
-                ),
-            }
-
-        # 2. Read the object (strict SHA-256 verification inside ObjectStore).
-        store = ObjectStore(self._config.objects_dir)
-        try:
-            data = store.get(result_object_sha256)
-        except ValueError as exc:
-            return {
-                "source_link_issue": ("result_object_corrupt", str(exc)[:256]),
-            }
-        if data is None:
-            return {
-                "source_link_issue": (
-                    "missing_result_object",
-                    "referenced trusted-build result object not found in object store",
-                ),
-            }
-
-        # 3. Parse against the controlled contract (pure validation).
-        candidate, errors = parse_trusted_build_result(data)
-        if candidate is None:
-            issue_codes = ",".join(code for code, _ in errors)
-            return {
-                "source_link_issue": (
-                    "invalid_result_object",
-                    f"trusted-build result object validation failed: {issue_codes}",
-                ),
-            }
-
-        now = _utcnow()
-        return {
-            "source_link_candidate": candidate,
-            "result_object_record": {
-                "id": _stable_id(
-                    "ro",
-                    f"{claimed['id']}|{TRUSTED_BUILD_RESULT_KIND}|{result_object_sha256}",
-                ),
-                "operation_id": claimed["id"],
-                "artifact_id": None,
-                "result_kind": TRUSTED_BUILD_RESULT_KIND,
-                "media_type": "application/json",
-                "sha256_hex": result_object_sha256,
-                "size_bytes": len(data),
-                "storage_uri": f"objects://sha256/{result_object_sha256}",
-                "created_at": now,
-                "summary_json": json.dumps({
-                    "linkSource": "trusted-build-result",
-                    "commitSha": candidate["commit_sha"],
-                    "digestHex": candidate["digest_hex"],
-                    "sourceRepositoryUri": candidate["source_repository_uri"],
-                }, ensure_ascii=False)[:65536],
-            },
-        }
-
-    # ----------------------------------------------------------------
     # Handler: scan-image (Trivy)
     # ----------------------------------------------------------------
 
@@ -5494,12 +4857,6 @@ class _V2WorkerConfig:
         # missing secret can never make the Worker fail to start (it fails
         # closed per-operation instead).  Secret availability shrinks the
         # effective execution surface (I3).
-        self.ops_gitea_dispatch_enabled = bool(ops.dispatch_repositories)
-        self.ops_gitea_dispatch_timeout_seconds = ops.dispatch_timeout_seconds
-        self.gitea_dispatch_token = (
-            os.environ.get("GITEA_DISPATCH_TOKEN") if self.ops_gitea_dispatch_enabled else None)
-        self.gitea_base_url = next(
-            (a.api_origin for a in doc.adapters if a.kind == "gitea"), None)
         self.verifier_token = os.environ.get("CRL_VERIFIER_TOKEN")
         self.signer_token = os.environ.get("CRL_SIGNER_TOKEN")
         self.trivy_server_token = os.environ.get("TRIVY_SERVER_TOKEN")
@@ -5567,7 +4924,6 @@ class _V2WorkerConfig:
         self.harbor_password = None
         self.harbor_origin = None
         self.evidence_oci_repositories: list = []
-        self.sync_applications: list = []
         self.trusted_upstreams: list = list(ops.trusted_upstreams)
         # U3: v2 derives the user-declared path gate from the presence of a
         # configured registry-level upstream (no separate writable switch).
@@ -5586,10 +4942,6 @@ class _V2WorkerConfig:
             if selection_enabled and isinstance(raw_document, dict)
             else {}
         )
-
-    def ops_gitea_dispatch_repo_for(self, owner: str, repo: str) -> dict | None:
-        return next((entry for entry in self._doc.operations.dispatch_repositories
-                     if entry["owner"] == owner and entry["repository"] == repo), None)
 
     def ops_operation_secret_available(self, operation_type: str) -> bool:
         """Whether the fixed Worker secret selector for *operation_type* is set.

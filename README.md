@@ -39,7 +39,7 @@ python3.11 -m crl.api
 
 ## 能力边界
 
-可按需接入 Harbor、通用 OCI Registry、Gitea 和 GitHub。证据验证、扫描和签名需要相应服务。仅发现一份报告不代表它已通过验证。当前核心不提供 VEX 适用性判断、组件反向影响分析、部署放行或运行时防护。
+可接入 Harbor 和通用 OCI Registry。CRL 从制品 Provenance 追溯 Gitea 或 GitHub 源码，支持 Gitea 按需取源。构建和工作流触发由外部 CI/CD 负责。证据验证、扫描和签名需要相应服务。仅发现一份报告不代表它已通过验证。当前核心不提供 VEX 适用性判断、组件反向影响分析、部署放行或运行时防护。
 
 ## 文档与贡献
 

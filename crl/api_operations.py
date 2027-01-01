@@ -45,7 +45,7 @@ from .operations.queue import (
     create_operation,
 )
 from .shared import parse_canonical_oci_repository_uri as _parse_oci_uri
-from .validation import ERR_OPERATION_TYPE_RETIRED, RETIRED_OPERATION_TYPES
+from .validation import ERR_OPERATION_TYPE_RETIRED, RETIRED_OPERATION_TYPES, retired_operation_message
 
 # Phase G5 — the five fixed evidence-completion Operation types.  Their POST
 # payload is a strict, auditable wrapper: for the four non-upstream types only
@@ -206,7 +206,10 @@ def _create_operation(self, body: bool) -> None:  # type: ignore[no-untyped-def]
     if operation_type in RETIRED_OPERATION_TYPES:
         raise _HttpError(
             410, ERR_OPERATION_TYPE_RETIRED,
-            "operation type is retired; use verify-evidence")
+            retired_operation_message(operation_type))
+
+    if "resultObjectSha256" in body_obj:
+        raise _HttpError(400, "bad_request", "unsupported operation field")
 
     deadline_at = None
     if operation_type == "verify-evidence":
@@ -283,15 +286,6 @@ def _create_operation(self, body: bool) -> None:  # type: ignore[no-untyped-def]
                     400, "bad_request",
                     f"unknown target field for {operation_type}")
 
-    # Optional trusted-build result object digest (64 lowercase hex).  The
-    # Worker reads exactly this object and only then may write a verified
-    # source_artifact_links row.  Format is validated by create_operation.
-    result_object_sha256 = body_obj.get("resultObjectSha256")
-    if result_object_sha256 is not None:
-        if not isinstance(result_object_sha256, str) or not result_object_sha256.strip():
-            raise _HttpError(400, "bad_request",
-                             "resultObjectSha256 must be a non-empty string")
-
     # Phase B: optional trusted-upstream policy id (config selector, never an
     # arbitrary URL).  Required for verify-upstream; validated by create_operation.
     upstream_id = body_obj.get("upstreamId")
@@ -339,7 +333,6 @@ def _create_operation(self, body: bool) -> None:  # type: ignore[no-untyped-def]
     try:
         # Check operation type is allowed.
         _valid_types = {
-            "scan-source", "trusted-build",
             "scan-image", "generate-image-sbom",
             "verify-upstream",
             # Phase D — CRL Observation Evidence generation.
@@ -390,7 +383,6 @@ def _create_operation(self, body: bool) -> None:  # type: ignore[no-untyped-def]
         # Build operations config dict for queue.py.
         ops_config = {
             "oci_repositories": getattr(self.config, "evidence_oci_repositories", []),
-            "sync_applications": getattr(self.config, "sync_applications", []),
             "signing_enabled": getattr(self.config, "ops_signing_enabled", False),
             "trusted_upstreams": self.config.trusted_upstreams,
             "harbor_origin": self.config.harbor_origin,
@@ -415,7 +407,6 @@ def _create_operation(self, body: bool) -> None:  # type: ignore[no-untyped-def]
                 requested_by="api",
                 idempotency_key=idempotency_key,
                 ops_config=ops_config,
-                result_object_sha256=result_object_sha256,
                 upstream_id=upstream_id,
                 repository_path=(
                     repository_path

@@ -121,7 +121,6 @@ def _make_config(data_dir: str, *, allowed=G5_OPERATION_TYPES):
     config.ops_refresh_crl_evidence_gate_open = lambda: False
     config.ops_artifact_evidence_batches_max_active_child_operations = 1
     config.evidence_oci_repositories = []
-    config.sync_applications = []
     config.trusted_upstreams = {}
     config.trusted_vendors = []
     config.user_declared_upstreams_enabled = False

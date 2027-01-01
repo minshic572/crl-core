@@ -209,10 +209,13 @@ Like ``get_json`` but also returns metadata from the final response.
         """
         return self._single_get(url)
 
-    def _perform_single_get(self, url: str) -> tuple[Any, dict[str, str]]:
+    def get_bytes(self, url: str) -> bytes:
+        return self._perform_single_get(url, binary=True)[0]
+
+    def _perform_single_get(self, url: str, *, binary: bool = False) -> tuple[Any, dict[str, str]]:
         """Perform a single GET request with all safety guards."""
         req = urllib.request.Request(url, method="GET")
-        req.add_header("Accept", "application/json")
+        req.add_header("Accept", "application/octet-stream" if binary else "application/json")
         req.add_header("User-Agent", self.user_agent)
         if self._auth_header:
             req.add_header("Authorization", self._auth_header)
@@ -292,6 +295,8 @@ Like ``get_json`` but also returns metadata from the final response.
                     chunks.append(chunk)
 
                 body = b"".join(chunks)
+                if binary:
+                    return body, {}
 
                 try:
                     data = json.loads(body.decode("utf-8"))

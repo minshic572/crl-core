@@ -582,12 +582,7 @@ class CatalogEndpoints:
     # ---- builds ------------------------------------------------------------
 
     def _builds(self, body: bool) -> None:
-        from .evidence_importer import (
-            TRUSTED_BUILD_LINK_SOURCES,
-            build_attribution_matches,
-            build_attribution_relation,
-            load_build_attribution,
-        )
+        from .evidence_importer import has_build_attribution
 
         try:
             with database.open_connection(self.db_path) as conn:
@@ -656,53 +651,12 @@ class CatalogEndpoints:
                         (row["id"],),
                     ).fetchall()
 
-                    def relation_ok(link):
-                        if link["link_source"] not in TRUSTED_BUILD_LINK_SOURCES:
-                            return False
-                        loaded = load_build_attribution(conn, link["id"])
-                        if loaded is None:
-                            return False
-                        if not build_attribution_matches(
-                            link=loaded["link"],
-                            build_run=loaded["build_run"],
-                            revision=loaded["revision"],
-                            artifact=loaded["artifact"],
-                            canonical_repository_uri=loaded[
-                                "canonical_repository_uri"],
-                        ):
-                            return False
-                        loaded_link = loaded["link"]
-                        loaded_build = loaded["build_run"]
-                        loaded_revision = loaded["revision"]
-                        relation = build_attribution_relation(
-                            link_id=loaded_link["id"],
-                            link_source=loaded_link["link_source"],
-                            evidence_record_id=loaded_link[
-                                "evidence_record_id"],
-                            build_run_id=loaded_build["id"],
-                            provider=loaded_build["provider"],
-                            external_run_id=loaded_build["external_run_id"],
-                            attempt=loaded_build["attempt"],
-                            revision_id=loaded_revision["id"],
-                            commit_sha=loaded_link["commit_sha"],
-                            artifact_id=loaded_link["artifact_id"],
-                            artifact_repository_uri=loaded_link[
-                                "artifact_repository_uri"],
-                            digest_hex=loaded_link["digest_hex"],
-                        )
-                        return conn.execute(
-                            "SELECT 1 FROM build_artifacts WHERE build_run_id = ? "
-                            "AND artifact_id = ? AND relation = ? LIMIT 1",
-                            (loaded_build["id"], loaded_link["artifact_id"],
-                             relation),
-                        ).fetchone() is not None
-
                     subjects: dict[tuple[str, str], dict[str, Any]] = {}
                     unverified_ids: set[str] = set()
                     observed_at = None
                     for link in link_rows:
                         if link["link_status"] == "verified":
-                            if relation_ok(link):
+                            if has_build_attribution(conn, link["id"]):
                                 key = (link["artifact_repository_uri"],
                                        link["digest_hex"])
                                 subject = subjects.get(key)
@@ -723,7 +677,7 @@ class CatalogEndpoints:
                                         subject["observedAt"] is None
                                         or link["observed_at"] > subject["observedAt"]):
                                     subject["observedAt"] = link["observed_at"]
-                        elif relation_ok(link):
+                        elif has_build_attribution(conn, link["id"]):
                             unverified_ids.add(link["id"])
                         if link["observed_at"] and (
                                 observed_at is None
@@ -900,26 +854,22 @@ class CatalogEndpoints:
             raise _HttpError(503, "database_unavailable",
                              "could not query sync status")
 
-        # Start with all configured targets (so never_run shows).
         targets: list[dict[str, Any]] = []
         seen_keys: set[str] = set()
 
-        # Collect configured targets from the config.
-        all_config_targets: list[dict[str, Any]] = []
-        if hasattr(self.config, "sync_gitea_targets"):
-            for key in self.config.sync_gitea_targets:
-                all_config_targets.append({
-                    "collector": "gitea",
-                    "targetKey": key,
-                })
+        status_targets = [
+            {"collector": row["collector"], "targetKey": row["target_key"]}
+            for row in recent_runs
+            if row["collector"] in ("gitea", "github")
+        ]
         if hasattr(self.config, "sync_harbor_targets"):
             for key in self.config.sync_harbor_targets:
-                all_config_targets.append({
+                status_targets.append({
                     "collector": "harbor",
                     "targetKey": key,
                 })
 
-        for ct in all_config_targets:
+        for ct in status_targets:
             key = f"{ct['collector']}:{ct['targetKey']}"
             seen_keys.add(key)
 

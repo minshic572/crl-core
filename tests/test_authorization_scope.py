@@ -157,7 +157,7 @@ class SingleAuthorityTests(unittest.TestCase):
                     },
                     requested_by="test",
                     idempotency_key="k-out",
-                    ops_config={"sync_applications": []},
+                    ops_config={},
                 )
             self.assertIn("target_not_allowed", str(ctx.exception))
             self.assertEqual(
@@ -184,7 +184,7 @@ class SingleAuthorityTests(unittest.TestCase):
                 },
                 requested_by="test",
                 idempotency_key="k-in",
-                ops_config={"sync_applications": []},
+                ops_config={},
             )
             self.assertTrue(result["created"])
         finally:

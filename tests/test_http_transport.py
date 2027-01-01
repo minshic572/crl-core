@@ -112,6 +112,19 @@ class HTTPTransportTests(unittest.TestCase):
         FakeHandler.close_early = False
         FakeHandler.redirect_location = None
 
+    def test_binary_get_is_bounded_and_rejects_redirects(self):
+        from crl.http_transport import TransportError
+        FakeHandler.response_body = b"PK\xff"
+        self.assertEqual(self.transport.get_bytes(self._fake.url), b"PK\xff")
+        self.transport.max_response_bytes = 2
+        FakeHandler.chunked = True
+        with self.assertRaises(TransportError):
+            self.transport.get_bytes(self._fake.url)
+        self.transport.max_response_bytes = 1024
+        FakeHandler.redirect_location = self._fake.url + "/elsewhere"
+        with self.assertRaises(TransportError):
+            self.transport.get_bytes(self._fake.url)
+
     def test_successful_get(self):
         data = self.transport.get_json(self._fake.url)
         self.assertEqual(data, {"ok": True})

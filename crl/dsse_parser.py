@@ -387,7 +387,7 @@ def _issue(issue_code: str, message: str, external_ref: Any = None) -> dict[str,
     }
 
 
-def _extract_slsa_candidates(
+def extract_slsa_candidates(
     statement: dict[str, Any],
     target_repository_uri: str,
     target_digest_hex: str,
@@ -642,7 +642,7 @@ def extract_source_artifact_candidates(
         )]
 
     if predicate_type == SLSA_PREDICATE:
-        return _extract_slsa_candidates(
+        return extract_slsa_candidates(
             statement, target_repository_uri, target_digest_hex,
             allowed_source_origins,
         )

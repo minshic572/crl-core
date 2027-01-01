@@ -20,7 +20,7 @@ or SQLite access.
 Roles (P2 §5.5):
 
 - ``web``: resolves no Provider/Registry/realm/Verifier/Signer/tool secret.
-- ``collector``: resolves only read credentials for enabled source/CI/registry
+- ``collector``: resolves only read credentials for enabled registry
   metadata bindings and their exact realm selectors.
 - ``discovery``: resolves only enabled Evidence-source Registry/realm
   credentials (the single generic OCI evidence source).  The ``verifier``
@@ -208,17 +208,17 @@ def _registry_authority(registry_origin: str) -> str:
 
 
 def require_target_applications(conn: Any, doc: Any) -> None:
-    """Fail closed when a target names an application not present at runtime.
+    """Check application references from OCI targets.
 
     Configuration never creates application rows.  ``default`` is the system
-    identity and is always acceptable; every other target application must
+    identity and is always acceptable; every other application must
     already exist.  Raises :class:`ConfigV2Error` with a stable, non-secret
     message instead of implicitly creating an application.
     """
     from .application_identity import DEFAULT_APPLICATION
 
-    for target in doc.targets:
-        application = target.application
+    applications = {target.application for target in doc.targets}
+    for application in sorted(applications):
         if application == DEFAULT_APPLICATION:
             continue
         row = conn.execute(
@@ -231,19 +231,13 @@ def require_target_applications(conn: Any, doc: Any) -> None:
 
 def build_v2_target(adapter: AdapterV2, target: TargetV2) -> BoundTarget:
     """Build the immutable BoundTarget for one v2 target."""
-    if target.kind == "source_repository":
-        locator = target.source_locator
-        opaque = f"{locator.owner}/{locator.repository}"
-    else:
-        locator = target.oci_locator
-        opaque = locator.repository
     return BoundTarget(
         target_key=target.key,
         adapter_id=target.adapter,
         application=ApplicationRef(
             slug=target.application, display_name=target.application,
         ),
-        opaque_locator=opaque,
+        opaque_locator=target.oci_locator.repository,
     )
 
 
@@ -304,8 +298,7 @@ def build_v2_plans(
 
     In P2-B, plans are built for explicit full digests in the OCI target
     locator (Tag resolution is a P2-C network path and never becomes Artifact
-    identity here).  A source-repository-only target produces no discovery
-    plan, and an OCI target with NO enabled evidence source produces no plan
+    identity here).  An OCI target with NO enabled evidence source produces no plan
     — the ``EvidenceDiscoveryPlan.sources`` non-empty invariant is never
     violated and no empty plan is manufactured (P2-E).  A
     ``follow_repository_tags=true`` target has empty tags/digests (mixed
@@ -407,8 +400,7 @@ def _adapter_enabled_for_role(
 ) -> bool:
     """Whether an adapter's credentials are resolved for the given role.
 
-    - collector: only adapters actually used by a configured target (a
-      ``source_repository`` target on a github/gitea adapter or an
+    - collector: only adapters actually used by a configured target (an
       ``oci_repository`` target on an oci/harbor adapter).  An unused,
       merely-configured Adapter is NOT enabled, so it neither receives nor
       requires a credential.

@@ -73,11 +73,11 @@ python3.11 -m unittest -v tests.test_import_closure.ModuleBoundaryTests
 
 ### 接入一种新的 Provider
 
-先判断现有适配器是否够用。新增一个符合现有 OCI 接口的地址通常只改 [v2 配置](REGISTRY-ONBOARDING.md)。需要支持新协议时，可沿现有 GitHub 实现阅读：
+新增符合现有 OCI 接口的地址通常只改 [v2 配置](REGISTRY-ONBOARDING.md)。扩展协议时可参考 Gitea 按需取源流程。
 
 1. 在 [contracts.py](../crl/adapters/contracts.py) 和 [能力矩阵](../crl/adapters/v2_capability_matrix.py) 核对接口与能力，只声明实际支持的操作。仓库枚举与证据采集是两种能力。
-2. 在 [config_v2.py](../crl/config_v2.py) 校验配置，在 [config_v2_assembly.py](../crl/config_v2_assembly.py) 和对应工厂装配。参考 [build_github_binding](../crl/adapters/github_v2_factory.py)。地址和凭据来源由服务端固定。
-3. 将私有响应解析留在适配器或 [collectors](../crl/collectors/)，向 Core 传递规范身份。参考 [github_source_sync.py](../crl/github_source_sync.py) 查找 Worker 的消费位置。不要用 Provider 私有 ID、Tag 或短 SHA 作授权键。
+2. 在 [config_v2.py](../crl/config_v2.py) 校验配置。参考 [Gitea 传输装配](../crl/adapters/gitea_v2_factory.py)，由服务端固定地址和凭据来源。
+3. 将私有响应解析留在 [collectors](../crl/collectors/)，向 Core 传递规范身份。参考 [Worker 按需取源](../crl/worker_source.py)。
 4. 用脱敏样本和模拟服务覆盖成功、无权限、分页中断和异常响应。确认失败不会被当作空清单，也不会扩大管理范围。新增模块需检查导入闭包及语义扫描。
 
 ### 增加一种需要 Worker 执行的补全操作

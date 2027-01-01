@@ -1,0 +1,38 @@
+{
+  "_type": "https://in-toto.io/Statement/v1",
+  "subject": [
+    {
+      "name": "registry.example/team/app",
+      "digest": {"sha256": "1111111111111111111111111111111111111111111111111111111111111111"}
+    }
+  ],
+  "predicateType": "https://slsa.dev/provenance/v1",
+  "predicate": {
+    "buildDefinition": {
+      "buildType": "https://cyberresilience.local/buildtypes/docker-buildx/v2",
+      "externalParameters": {
+        "source": {
+          "repository": "https://git.example/team/app",
+          "ref": "refs/heads/main"
+        },
+        "context": ".",
+        "dockerfile": "Dockerfile",
+        "platforms": ["linux/arm64"]
+      },
+      "resolvedDependencies": [
+        {
+          "uri": "https://git.example/team/tools",
+          "digest": {"gitCommit": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}
+        },
+        {
+          "uri": "https://git.example/team/app",
+          "digest": {"gitCommit": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}
+        }
+      ]
+    },
+    "runDetails": {
+      "builder": {"id": "https://cyberresilience.local/builders/gitea-actions/buildx"},
+      "metadata": {"invocationId": "run-42/1"}
+    }
+  }
+}

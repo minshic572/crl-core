@@ -438,10 +438,6 @@ def complete_discovery_run(
             # source_artifact_links row into a platform-built path and
             # deactivates revoked ones, so a verified Commit↔Digest
             # relationship both promotes and can later demote the projection.
-            # This replaces the Link-C ``assign_platform_built_origin_from_source_link``
-            # call in the discovery flow: a regular class (upstream-mirrored /
-            # vendor-signed) is now superseded by a verified platform path
-            # instead of being silently preserved.
 
             # 4b. External-Origin Phase 5: vendor background verification is
             # written atomically here — inside the same BEGIN IMMEDIATE
@@ -1026,19 +1022,18 @@ def _ensure_verified_build_run(
     return build_id
 
 
-def _write_build_artifact_marker(
+def _build_marker(
     conn: sqlite3.Connection,
-    link_id: str,
-) -> bool:
-    """Write the A3 marker for one verified, fully consistent Link."""
+    link_id: str, *, require_verified: bool = False,
+) -> tuple[str, str, str] | None:
     loaded = load_build_attribution(conn, link_id)
     if loaded is None:
-        return False
+        return None
     link = loaded["link"]
-    if link["link_status"] != "verified":
-        return False
+    if require_verified and link["link_status"] != "verified":
+        return None
     if link["link_source"] not in TRUSTED_BUILD_LINK_SOURCES:
-        return False
+        return None
     if not build_attribution_matches(
         link=link,
         build_run=loaded["build_run"],
@@ -1046,7 +1041,7 @@ def _write_build_artifact_marker(
         artifact=loaded["artifact"],
         canonical_repository_uri=loaded["canonical_repository_uri"],
     ):
-        return False
+        return None
     build_run = loaded["build_run"]
     revision = loaded["revision"]
     relation = build_attribution_relation(
@@ -1063,10 +1058,26 @@ def _write_build_artifact_marker(
         artifact_repository_uri=link["artifact_repository_uri"],
         digest_hex=link["digest_hex"],
     )
+    return build_run["id"], link["artifact_id"], relation
+
+
+def has_build_attribution(conn: sqlite3.Connection, link_id: str) -> bool:
+    """Check attribution independently of the mutable verification status."""
+    marker = _build_marker(conn, link_id)
+    return marker is not None and conn.execute(
+        "SELECT 1 FROM build_artifacts WHERE build_run_id=? AND artifact_id=? AND relation=?",
+        marker,
+    ).fetchone() is not None
+
+
+def _write_build_artifact_marker(conn: sqlite3.Connection, link_id: str) -> bool:
+    marker = _build_marker(conn, link_id, require_verified=True)
+    if marker is None:
+        return False
     conn.execute(
         "INSERT OR IGNORE INTO build_artifacts "
         "(build_run_id, artifact_id, relation) VALUES (?, ?, ?)",
-        (build_run["id"], link["artifact_id"], relation),
+        marker,
     )
     return True
 

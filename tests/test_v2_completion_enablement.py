@@ -521,7 +521,7 @@ class CE8AuthorizationUnchangedTests(unittest.TestCase):
             created = create_operation(
                 conn, operation_type="generate-artifact-sbom", target=target,
                 requested_by="test", idempotency_key="k-in",
-                ops_config={"sync_applications": []},
+                ops_config={},
             )
             self.assertTrue(created["created"])
             with self.assertRaises(ValueError) as ctx:
@@ -531,7 +531,7 @@ class CE8AuthorizationUnchangedTests(unittest.TestCase):
                             "repositoryUri": _URI_OTHER,
                             "digest": "sha256:" + "b" * 64},
                     requested_by="test", idempotency_key="k-out",
-                    ops_config={"sync_applications": []},
+                    ops_config={},
                 )
             self.assertIn("target_not_allowed", str(ctx.exception))
         finally:
@@ -691,7 +691,7 @@ class CE10BatchWindowTests(unittest.TestCase):
         ops_config = coord._build_ops_config(config)
         self.assertIsNone(ops_config["harbor_origin"])
         self.assertFalse(ops_config["user_declared_upstreams_enabled"])
-        self.assertEqual(ops_config["sync_applications"], [])
+        self.assertNotIn("sync_applications", ops_config)
 
 
 # ---------------------------------------------------------------------------
@@ -1064,7 +1064,6 @@ class CE18VerifyUpstreamTests(unittest.TestCase):
 
 EXPECTED_V2_OPERATION_TYPES = frozenset({
     "analyze-artifact-application",
-    "scan-source", "trusted-build",
     "generate-artifact-sbom",
     "scan-artifact-vulnerabilities",
     "attest-crl-observation",
@@ -1074,7 +1073,7 @@ EXPECTED_V2_OPERATION_TYPES = frozenset({
 })
 EXPECTED_OPERATIONS_KEYS = frozenset({
     "allowed_operation_types", "allow_tool_operations", "tool", "verifier",
-    "signing", "artifact_evidence_batches", "trusted_upstreams", "gitea_dispatch", "trusted_vendors",
+    "signing", "artifact_evidence_batches", "trusted_upstreams", "trusted_vendors",
 })
 
 

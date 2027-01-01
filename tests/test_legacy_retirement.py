@@ -302,7 +302,7 @@ class GateRetirementTests(unittest.TestCase):
             tables = ("operations", "operation_events",
                       "verification_records", "evidence_records")
             before = _snapshot(server.db_path, tables)
-            for op_type in ("verify-artifact", "sign-evidence"):
+            for op_type in ("verify-artifact", "sign-evidence", "trusted-build", "scan-source"):
                 with self.subTest(enabled=enabled, op_type=op_type):
                     valid = {
                         "operationType": op_type,
@@ -350,9 +350,10 @@ class GateRetirementTests(unittest.TestCase):
                     self.assertEqual(status, 410)
                     self.assertEqual(body["error"]["code"],
                                      "operation_type_retired")
-                    self.assertEqual(body["error"]["message"],
-                                     "operation type is retired; "
-                                     "use verify-evidence")
+                    expected = "operation type is retired"
+                    if op_type in ("verify-artifact", "sign-evidence"):
+                        expected += "; use verify-evidence"
+                    self.assertEqual(body["error"]["message"], expected)
                     self.assertNotIn(CANARY, json.dumps(body))
 
                     oversized = json.dumps({
@@ -2075,7 +2076,7 @@ class NormalPathRetirementTests(unittest.TestCase):
                             "repositoryUri": URI,
                             "digest": "sha256:" + entry["statement_sha256"]},
                     requested_by="test", idempotency_key="verify-key",
-                    ops_config={"sync_applications": []},
+                    ops_config={},
                     verification_request=request)
                 conn2.commit()
             except BaseException:
@@ -2093,7 +2094,7 @@ class NormalPathRetirementTests(unittest.TestCase):
                             "artifactId": ARTIFACT_ID,
                             "repositoryUri": URI, "digest": DIGEST},
                     requested_by="test", idempotency_key="attest-key",
-                    ops_config={"sync_applications": []},
+                    ops_config={},
                     batch_snapshot={
                         "setDigest": (
                             "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba"

@@ -135,10 +135,18 @@ CRL Core 的构建、运行或正确性依赖。
 | Core | 规范身份、原始 Evidence、对象存储、验证、关联、缺口、Operation、只读 API/UI、Signer（CRL 自身观测 attestation） |
 | Operator tooling | 并入 8090 Web 平面的 `/scope` 选择台模块、Repository 候选、配置生成与人工评审辅助 |
 | Built-in provider | Gitea、GitHub、通用 OCI Distribution、Harbor 的采集和传输实现 |
-| Optional capability | 本地 Syft/Trivy、外部 CI Dispatch、Harbor 原生摘要 |
+| Optional capability | 本地 Syft/Trivy、Harbor 原生摘要 |
 | Provider extension | Harbor Project/Policy 管理（非 Core 授权前提）、Provider 深链、可选发现来源 `observed_repositories` |
 | Example/integration | Gitea/Harbor Compose、Runner、Trivy Server、`supply-chain-actions`、测试应用 |
 | Downstream | Promotion、Admission、部署授权、Runtime Security、Cyber-Resilience |
+
+### 外部证据生产方与 CRL 的责任
+
+CRL 从已有制品追溯源码，不派发外部构建或源码扫描，不轮询独立提交及 CI 运行。首次构建由外部 CI/CD 触发。
+
+源码仓库及其 CI/CD 对外部 Provenance 的内容真实性、实际构建输入和签发权限负责。外部 SBOM、漏洞清单等同样由各自生产方负责。本地 Gitea 流水线仅供开发和联调，部署 CRL 无需运行该流水线。CRL Worker 对自身生成的观测继续承担采集与签发责任。
+
+CRL 按管理员配置核验签名身份、原件完整性、制品绑定、声明结构和内部一致性。主源码 verified 表示通过这些检查的受信来源声明，不能证明 CRL 独立重建了构建过程，也不授予取源权限。下游系统自行决定采信与放行。
 
 ## 5. Policy 边界
 

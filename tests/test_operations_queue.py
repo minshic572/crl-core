@@ -182,8 +182,6 @@ class SharedInactiveCreationGateTests(unittest.TestCase):
     """CE-SHARED-GATE-*: the queue creation boundary enforces inactive."""
 
     NOW = NOW
-    SOURCE_URI = "http://gitea.example/acme/app"
-    COMMIT_SHA = "a" * 40
     SELECTION_REQUEST = {
         "schema": "crl-repository-selection-sync-v1",
         "adapterId": "oci.default",
@@ -400,40 +398,6 @@ class SharedInactiveCreationGateTests(unittest.TestCase):
                 conn.rollback()
                 raise
         return result
-
-    def test_source_operation_is_exempt(self):
-        self._seed(status="inactive")
-        app_id = stable_id("app", "default")
-        with open_connection(self.db_path) as conn:
-            conn.execute(
-                "INSERT INTO repositories (id, application_id, canonical_uri, "
-                "provider) VALUES ('repo-src', ?, ?, 'gitea')",
-                (app_id, self.SOURCE_URI))
-            conn.execute(
-                "INSERT INTO source_revisions (id, repository_id, commit_sha) "
-                "VALUES ('rev-1', 'repo-src', ?)", (self.COMMIT_SHA,))
-            conn.commit()
-        with self.assertRaisesRegex(ValueError, "repository not in sync gitea targets"):
-            self._create("scan-source", {
-                "kind": "sourceRevision", "revisionId": "rev-1",
-                "repositoryUri": self.SOURCE_URI, "commitSha": self.COMMIT_SHA,
-            }, "wrong-origin", ops_config={"sync_applications": [{
-                "gitea_repositories": [{"repository_uri": "https://other.example/acme/app"}],
-            }]})
-        created = self._create(
-            "scan-source",
-            {
-                "kind": "sourceRevision",
-                "revisionId": "rev-1",
-                "repositoryUri": self.SOURCE_URI,
-                "commitSha": self.COMMIT_SHA,
-            },
-            "source-1",
-            ops_config={"sync_applications": [{
-                "gitea_repositories": [{"repository_uri": self.SOURCE_URI}],
-            }]})
-        self.assertTrue(created["created"])
-
 
 if __name__ == "__main__":
     unittest.main()

@@ -71,7 +71,6 @@ def _make_config(data_dir: str):
     config.ops_allowed_operation_types = ["verify-evidence"]
     config.ops_operation_type_allowed = lambda _t: True
     config.evidence_oci_repositories = []
-    config.sync_applications = []
     config.trusted_upstreams = {}
     config.user_declared_upstreams_enabled = False
     config.expected_precise_policy_digest = "p"

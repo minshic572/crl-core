@@ -141,7 +141,6 @@ _VERIFY_UPSTREAM_READ_ONLY_CONSUMERS = {
 # residual may not grow silently; it is disjoint from both expected sets.
 VERIFY_UPSTREAM_CREATE_PATH_NON_SPECIFIC_ATTRS = frozenset({
     "evidence_oci_repositories",
-    "sync_applications",
     "ops_signing_enabled",
     "harbor_origin",
     "ops_operation_type_allowed",

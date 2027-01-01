@@ -194,7 +194,7 @@ class _Harness:
                         "digest": "sha256:" + statement_sha,
                     },
                     requested_by="test", idempotency_key="k-verify-evidence",
-                    ops_config={"sync_applications": []},
+                    ops_config={},
                     verification_request=request,
                 )
                 conn.commit()
@@ -214,7 +214,7 @@ class _Harness:
                         "repositoryUri": _URI, "digest": _DIGEST,
                     },
                     requested_by="test", idempotency_key="k-1",
-                    ops_config={"sync_applications": []},
+                    ops_config={},
                     batch_snapshot=(
                         {
                             "setDigest": (

@@ -7,7 +7,7 @@
 | 入口 | 支持配置 | 用途 |
 | --- | --- | --- |
 | `crl.api` | v2 | UI、只读查询和受控操作入队。配置版本与 HTTP 路径 `/api/v1` 独立。 |
-| `crl.worker --loop` | v2 | 执行队列。v2 还按 900 秒周期轮询已配置的 Gitea/GitHub 源仓库，单次运行与恢复模式不触发此轮询。 |
+| `crl.worker --loop` | v2 | 执行队列，空闲时按周期刷新 Scope 内 OCI 状态。 |
 
 两个入口都要求整数 `config_version: 2`。迁移时按示例重建 adapters、targets 和 operations，不能只添加版本号。
 
@@ -48,7 +48,7 @@ python3.11 -m crl.worker --run-once
 
 ### 配置主路径
 
-Worker 保留两项周期任务。启动 `--loop` 后，首次源码轮询等待 15 分钟，覆盖已配置的 Gitea 和 GitHub 仓库。Scope 内活跃 OCI 仓库的状态刷新周期为 60 分钟，Worker 优先处理队列。重启后重新计时。
+Worker 的 `--loop` 每 60 分钟刷新 Scope 内活跃 OCI 仓库状态，优先处理队列，重启后重新计时。
 
 旧定时同步已移除。升级时请删除 `runtime` 下的 `background_sync_interval_seconds`、`harbor_inventory_enabled`、`allow_cosign_legacy_fallback` 和 `crl_signer_identities`。保留这些字段会导致启动校验失败，即使值为 0 或 false。
 
@@ -57,8 +57,14 @@ Worker 保留两项周期任务。启动 `--loop` 后，首次源码轮询等待
 v2 API 只监听回环地址。容器需要访问宿主机 API 时，请单独配置受控转发。工具、签名和验证服务须提供符合 v2 要求的 HTTPS 端点，后台任务须单独启动 Worker。
 
 `operations.trusted_vendors` 配置供应商公钥，要求唯一注册表来源。
-`operations.gitea_dispatch` 的仓库须匹配 Gitea 源目标，启用后由 Worker 读取 `GITEA_DISPATCH_TOKEN`。
-`scan-source` 和 `trusted-build` 还需列入 `allowed_operation_types`。
+
+### 从预置源码仓库配置升级
+
+启动新版前，从 `targets` 中删除所有 `kind: source_repository` 项，保留 OCI 项。删除 `operations.gitea_dispatch`，从 `operations.allowed_operation_types` 移除 `scan-source` 和 `trusted-build`。旧配置会被拒绝。可撤下 CRL 专用的 `GITEA_DISPATCH_TOKEN`。
+
+保留源码 Adapter 的固定地址及只读凭据。Gitea 按需取源仍须显式启用 `allow_source_archive`。外部 CI/CD 自行触发首次构建和扫描，CRL 通过制品 Provenance 关联提交及构建。历史记录保留，不再周期采集独立提交或 CI 运行。
+
+### 补全配置
 
 `operations` 块只承载非秘密结构：`allowed_operation_types`、`allow_tool_operations`、
 `tool.trivy_server_url`、`verifier.verifier_url`、`signing.*` 与

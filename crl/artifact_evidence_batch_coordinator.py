@@ -127,7 +127,6 @@ _SECRET_CONFIG_ATTRS = (
     "signer_token",
     "trivy_server_token",
     "admin_token",
-    "gitea_dispatch_token",
 )
 _SECRET_ENV_MARKERS = ("TOKEN", "SECRET", "PASSWORD", "CREDENTIAL")
 # A plausibly-sized secret is redacted wherever it appears; a shorter value
@@ -959,7 +958,6 @@ def _insert_step_with_status(
 def _build_ops_config(config: Any) -> dict[str, Any]:
     return {
         "oci_repositories": getattr(config, "evidence_oci_repositories", []),
-        "sync_applications": getattr(config, "sync_applications", []),
         "signing_enabled": getattr(config, "ops_signing_enabled", False),
         "trusted_upstreams": getattr(config, "trusted_upstreams", []),
         "harbor_origin": config.harbor_origin,

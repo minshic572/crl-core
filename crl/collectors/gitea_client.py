@@ -15,6 +15,7 @@ Path segments are percent-encoded individually.
 
 from __future__ import annotations
 
+import re
 from typing import Any
 from urllib.parse import quote
 
@@ -167,6 +168,13 @@ class GiteaClient:
     # ------------------------------------------------------------------
     # Commits
     # ------------------------------------------------------------------
+
+    def get_archive(self, commit: str) -> bytes:
+        if not re.fullmatch(r"[0-9a-f]{40}(?:[0-9a-f]{24})?", commit):
+            raise ValueError("invalid commit")
+        owner = quote(self.owner, safe="")
+        repo = quote(self.repository, safe="")
+        return self._transport.get_bytes(self._url(f"/api/v1/repos/{owner}/{repo}/archive/{commit}.zip"))
 
     def get_commits(self) -> list[dict[str, Any]]:
         """Fetch recent commits.

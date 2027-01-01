@@ -51,7 +51,6 @@ class _V2ReadOnlyConfig:
         self.db_path = os.path.join(data_dir, "crl.db")
         self.objects_dir = os.path.join(data_dir, "objects")
         self.max_body_bytes = 1 << 20
-        self.sync_gitea_targets: dict = {}
         self.sync_harbor_targets: dict = {}
         self.ops_enabled = False
         self.ops_allowed_operation_types: list = []
@@ -70,11 +69,6 @@ class _V2ReadOnlyConfig:
         from .config_v2 import disabled_operations_v2
         ops = getattr(doc, "operations", None) or disabled_operations_v2()
         from .vendor_config import trusted_vendors_config_sha256
-        origin = next((a.api_origin for a in doc.adapters if a.kind == "gitea"), None)
-        self.sync_applications = [{"gitea_repositories": [
-            {**repo, "repository_uri": f"{origin}/{repo['owner']}/{repo['repository']}"}
-            for repo in ops.dispatch_repositories
-        ]}]
         self.trusted_vendors = list(ops.trusted_vendors)
         self.trusted_vendors_config_sha256 = trusted_vendors_config_sha256(self.trusted_vendors)
 
@@ -107,6 +101,7 @@ class _V2ReadOnlyConfig:
         self.expected_precise_policy_digest = (
             ops.verifier.expected_precise_policy_digest)
         self.expected_signer_id = ops.verifier.expected_signer_id
+        self.trusted_buildx_v2_builder_id = ops.verifier.trusted_buildx_v2_builder_id
         self.expected_public_key_sha256 = (
             ops.verifier.expected_public_key_sha256)
         self.expected_trust_anchor_digest = (

@@ -21,7 +21,6 @@ from crl.adapters.capabilities import (
 )
 from crl.adapters.v2_capability_matrix import (
     EVIDENCE_SOURCE_COLLECT_IMPLEMENTATION,
-    V2_CAPABILITY_MATRIX,
     ImplementationCapability,
     v2_callable_evidence_source_collect,
     v2_capabilities,
@@ -239,26 +238,8 @@ class V2ConsumerConsistencyTests(unittest.TestCase):
             self.assertEqual(
                 descriptor.capabilities, v2_capabilities(implementation))
 
-    def test_github_production_factory_consumes_matrix(self):
-        from crl.adapters.github_v2_factory import _build_source_ci_descriptor
-        from crl.config_v2 import AdapterV2
-
-        adapter = AdapterV2(**_adapter_v2(
-            id="github.default", implementation="builtin.github.v1",
-            kind="github", api_origin="https://api.github.com",
-            ui_origin="https://github.com",
-            credential=CredentialConfig(type="none")))
-        descriptor = _build_source_ci_descriptor(adapter)
-        self.assertEqual(descriptor.kinds, v2_kinds("builtin.github.v1"))
-        self.assertEqual(
-            descriptor.capabilities, v2_capabilities("builtin.github.v1"))
-        self.assertNotIn(
-            Capability.REPOSITORY_ATTESTATIONS, descriptor.capabilities)
-        self.assertNotIn(
-            Capability.EVIDENCE_SOURCE_COLLECT, descriptor.capabilities)
-
     def test_no_duplicate_capability_literals_in_consumers(self):
-        # The generic assembly and the GitHub factory must never hardcode a
+        # The generic assembly must never hardcode a
         # v2 capability literal — the matrix is the only source.  The config
         # validator and factory use only the matrix helpers for v2
         # capabilities.
@@ -267,7 +248,6 @@ class V2ConsumerConsistencyTests(unittest.TestCase):
         crl_root = Path(__file__).resolve().parent.parent
         for rel in (
             "crl/config_v2_assembly.py",
-            "crl/adapters/github_v2_factory.py",
         ):
             source = (crl_root / rel).read_text(encoding="utf-8")
             for literal in (

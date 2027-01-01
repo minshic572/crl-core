@@ -42,8 +42,6 @@ from ..validation import (
     ERR_OPERATION_TYPE_RETIRED,
     RETIRED_OPERATION_TYPES,
     validate_sha256_digest,
-    validate_sha256_digest_hex,
-    validate_commit_sha,
 )
 
 # ---------------------------------------------------------------------------
@@ -51,7 +49,6 @@ from ..validation import (
 # ---------------------------------------------------------------------------
 
 _OP_PREFIX = "op"
-_DISPATCH_PREFIX = "dsp"
 _RESULT_OBJ_PREFIX = "ro"
 _WORKER_RUN_PREFIX = "wr"
 
@@ -60,7 +57,6 @@ _WORKER_RUN_PREFIX = "wr"
 # ---------------------------------------------------------------------------
 
 _VALID_OPERATION_TYPES = frozenset({
-    "scan-source", "trusted-build",
     "scan-image", "generate-image-sbom",
     "verify-upstream",
     # CRL Observation Evidence generation.
@@ -83,17 +79,13 @@ _VALID_OPERATION_TYPES = frozenset({
 })
 
 _VALID_TARGET_KINDS = frozenset({
-    "ociArtifact", "sourceRevision", "ociRepository", "artifactSelection",
+    "ociArtifact", "ociRepository", "artifactSelection",
     "application", "evidence",
 })
 
 MANAGEMENT_OPERATION_TYPES: frozenset[str] = frozenset({
     "create-application", "delete-application",
     "assign-repository-application", "set-repository-status",
-})
-# Source Operations never carry an OCI Repository authorization target.
-SOURCE_OPERATION_TYPES: frozenset[str] = frozenset({
-    "scan-source", "trusted-build",
 })
 APPLICATION_TARGET_KIND = "application"
 REPOSITORY_STATUS_VALUES: frozenset[str] = frozenset({"active", "inactive"})
@@ -222,7 +214,6 @@ def _validate_target(
     operation_type: str,
     target_kind: str,
     target: dict[str, Any],
-    sync_gitea_targets: set[str],
 ) -> dict[str, Any]:
     """Validate a target against the database and configuration.
 
@@ -391,66 +382,6 @@ def _validate_target(
             "target_id": artifact_id,
             "observation_group": observation_group_for_target(
                 row["predicate_type"], row["producer_id"], row["discovery_method"]),
-        }
-
-    elif operation_type in ("scan-source", "trusted-build"):
-        if target_kind != "sourceRevision":
-            raise ValueError(
-                f"{ERR_INVALID_TARGET}: {operation_type} requires target.kind=sourceRevision"
-            )
-
-        revision_id = target.get("revisionId", "")
-        if not isinstance(revision_id, str) or not revision_id.strip():
-            raise ValueError(f"{ERR_INVALID_TARGET}: revisionId is required")
-        revision_id = revision_id.strip()
-
-        repository_uri = target.get("repositoryUri", "")
-        if not isinstance(repository_uri, str) or not repository_uri.strip():
-            raise ValueError(f"{ERR_INVALID_TARGET}: repositoryUri is required")
-        repository_uri = repository_uri.strip()
-
-        commit_sha = target.get("commitSha", "")
-        if not isinstance(commit_sha, str) or not commit_sha.strip():
-            raise ValueError(f"{ERR_INVALID_TARGET}: commitSha is required")
-        commit_sha = commit_sha.strip()
-
-        try:
-            validate_commit_sha(commit_sha)
-        except ValueError as exc:
-            raise ValueError(f"{ERR_INVALID_TARGET}: {exc}")
-
-        # Verify revision exists and matches.
-        row = conn.execute(
-            "SELECT sr.id, sr.commit_sha, r.canonical_uri "
-            "FROM source_revisions sr "
-            "JOIN repositories r ON r.id = sr.repository_id "
-            "WHERE sr.id = ?",
-            (revision_id,),
-        ).fetchone()
-
-        if row is None:
-            raise ValueError(
-                f"{ERR_TARGET_NOT_FOUND}: revision {revision_id} not found"
-            )
-        if row["commit_sha"] != commit_sha:
-            raise ValueError(
-                f"{ERR_INVALID_TARGET}: commitSha does not match revision"
-            )
-        if row["canonical_uri"] != repository_uri:
-            raise ValueError(
-                f"{ERR_INVALID_TARGET}: repositoryUri does not match revision"
-            )
-
-        if repository_uri not in sync_gitea_targets:
-            raise ValueError(
-                f"{ERR_TARGET_NOT_ALLOWED}: repository not in sync gitea targets"
-            )
-
-        return {
-            "target_kind": target_kind,
-            "target_uri": repository_uri,
-            "target_digest": commit_sha,
-            "target_id": None,
         }
 
     raise ValueError(f"{ERR_INVALID_TARGET}: unsupported combination")
@@ -1154,21 +1085,20 @@ def _guard_repository_uris(
 ) -> list[str]:
     """Resolve the canonical Repository URIs a creation must be checked on.
 
-    Management and source Operations are exempt.  OCI Artifact targets resolve
+    Management Operations are exempt.  OCI Artifact targets resolve
     through the authoritative ``artifacts.repository_uri`` by ``target_id``;
     ``ociRepository`` targets use the canonical ``target_uri``; selection
     requests resolve every repository through the server-fixed adapter origin.
     An unresolvable target yields no URI (the existing per-entry checks stay
     authoritative) and is never a false rejection.
     """
-    if operation_type in MANAGEMENT_OPERATION_TYPES \
-            or operation_type in SOURCE_OPERATION_TYPES:
+    if operation_type in MANAGEMENT_OPERATION_TYPES:
         return []
     if operation_type == SELECTION_OPERATION_TYPE:
         return _selection_guard_repository_uris(
             validated, selection_document)
     target_kind = validated.get("target_kind")
-    if target_kind in ("sourceRevision", APPLICATION_TARGET_KIND):
+    if target_kind == APPLICATION_TARGET_KIND:
         return []
     uris: list[str] = []
     target_id = validated.get("target_id")
@@ -1202,7 +1132,7 @@ def _reject_inactive_operation_target(
 
     Runs inside the caller's creation transaction, after target validation and
     after the idempotency replay return, before any Operation/event INSERT.
-    Management and source Operations are exempt; already queued/running rows
+    Management Operations are exempt; already queued/running rows
     are never touched.
     """
     uris = _guard_repository_uris(
@@ -1229,7 +1159,6 @@ def create_operation(
     requested_by: str,
     idempotency_key: str | None,
     ops_config: dict[str, Any],
-    result_object_sha256: str | None = None,
     upstream_id: str | None = None,
     repository_path: str | None = None,
     selection_request: dict[str, Any] | None = None,
@@ -1244,14 +1173,10 @@ def create_operation(
     Args:
         conn: An open SQLite connection (caller manages transaction).
         operation_type: One of the valid operation types.
-        target: The target dict with kind, artifactId/revisionId, etc.
+        target: The target dict with kind, artifactId, etc.
         requested_by: Human-readable requester identifier.
         idempotency_key: Client-supplied key, or None to auto-derive.
         ops_config: The operations config dict from the Config object.
-        result_object_sha256: Optional trusted-build result object digest
-            (64 lowercase hex).  Stored in request_json so the Worker can
-            read the exact object it must validate before writing a
-            source_artifact_links row.  Never a trust anchor by itself.
         upstream_id: Optional trusted-upstream policy id (Phase B).  Stored
             in request_json so the Worker resolves the exact server-fixed
             upstream identity; it is a config selector, never an arbitrary URL.
@@ -1304,13 +1229,6 @@ def create_operation(
             selection_request)
         require_collectable_selection_adapter(
             selection_document, canonical_selection_request["adapterId"])
-
-    # Validate optional trusted-build result object digest.
-    if result_object_sha256 is not None:
-        try:
-            validate_sha256_digest_hex(result_object_sha256)
-        except ValueError as exc:
-            raise ValueError(f"{ERR_INVALID_TARGET}: {exc}")
 
     # Validate optional trusted-upstream policy id.
     if upstream_id is not None:
@@ -1530,11 +1448,8 @@ def create_operation(
         key_uri = canonical_target["uri"]
         key_digest: str | None = None
     else:
-        key_uri = canonical_target.get("repositoryUri",
-                                        canonical_target.get("artifactId",
-                                            canonical_target.get("revisionId", "")))
-        key_digest = canonical_target.get("digest",
-                                          canonical_target.get("commitSha"))
+        key_uri = canonical_target.get("repositoryUri", canonical_target.get("artifactId", ""))
+        key_digest = canonical_target.get("digest")
     # Phase 2: the auto idempotency identity for verify-upstream includes the
     # upstream selector and the final repository path so two different
     # selectors/paths never share an auto key (design §7.2).
@@ -1588,18 +1503,11 @@ def create_operation(
         stored_upstream_path = stored_request.get("repositoryPath")
         if (stored_request.get("operationType") != operation_type
                 or stored_target.get("kind") != target_kind
-                or stored_target.get("repositoryUri",
-                    stored_target.get("artifactId",
-                        stored_target.get("revisionId", ""))) != canonical_target.get("repositoryUri",
-                            canonical_target.get("artifactId",
-                                canonical_target.get("revisionId", "")))
+                or stored_target.get("repositoryUri") != canonical_target.get("repositoryUri")
                 or stored_target.get("uri") != canonical_target.get("uri")
                 or stored_target.get("digest") != canonical_target.get("digest")
                 or stored_target.get("artifactId") != canonical_target.get("artifactId")
-                or stored_target.get("commitSha") != canonical_target.get("commitSha")
-                or stored_target.get("revisionId") != canonical_target.get("revisionId")
                 or stored_target.get("evidenceId") != canonical_target.get("evidenceId")
-                or stored_request.get("resultObjectSha256") != result_object_sha256
                 or stored_request.get("upstreamId") != upstream_id
                 or stored_request.get("observationGroup", "base") != observation_group
                 or stored_request.get("manifestSnapshot") \
@@ -1633,11 +1541,6 @@ def create_operation(
         }
 
     # Validate target.
-    gitea_targets: set[str] = set()
-    for app in ops_config.get("sync_applications", []):
-        for gr in app.get("gitea_repositories", []):
-            gitea_targets.add(gr["repository_uri"])
-
     if operation_type == SELECTION_OPERATION_TYPE:
         validated = _validate_selection_target(
             operation_type, target_kind, canonical_target,
@@ -1646,7 +1549,6 @@ def create_operation(
     else:
         validated = _validate_target(
             conn, operation_type, target_kind, canonical_target,
-            gitea_targets,
         )
 
     # Shared Tier 1/2 creation gate: any resolved canonical Repository URI that
@@ -1752,8 +1654,6 @@ def create_operation(
         "operationType": operation_type,
         "target": canonical_target,
     }
-    if result_object_sha256 is not None:
-        request_payload["resultObjectSha256"] = result_object_sha256
     if upstream_id is not None:
         request_payload["upstreamId"] = upstream_id
     if operation_type == "verify-upstream" and final_repository_path is not None:
@@ -2158,7 +2058,7 @@ def finish_operation(
     Valid terminal states: succeeded, failed, blocked.
 
     This MUST be done in a transaction together with any
-    verification_records, operation_dispatch_records, or
+    verification_records or
     operation_result_objects writes.  The caller manages the transaction.
 
     Returns True on success, False if lease check failed.
@@ -2419,55 +2319,6 @@ def stop_worker_run(
         (now, status, error_code, error_message, claimed, succeeded,
          failed, blocked, run_id),
     )
-
-
-# ---------------------------------------------------------------------------
-# Insert dispatch record
-# ---------------------------------------------------------------------------
-
-def insert_dispatch_record(
-    conn: sqlite3.Connection,
-    *,
-    operation_id: str,
-    repository_id: str,
-    workflow_id: str,
-    ref: str,
-    commit_sha: str,
-    request_json: str,
-    status: str,
-    external_run_id: str | None = None,
-    external_url: str | None = None,
-    error_code: str | None = None,
-    error_message: str | None = None,
-    response_summary_json: str = "{}",
-) -> str:
-    """Insert an operation_dispatch_record.
-
-    Uses a stable ID derived from operation_id, provider, workflow_id,
-    and request_sha256 so it's idempotent.
-    """
-    now = utcnow()
-    request_sha256 = hashlib.sha256(request_json.encode("utf-8")).hexdigest()
-    dispatch_id = stable_id(
-        _DISPATCH_PREFIX,
-        f"{operation_id}|gitea|{workflow_id}|{request_sha256}",
-    )
-
-    conn.execute(
-        """INSERT OR IGNORE INTO operation_dispatch_records
-           (id, operation_id, provider, repository_id, workflow_id, ref,
-            commit_sha, request_sha256, status, external_run_id,
-            external_url, dispatched_at, error_code, error_message,
-            response_summary_json)
-           VALUES (?, ?, 'gitea', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-        (
-            dispatch_id, operation_id, repository_id, workflow_id, ref,
-            commit_sha, request_sha256, status, external_run_id,
-            external_url, now, error_code, error_message,
-            response_summary_json,
-        ),
-    )
-    return dispatch_id
 
 
 # ---------------------------------------------------------------------------

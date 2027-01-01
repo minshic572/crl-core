@@ -222,7 +222,7 @@ def sync_platform_built_paths(
     - a link with a ``verification_record_id`` creates/keeps an active verified
       path ONLY when the record is ``fixed-policy`` + ``status='verified'`` +
       same ``artifact_id`` + consistent evidence binding;
-    - ``trusted-build-result`` links are created verified by the managed
+    - ``trusted-build-result`` links were verified by the retired
       Link-D Operation and carry no verification record; their authoritative
       write event is the link's ``observed_at`` (the explicit Link-D
       exception);

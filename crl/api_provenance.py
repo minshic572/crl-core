@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import hashlib
+import re
 from typing import Any
 from urllib.parse import parse_qs
 
@@ -81,6 +82,27 @@ class ProvenanceEndpoints:
         except Exception:
             raise _HttpError(503, "database_unavailable",
                              "could not query SLSA provenance")
+
+    def _source_trace(self, artifact_id: str, body: bool) -> None:
+        from .per_evidence_verification import complete_basis, expected_basis_from_config
+        from .source_trace import source_origins, source_trace
+
+        if not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", artifact_id):
+            raise _HttpError(400, "bad_request", "invalid artifact ID")
+        if "?" in self.path:
+            raise _HttpError(400, "bad_request", "source trace accepts no parameters")
+        adapters = getattr(getattr(self.config, "_doc", None), "adapters", ())
+        origins = source_origins(adapters)
+        basis = complete_basis(expected_basis_from_config(self.config))
+        with database.open_connection(self.db_path) as conn:
+            conn.execute("PRAGMA query_only=ON")
+            conn.execute("BEGIN")
+            result = source_trace(
+                conn, artifact_id, _get_object_store(self), basis, origins,
+                trusted_builder=getattr(self.config, "trusted_buildx_v2_builder_id", None))
+        if result is None:
+            raise _HttpError(404, "artifact_not_found", "artifact not found")
+        self._json_response(200, result, body)
 
     def _artifact_provenance(self, artifact_id: str, body: bool) -> None:
         """GET/HEAD /api/v1/artifacts/{artifactId}/provenance
