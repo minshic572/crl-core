@@ -67,8 +67,6 @@ PLAN_SCHEMA_VERSION = "crl.artifact-evidence-batch-plan/v2"
 MAX_SELECTED = 200
 _MIN_SELECTED = 1
 
-# The three fixed child Operation types (order matters — this is also the
-# planner's stable step output order).
 BATCH_CHILD_OPERATION_TYPES = (
     "generate-artifact-sbom",
     "scan-artifact-vulnerabilities",
@@ -297,103 +295,38 @@ def _scope_status(
     }
 
 
-def _fill_gaps_steps(
-    conn: sqlite3.Connection,
-    config: Any,
-    artifact: Any,
-    eligibility: dict[str, Any],
-) -> list[dict[str, Any]]:
-    """Build the per-item Step plan for ``fill-gaps``.
+GENERATION_BY_GROUP = {
+    "sbom": "generate-artifact-sbom",
+    "vuln": "scan-artifact-vulnerabilities",
+}
 
-    Only CRL-fillable gaps become planned Steps; each planned Step's
-    operation type is then gate-checked (a fill-gaps batch may be partially
-    executed per Step).  When this batch regenerates an SBOM or vulnerability
-    observation, a new Attestation is ALWAYS planned (the old Attestation is
-    stale by definition), even when one is currently available.
-    """
-    gaps = eligibility["gaps"]
-    steps: list[dict[str, Any]] = []
-    depends_on: dict[str, list[str]] = {
-        "generate-artifact-sbom": [],
-        "scan-artifact-vulnerabilities": [],
-        "attest-crl-observation": [],
-    }
 
-    sbom_planned = False
-    vuln_planned = False
-    attest_planned = False
-
-    # 1. SBOM observation.
-    if gaps["crlSbomObservation"]["status"] in (GAP_MISSING, GAP_INVALID):
-        steps.append(_fill_step(
-            config, "generate-artifact-sbom", None))
-        sbom_planned = True
-
-    # 2. Vulnerability observation.
-    if gaps["crlVulnerabilityObservation"]["status"] in (GAP_MISSING, GAP_INVALID):
-        steps.append(_fill_step(
-            config, "scan-artifact-vulnerabilities", None))
-        vuln_planned = True
-
-    # 3. Attestation.  A regeneration of SBOM/vuln in this batch invalidates
-    #    any current Attestation, so a new one is always planned then.
-    attest_gap = gaps["crlObservationAttestation"]["status"]
-    attest_needed = (
-        attest_gap in (GAP_MISSING, GAP_INVALID, GAP_REJECTED,
-                       GAP_EXECUTION_ERROR, GAP_STALE)
-    )
-    if sbom_planned or vuln_planned or attest_needed:
-        reason = (
-            None if attest_needed
-            else "new observations invalidate the existing attestation"
-        )
-        steps.append(_fill_step(config, "attest-crl-observation", reason))
-        attest_planned = True
-
-    if attest_planned:
-        depends_on["attest-crl-observation"] = [
-            "generate-artifact-sbom", "scan-artifact-vulnerabilities",
-        ]
-
-    for step in steps:
-        step["dependsOn"] = depends_on.get(step["action"], [])
+def _batch_steps(config: Any, gaps: dict[str, Any] | None) -> list[dict[str, Any]]:
+    steps = []
+    for group, gap_key in (("sbom", "crlSbomObservation"),
+                           ("vuln", "crlVulnerabilityObservation")):
+        generation = GENERATION_BY_GROUP[group]
+        generate = gaps is None or gaps[gap_key]["status"] in (GAP_MISSING, GAP_INVALID)
+        if generate:
+            steps.append(_step(config, generation))
+        if generate or gaps["crlObservationAttestations"][group]["status"] in (
+                GAP_MISSING, GAP_INVALID, GAP_REJECTED, GAP_EXECUTION_ERROR, GAP_STALE):
+            signature = _step(config, "attest-crl-observation")
+            signature["observationGroup"] = group
+            if generate:
+                signature["dependsOn"] = [generation]
+            steps.append(signature)
     return steps
 
 
-def _fill_step(
-    config: Any, operation_type: str, reason: str | None,
-) -> dict[str, Any]:
+def _step(config: Any, operation_type: str) -> dict[str, Any]:
     gate = _gate_reason(config, operation_type)
     return {
         "action": operation_type,
         "status": STEP_BLOCKED if gate else STEP_PLANNED,
-        "reason": reason or gate,
+        "reason": gate,
         "dependsOn": [],
     }
-
-
-def _refresh_steps(config: Any) -> list[dict[str, Any]]:
-    """Fixed three-Step plan for ``refresh-crl-evidence``.
-
-    The batch-level gate (tool operations + signing fully open) is enforced by
-    the caller BEFORE this runs; here every step is simply planned.
-    """
-    steps = []
-    for action in BATCH_CHILD_OPERATION_TYPES:
-        gate = _gate_reason(config, action)
-        steps.append({
-            "action": action,
-            "status": STEP_BLOCKED if gate else STEP_PLANNED,
-            "reason": gate,
-            "dependsOn": [],
-        })
-    # Dependency wiring mirrors the design §5 graph.
-    for step in steps:
-        if step["action"] == "attest-crl-observation":
-            step["dependsOn"] = [
-                "generate-artifact-sbom", "scan-artifact-vulnerabilities",
-            ]
-    return steps
 
 
 def _item_not_fillable_reasons(
@@ -520,13 +453,10 @@ def compute_batch_plan(
             continue
 
         # present + effective scope.
-        eligibility = compute_artifact_eligibility(
-            conn, config, objects_dir, artifact_id,
-        )
+        gaps = None
         if mode == BATCH_MODE_FILL_GAPS:
-            steps = _fill_gaps_steps(conn, config, artifact, eligibility)
-        else:
-            steps = _refresh_steps(config)
+            gaps = compute_artifact_eligibility(conn, config, objects_dir, artifact_id)["gaps"]
+        steps = _batch_steps(config, gaps)
 
         planned = [s for s in steps if s["status"] == STEP_PLANNED]
         blocked_steps = [s for s in steps if s["status"] == STEP_BLOCKED]
@@ -598,6 +528,7 @@ def _build_plan_response(
                 "steps": [
                     {
                         "action": s["action"],
+                        "observationGroup": s.get("observationGroup"),
                         "status": s["status"],
                         "reason": s.get("reason"),
                         "dependsOn": list(s.get("dependsOn", [])),

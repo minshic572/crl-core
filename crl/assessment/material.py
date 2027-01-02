@@ -6,6 +6,7 @@ import sqlite3
 from typing import Any
 
 from .. import per_evidence_verification as pev
+from ..evidence_types import observation_predicates
 from ..object_store import ObjectStore
 from .facts import Facts, is_hex64
 
@@ -27,6 +28,8 @@ def material_index(conn: sqlite3.Connection, loaded: Facts, group: str) -> Mater
             signature = candidate["signature_object_sha256"]
     result: MaterialIndex = {}
     for row in loaded.evidence:
+        if row["producer_id"] == "crl-observation" and row["predicate_type"] not in observation_predicates(group):
+            continue
         key = (row["predicate_type"], row["producer_id"], row["statement_sha256"])
         if row["producer_id"] != "crl-observation":
             result[row["id"]] = ("evidence_object_missing", row["envelope_sha256"])

@@ -137,11 +137,11 @@ def _expected_basis_for_attestation(config):
     }
 
 
-def _derive_attestation_snapshot(config, conn, target):
+def _derive_attestation_snapshot(config, conn, target, group):
     from .per_evidence_verification import derive_batch_snapshot
 
     return derive_batch_snapshot(
         conn,
         str(target.get("artifactId", "")),
-        _expected_basis_for_attestation(config),
+        _expected_basis_for_attestation(config), observation_group=group,
     )

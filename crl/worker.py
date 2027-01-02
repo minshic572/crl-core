@@ -686,6 +686,13 @@ class Worker:
                     }
 
                 persist_terminal_handler_records(conn, claimed, result)
+                if (result.get("status") == "succeeded" and "evidence_entry" in result
+                        and self._config.ops_signing_enabled
+                        and "attest-crl-observation" in self._config.ops_allowed_operation_types
+                        and self._config.ops_operation_secret_available("attest-crl-observation")):
+                    from .operations.observation_signing import enqueue_generated_signature
+                    enqueue_generated_signature(
+                        conn, claimed, result["evidence_entry"], self._precise_expected_basis())
 
                 persist_upstream_origin_result(conn, claimed, result)
 

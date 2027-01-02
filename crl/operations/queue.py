@@ -1254,8 +1254,10 @@ def create_operation(
             )
 
     if observation_group != "base":
-        if operation_type != "attest-crl-observation" or observation_group != "application":
+        from ..evidence_types import observation_predicates
+        if operation_type != "attest-crl-observation":
             raise ValueError("invalid_observation_group")
+        observation_predicates(observation_group)
         from ..per_evidence_verification import complete_basis
         if batch_snapshot is None or complete_basis(expected_basis) is None:
             raise ValueError("manifest_snapshot_required")

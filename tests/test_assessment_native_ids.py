@@ -133,15 +133,15 @@ class AssessmentNativeIdTests(unittest.TestCase):
         self.assertRegex(op_id, r"^op-[0-9a-f]{64}$")
         items = {item["evidenceId"]: item for item in result["evidence"]["items"]}
         self.assertIsNone(items[ev_id]["attemptId"])
-        self.assertEqual(result["manifest"]["status"], "rejected")
-        self.assertEqual(result["manifest"]["attemptId"], op_id)
+        self.assertEqual(result["manifests"]["sbom"]["status"], "rejected")
+        self.assertEqual(result["manifests"]["sbom"]["attemptId"], op_id)
         self.assertIn(ev_id, result["gaps"]["evidence"]["sbom"]["nonVerifiedRefs"])
         self._assert_schemas(result, True)
 
     def test_legacy_short_ids_remain_valid(self) -> None:
         result = self._short_instance()
         self.assertIn("evd-sbom-0001", [item["evidenceId"] for item in result["evidence"]["items"]])
-        self.assertEqual(result["manifest"]["attemptId"], "att-vuln-0001")
+        self.assertEqual(result["manifests"]["vuln"]["attemptId"], "att-vuln-0001")
         self._assert_schemas(result, True)
 
     def test_native_evidence_id_fields(self) -> None:
@@ -162,7 +162,7 @@ class AssessmentNativeIdTests(unittest.TestCase):
         targets = (
             ("evidence", "items", 0, "attemptId"),
             ("members", "items", 0, "attemptId"),
-            ("manifest", "attemptId"),
+            ("manifests", "vuln", "attemptId"),
         )
         for path in targets:
             for value in ("op-" + _HEX64, "abc", "att-old", "a" * 64, None):

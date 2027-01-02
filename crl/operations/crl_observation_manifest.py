@@ -23,10 +23,7 @@ import json
 import sqlite3
 from typing import Any
 
-from ..evidence_types import (
-    APPLICATION_OBSERVATION_PREDICATES,
-    BASE_OBSERVATION_PREDICATES,
-)
+from ..evidence_types import OBSERVATION_GROUPS, observation_predicates
 from ..object_store import ObjectStore
 
 # ---------------------------------------------------------------------------
@@ -41,9 +38,7 @@ CRL_OBSERVATION_MANIFEST_PREDICATE = (
     "https://cyberresilience.local/attestations/crl-observation-manifest/v1"
 )
 
-# The predicates Phase D generates as CRL observations.  Signing is fixed to
-# exactly this set; no other predicate type may be attested here.
-CRL_OBSERVATION_PREDICATES = frozenset(BASE_OBSERVATION_PREDICATES)
+CRL_OBSERVATION_PREDICATES = observation_predicates("base")
 
 CRL_OBSERVATION_PRODUCER = "crl-observation"
 
@@ -112,14 +107,6 @@ class CrlObservationEvidence:
 # Selector
 # ---------------------------------------------------------------------------
 
-def observation_predicates(name: str) -> frozenset[str]:
-    if name == "base":
-        return CRL_OBSERVATION_PREDICATES
-    if name == "application":
-        return APPLICATION_OBSERVATION_PREDICATES
-    raise ValueError("invalid_observation_group")
-
-
 def select_crl_observation_member_rows(
     conn: sqlite3.Connection,
     *,
@@ -137,10 +124,7 @@ def select_crl_observation_member_rows(
         predicate_types = CRL_OBSERVATION_PREDICATES
     if not isinstance(predicate_types, (set, frozenset)) or not predicate_types:
         return []
-    if not (
-        predicate_types <= CRL_OBSERVATION_PREDICATES
-        or predicate_types == APPLICATION_OBSERVATION_PREDICATES
-    ):
+    if predicate_types not in OBSERVATION_GROUPS.values():
         return []
     predicates = sorted(predicate_types)
     placeholders = ",".join("?" for _ in predicates)
@@ -278,9 +262,7 @@ def select_crl_observation_evidence(
     group: frozenset[str] = CRL_OBSERVATION_PREDICATES,
 ) -> tuple[list[CrlObservationEvidence] | None, str | None, list[dict[str, Any]]]:
     """Read one complete group in a single query. Groups cannot be combined."""
-    if not isinstance(group, frozenset) or group not in (
-        CRL_OBSERVATION_PREDICATES, APPLICATION_OBSERVATION_PREDICATES
-    ):
+    if not isinstance(group, frozenset) or group not in OBSERVATION_GROUPS.values():
         return None, ERR_INCOMPLETE_CRL_OBSERVATION_EVIDENCE, []
 
     rows = select_crl_observation_member_rows(

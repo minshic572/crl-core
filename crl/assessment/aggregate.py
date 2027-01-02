@@ -370,7 +370,7 @@ def aggregate(facts: Facts, state: dict[str, Any]) -> dict[str, Any]:
         name: _evidence_gap([item for item in evidence_full if item["predicate"] == name])
         for name in state["evidencePredicates"]
     }
-    manifest = state["manifest"]
+    manifests = state["manifests"]
     member_items = state["members"]
     member_count = len(member_items)
     member_verified = sum(1 for item in member_items if item.get("status") == "verified")
@@ -388,7 +388,7 @@ def aggregate(facts: Facts, state: dict[str, Any]) -> dict[str, Any]:
             "latestObservedAt": state.get("latestObservedAt"),
             "latestVerifiedObservedAt": state.get("latestVerifiedObservedAt"),
         },
-        "manifest": manifest,
+        "manifests": manifests,
         "members": {
             "items": member_items,
             "memberCount": member_count,
@@ -399,7 +399,7 @@ def aggregate(facts: Facts, state: dict[str, Any]) -> dict[str, Any]:
             "evidence": evidence_gaps,
             "upstream": _upstream_gap(facts),
             "vendor": _vendor_gap(facts),
-            "manifest": _manifest_gap(manifest),
+            "manifests": {k: _manifest_gap(v) for k, v in manifests.items()},
         },
         "origins": origins,
         "legacy": _legacy_info(facts),

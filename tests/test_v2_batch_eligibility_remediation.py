@@ -373,11 +373,10 @@ EXPECTED_CONFIG_RECEIVER_FUNCTIONS_BY_MODULE: dict[str, tuple[str, ...]] = {
         "materialize_batch",
     ),
     "artifact_evidence_batch_planner.py": (
-        "_fill_gaps_steps",
-        "_fill_step",
+        "_batch_steps",
         "_gate_reason",
-        "_refresh_steps",
         "_scope_status",
+        "_step",
         "compute_batch_plan",
     ),
     "assessment/actions.py": (
@@ -476,6 +475,7 @@ EXPECTED_UNDECIDABLE_CONFIG_ACCESSES_BY_MODULE: dict[str, tuple[str, ...]] = {
 # makes a new cross-module config flow fail closed.
 EXPECTED_CROSS_MODULE_CONFIG_PASSES_BY_MODULE: dict[str, tuple[str, ...]] = {
     "artifact_evidence_batch_coordinator.py": (
+        "_create_step_child->expected_basis_from_config",
         "_materialize_item->compute_artifact_eligibility",
         "_plan_for_batch->compute_batch_plan",
         "coordinator_tick->require_config_facade",

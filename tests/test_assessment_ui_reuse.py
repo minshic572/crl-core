@@ -1350,7 +1350,9 @@ class UiReuseBaselineTests(unittest.TestCase):
     assert.equal(core.g5GapStatusBadgeClass(status), base.labels.gapStatusClasses[status]);
   }
   for (const [code, copy] of Object.entries(base.labels.reasonCopy)) {
-    assert.equal(core.g5ReasonCopy(code), copy, code);
+    assert.equal(core.g5ReasonCopy(code), code === "incomplete_crl_observation_evidence"
+      ? "Generate a CRL SBOM or vulnerability report first. Each can be signed independently."
+      : copy, code);
   }
   for (const [code, copy] of Object.entries(base.labels.attestationReasonCopy)) {
     assert.equal(core.g5AttestationReasonCopy(code), copy, code);
@@ -1375,7 +1377,8 @@ class UiReuseBaselineTests(unittest.TestCase):
   await respond(take("provenance"),provPage(data,[]));
   const panelEl = panel("per-evidence");
   const rows = panelEl.innerHTML.split('data-pev-row="evidence"').slice(1);
-  assert.ok(rows[0].includes("Scan artifact vulnerabilities (CRL observation), then Attest CRL observations"));
+  assert.ok(rows[0].includes("Signature missing. Run Attest CRL observations"));
+  assert.ok(!rows[0].includes("Scan artifact vulnerabilities"));
   assert.ok(rows[1].includes('aria-disabled="false"'));
   assert.ok(rows[2].includes("Sync evidence"));
   for (const i of [0,2]) {
@@ -1402,6 +1405,75 @@ class UiReuseBaselineTests(unittest.TestCase):
 
     def test_actions_no_confirm_upstream_prefill_and_poll_identity(self) -> None:
         run_ui(NODE_HARNESS + BODY_ACTIONS_UPSTREAM)
+
+    def test_group_signing_interleaves_and_retries_only_failed_group(self) -> None:
+        run_ui(NODE_HARNESS + r"""
+(async function(){
+  await flush();
+  ui.setAdminTokenSession("fixture-token", false);
+  const type = "attest-crl-observation";
+  const active = structuredClone(detail);
+  const a = "op-"+"a".repeat(64), b = "op-"+"b".repeat(64);
+  active.manifests.sbom.inFlight = {id:a,status:"running"};
+  active.manifests.vuln.inFlight = {id:b,status:"queued"};
+  Object.assign(active.actions.items[2], {qualified:false,cause:"operation_already_active",
+    inFlight:active.manifests.sbom.inFlight});
+  for (const row of active.evidence.items) {
+    row.status = "unverified";
+    row.materialIssue = "manifest_object_missing";
+  }
+  const rows = ()=>panel("per-evidence").innerHTML.split('data-pev-row="evidence"').slice(1);
+  async function openBoth() {
+    await respond(openPanel(),active);
+    await respond(take(),provPage(active));
+    const polls = [take("SBOM"),take("vulnerability")];
+    assert.deepEqual(polls.map(r=>r.url), [a,b].map(id=>"/api/v1/operations/"+id));
+    assert.equal(pending.length,0);
+    return polls;
+  }
+  const late = await openBoth();
+  ui.backToArtifactsList();
+  for (const poll of late) await respond(poll,opDetail({id:poll.url.split("/").pop(),type,status:"failed"}));
+  assert.equal(pending.length,0);
+  const [unknown,live] = await openBoth();
+  await respond(unknown,opDetail({id:b,type,status:"succeeded"}));
+  assert.ok(rows()[0].includes("Signing status unknown"));
+  assert.ok(rows()[1].includes("Signing in progress"));
+  assert.equal(pending.length,0);
+  ui.backToArtifactsList();
+  await respond(live,opDetail({id:b,type,status:"failed"}));
+  assert.equal(pending.length,0);
+  const [first,second] = await openBoth();
+  assert.ok(rows().every(r=>r.includes("Signing in progress") && r.includes('aria-disabled="true"')));
+  const partial = structuredClone(active);
+  delete partial.manifests.vuln.inFlight;
+  partial.gaps.manifests.vuln.status = "execution_error";
+  await respond(second,opDetail({id:b,type,status:"failed"}));
+  await respond(first,opDetail({id:a,type,status:"succeeded"}));
+  await respond(take("one reload"), partial);
+  await respond(take(),provPage(partial));
+  assert.ok(rows()[1].includes("Signing failed"));
+  const remaining = take("remaining signature");
+  assert.ok(remaining.url.endsWith(a));
+  await respond(remaining,opDetail({id:a,type,status:"succeeded"}));
+  const ready = structuredClone(partial);
+  delete ready.manifests.sbom.inFlight;
+  delete ready.evidence.items[0].materialIssue;
+  Object.assign(ready.actions.items[2],{qualified:true,suggested:true,inFlight:null,cause:"evidence_missing"});
+  await respond(take("ready"),ready);
+  await respond(take(),provPage(ready));
+  assert.ok(rows()[0].includes('aria-disabled="false"') && rows()[0].includes("Verify"));
+  assert.ok(!rows()[0].includes("Re-verify"));
+  assert.ok(rows()[1].includes('aria-disabled="true"'));
+  assertNoPost();
+  ui.submitEvidenceCompletionOperation(type);
+  await flush();
+  const retry = take("retry");
+  assert.equal(retry.method,"POST");
+  assert.equal(JSON.parse(retry.body).observationGroup,"vuln");
+  assert.equal(pending.length,0);
+})().catch(e=>{console.error(e);process.exitCode=1;});
+""")
 
     def test_background_attestation_refreshes_current_panel_only(self) -> None:
         run_ui(NODE_HARNESS + r"""

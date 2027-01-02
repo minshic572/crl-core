@@ -66,12 +66,12 @@ EXPECTED_LEAF_PATHS = {
     "evidence.counts.unverified",
     "evidence.latestObservedAt",
     "evidence.latestVerifiedObservedAt",
-    "manifest.status",
-    "manifest.currentness",
-    "manifest.reason",
-    "manifest.source",
-    "manifest.attemptId",
-    "manifest.verifiedAt",
+    *(f"manifests.{group}.status" for group in ("sbom", "vuln", "application")),
+    *(f"manifests.{group}.currentness" for group in ("sbom", "vuln", "application")),
+    *(f"manifests.{group}.reason" for group in ("sbom", "vuln", "application")),
+    *(f"manifests.{group}.source" for group in ("sbom", "vuln", "application")),
+    *(f"manifests.{group}.attemptId" for group in ("sbom", "vuln", "application")),
+    *(f"manifests.{group}.verifiedAt" for group in ("sbom", "vuln", "application")),
     "members.memberCount",
     "members.verifiedCount",
     "legacy.fixedPolicyPresent",
@@ -530,7 +530,7 @@ class AssessmentBatchTests(unittest.TestCase):
         )
         with mock.patch.object(
             state,
-            "evaluate",
+            "evaluate_artifact",
             side_effect=RuntimeError("CANARY_SECRET"),
         ):
             error = self.expect_error(
@@ -569,7 +569,7 @@ class AssessmentBatchTests(unittest.TestCase):
     ) -> tuple[dict[str, Any], list[str], int, int]:
         statements: list[str] = []
         counting_store = CountingStore(self.store)
-        evaluate = state.evaluate
+        evaluate = state.evaluate_artifact
         traversals: list[int] = []
         predicate_reads = 0
 
@@ -611,7 +611,7 @@ class AssessmentBatchTests(unittest.TestCase):
             ) as origins,
             mock.patch.object(
                 state,
-                "evaluate",
+                "evaluate_artifact",
                 wraps=track_evidence,
             ) as evaluated,
             mock.patch.object(
@@ -649,7 +649,7 @@ class AssessmentBatchTests(unittest.TestCase):
 
     def test_inline_detail_hits_helper_guard_not_entry_mock(self) -> None:
         original_aggregate = aggregate.aggregate
-        evaluate = state.evaluate
+        evaluate = state.evaluate_artifact
 
         def evaluate_with_detail(source: facts.Facts) -> dict[str, Any]:
             evaluated = evaluate(source)
@@ -659,7 +659,7 @@ class AssessmentBatchTests(unittest.TestCase):
         repository = "oci://registry.example.test/team/i5"
         self.add_artifact(A, repository)
         self.add_scope(A, repository, "active", 1)
-        with mock.patch.object(state, "evaluate", evaluate_with_detail):
+        with mock.patch.object(state, "evaluate_artifact", evaluate_with_detail):
             with self.assertRaisesRegex(AssertionError, "detail evidence gap"):
                 self.measure([("artifactId", A)])
 

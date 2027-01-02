@@ -5,7 +5,7 @@ from typing import Any
 from . import database
 from .evidence_types import VULN_PREDICATE
 from .api_presentation import (
-    _build_crl_observation_attestation,
+    observation_attestations,
     _build_origin_response,
     _build_sbom_components,
     _build_upstream_declaration,
@@ -802,18 +802,10 @@ class ArtifactEndpoints:
                     "verified": False,
                 } for r in acc_rows]
 
-                crl_att = None
-                from .per_evidence_verification import (
-                    crl_observation_attestation_projection,
-                )
-                from .object_store import ObjectStore as _ObjectStore
-                crl_att_projection = crl_observation_attestation_projection(
-                    conn, artifact_id,
-                    basis=_expected_basis_for_attestation(self.config),
-                    object_store=_ObjectStore(self.objects_dir))
-                if crl_att_projection.get("hasAttempt"):
-                    crl_att = _build_crl_observation_attestation(
-                        crl_att_projection)
+                from .object_store import ObjectStore
+                crl_att = observation_attestations(
+                    conn, artifact_id, _expected_basis_for_attestation(self.config),
+                    ObjectStore(self.objects_dir))
 
                 # Registry presence: the authoritative Tier 0 baseline
                 # (baseline-advancing ``repository_observations``) for this
@@ -835,7 +827,7 @@ class ArtifactEndpoints:
                 )
                 from .object_store import ObjectStore
                 per_evidence_gap = compute_per_evidence_gap(
-                    conn, artifact_id,
+                    conn, artifact_id, observation_group=None,
                     basis=(
                         getattr(self.config, "expected_precise_policy_digest",
                                 None),
@@ -894,7 +886,7 @@ class ArtifactEndpoints:
             "upstreamDeclarationHistoryCount": decl_count,
             "vulnerability": vuln,
             "accessories": accessories,
-            "crlObservationAttestation": crl_att,
+            "crlObservationAttestations": crl_att,
         }
         self._json_response(200, result, body)
 

@@ -33,7 +33,7 @@
   "legacyHttp": null,
   "legacyHttpPolicy": "independent-frozen-input-required-or-source-separation-only",
   "legacyHttpForbiddenSubstitutes": ["projection_golden", "current_assessment_output"],
-  "summary": ["artifactId", "repositoryUri", "digest", "evaluatedAt", "scope", "evidence", "manifest", "members", "legacy"],
+  "summary": ["artifactId", "repositoryUri", "digest", "evaluatedAt", "scope", "evidence", "manifests", "members", "legacy"],
   "summaryScope": "detail-root-keys",
   "summaryMode": "b1-static-strict-subset-proof-only",
   "forbidden": [

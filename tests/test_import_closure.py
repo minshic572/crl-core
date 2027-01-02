@@ -144,7 +144,7 @@ crl.artifact_evidence_batch_planner crl.artifact_runtime crl.config
 crl.config_facade crl.config_v2 crl.configured_oci_targets crl.database
 crl.evidence_discovery
 crl.evidence_importer crl.evidence_types crl.imports crl.legacy_022_single_source
-crl.operation_eligibility crl.operations.queue
+crl.operation_eligibility crl.operations.observation_signing crl.operations.queue
 crl.project_scope
 crl.registry_presence crl.scope_repositories crl.upstream_config
 crl.worker crl.worker_management crl.worker_results crl.worker_runtime crl.worker_source crl.worker_terminal

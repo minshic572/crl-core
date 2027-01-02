@@ -32,13 +32,14 @@ def _seed(case):
         return statement, envelope
 
     with patch.object(fixture, "_evidence_bytes", material):
-        case._full_current()
+        seeded = case._full_current()
     for kind in ("statement", "envelope"):
         digest = kind + "_sha256"
         case.conn.execute(
             f"UPDATE evidence_records SET {kind}_storage_uri = "
             f"'objects://sha256/' || substr({digest},1,2) || '/' || substr({digest},3)")
     case.conn.commit()
+    return seeded
 
 
 def _requests():
@@ -128,10 +129,56 @@ class LegacyHttpBaselineTests(unittest.TestCase):
         case = fixture.AssessmentCoreTests()
         self.addCleanup(case.doCleanups)
         case.setUp()
-        _seed(case)
-        actual = _normalize(_capture(case))
+        seeded = _seed(case)
+        captured = _capture(case)
+        actual = _normalize(captured)
         expected = _normalize(json.loads(raw))
         self.assertEqual(len(actual), len(expected))
+        lengths = {r[1]: len(r[4].encode()) for r in captured if r[0] == "GET" and r[2] == 200}
         for row, baseline in zip(actual, expected):
-            with self.subTest(method=row[0], path=row[1]):
-                self.assertEqual(row, baseline)
+            method, path, status, headers, body, authorized = row
+            with self.subTest(method=method, path=path):
+                if status != 200 or path.endswith(("/origin-paths", "/provenance",
+                                                   "/vulnerabilities", "/sbom/components")):
+                    self.assertEqual(row, baseline)
+                    continue
+                self.assertEqual(row[:3], baseline[:3])
+                self.assertEqual(authorized, baseline[5])
+                self.assertEqual([h for h in headers if h[0] != "content-length"],
+                                     [h for h in baseline[3] if h[0] != "content-length"])
+                if method == "GET":
+                    current, old = json.loads(body), json.loads(baseline[4])
+                    if "artifacts" in current:
+                        for item in current["artifacts"]:
+                            self.assertEqual(item.pop("crlObservationAttestations"),
+                                             dict.fromkeys(("sbom", "vuln", "application")))
+                    elif "perEvidenceGap" in current:
+                        self._check_grouped(current, old, seeded)
+                    elif "request" in current:
+                        old["request"] = fixture._request_body(
+                            seeded["raw"], seeded["manifest_sha"], seeded["set_digest"], "REQUEST_ID")
+                    self.assertEqual(current, old)
+                if path in lengths:
+                    self.assertEqual(int(dict(headers)["content-length"]), lengths[path])
+
+    def _check_grouped(self, current, old, seeded):
+        gaps = current["gaps"]
+        signatures = gaps.pop("crlObservationAttestations")
+        self.assertEqual(set(signatures), {"sbom", "vuln"})
+        old["gaps"].pop("crlObservationAttestation")
+        counts = old["gaps"]["artifactVerification"]["statusCounts"]
+        counts["verified"] = 4
+        gap, previous = current["perEvidenceGap"], old["perEvidenceGap"]
+        manifests = gap.pop("manifests")
+        previous.pop("manifest")
+        self.assertEqual(manifests["application"]["memberCount"], 0)
+        previous["evidence"]["manifestVerifiedCount"] = 2
+        previous["members"]["items"].sort(key=lambda row: row["evidenceId"])
+        for item in previous["members"]["items"]:
+            group = "sbom" if item["predicateType"] == fixture.CDX else "vuln"
+            digest = seeded["set_digest" if group == "sbom" else "vuln_set"]
+            self.assertEqual(signatures[group]["setDigest"], digest)
+            self.assertEqual(manifests[group]["setDigest"], digest)
+            self.assertEqual(manifests[group]["memberVerifiedCount"], 1)
+            item["setDigest"] = digest
+            item["signatureObjectSha256"] = seeded["obj_" + group]

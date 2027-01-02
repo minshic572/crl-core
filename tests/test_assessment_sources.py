@@ -201,6 +201,7 @@ class AssessmentSourceTests(unittest.TestCase):
     ) -> None:
         request: dict = {
             "operationType": "attest-crl-observation",
+            "observationGroup": "sbom",
             "target": {
                 "kind": "ociArtifact",
                 "artifactId": ARTIFACT_ID,
@@ -209,6 +210,7 @@ class AssessmentSourceTests(unittest.TestCase):
             },
         }
         if legacy:
+            del request["observationGroup"]
             request["manifestSnapshot"] = {
                 "setDigest": "0" * 64,
                 "setDigestVersion": "v1",
@@ -273,7 +275,7 @@ class AssessmentSourceTests(unittest.TestCase):
             self.conn, self.store, "evd-vuln-0001", predicate=VULN,
             observed_at="2026-12-20T10:30:00+00:00")
         members = [_member(sbom_sha, CDX), _member(vuln_sha, VULN)]
-        raw, manifest_sha, set_digest = _bundle(members)
+        raw, manifest_sha, set_digest = _bundle([members[0]])
         op_id = "att-precise-0001"
         object_sha = hashlib.sha256(raw).hexdigest()
         result = self._precise_result(
@@ -285,14 +287,14 @@ class AssessmentSourceTests(unittest.TestCase):
             set_digest=set_digest, created_by_operation=op_id,
             created_at="2026-12-20T10:55:00+00:00")
         baseline = self._assess(basis=BASIS)
-        self.assertEqual(baseline["manifest"]["status"], "verified")
+        self.assertEqual(baseline["manifests"]["sbom"]["status"], "verified")
         cursor = self.conn.execute(
             "UPDATE operations SET target_kind = ? WHERE target_kind = ?",
             ("evidence", "ociArtifact"),
         )
         self.assertGreater(cursor.rowcount, 0)
         result = self._assess(basis=BASIS)
-        self.assertNotEqual(result["manifest"]["status"], "verified")
+        self.assertNotEqual(result["manifests"]["sbom"]["status"], "verified")
 
     def test_audit_i1a_cross_repository_projection_is_excluded(self) -> None:
         self._full_current()
@@ -305,13 +307,11 @@ class AssessmentSourceTests(unittest.TestCase):
             item["evidenceId"] for item in result["evidence"]["items"]]
         self.assertNotIn("evd-sbom-0001", evidence_ids)
         self.assertEqual(result["evidence"]["candidateCount"], 1)
-        self.assertEqual(self._item(result, "evd-vuln-0001")["status"], "unverified")
-        manifest = result["manifest"]
-        self.assertEqual(manifest["status"], "not_covered")
-        self.assertEqual(manifest["currentness"], "stale")
+        self.assertEqual(self._item(result, "evd-vuln-0001")["status"], "verified")
+        self.assertNotEqual(result["manifests"]["sbom"]["status"], "verified")
+        self.assertEqual(result["manifests"]["vuln"]["status"], "verified")
         self.assertEqual(result["members"]["memberCount"], 1)
-        self.assertEqual(result["members"]["verifiedCount"], 0)
-        self.assertEqual(result["members"]["items"][0]["status"], "unknown")
+        self.assertEqual(result["members"]["verifiedCount"], 1)
 
     def test_audit_i1a_external_target_mismatch_cannot_verify(self) -> None:
         _seed_evidence(
@@ -371,9 +371,9 @@ class AssessmentSourceTests(unittest.TestCase):
             ("0" * 64, "att-vuln-0001"),
         )
         result = self._assess()
-        self.assertEqual(result["manifest"]["status"], "verified")
-        self.assertEqual(result["manifest"]["currentness"], "current")
-        self.assertEqual(result["manifest"]["attemptId"], "att-sbom-0001")
+        self.assertEqual(result["manifests"]["sbom"]["status"], "verified")
+        self.assertEqual(result["manifests"]["sbom"]["currentness"], "current")
+        self.assertEqual(result["manifests"]["sbom"]["attemptId"], "att-sbom-0001")
         members = {
             item["predicate"]: item
             for item in result["members"]["items"]}
@@ -386,10 +386,10 @@ class AssessmentSourceTests(unittest.TestCase):
             "UPDATE signed_manifest_objects SET signer_id = 'different'")
         self.core.store = {}
         result = self._assess()
-        self.assertEqual(result["manifest"]["status"], "missing")
-        self.assertEqual(result["manifest"]["currentness"], "unknown")
-        self.assertEqual(result["manifest"]["reason"], "object_missing")
-        self.assertEqual(result["manifest"]["attemptId"], "att-vuln-0001")
+        self.assertEqual(result["manifests"]["vuln"]["status"], "missing")
+        self.assertEqual(result["manifests"]["vuln"]["currentness"], "unknown")
+        self.assertEqual(result["manifests"]["vuln"]["reason"], "object_missing")
+        self.assertEqual(result["manifests"]["vuln"]["attemptId"], "att-vuln-0001")
 
     def test_audit_i1c_record_binding_precedes_object_stage(self) -> None:
         self._full_current()
@@ -399,12 +399,12 @@ class AssessmentSourceTests(unittest.TestCase):
             ("evd-sbom-0001", "att-vuln-0001"),
         )
         binding_result = self._assess()
-        self.assertNotEqual(binding_result["manifest"]["status"], "verified")
+        self.assertNotEqual(binding_result["manifests"]["vuln"]["status"], "verified")
         self.conn.execute(
             "UPDATE signed_manifest_objects SET signer_id = 'different'")
         self.core.store = {}
         object_result = self._assess()
-        self.assertEqual(object_result["manifest"], binding_result["manifest"])
+        self.assertEqual(object_result["manifests"]["vuln"], binding_result["manifests"]["vuln"])
 
     def test_provenance_gap_tracks_external_attempts_only(self) -> None:
         self._full_current()
@@ -427,7 +427,7 @@ class AssessmentSourceTests(unittest.TestCase):
                          ("provenance", "external", "verified", op))
         self.assertEqual(result["gaps"]["evidence"]["provenance"]["status"], "verified")
         self.assertEqual(result["evidence"]["verifiedCount"], base["evidence"]["verifiedCount"] + 1)
-        for key in ("members", "observations", "manifest"):
+        for key in ("members", "observations", "manifests"):
             self.assertEqual(result[key], base[key])
         self.assertEqual(self._assess(), base)
         changed = self._assess(include_provenance=True, basis=None)
@@ -476,12 +476,12 @@ class AssessmentSourceTests(unittest.TestCase):
             "status": "verified", "counts": self._counts(verified=1),
             "nonVerifiedRefs": [], "nonVerifiedTruncated": False,
         })
-        self.assertEqual(result["manifest"], {
+        self.assertEqual(result["manifests"]["sbom"], {
             "status": "missing", "currentness": "not_applicable",
             "reason": "manifest_missing", "source": "none",
             "attemptId": None, "verifiedAt": None,
         })
-        self.assertEqual(result["gaps"]["manifest"], {
+        self.assertEqual(result["gaps"]["manifests"]["sbom"], {
             "status": "missing", "reason": "manifest_missing"})
         origins = result["origins"]
         self.assertEqual(
@@ -593,9 +593,9 @@ class AssessmentSourceTests(unittest.TestCase):
         member_items = {
             item["evidenceId"]: item for item in result["members"]["items"]}
         self.assertEqual(member_items["evd-vuln-0001"]["status"], "verified")
-        self.assertEqual(result["manifest"]["status"], "verified")
-        self.assertEqual(result["manifest"]["currentness"], "current")
-        self.assertEqual(result["manifest"]["source"], "single")
+        self.assertEqual(result["manifests"]["sbom"]["status"], "verified")
+        self.assertEqual(result["manifests"]["sbom"]["currentness"], "current")
+        self.assertEqual(result["manifests"]["sbom"]["source"], "single")
         self.assertEqual(result["gaps"]["evidence"]["vuln"], {
             "status": "rejected", "counts": self._counts(rejected=1),
             "nonVerifiedRefs": ["evd-vuln-0001"],
@@ -610,7 +610,7 @@ class AssessmentSourceTests(unittest.TestCase):
             self.conn, self.store, "evd-vuln-0001", predicate=VULN,
             observed_at="2026-12-20T10:30:00+00:00")
         members = [_member(sbom_sha, CDX), _member(vuln_sha, VULN)]
-        raw, manifest_sha, set_digest = _bundle(members)
+        raw, manifest_sha, set_digest = _bundle([members[0]])
         op_id = "att-precise-0001"
         object_sha = hashlib.sha256(raw).hexdigest()
         result = self._precise_result(
@@ -622,7 +622,7 @@ class AssessmentSourceTests(unittest.TestCase):
             set_digest=set_digest, created_by_operation=op_id,
             created_at="2026-12-20T10:55:00+00:00")
         assessed = self._assess(basis=BASIS)
-        self.assertEqual(assessed["manifest"], {
+        self.assertEqual(assessed["manifests"]["sbom"], {
             "status": "verified", "currentness": "current", "reason": None,
             "source": "precise", "attemptId": op_id,
             "verifiedAt": "2026-12-20T10:55:00.000Z",
@@ -634,12 +634,12 @@ class AssessmentSourceTests(unittest.TestCase):
         self.assertTrue(assessed["observations"]["complete"])
         unavailable = self._assess(basis=None)
         self.assertEqual(
-            (unavailable["manifest"]["status"],
-             unavailable["manifest"]["currentness"],
-             unavailable["manifest"]["reason"],
-             unavailable["manifest"]["verifiedAt"]),
+            (unavailable["manifests"]["sbom"]["status"],
+             unavailable["manifests"]["sbom"]["currentness"],
+             unavailable["manifests"]["sbom"]["reason"],
+             unavailable["manifests"]["sbom"]["verifiedAt"]),
             ("unknown", "unknown", "basis_unavailable", None))
-        self.assertEqual(unavailable["gaps"]["manifest"], {
+        self.assertEqual(unavailable["gaps"]["manifests"]["sbom"], {
             "status": "unknown", "reason": "basis_unavailable"})
 
     def test_precise_rejected_needs_no_object(self) -> None:
@@ -651,11 +651,11 @@ class AssessmentSourceTests(unittest.TestCase):
         self._attest(op_id, status="failed", result=self._precise_result(
             "rejected", set_digest=set_digest, basis=BASIS))
         result = self._assess(basis=BASIS)
-        self.assertEqual(result["manifest"], {
+        self.assertEqual(result["manifests"]["sbom"], {
             "status": "rejected", "currentness": "current", "reason": None,
             "source": "precise", "attemptId": op_id, "verifiedAt": None,
         })
-        self.assertEqual(result["gaps"]["manifest"], {
+        self.assertEqual(result["gaps"]["manifests"]["sbom"], {
             "status": "rejected", "reason": None})
 
     def test_precise_execution_error_needs_no_object(self) -> None:
@@ -667,12 +667,12 @@ class AssessmentSourceTests(unittest.TestCase):
         self._attest(op_id, status="failed", result=self._precise_result(
             "execution_error", set_digest=set_digest, basis=BASIS))
         result = self._assess(basis=BASIS)
-        self.assertEqual(result["manifest"], {
+        self.assertEqual(result["manifests"]["sbom"], {
             "status": "execution_error", "currentness": "current",
             "reason": None, "source": "precise", "attemptId": op_id,
             "verifiedAt": None,
         })
-        self.assertEqual(result["gaps"]["manifest"], {
+        self.assertEqual(result["gaps"]["manifests"]["sbom"], {
             "status": "execution_error", "reason": None})
 
     def test_precise_indeterminate_ownership_and_basis_priority(self) -> None:
@@ -683,18 +683,18 @@ class AssessmentSourceTests(unittest.TestCase):
         self._attest(op_id, result=self._precise_result("verified"))
         result = self._assess(basis=BASIS)
         self.assertEqual(
-            (result["manifest"]["status"], result["manifest"]["currentness"],
-             result["manifest"]["reason"], result["manifest"]["verifiedAt"]),
+            (result["manifests"]["sbom"]["status"], result["manifests"]["sbom"]["currentness"],
+             result["manifests"]["sbom"]["reason"], result["manifests"]["sbom"]["verifiedAt"]),
             ("unknown", "unknown", "ownership_indeterminate", None))
-        self.assertEqual(result["gaps"]["manifest"], {
+        self.assertEqual(result["gaps"]["manifests"]["sbom"], {
             "status": "unknown", "reason": "ownership_indeterminate"})
         basis_off = self._assess(basis=None)
         self.assertEqual(
-            (basis_off["manifest"]["status"],
-             basis_off["manifest"]["currentness"],
-             basis_off["manifest"]["reason"]),
+            (basis_off["manifests"]["sbom"]["status"],
+             basis_off["manifests"]["sbom"]["currentness"],
+             basis_off["manifests"]["sbom"]["reason"]),
             ("unknown", "unknown", "basis_unavailable"))
-        self.assertEqual(basis_off["gaps"]["manifest"], {
+        self.assertEqual(basis_off["gaps"]["manifests"]["sbom"], {
             "status": "unknown", "reason": "basis_unavailable"})
 
     def test_precise_complete_noncurrent_basis_is_stale(self) -> None:
@@ -709,10 +709,10 @@ class AssessmentSourceTests(unittest.TestCase):
             basis=old_basis))
         result = self._assess(basis=BASIS)
         self.assertEqual(
-            (result["manifest"]["status"], result["manifest"]["currentness"],
-             result["manifest"]["reason"], result["manifest"]["verifiedAt"]),
+            (result["manifests"]["sbom"]["status"], result["manifests"]["sbom"]["currentness"],
+             result["manifests"]["sbom"]["reason"], result["manifests"]["sbom"]["verifiedAt"]),
             ("not_covered", "stale", None, None))
-        self.assertEqual(result["gaps"]["manifest"], {
+        self.assertEqual(result["gaps"]["manifests"]["sbom"], {
             "status": "stale", "reason": None})
 
     def test_legacy_snapshot_does_not_populate_assessment(self) -> None:
@@ -720,12 +720,12 @@ class AssessmentSourceTests(unittest.TestCase):
             "att-legacy-0001", result={"manifestStatus": "verified", "batch": True},
             legacy=True)
         result = self._assess(basis=BASIS)
-        self.assertEqual(result["manifest"], {
+        self.assertEqual(result["manifests"]["sbom"], {
             "status": "missing", "currentness": "not_applicable",
             "reason": "manifest_missing", "source": "none",
             "attemptId": None, "verifiedAt": None,
         })
-        self.assertEqual(result["gaps"]["manifest"], {
+        self.assertEqual(result["gaps"]["manifests"]["sbom"], {
             "status": "missing", "reason": "manifest_missing"})
         self.assertEqual(result["legacy"], {
             "fixedPolicyPresent": False, "batchPresent": False,
@@ -751,7 +751,7 @@ class AssessmentSourceTests(unittest.TestCase):
         self.assertEqual(result["gaps"]["upstream"], {
             "status": "not_applicable", "reason": "not_configured"})
         self.assertEqual(result["gaps"]["vendor"], {"status": "not_applicable"})
-        self.assertEqual(result["gaps"]["manifest"], {
+        self.assertEqual(result["gaps"]["manifests"]["sbom"], {
             "status": "missing", "reason": "manifest_missing"})
         for predicate in ("sbom", "vuln"):
             self.assertEqual(result["gaps"]["evidence"][predicate], {

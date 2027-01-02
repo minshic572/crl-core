@@ -209,8 +209,7 @@
     target_not_allowed:
       "The target repository is not in the authoritative scope.",
     incomplete_crl_observation_evidence:
-      "Both CRL observation objects (SBOM and vulnerability) must be complete " +
-      "before attestation.",
+      "Generate a CRL SBOM or vulnerability report first. Each can be signed independently.",
     upstream_not_configured:
       "No trusted upstream is configured for verification.",
     upstream_target_not_allowed:

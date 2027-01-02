@@ -11,9 +11,9 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
 
-SCHEMA_SHA256 = "c9be3fe1fb9919e1881e409b4f5811283e91fd76510e2ce9ba665424431a3570"
-EXAMPLE_SHA256 = "a8fe0b6f15bc1d3a4397f9ed8f8c252ed24bac68c3689b5e725be1c79934ebf9"
-CONTRACT_SHA256 = "19891888f20444d8e1beadb7e0eb530749f5ea8ce117d1b2b3be60b34288e129"
+SCHEMA_SHA256 = "305128115766648159481ef5acce53625ba16778edcfdce70bd408d0e5b5b971"
+EXAMPLE_SHA256 = "7061f733cd0aa8cef3004394e9ffcf4ab3df6f1b4956892766ecb54a44fa6c29"
+CONTRACT_SHA256 = "ed6742bba0c39a771cfeaae90f8e0091523ac2be5cf017b4f8d104ee8322ebb1"
 ERROR_SHA256 = "26b598014af0b86845139467c085027f4ab4d7355e79da6218b7cbcf0dd5695a"
 
 GOLDEN_SHA256 = "32a080eed21b6970eba67ad522c9932b0f7453b4a3502b563bcd331b13ee2034"
@@ -77,7 +77,7 @@ ROOT_KEYS = (
     "evaluatedAt",
     "scope",
     "evidence",
-    "manifest",
+    "manifests",
     "members",
     "observations",
     "gaps",

@@ -20,7 +20,7 @@ from tests.test_api import TestConfig as _Config
 
 SUMMARY_ROOTS = (
     "artifactId", "repositoryUri", "digest", "evaluatedAt", "scope",
-    "evidence", "manifest", "members", "legacy",
+    "evidence", "manifests", "members", "legacy",
 )
 NEXT_CURSOR = "x-assessment-evidence-next-cursor"
 FIXED_REQUEST_MESSAGE = "Invalid assessment request."
@@ -128,7 +128,7 @@ class AssessmentHTTPTests(unittest.TestCase):
         self.assertIsNone(issues["evd-sbom-0001"])
         signature = self.case.conn.execute(
             "SELECT signature_object_sha256 FROM signed_manifest_objects "
-            "ORDER BY created_at DESC, id DESC LIMIT 1").fetchone()[0]
+            "WHERE created_by_operation = 'att-sbom-0001'").fetchone()[0]
         self.case._object_path(signature).unlink()
         self.assertEqual(rows()[0]["materialIssue"], "manifest_object_missing")
         self.assertNotIn("materialIssue", self._request("GET", path)[2].decode())

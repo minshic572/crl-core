@@ -54,16 +54,37 @@ FIELD_PATHS = frozenset({
     "origins[].observedAt",
     "origins[].candidateId",
     "originAggregate",
-    "manifest",
-    "manifest.status",
-    "manifest.setDigest",
-    "manifest.setDigestVersion",
-    "manifest.signatureObjectSha256",
-    "manifest.currentAttemptId",
-    "manifest.currentAttemptStatus",
-    "manifest.memberCount",
-    "manifest.memberVerifiedCount",
-    "manifest.denominator",
+    "manifests",
+    "manifests.sbom",
+    "manifests.sbom.status",
+    "manifests.sbom.setDigest",
+    "manifests.sbom.setDigestVersion",
+    "manifests.sbom.signatureObjectSha256",
+    "manifests.sbom.currentAttemptId",
+    "manifests.sbom.currentAttemptStatus",
+    "manifests.sbom.memberCount",
+    "manifests.sbom.memberVerifiedCount",
+    "manifests.sbom.denominator",
+    "manifests.vuln",
+    "manifests.vuln.status",
+    "manifests.vuln.setDigest",
+    "manifests.vuln.setDigestVersion",
+    "manifests.vuln.signatureObjectSha256",
+    "manifests.vuln.currentAttemptId",
+    "manifests.vuln.currentAttemptStatus",
+    "manifests.vuln.memberCount",
+    "manifests.vuln.memberVerifiedCount",
+    "manifests.vuln.denominator",
+    "manifests.application",
+    "manifests.application.status",
+    "manifests.application.setDigest",
+    "manifests.application.setDigestVersion",
+    "manifests.application.signatureObjectSha256",
+    "manifests.application.currentAttemptId",
+    "manifests.application.currentAttemptStatus",
+    "manifests.application.memberCount",
+    "manifests.application.memberVerifiedCount",
+    "manifests.application.denominator",
     "members",
     "members.items",
     "members.items[].memberIdentity",
@@ -476,11 +497,11 @@ def _seed_pagination(conn, store: ObjectStore) -> None:
         conn, store, "ev-y", predicate=VULN)
     x = _member(x_sha, predicate=CDX)
     y = _member(y_sha, predicate=VULN)
-    raw, manifest_sha, set_digest = _bundle([x, y])
-    _insert_object(conn, store, raw,
-                   manifest_sha=manifest_sha, set_digest=set_digest)
-    object_sha = hashlib.sha256(raw).hexdigest()
     for evidence_id, member in (("ev-x", x), ("ev-y", y)):
+        raw, manifest_sha, set_digest = _bundle([member])
+        _insert_object(conn, store, raw,
+                       manifest_sha=manifest_sha, set_digest=set_digest)
+        object_sha = hashlib.sha256(raw).hexdigest()
         operation_id = "op-single-" + evidence_id
         insert_manifest_attempt(
             conn, operation_id, raw=raw, manifest_sha=manifest_sha,
@@ -678,13 +699,13 @@ class PerEvidenceReadModelGoldenTests(unittest.TestCase):
     def test_document_field_inventory_removal_control(self) -> None:
         document_text = PROVENANCE_PATH.read_text(encoding="utf-8")
         expected = set(FIELD_PATHS)
-        self.assertIn("manifest.memberCount", parse_document_field_paths(
+        self.assertIn("manifests.sbom.memberCount", parse_document_field_paths(
             document_text))
         removed = _mutate_document_block(
             document_text,
             lambda block: "\n".join(
                 line for line in block.splitlines()
-                if line.strip() != "manifest.memberCount"))
+                if line.strip() != "manifests.sbom.memberCount"))
         self.assertNotEqual(removed, document_text)
         with self.assertRaises(AssertionError):
             _assert_field_inventory(self, removed, expected)
@@ -793,7 +814,7 @@ class PerEvidenceReadModelGoldenTests(unittest.TestCase):
     def test_golden_metadata(self) -> None:
         self.assertEqual(
             self.golden["generated_from_commit"],
-            "0136d146ecebe7e3dcc91d961b952d292b096a17")
+            "643a73fd0e46a7b5ffb521c89d727ce795d50841")
         self.assertEqual(
             set(self.golden["scenarios"]), set(SCENARIO_INPUTS))
 

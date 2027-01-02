@@ -8,6 +8,7 @@ Step/Item blocked/skipped — never a partial or failing batch.
 from __future__ import annotations
 
 import os
+import sqlite3
 import tempfile
 import unittest
 import unittest.mock
@@ -205,6 +206,41 @@ class BatchInactiveGateTests(unittest.TestCase):
         self.harness = BatchHarness(self, _batch_ops_doc())
         self.artifact_id = self.harness.seed_scope_and_present_artifact()
         self.config = self.harness.config()
+
+    def test_independent_signature_dependencies(self):
+        for mode in ("fill-gaps", "refresh-crl-evidence"):
+            with self.subTest(mode=mode), open_connection(self.harness.db_path) as conn:
+                plan = compute_batch_plan(conn, self.config, self.harness.objects_dir,
+                                          mode, [self.artifact_id])
+                self.assertEqual(plan["operationCounts"]["attestCrlObservation"], 2)
+                steps = plan["items"][0]["steps"]
+                self.assertEqual(len(steps), 4)
+                self.assertEqual({
+                    step["observationGroup"]: step["dependsOn"] for step in steps
+                    if step["action"] == "attest-crl-observation"
+                }, {"sbom": ["generate-artifact-sbom"],
+                    "vuln": ["scan-artifact-vulnerabilities"]})
+
+    def test_signature_groups_survive_reopen_and_reject_invalid_groups(self):
+        batch_id = self.harness.create_batch(self.artifact_id)["batchId"]
+        args = (self.harness.db_path, self.config, self.harness.objects_dir)
+        materialize_batch(*args, batch_id)
+        with open_connection(self.harness.db_path) as conn:
+            self.assertEqual(migrate(conn), [])
+            for invalid in ("vuln", "base", "application", ""):
+                with self.assertRaises(sqlite3.IntegrityError):
+                    conn.execute("UPDATE artifact_evidence_batch_steps "
+                                 "SET observation_group=? WHERE observation_group='sbom'",
+                                 (invalid,))
+                conn.rollback()
+        coordinator_module.coordinator_tick(*args)
+        with open_connection(self.harness.db_path) as conn:
+            groups = conn.execute(
+                "SELECT observation_group, status FROM artifact_evidence_batch_steps "
+                "WHERE operation_type='attest-crl-observation'")
+            self.assertEqual(dict(groups), {"sbom": "waiting_dependency",
+                                            "vuln": "waiting_dependency"})
+        self.assertEqual(len(self.harness.child_operations(batch_id)), 2)
 
     def test_inactive_after_admission_creates_no_child(self):
         created = self.harness.create_batch(self.artifact_id)

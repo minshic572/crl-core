@@ -173,6 +173,36 @@ window.createCompletionPage = function (pages, deps) {
       return Number.isInteger(c[k]) && c[k] >= 0;
     });
   }
+  var ASSESSMENT_MANIFEST_KEYS = ["sbom", "vuln", "application"];
+  var signingLabels = {sbom: "SBOM", vuln: "Vulnerability", application: "Application"};
+  function assessmentManifestOk(mf) {
+    return assessmentObj(mf) &&
+      (mf.inFlight === undefined || (assessmentObj(mf.inFlight) &&
+        typeof mf.inFlight.id === "string" && ["queued", "running"].includes(mf.inFlight.status))) &&
+      typeof mf.status === "string" && typeof mf.currentness === "string" &&
+      typeof mf.source === "string" && assessmentNullableText(mf.verifiedAt) &&
+      assessmentNullableText(mf.reason) &&
+      (mf.attemptId === undefined || mf.attemptId === null || typeof mf.attemptId === "string");
+  }
+  function assessmentManifestsOk(manifests) {
+    if (!assessmentObj(manifests)) return false;
+    var keys = Object.keys(manifests);
+    if (keys.length !== ASSESSMENT_MANIFEST_KEYS.length) return false;
+    return ASSESSMENT_MANIFEST_KEYS.every(function (k) {
+      return Object.prototype.hasOwnProperty.call(manifests, k) &&
+        assessmentManifestOk(manifests[k]);
+    });
+  }
+  function assessmentGapsManifestsOk(manifests) {
+    if (!assessmentObj(manifests)) return false;
+    var keys = Object.keys(manifests);
+    if (keys.length !== ASSESSMENT_MANIFEST_KEYS.length) return false;
+    return ASSESSMENT_MANIFEST_KEYS.every(function (k) {
+      var g = manifests[k];
+      return Object.prototype.hasOwnProperty.call(manifests, k) &&
+        assessmentObj(g) && typeof g.status === "string";
+    });
+  }
   function assessmentItemOk(it, withSource) {
     return assessmentObj(it) && typeof it.evidenceId === "string" && it.evidenceId &&
       (it.attemptId === null || typeof it.attemptId === "string") &&
@@ -187,10 +217,11 @@ window.createCompletionPage = function (pages, deps) {
       m.items.every(function (it) { return assessmentItemOk(it, false); });
   }
   function assessmentGapsOk(gaps) {
-    if (!assessmentObj(gaps) || !gaps.manifest || !gaps.vendor || !gaps.upstream ||
+    if (!assessmentObj(gaps) || !gaps.manifests || !gaps.vendor || !gaps.upstream ||
         !gaps.evidence || !gaps.evidence.sbom || !gaps.evidence.vuln) return false;
     return Object.keys(gaps).every(function (k) {
       var g = gaps[k];
+      if (k === "manifests") return assessmentGapsManifestsOk(g);
       if (k !== "evidence") return assessmentObj(g) && typeof g.status === "string";
       return assessmentObj(g) && Object.keys(g).every(function (p) {
         var x = g[p];
@@ -219,17 +250,15 @@ window.createCompletionPage = function (pages, deps) {
         typeof d.digest !== "string" || !d.digest ||
         !assessmentObj(d.scope) || ["active", "inactive", "not_in_scope"].indexOf(d.scope.status) < 0 ||
         !d.evaluatedAt || !assessmentNullableText(d.evaluatedAt) || !assessmentGapsOk(d.gaps)) return false;
-    var ev = d.evidence, mf = d.manifest;
+    var ev = d.evidence;
     return assessmentObj(ev) && Array.isArray(ev.items) &&
       ev.items.every(function (it) { return assessmentItemOk(it, true); }) &&
       assessmentCountsOk(ev.counts) && typeof ev.candidateCount === "number" &&
       typeof ev.verifiedCount === "number" && ev.truncated === false &&
       ev.items.length <= 100 && ev.candidateCount <= 4096 &&
       assessmentNullableText(ev.latestObservedAt) && assessmentNullableText(ev.latestVerifiedObservedAt) &&
-      assessmentMembersOk(d.members) && assessmentActionsOk(d.actions) && assessmentObj(mf) &&
-      typeof mf.status === "string" && typeof mf.currentness === "string" &&
-      typeof mf.source === "string" && assessmentNullableText(mf.verifiedAt) && assessmentNullableText(mf.reason) &&
-      (mf.attemptId === undefined || mf.attemptId === null || typeof mf.attemptId === "string");
+      assessmentMembersOk(d.members) && assessmentActionsOk(d.actions) &&
+      assessmentManifestsOk(d.manifests);
   }
   function assessmentStableKey(d) {
     var snapshot = Object.assign({}, d);
@@ -378,6 +407,7 @@ window.createCompletionPage = function (pages, deps) {
       provenanceNotice: seed.provenanceNotice || null,
       provenanceLoading: false, provenanceGeneration: 0,
       applicationGap: {loading: true, gap: null, error: false},
+      unknownSignatures: new Set(),
       compat: null, clearSubmitOnApply: !!seed.clearSubmitOnApply
     };
   }
@@ -581,10 +611,10 @@ window.createCompletionPage = function (pages, deps) {
     }
     artifactEvidenceIdentity.innerHTML = html;
   }
-  function renderEvidenceGaps(gaps, applicationGap) {
+  function renderEvidenceGaps(gaps, applicationGap, state) {
     if (!artifactEvidenceGaps) return;
     if (!assessmentObj(gaps) || !assessmentObj(gaps.evidence) ||
-        !assessmentObj(gaps.manifest) || !assessmentObj(gaps.upstream) ||
+        !assessmentGapsManifestsOk(gaps.manifests) || !assessmentObj(gaps.upstream) ||
         !assessmentObj(gaps.vendor)) {
       artifactEvidenceGaps.innerHTML =
         '<div class="error-state"><p>Gap data is invalid.</p></div>';
@@ -644,7 +674,18 @@ window.createCompletionPage = function (pages, deps) {
       html += entry("slsaProvenance", G5_GAP_LABELS.slsaProvenance, gaps.evidence.provenance);
     }
     html += applicationGapEntry();
-    html += entry("crlObservationAttestation", G5_GAP_LABELS.crlObservationAttestation, gaps.manifest);
+    ASSESSMENT_MANIFEST_KEYS.forEach(function (group) {
+      var label = G5_GAP_LABELS.crlObservationAttestation + " (" + signingLabels[group] + ")";
+      var flight = state && state.snapshot.manifests[group].inFlight;
+      if (!flight) {
+        html += entry("crlObservationAttestation", label, gaps.manifests[group]);
+        return;
+      }
+      html += "<dt>" + escHtml(label) + '</dt><dd data-g5-gap-key="crlObservationAttestation">' +
+        (state.unknownSignatures.has(flight.id) ? "Signing status unknown. Reopen the panel to refresh."
+          : badge(operationStatusLabel(flight.status), "info")) +
+        " <code>" + escHtml(flight.id) + "</code></dd>";
+    });
     html += entry("upstreamOriginVerification", G5_GAP_LABELS.upstreamOriginVerification, gaps.upstream);
     html += entry("vendorOriginVerification", G5_GAP_LABELS.vendorOriginVerification, gaps.vendor);
     html += "</dl>";
@@ -692,7 +733,7 @@ window.createCompletionPage = function (pages, deps) {
   function startApplicationGap(state) {
     if (!state || !state.snapshot) return;
     state.applicationGap = {loading: true, gap: null, error: false};
-    renderEvidenceGaps(state.snapshot.gaps, state.applicationGap);
+    renderEvidenceGaps(state.snapshot.gaps, state.applicationGap, state);
     var gen = state.gen;
     applicationGapRequest(state.artifactId).then(function (res) {
       if (!assessmentCurrent(state) || state.gen !== gen ||
@@ -704,7 +745,7 @@ window.createCompletionPage = function (pages, deps) {
           loading: false, gap: res.data.gap, action: res.data.action,
           member: res.data.member, error: false};
       }
-      renderEvidenceGaps(state.snapshot.gaps, state.applicationGap);
+      renderEvidenceGaps(state.snapshot.gaps, state.applicationGap, state);
       renderEvidenceOperations(state);
       renderAssessmentEvidence(state);
     });
@@ -819,13 +860,28 @@ window.createCompletionPage = function (pages, deps) {
   function clearVerifyUpstreamIdempotencyKeys() {
     evidenceIdempotencyKeys = Object.create(null);
   }
+  function manualSigningGroup(snapshot) {
+    if (!snapshot.observations || !Array.isArray(snapshot.observations.items)) return null;
+    var available = snapshot.observations.items.filter(function (row) {
+      return assessmentObj(row) && row.status === "available" && ["sbom", "vuln"].includes(row.predicate) &&
+        !snapshot.manifests[row.predicate].inFlight;
+    });
+    var selected = available.find(function (row) {
+      return ["missing", "invalid", "rejected", "execution_error", "stale"]
+        .includes(snapshot.gaps.manifests[row.predicate].status);
+    }) || available[0];
+    return selected && selected.predicate;
+  }
   function renderEvidenceOperationAction(op, pendingActionKey) {
     var html = "";
     if (op.activeOperation) return html;
-    if (!op.eligible) return html;
+    if (!op.eligible || (op.operationType === "attest-crl-observation" && !op.group)) return html;
     var disabled = !!pendingActionKey || !adminTokenHas();
     var actionLabel = op.recommended ? "Run" : "Run again / Re-verify";
     if (op.operationType === applicationActionType && !op.recommended) actionLabel = "Run again";
+    if (op.group) {
+      actionLabel = (op.recommended ? "Sign " : "Re-sign ") + signingLabels[op.group];
+    }
     if (pendingActionKey !== null) actionLabel = "In progress…";
     if (op.operationType === "verify-upstream") {
       html += renderVerifyUpstreamFields(op, disabled);
@@ -881,6 +937,9 @@ window.createCompletionPage = function (pages, deps) {
           ? {id: raw.inFlight.id, status: raw.inFlight.status}
           : null
       };
+      if (op.operationType === "attest-crl-observation" && op.eligible) {
+        op.group = manualSigningGroup(state.snapshot);
+      }
       var rowHtml = '<div class="evidence-op-row" data-evidence-row="' +
         escHtml(op.operationType) + '">';
       rowHtml += "<h4>" + escHtml(G5_OPERATION_LABELS[op.operationType] ||
@@ -904,7 +963,7 @@ window.createCompletionPage = function (pages, deps) {
         }
         rowHtml += "</dd>";
       }
-      if (op.activeOperation && op.activeOperation.id === state.unknownSigningId) {
+      if (op.activeOperation && state.unknownSignatures.has(op.activeOperation.id)) {
         rowHtml += "<dt>Operation status</dt><dd>unknown — reopen the panel to refresh.</dd>";
       } else if (op.activeOperation) {
         rowHtml += "<dt>Active operation</dt><dd>";
@@ -1040,7 +1099,8 @@ window.createCompletionPage = function (pages, deps) {
     }
     return rows;
   }
-  function pevMaterialGuidance(issue, item, snapshot) {
+  function pevMaterialGuidance(issue, item, state) {
+    var snapshot = state.snapshot;
     if (issue === "manifest_member_not_current") {
       return "This observation is no longer current. Select the latest observation.";
     }
@@ -1048,22 +1108,24 @@ window.createCompletionPage = function (pages, deps) {
       return "External signature bundle missing. Run Sync evidence after the publisher supplies the signed evidence.";
     }
     if (issue !== "manifest_object_missing") return "";
+    var manifest = snapshot.manifests[item.predicate];
+    if (manifest && manifest.inFlight) {
+      return state.unknownSignatures.has(manifest.inFlight.id)
+        ? "Signing status unknown. Reopen the panel to refresh."
+        : "Signing in progress. Wait for completion.";
+    }
     var attest = snapshot.actions.items.find(function (a) { return a.actionType === "attest-crl-observation"; });
     if (attest && attest.cause === "signing_disabled") {
       return "Signature missing. Ask an administrator to enable signing before retrying.";
     }
+    var gap = snapshot.gaps.manifests[item.predicate];
+    var failed = gap && ["execution_error", "rejected"].includes(gap.status);
+    var prefix = failed ? "Signing failed. Run " : "Signature missing. Run ";
     if (item.predicate === "application") {
-      return "Application signature missing. Wait for automatic signing. If it failed, run " +
-        G5_OPERATION_LABELS[applicationActionType] + " again.";
+      return prefix + G5_OPERATION_LABELS[applicationActionType] + " again to request signing.";
     }
-    if (attest && attest.inFlight) return "Signing in progress. Wait for completion.";
-    var observations = snapshot.observations;
-    var steps = observations && Array.isArray(observations.items) ? observations.items
-      .filter(function (o) { return o.status !== "available"; })
-      .map(function (o) { return G5_OPERATION_LABELS[o.predicate === "sbom" ?
-        "generate-artifact-sbom" : "scan-artifact-vulnerabilities"]; }) : [];
-    steps.push(G5_OPERATION_LABELS["attest-crl-observation"]);
-    return "Current observation signature missing. Run " + steps.join(", then ") + ".";
+    return prefix + G5_OPERATION_LABELS["attest-crl-observation"] + " for " +
+      signingLabels[item.predicate] + ".";
   }
   function pevEvaluateAction(item, state) {
     var status = item && item.status;
@@ -1078,7 +1140,7 @@ window.createCompletionPage = function (pages, deps) {
       return {hasControl: true, evidenceId: evidenceId,
         labelKind: label.kind, buttonText: label.text, disabled: true, reason: reason};
     }
-    var guidance = pevMaterialGuidance(item.materialIssue, item, state.snapshot);
+    var guidance = pevMaterialGuidance(item.materialIssue, item, state);
     if (guidance) return disabled(guidance);
     var lock = pevPageLockReason();
     if (lock) return disabled(lock);
@@ -1578,7 +1640,7 @@ window.createCompletionPage = function (pages, deps) {
         return;
       }
       if (material.available === false) {
-        if (assessmentReadState === state && pevMaterialGuidance(material.reasonCode, item, snap)) {
+        if (assessmentReadState === state && pevMaterialGuidance(material.reasonCode, item, state)) {
           item.materialIssue = material.reasonCode;
         }
         pevFinishMaterialFailure(record, {
@@ -1807,12 +1869,19 @@ window.createCompletionPage = function (pages, deps) {
     var html = '<div class="pev-block" data-pev-block="1">';
     html += '<p class="obs-note">Read-only per-evidence verification projection.</p>';
     html += '<h5>Manifest slot</h5><dl data-pev-group="manifest">';
-    html += pevField("status", "manifest.status", pevStatusHtml(d.manifest.status));
-    html += pevField("currentness", "manifest.currentness", pevText(d.manifest.currentness));
-    html += pevField("reason", "manifest.reason", pevText(d.manifest.reason));
-    html += pevField("source", "manifest.source",
-      pevText(pevManifestSourceLabel(d.manifest.source)));
-    html += pevField("verifiedAt", "manifest.verifiedAt", pevText(d.manifest.verifiedAt));
+    [["sbom", "SBOM"], ["vuln", "Vulnerability"], ["application", "Application"]]
+      .forEach(function (manifest) {
+        var kind = manifest[0], mf = d.manifests[kind];
+        var path = "manifests." + kind + ".";
+        html += '<dt data-pev-manifest="' + kind + '"><strong>' +
+          escHtml(manifest[1]) + "</strong></dt>";
+        html += pevField("status", path + "status", pevStatusHtml(mf.status));
+        html += pevField("currentness", path + "currentness", pevText(mf.currentness));
+        html += pevField("reason", path + "reason", pevText(mf.reason));
+        html += pevField("source", path + "source",
+          pevText(pevManifestSourceLabel(mf.source)));
+        html += pevField("verifiedAt", path + "verifiedAt", pevText(mf.verifiedAt));
+      });
     html += '<dt>Members verified</dt><dd data-pev-members-verified="1">' +
       pevText(d.members.verifiedCount) + " / " + pevText(d.members.memberCount) + "</dd>";
     html += "</dl>";
@@ -1873,7 +1942,7 @@ window.createCompletionPage = function (pages, deps) {
       artifactEvidenceTitle.textContent = "Evidence completion — " + d.repositoryUri;
     }
     renderEvidenceIdentity(d);
-    renderEvidenceGaps(d.gaps, state.applicationGap);
+    renderEvidenceGaps(d.gaps, state.applicationGap, state);
     renderEvidenceOperations(state);
   }
   function renderAssessmentEvidence(state) {
@@ -1907,8 +1976,13 @@ window.createCompletionPage = function (pages, deps) {
         html += "<dt>Error</dt><dd>The request could not be completed.</dd>";
       }
     }
-    if (status === "succeeded" && op.operationType === applicationActionType) {
-      html += "<dt>Report</dt><dd>Recorded. Application signing was queued separately.</dd>";
+    if (status === "succeeded") {
+      if ([applicationActionType, "generate-artifact-sbom", "scan-artifact-vulnerabilities"]
+          .includes(op.operationType)) {
+        html += "<dt>Report</dt><dd>Recorded. Check signing status in Evidence Gaps.</dd>";
+      } else if (op.operationType === "attest-crl-observation") {
+        html += "<dt>Signature</dt><dd>Signed. Use Verify on the evidence row to verify the observation.</dd>";
+      }
     } else if (isOperationTerminal(status) && !code) {
       html += "<dt>Guidance</dt><dd class='obs-note'>The operation did not complete. " +
         "Check the operation records.</dd>";
@@ -1939,31 +2013,43 @@ window.createCompletionPage = function (pages, deps) {
     }
   }
   function followPendingAttestation(state) {
+    var polls = [];
+    var seen = new Set();
+    state.signingPoll = {stop: function () {
+      polls.forEach(function (poll) { poll.stop(); });
+    }};
+    function follow(flight) {
+      if (!flight || !["queued", "running"].includes(flight.status) || seen.has(flight.id)) return;
+      seen.add(flight.id);
+      function unknown() {
+        if (!assessmentCurrent(state)) return;
+        state.unknownSignatures.add(flight.id);
+        renderAssessmentDetails(state);
+        renderAssessmentEvidence(state);
+      }
+      if (!PEV_OP_ID_RE.test(flight.id) || flight.id === state.completedSigningId) return unknown();
+      polls.push(startEvidenceOperationPolling({
+        id: flight.id, operationType: "attest-crl-observation"
+      }, {
+        deferDone: function () { return evidenceSubmit || pevPageLockReason() || state.loading; },
+        onDone: function (op) {
+          if (!assessmentCurrent(state)) return;
+          if (op.status !== "succeeded" && artifactEvidenceStatus) {
+            artifactEvidenceStatus.innerHTML = evidenceOperationStatusHtml(op);
+          }
+          startAssessmentReloadInPlace(state, false, flight.id);
+        },
+        onTimeout: unknown,
+        onUnknown: unknown
+      }));
+    }
+    ASSESSMENT_MANIFEST_KEYS.forEach(function (group) {
+      follow(state.snapshot.manifests[group].inFlight);
+    });
     var action = state.snapshot.actions.items.find(function (item) {
       return item.actionType === "attest-crl-observation";
     });
-    var flight = action && action.inFlight;
-    if (!flight || (flight.status !== "queued" && flight.status !== "running")) return;
-    function unknown() {
-      if (!assessmentCurrent(state)) return;
-      state.unknownSigningId = flight.id;
-      renderEvidenceOperations(state);
-    }
-    if (!PEV_OP_ID_RE.test(flight.id) || flight.id === state.completedSigningId) return unknown();
-    state.signingPoll = startEvidenceOperationPolling({
-      id: flight.id, operationType: action.actionType
-    }, {
-      deferDone: function () { return evidenceSubmit || pevPageLockReason() || state.loading; },
-      onDone: function (op) {
-        if (!assessmentCurrent(state)) return;
-        if (op.status !== "succeeded" && artifactEvidenceStatus) {
-          artifactEvidenceStatus.innerHTML = evidenceOperationStatusHtml(op);
-        }
-        startAssessmentReloadInPlace(state, false, flight.id);
-      },
-      onTimeout: unknown,
-      onUnknown: unknown
-    });
+    if (action) follow(action.inFlight);
   }
   function startEvidenceOperationPolling(operation, handlers) {
     handlers = handlers || {};
@@ -2077,7 +2163,12 @@ window.createCompletionPage = function (pages, deps) {
         "The assessment snapshot is invalid or stale; please reopen the panel.");
       return;
     }
-    var actionKey = operationType + ":" + (upstreamId || "") + ":" + (repositoryPath || "");
+    var group = null;
+    if (operationType === "attest-crl-observation") {
+      group = manualSigningGroup(snap);
+      if (!group) return;
+    }
+    var actionKey = (group || operationType) + ":" + (upstreamId || "") + ":" + (repositoryPath || "");
     if (evidenceSubmit && evidenceSubmit.actionKey === actionKey) return;
     stopEvidenceSubmitPolling();
     var seq = nextEvidenceSubmitSeq();
@@ -2085,6 +2176,7 @@ window.createCompletionPage = function (pages, deps) {
     evidenceIdempotencyKeys[actionKey] = key;
     var artifact = {id: snap.artifactId, repositoryUri: snap.repositoryUri, digest: snap.digest};
     var payload = buildEvidenceCompletionPayload(operationType, artifact, upstreamId, repositoryPath);
+    if (group) payload.observationGroup = group;
     var submit = {
       seq: seq, generation: state.gen, artifactId: snap.artifactId,
       operationType: operationType, upstreamId: upstreamId || null,

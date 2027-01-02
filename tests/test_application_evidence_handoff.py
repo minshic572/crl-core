@@ -483,9 +483,12 @@ class ApplicationEvidenceHandoffTests(unittest.TestCase):
         facts = load_facts(
             self.config.db_path, self.store, artifact_id,
             tuple(self.basis.values()), False, False, False)
-        default = evaluate(facts)
-        base = evaluate(facts, observation_group="base")
+        from crl.assessment.state import evaluate_artifact
+        default = evaluate_artifact(facts)["manifests"]
+        base = {name: evaluate(facts, observation_group=name)["manifest"]
+                for name in ("sbom", "vuln")}
         application = evaluate(facts, observation_group="application")
+        self.assertEqual(default.pop("application"), application["manifest"])
         return facts, default, base, application
 
     def _level(self, artifact_id: str) -> str:
@@ -611,20 +614,19 @@ class ApplicationEvidenceHandoffTests(unittest.TestCase):
             VULN, "base-vuln", artifact_id=artifact_id,
             observed_at="2026-12-20T10:30:00+00:00")
         self._add_platform_path(artifact_id)
-        base_op, base_payload = self._sign_group(
-            artifact_id, root_digest, "base")
         base_rows = self.conn.execute(
             "SELECT * FROM evidence_records WHERE artifact_id = ? "
             "AND predicate_type IN (?, ?) ORDER BY predicate_type",
             (artifact_id, CDX, VULN)).fetchall()
         member_ops = []
         for number, row in enumerate(base_rows):
+            _, base_payload = self._sign_group(
+                artifact_id, root_digest, "sbom" if row["predicate_type"] == CDX else "vuln")
             member_ops.append(self._verify_member(
                 row, base_payload, root_digest,
                 f"base-{number}-{row['predicate_type']}"))
         self.assertEqual(self._level(artifact_id), "L3")
-        return {"baseOp": base_op, "basePayload": base_payload,
-                "baseRows": base_rows, "memberOps": member_ops}
+        return {"baseRows": base_rows, "memberOps": member_ops}
 
     def test_real_partial_outcome_signs_only_application_member(self) -> None:
         target, artifact_id = self._partial_target()
@@ -1383,13 +1385,14 @@ class ApplicationEvidenceHandoffTests(unittest.TestCase):
             object_store=self.store, observation_group="application")
         self.assertEqual(app_gap["manifest"]["status"], "verified")
         self.assertEqual(app_gap["manifest"]["memberVerifiedCount"], 1)
-        base_gap = pev.compute_per_evidence_gap(
-            self.conn, artifact_id, basis=tuple(self.basis.values()),
-            object_store=self.store)
-        self.assertEqual(base_gap["manifest"]["memberVerifiedCount"], 2)
-        self.assertEqual(
-            sorted(item["evidenceId"] for item in base_gap["members"]["items"]),
-            sorted(row["id"] for row in base_info["baseRows"]))
+        member_ids = []
+        for group in ("sbom", "vuln"):
+            gap = pev.compute_per_evidence_gap(
+                self.conn, artifact_id, basis=tuple(self.basis.values()),
+                object_store=self.store, observation_group=group)
+            self.assertEqual(gap["manifest"]["memberVerifiedCount"], 1)
+            member_ids.extend(item["evidenceId"] for item in gap["members"]["items"])
+        self.assertEqual(sorted(member_ids), sorted(row["id"] for row in base_info["baseRows"]))
 
     def test_partial_and_complete_originals_preserve_coverage_and_findings(
             self) -> None:
@@ -1606,7 +1609,7 @@ class ApplicationEvidenceHandoffTests(unittest.TestCase):
         target, artifact_id = self._partial_target()
         self._seed_complete_base_l3(artifact_id, target["root"])
         base_signed_count = len(self._signed_rows())
-        self.assertEqual(base_signed_count, 1)
+        self.assertEqual(base_signed_count, 2)
         first = self._generate(target["root"])
         first_recorded = self._record(
             first, artifact_id=artifact_id, root_digest=target["root"])

@@ -368,11 +368,13 @@ def _seed_batch_item(
         for sequence, operation_type in enumerate(_ITEM_STEPS, start=1):
             conn.execute(
                 "INSERT INTO artifact_evidence_batch_steps (id, "
-                "batch_item_id, sequence, operation_type, status, "
-                "operation_source, created_at) VALUES (?, ?, ?, ?, ?, "
+                "batch_item_id, sequence, operation_type, observation_group, status, "
+                "operation_source, created_at) VALUES (?, ?, ?, ?, ?, ?, "
                 "'created', '2026-01-01T00:00:00+00:00')",
                 (stable_id("aebs", f"{item_id}|{sequence}"), item_id,
-                 sequence, operation_type, step_statuses[operation_type]),
+                 sequence, operation_type,
+                 "sbom" if operation_type == "attest-crl-observation" else "",
+                 step_statuses[operation_type]),
             )
         conn.commit()
     finally:
@@ -392,7 +394,8 @@ def _mock_plan(
             "itemStatus": item_status,
             "reasonCode": reason,
             "steps": [
-                {"action": action, "status": "already_satisfied"}
+                {"action": action, "status": "already_satisfied",
+                 "observationGroup": "sbom" if action == "attest-crl-observation" else ""}
                 for action in _ITEM_STEPS
             ],
         }],
@@ -410,7 +413,8 @@ def _mock_plan_multi(entries: list[tuple]) -> dict:
             "digest": "sha256:" + digest_hex,
             "itemStatus": item_status,
             "reasonCode": reason,
-            "steps": [{"action": a, "status": "already_satisfied"}
+            "steps": [{"action": a, "status": "already_satisfied",
+                 "observationGroup": "sbom" if a == "attest-crl-observation" else ""}
                       for a in steps],
         })
     return {"items": items}
@@ -500,12 +504,14 @@ def _seed_batch_multi(
                     )
                 conn.execute(
                     "INSERT INTO artifact_evidence_batch_steps (id, "
-                    "batch_item_id, sequence, operation_type, status, "
+                    "batch_item_id, sequence, operation_type, observation_group, status, "
                     "operation_id, operation_source, created_at) VALUES "
-                    "(?, ?, ?, ?, ?, ?, 'created', "
+                    "(?, ?, ?, ?, ?, ?, ?, 'created', "
                     "'2026-01-01T00:00:00+00:00')",
                     (stable_id("aebs", f"{item_id}|{step_seq}"), item_id,
-                     step_seq, operation_type, statuses[operation_type],
+                     step_seq, operation_type,
+                     "sbom" if operation_type == "attest-crl-observation" else "",
+                     statuses[operation_type],
                      operation_id),
                 )
             seeded.append((item_id, artifact_id))

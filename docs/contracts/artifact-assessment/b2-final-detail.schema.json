@@ -314,8 +314,8 @@
     "legacy": {
       "$ref": "detail.schema.json#/$defs/legacy"
     },
-    "manifest": {
-      "$ref": "detail.schema.json#/$defs/manifest"
+    "manifests": {
+      "$ref": "detail.schema.json#/$defs/manifests"
     },
     "members": {
       "$ref": "detail.schema.json#/$defs/members"
@@ -340,7 +340,7 @@
     "evaluatedAt",
     "scope",
     "evidence",
-    "manifest",
+    "manifests",
     "members",
     "observations",
     "gaps",

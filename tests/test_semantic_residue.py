@@ -76,7 +76,7 @@ crl.legacy_022_single_source crl.models crl.normalized_imports
 crl.object_store crl.oci_client crl.oci_manifest_resolution crl.oci_transport
 crl.operation_eligibility crl.operations.crl_observation_manifest
 
-crl.operations.queue crl.operations.scan_resolver crl.operations.signer_client
+crl.operations.observation_signing crl.operations.queue crl.operations.scan_resolver crl.operations.signer_client
 crl.operations.tool_handlers
 crl.operations.upstream_verifier crl.origin_paths crl.per_evidence_verification crl.precise_source_links
 crl.vendor_config

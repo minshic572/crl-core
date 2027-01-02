@@ -24,6 +24,17 @@ window.createArtifactsPage = function (pages, deps) {
   function isSummaryText(value) { return typeof value === "string" && value.trim() !== ""; }
   function isSummaryCount(value) { return Number.isInteger(value) && value >= 0; }
   function isSummaryTime(value) { return isSummaryText(value) && Number.isFinite(Date.parse(value)); }
+  function isSummaryManifest(value) {
+    return pages.completion.assessmentObj(value) &&
+      isSummaryText(value.status) && isSummaryText(value.currentness);
+  }
+  function isSummaryManifests(value) {
+    if (!pages.completion.assessmentObj(value)) return false;
+    if (Object.keys(value).length !== 3) return false;
+    return ["sbom", "vuln", "application"].every(function (k) {
+      return Object.prototype.hasOwnProperty.call(value, k) && isSummaryManifest(value[k]);
+    });
+  }
   function buildArtifactMap(arts) {
     var map = new Map();
     for (var art of arts || []) if (art && isValidArtifactId(art.id) && !map.has(art.id)) map.set(art.id, art);
@@ -41,7 +52,7 @@ window.createArtifactsPage = function (pages, deps) {
         (s.evidence.latestObservedAt !== null && !isSummaryTime(s.evidence.latestObservedAt)) ||
         (s.evidence.latestVerifiedObservedAt !== null && !isSummaryTime(s.evidence.latestVerifiedObservedAt)) ||
         !isSummaryTime(s.evaluatedAt) ||
-        !pages.completion.assessmentObj(s.manifest) || !isSummaryText(s.manifest.status) || !isSummaryText(s.manifest.currentness) ||
+        !isSummaryManifests(s.manifests) ||
         !pages.completion.assessmentObj(s.members) || !isSummaryCount(s.members.verifiedCount) || !isSummaryCount(s.members.memberCount) ||
         s.members.verifiedCount > s.members.memberCount) return { status: "unavailable" };
     return { status: "available", summary: s };
@@ -68,11 +79,17 @@ window.createArtifactsPage = function (pages, deps) {
     else if (entry.status !== "available" || entry.summary.digest !== art.digest ||
              entry.summary.repositoryUri !== art.repositoryUri) html += "Assessment unavailable";
     else {
-      var s = entry.summary, e = s.evidence, m = s.manifest, mem = s.members;
+      var s = entry.summary, e = s.evidence, mem = s.members;
       html += "<div>Scope: " + pages.completion.assessmentText(s.scope.status) + "</div>";
       html += "<div>Evidence: " + pages.completion.assessmentText(e.verifiedCount) + " / " + pages.completion.assessmentText(e.candidateCount) + " verified</div>";
       html += "<div>Members: " + pages.completion.assessmentText(mem.verifiedCount) + " / " + pages.completion.assessmentText(mem.memberCount) + " verified</div>";
-      html += "<div>Manifest: " + pages.completion.assessmentText(m.status) + " / " + pages.completion.assessmentText(m.currentness) + "</div>";
+      [["sbom", "SBOM"], ["vuln", "Vulnerability"], ["application", "Application"]]
+        .forEach(function (manifest) {
+          var m = s.manifests[manifest[0]];
+          html += "<div>Manifest (" + manifest[1] + "): " +
+            pages.completion.assessmentText(m.status) + " / " +
+            pages.completion.assessmentText(m.currentness) + "</div>";
+        });
       html += "<div>Latest observed: " + pages.completion.assessmentText(e.latestObservedAt) + "</div>";
       html += "<div>Latest verified observation: " + pages.completion.assessmentText(e.latestVerifiedObservedAt) + "</div>";
       html += "<div>Evaluated at: " + pages.completion.assessmentText(s.evaluatedAt) + "</div>";

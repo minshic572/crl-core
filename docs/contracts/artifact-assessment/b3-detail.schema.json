@@ -112,15 +112,13 @@
         "vendor": {
           "$ref": "detail.schema.json#/$defs/vendorGap"
         },
-        "manifest": {
-          "$ref": "detail.schema.json#/$defs/manifestGap"
-        }
+        "manifests": {"type": "object", "additionalProperties": false, "required": ["sbom", "vuln", "application"], "properties": {"sbom": {"$ref": "detail.schema.json#/$defs/manifestGap"}, "vuln": {"$ref": "detail.schema.json#/$defs/manifestGap"}, "application": {"$ref": "detail.schema.json#/$defs/manifestGap"}}}
       },
       "required": [
         "evidence",
         "upstream",
         "vendor",
-        "manifest"
+        "manifests"
       ],
       "additionalProperties": false
     }
@@ -151,9 +149,7 @@
     "legacy": {
       "$ref": "b2-final-detail.schema.json#/properties/legacy"
     },
-    "manifest": {
-      "$ref": "b2-final-detail.schema.json#/properties/manifest"
-    },
+    "manifests": {"$ref": "b2-final-detail.schema.json#/properties/manifests"},
     "members": {
       "$ref": "b2-final-detail.schema.json#/properties/members"
     },
@@ -177,7 +173,7 @@
     "evaluatedAt",
     "scope",
     "evidence",
-    "manifest",
+    "manifests",
     "members",
     "observations",
     "gaps",

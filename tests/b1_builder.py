@@ -222,9 +222,16 @@ def derive_full(inp, row_id=""):
         "currentness": currentness,
         "reason": mi.get("reason"),
         "source": kind,
-        "attemptId": mi.get("attemptId") or f"att-manifest-{suffix:04d}",
         "verifiedAt": mi.get("verifiedAt")
         or (evaluated if status == "verified" else None),
+    }
+    manifests = {
+        group: dict(manifest, attemptId=f"att-member-{group}-{suffix:04d}")
+        for group in ("sbom", "vuln")
+    }
+    manifests["application"] = {
+        "status": "missing", "currentness": "not_applicable", "reason": "manifest_missing",
+        "source": "none", "attemptId": None, "verifiedAt": None,
     }
     raw_members = inp.get("members") or []
     raw_members = (
@@ -319,7 +326,10 @@ def derive_full(inp, row_id=""):
             ),
         },
         "vendor": {"status": vendor_in.get("status", "not_applicable")},
-        "manifest": {"status": manifest["status"], "reason": manifest["reason"]},
+        "manifests": {
+            group: {"status": section["status"], "reason": section["reason"]}
+            for group, section in manifests.items()
+        },
     }
     raw_origins = inp.get("origins") or []
     if isinstance(raw_origins, dict):
@@ -385,7 +395,7 @@ def derive_full(inp, row_id=""):
         "evaluatedAt": evaluated,
         "scope": {"status": scope_status},
         "evidence": evidence,
-        "manifest": manifest,
+        "manifests": manifests,
         "members": members,
         "observations": observations,
         "gaps": gaps,
@@ -464,11 +474,13 @@ def fact(name, rec, inp=None):
             if isinstance(actions, dict)
             else False
         )
-    if name == "manifest.currentity":
-        name = "manifest.currentness"
-    if name == "manifest.slot":
-        manifest = rec.get("manifest") if isinstance(rec.get("manifest"), dict) else {}
-        return manifest.get("slot", manifest.get("status", _MISSING))
+    if name.startswith(("manifest.", "gaps.manifest.")):
+        section = rec["gaps"] if name.startswith("gaps.") else rec
+        groups = section.get("manifests", {})
+        key = name.rsplit(".", 1)[1]
+        key = {"currentity": "currentness", "slot": "status"}.get(key, key)
+        values = [_walk(groups, f"{group}.{key}") for group in ("sbom", "vuln")]
+        return values[0] if values[0] == values[1] else _MISSING
     if name == "evidence.count.total":
         evidence = rec.get("evidence")
         return (
@@ -791,23 +803,24 @@ def _full_failures(rec, inp, rid, expected=None):
     expected_members = _expected_members(src, expected_evidence)
     out.extend(_evidence_failures(rec.get("evidence"), expected_evidence, expected, rid))
     out.extend(_members_failures(rec.get("members"), expected_members, expected, rid))
-    manifest = rec.get("manifest")
-    if not isinstance(manifest, dict) or not manifest:
-        out.append(f"integrity:{rid}:manifest")
-    else:
-        for key in ("slot", "status", "currentness"):
-            value = manifest.get(key)
-            if isinstance(value, str) and value.lower() in (
-                "unknown",
-                "stale",
-                "invalid",
-                "missing",
-                "tampered",
-            ):
-                out.append(f"integrity:{rid}:manifest")
-                break
-        if manifest.get("current") is False:
+    for group in ("sbom", "vuln"):
+        manifest = _walk(rec, f"manifests.{group}")
+        if not isinstance(manifest, dict) or not manifest:
             out.append(f"integrity:{rid}:manifest")
+        else:
+            for key in ("slot", "status", "currentness"):
+                value = manifest.get(key)
+                if isinstance(value, str) and value.lower() in (
+                    "unknown",
+                    "stale",
+                    "invalid",
+                    "missing",
+                    "tampered",
+                ):
+                    out.append(f"integrity:{rid}:manifest")
+                    break
+            if manifest.get("current") is False:
+                out.append(f"integrity:{rid}:manifest")
     for key in ("observations", "gaps"):
         section = rec.get(key)
         if isinstance(section, dict):
@@ -903,7 +916,7 @@ def _validate_detail_record(
     if len(full_ids) == 1 or fixture_row:
         if (
             canonical_sha256(rec)
-            != "1c0a0aea17fb505e27ae6a7f9da3eaca7329d9924751330307f080ba7c082bdb"
+            != "e1370ebad7d6648f0bdea091253890634f3f2b4329749ef506a65ee22716d94e"
         ):
             out.append(f"integrity:{rid}:full_sha256")
     for key in sorted(expected):

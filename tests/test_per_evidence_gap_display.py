@@ -431,8 +431,7 @@ def _seed_single_manifest(conn, store: ObjectStore, *,
     sha2, _e2, _raw2 = _seed_evidence(
         conn, store, "ev-2", artifact_id=artifact_id, predicate=VULN)
     m1 = _member(sha1, predicate=CDX)
-    m2 = _member(sha2, predicate=VULN)
-    raw, manifest_sha, set_digest = _bundle([m1, m2])
+    raw, manifest_sha, set_digest = _bundle([m1])
     _insert_object(conn, store, raw, artifact_id=artifact_id,
                    manifest_sha=manifest_sha, set_digest=set_digest)
     object_sha = hashlib.sha256(raw).hexdigest()
@@ -867,7 +866,7 @@ class PureProjectionAndAggregationTests(unittest.TestCase):
         self.assertEqual(_status_counts_tuple(g2["statusCounts"]),
                          (2, 0, 0, 0, 0, 1))
         self.assertEqual(g2_gap["evidence"]["verifiedEvidenceCount"], 1)
-        self.assertEqual(g2_gap["manifest"]["memberVerifiedCount"], 1)
+        self.assertEqual(g2_gap["manifests"]["sbom"]["memberVerifiedCount"], 1)
         self.assertEqual(g2_gap["evidence"]["manifestMemberVerifiedCount"], 1)
         self.assertEqual(g2_gap["latestVerifiedObservedAt"], g2_gap["latestObservedAt"])
         self.assertEqual(g2_gap["latestObservedAt"],
@@ -899,13 +898,13 @@ class PureProjectionAndAggregationTests(unittest.TestCase):
             "pagination", limit=1, offset=0)
         self.assertEqual(summary["status"], "verified")
         self.assertEqual(_status_counts_tuple(summary["statusCounts"]),
-                         (3, 0, 0, 0, 0, 2))
+                         (4, 0, 0, 0, 0, 2))
         self.assertEqual(len(gap["members"]["items"]), 1)
         self.assertEqual(gap["members"]["limit"], 1)
         self.assertEqual(gap["members"]["offset"], 0)
         self.assertEqual(gap["members"]["total"], 2)
         self.assertEqual(gap["members"]["denominator"], 2)
-        self.assertEqual(gap["manifest"]["memberCount"], 2)
+        self.assertEqual([g["memberCount"] for g in gap["manifests"].values()], [1, 1, 0])
         self.assertEqual(gap["evidence"]["manifestMemberCount"], 2)
         self.assertEqual(gap["evidence"]["candidateCount"], 2)
         self.assertEqual(default_gap, self._golden["scenarios"]["pagination"])
@@ -920,10 +919,10 @@ class PureProjectionAndAggregationTests(unittest.TestCase):
             "single_verified_with_external", db_path, objects_dir)
         expected_gap = self._golden["scenarios"][
             "single_verified_with_external"]
-        original_projection = pev.project_verification_projection
+        original_projection = pev._group_gap
         with _query_only_connection(db_path) as conn:
             with mock.patch.object(
-                    pev, "project_verification_projection",
+                    pev, "_group_gap",
                     wraps=original_projection) as projection_spy, \
                     mock.patch.object(
                         pev, "summarize_verification_status",
@@ -941,7 +940,7 @@ class PureProjectionAndAggregationTests(unittest.TestCase):
                             "default projection must not count")) as count_spy:
                 gap = pev.compute_per_evidence_gap(
                     conn, "art", basis=BASIS, object_store=store)
-                self.assertEqual(projection_spy.call_count, 1)
+                self.assertEqual(projection_spy.call_count, 3)
                 self.assertIs(
                     projection_spy.call_args.kwargs.get(
                         "include_verification_summary", False),
@@ -1063,6 +1062,24 @@ class PureProjectionAndAggregationTests(unittest.TestCase):
         self.assertEqual(len(drop["evidence"]["items"]), 201)
 
 
+def _group_baseline(baseline: dict, empty: dict) -> None:
+    for scenario in baseline["scenarios"].values():
+        for key in ("detail", "eligibility"):
+            if key not in scenario:
+                continue
+            body = scenario[key].get("body", scenario[key])
+            gap = body["perEvidenceGap"]
+            gap["manifests"] = copy.deepcopy(empty["manifests"])
+            gap["manifests"]["sbom"] = gap.pop("manifest")
+            if gap["evidence"]["manifestMemberVerifiedCount"] is None:
+                gap["evidence"]["manifestMemberVerifiedCount"] = 0
+            if "crlObservationAttestation" in body:
+                body["crlObservationAttestations"] = {
+                    "sbom": body.pop("crlObservationAttestation"),
+                    "vuln": None, "application": None,
+                }
+
+
 class HttpEligibilityScenarioTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
@@ -1070,6 +1087,7 @@ class HttpEligibilityScenarioTests(unittest.TestCase):
             cls._baseline = json.load(handle)
         with GOLDEN_PATH.open("r", encoding="utf-8") as handle:
             cls._golden = json.load(handle)
+        _group_baseline(cls._baseline, cls._golden["scenarios"]["empty"])
 
     def _new_gap(self, result: dict) -> dict:
         self.assertEqual(result["eligibility_status"], 200)
@@ -1127,7 +1145,7 @@ class HttpEligibilityScenarioTests(unittest.TestCase):
                         old["manifestMemberVerifiedCount"])
                 if "manifest.memberVerifiedCount" in old:
                     self.assertEqual(
-                        pev_gap["manifest"]["memberVerifiedCount"],
+                        pev_gap["manifests"]["sbom"]["memberVerifiedCount"],
                         old["manifest.memberVerifiedCount"])
 
     def test_acceptance_rows_23_24_xm_http_status_and_counts(self) -> None:
@@ -1193,6 +1211,14 @@ class HttpEligibilityScenarioTests(unittest.TestCase):
                 base_elig_copy = copy.deepcopy(base_elig)
                 base_elig_copy["gaps"]["artifactVerification"] = (
                     base_gap_without)
+                groups = new_elig_without["gaps"].pop("crlObservationAttestations")
+                self.assertEqual(set(groups), {"sbom", "vuln"})
+                self.assertEqual(groups["vuln"], base_elig_copy["gaps"].pop(
+                    "crlObservationAttestation"))
+                self.assertTrue(groups["sbom"]["observationsComplete"])
+                self.assertEqual(groups["sbom"]["status"], "missing")
+                self.assertEqual(groups["sbom"]["setDigest"],
+                                 base_elig["perEvidenceGap"]["manifests"]["sbom"]["setDigest"])
                 self.assertEqual(new_elig_without, base_elig_copy)
                 self.assertEqual(
                     new_elig["gaps"]["artifactVerification"]
@@ -1227,6 +1253,7 @@ class HttpEligibilityScenarioTests(unittest.TestCase):
     def test_acceptance_rows_19_to_22_63_64_cv_cp_contract_http(self) -> None:
         with CV_CP_BASELINE_PATH.open("r", encoding="utf-8") as handle:
             cv_cp_baseline = json.load(handle)
+        _group_baseline(cv_cp_baseline, self._golden["scenarios"]["empty"])
         self.assertEqual(
             cv_cp_baseline["base_commit"],
             "714e44a49ed44e81eb9263bccf80040b02ec07cb")
@@ -1323,9 +1350,9 @@ class IsolationBatchTests(unittest.TestCase):
         self.assertEqual(
             gaps["crlVulnerabilityObservation"]["status"], "missing")
         self.assertEqual(
-            gaps["crlObservationAttestation"]["status"], "invalid")
+            gaps["crlObservationAttestations"]["vuln"]["status"], "invalid")
         self.assertIs(
-            gaps["crlObservationAttestation"]["observationsComplete"],
+            gaps["crlObservationAttestations"]["vuln"]["observationsComplete"],
             False)
 
     def _verify_op(self, body: dict) -> dict:
@@ -1372,13 +1399,15 @@ class IsolationBatchTests(unittest.TestCase):
         self.assertEqual(item["itemStatus"], "blocked")
         self.assertEqual(item["reasonCode"], "operation_type_disabled")
         self.assertEqual(item["steps"], [
+            {"action": "attest-crl-observation", "status": "blocked",
+             "observationGroup": "sbom", "dependsOn": [],
+             "reason": "operation_type_disabled"},
             {"action": "scan-artifact-vulnerabilities", "status": "blocked",
              "reason": "operation_type_disabled", "dependsOn": []},
             {"action": "attest-crl-observation", "status": "blocked",
              "reason": "operation_type_disabled",
-             "dependsOn": [
-                 "generate-artifact-sbom",
-                 "scan-artifact-vulnerabilities"]},
+             "observationGroup": "vuln",
+             "dependsOn": ["scan-artifact-vulnerabilities"]},
         ])
         self.assertNotIn(
             "verify-artifact", {step["action"] for step in item["steps"]})
@@ -1412,9 +1441,9 @@ class IsolationBatchTests(unittest.TestCase):
             plan["items"][0], "fill-gaps")
         with _query_only_connection(config.db_path) as conn:
             steps = {
-                row["operation_type"]: dict(row)
+                row["observation_group"] or row["operation_type"]: dict(row)
                 for row in conn.execute(
-                    "SELECT s.operation_type, s.status, s.reason_code, "
+                    "SELECT s.operation_type, s.observation_group, s.status, s.reason_code, "
                     "s.operation_id FROM artifact_evidence_batch_steps s "
                     "JOIN artifact_evidence_batch_items i "
                     "ON i.id = s.batch_item_id "
@@ -1423,10 +1452,11 @@ class IsolationBatchTests(unittest.TestCase):
             children = conn.execute(
                 "SELECT COUNT(*) AS n FROM operations "
                 "WHERE requested_by = ?", (f"batch:{batch_id}",)).fetchone()["n"]
-        self.assertEqual(steps["attest-crl-observation"]["status"], "blocked")
+        self.assertEqual(steps["sbom"]["status"], "planned")
+        self.assertEqual(steps["vuln"]["status"], "blocked")
         self.assertEqual(
-            steps["attest-crl-observation"]["reason_code"], "dependency_failed")
-        self.assertIsNone(steps["attest-crl-observation"]["operation_id"])
+            steps["vuln"]["reason_code"], "dependency_failed")
+        self.assertIsNone(steps["vuln"]["operation_id"])
         self.assertNotIn("verify-artifact", steps)
         self.assertEqual(children, 0)
 
@@ -1468,13 +1498,15 @@ class IsolationBatchTests(unittest.TestCase):
         self.assertEqual(item["itemStatus"], "blocked")
         self.assertEqual(item["reasonCode"], "operation_type_disabled")
         self.assertEqual(item["steps"], [
+            {"action": "attest-crl-observation", "status": "blocked",
+             "observationGroup": "sbom", "dependsOn": [],
+             "reason": "operation_type_disabled"},
             {"action": "scan-artifact-vulnerabilities", "status": "blocked",
              "reason": "operation_type_disabled", "dependsOn": []},
             {"action": "attest-crl-observation", "status": "blocked",
              "reason": "operation_type_disabled",
-             "dependsOn": [
-                 "generate-artifact-sbom",
-                 "scan-artifact-vulnerabilities"]},
+             "observationGroup": "vuln",
+             "dependsOn": ["scan-artifact-vulnerabilities"]},
         ])
 
     def test_acceptance_row_60_iso_br_coordinator_recheck_branch(self) -> None:
@@ -1509,9 +1541,9 @@ class IsolationBatchTests(unittest.TestCase):
             item, "fill-gaps")
         with _query_only_connection(config.db_path) as conn:
             steps = {
-                row["operation_type"]: dict(row)
+                row["observation_group"] or row["operation_type"]: dict(row)
                 for row in conn.execute(
-                    "SELECT s.operation_type, s.status, s.reason_code, "
+                    "SELECT s.operation_type, s.observation_group, s.status, s.reason_code, "
                     "s.operation_id FROM artifact_evidence_batch_steps s "
                     "JOIN artifact_evidence_batch_items i "
                     "ON i.id = s.batch_item_id "
@@ -1657,7 +1689,7 @@ class CounterexampleTests(unittest.TestCase):
         result = _fetch_scenario("SINGLE-2MEM")
         gap = result["eligibility"]["gaps"]["artifactVerification"]
         pev_gap = result["eligibility"]["perEvidenceGap"]
-        self.assertEqual(pev_gap["manifest"]["status"], "verified")
+        self.assertEqual(pev_gap["manifests"]["sbom"]["status"], "verified")
         statuses = [
             item["status"] for item in pev_gap["members"]["items"]]
         self.assertIn("verified", statuses)
@@ -1670,13 +1702,13 @@ class CounterexampleTests(unittest.TestCase):
         result = _fetch_scenario("MVNV")
         pev_gap = result["eligibility"]["perEvidenceGap"]
         gap = result["eligibility"]["gaps"]["artifactVerification"]
-        self.assertEqual(pev_gap["manifest"]["status"], "verified")
+        self.assertEqual(pev_gap["manifests"]["sbom"]["status"], "verified")
         self.assertEqual(
             pev_gap["members"]["items"][0]["status"], "unknown")
         self.assertEqual(
             sum(1 for item in pev_gap["members"]["items"]
                 if item["status"] == "verified"), 0)
-        self.assertEqual(pev_gap["manifest"]["memberVerifiedCount"], 0)
+        self.assertEqual(pev_gap["manifests"]["sbom"]["memberVerifiedCount"], 0)
         self.assertEqual(gap["status"], "mixed")
         self.assertEqual(_status_counts_tuple(gap["statusCounts"]),
                          (1, 0, 0, 1, 0, 1))
@@ -1703,6 +1735,7 @@ class CounterexampleTests(unittest.TestCase):
             baseline = json.load(handle)
         with GOLDEN_PATH.open("r", encoding="utf-8") as handle:
             golden = json.load(handle)["scenarios"]
+        _group_baseline(baseline, golden["empty"])
         pairs = {
             "G1-P": ("single_verified_with_external", "verified"),
             "G2-P": ("single_verified", "unverified"),
@@ -1747,7 +1780,7 @@ class CounterexampleTests(unittest.TestCase):
             "pagination", limit=1)
         self.assertEqual(summary["status"], "verified")
         self.assertEqual(_status_counts_tuple(summary["statusCounts"]),
-                         (3, 0, 0, 0, 0, 2))
+                         (4, 0, 0, 0, 0, 2))
         self.assertEqual(len(gap["members"]["items"]), 1)
         self.assertEqual(gap["members"]["total"], 2)
 

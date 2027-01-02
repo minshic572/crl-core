@@ -28,13 +28,31 @@
             "legacyHistoryOnly": null,
             "summaryRef": null
           },
-          "manifest": {
-            "attemptId": "att-manifest-0001",
-            "currentness": "current",
-            "reason": null,
-            "source": "single",
-            "status": "verified",
-            "verifiedAt": "2026-12-20T11:10:00.000Z"
+          "manifests": {
+            "application": {
+              "attemptId": null,
+              "currentness": "not_applicable",
+              "reason": "manifest_missing",
+              "source": "none",
+              "status": "missing",
+              "verifiedAt": null
+            },
+            "sbom": {
+              "attemptId": "att-member-sbom-0001",
+              "currentness": "current",
+              "reason": null,
+              "source": "single",
+              "status": "verified",
+              "verifiedAt": "2026-12-20T11:10:00.000Z"
+            },
+            "vuln": {
+              "attemptId": "att-member-vuln-0001",
+              "currentness": "current",
+              "reason": null,
+              "source": "single",
+              "status": "verified",
+              "verifiedAt": "2026-12-20T11:10:00.000Z"
+            }
           },
           "members": {
             "memberCount": 2,
@@ -152,9 +170,19 @@
           "status": "verified"
         }
       },
-      "manifest": {
-        "reason": null,
-        "status": "verified"
+      "manifests": {
+        "application": {
+          "reason": "manifest_missing",
+          "status": "missing"
+        },
+        "sbom": {
+          "reason": null,
+          "status": "verified"
+        },
+        "vuln": {
+          "reason": null,
+          "status": "verified"
+        }
       },
       "upstream": {
         "reason": "not_configured",
@@ -170,13 +198,31 @@
       "legacyHistoryOnly": null,
       "summaryRef": null
     },
-    "manifest": {
-      "attemptId": "att-manifest-0001",
-      "currentness": "current",
-      "reason": null,
-      "source": "single",
-      "status": "verified",
-      "verifiedAt": "2026-12-20T11:10:00.000Z"
+    "manifests": {
+      "application": {
+        "attemptId": null,
+        "currentness": "not_applicable",
+        "reason": "manifest_missing",
+        "source": "none",
+        "status": "missing",
+        "verifiedAt": null
+      },
+      "sbom": {
+        "attemptId": "att-member-sbom-0001",
+        "currentness": "current",
+        "reason": null,
+        "source": "single",
+        "status": "verified",
+        "verifiedAt": "2026-12-20T11:10:00.000Z"
+      },
+      "vuln": {
+        "attemptId": "att-member-vuln-0001",
+        "currentness": "current",
+        "reason": null,
+        "source": "single",
+        "status": "verified",
+        "verifiedAt": "2026-12-20T11:10:00.000Z"
+      }
     },
     "members": {
       "items": [
@@ -271,7 +317,7 @@
   "sourceRefs": {
     "b1Example": {
       "path": "docs/contracts/artifact-assessment/example.json",
-      "sha256": "d9afc95a1f78fe378a539023d6249f6ae5132388a0ff20e7609a70dcf14a6f61"
+      "sha256": "02abcec865dedb3b1606a03874a445c64b4d6c179cbcafe9548184acc32adeb5"
     },
     "cComplete": {
       "path": "docs/contracts/artifact-assessment/actions.json",

@@ -543,9 +543,9 @@ def _summarize(facts_obj: Facts, evaluated_at: str) -> dict[str, Any]:
     artifact_id, repository_uri, digest, scope_status = _artifact_fields(
         facts_obj, evaluated_at
     )
-    evaluated = state.evaluate(facts_obj)
+    evaluated = state.evaluate_artifact(facts_obj)
     evidence = _evidence_summary(evaluated)
-    manifest = b1._manifest_section(evaluated.get("manifest"))
+    manifests = b1.manifest_sections(evaluated["manifests"])
     members = _members_summary(evaluated)
     legacy = b1._legacy_section(aggregate._legacy_info(facts_obj))
     return {
@@ -555,7 +555,7 @@ def _summarize(facts_obj: Facts, evaluated_at: str) -> dict[str, Any]:
         "evaluatedAt": evaluated_at,
         "scope": {"status": scope_status},
         "evidence": evidence,
-        "manifest": manifest,
+        "manifests": manifests,
         "members": members,
         "legacy": legacy,
     }

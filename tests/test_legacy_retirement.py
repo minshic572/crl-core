@@ -1554,13 +1554,11 @@ class BatchRetirementTests(unittest.TestCase):
         steps = refresh["items"][0]["steps"]
         self.assertEqual(
             [s["action"] for s in steps],
-            ["generate-artifact-sbom", "scan-artifact-vulnerabilities",
-             "attest-crl-observation"])
-        attest = next(
-            s for s in steps if s["action"] == "attest-crl-observation")
-        self.assertEqual(
-            attest["dependsOn"],
-            ["generate-artifact-sbom", "scan-artifact-vulnerabilities"])
+            ["generate-artifact-sbom", "attest-crl-observation",
+             "scan-artifact-vulnerabilities", "attest-crl-observation"])
+        for i, group in ((1, "sbom"), (3, "vuln")):
+            self.assertEqual(steps[i]["observationGroup"], group)
+            self.assertEqual(steps[i]["dependsOn"], [steps[i-1]["action"]])
 
     def _old_digest(self, plan: dict) -> str:
         items = []

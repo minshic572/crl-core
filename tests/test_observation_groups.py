@@ -1,5 +1,6 @@
 import tempfile
 import unittest
+from dataclasses import replace
 from pathlib import Path
 from unittest.mock import patch
 
@@ -50,6 +51,31 @@ class ObservationGroupTests(unittest.TestCase):
         return (manifest.compute_crl_observation_evidence_set_sha256(
             **SUBJECT, items=items), verification.compute_set_digest_v1(members))
 
+    def test_independent_assessment_keeps_external_rows_out_of_members(self):
+        from crl.assessment import facts, state
+
+        def evaluate(group):
+            loaded = facts.load_facts(
+                "", self.store, fixture.ARTIFACT_ID, tuple(fixture.BASIS.values()),
+                False, False, False, connection=self.conn)
+            return state.evaluate(loaded, observation_group=group)
+
+        for group, predicate in (("sbom", fixture.CDX), ("vuln", fixture.VULN)):
+            self.seed(group + "-external", predicate, producer="other")
+            self.seed(group + "-referrer", predicate, discovery="oci_referrers")
+            external = evaluate(group)
+            self.assertEqual(len(external["evidence"]), 2)
+            self.assertFalse(external["observations"]["complete"])
+            self.assertEqual(external["members"], [])
+            self.seed(group, predicate)
+            current = evaluate(group)
+            self.assertTrue(current["observations"]["complete"])
+            self.assertEqual(len(current["members"]), 1)
+            self.assertEqual([e["evidenceId"] for e in current["evidence"] if e["isMember"]],
+                             [group])
+            self.assertEqual(current["currentSet"], self.digests(
+                manifest.observation_predicates(group))[1])
+
     def test_each_group_changes_only_its_own_digests(self):
         self.seed("sbom", fixture.CDX)
         self.seed("vuln", fixture.VULN)
@@ -72,6 +98,60 @@ class ObservationGroupTests(unittest.TestCase):
         self.assertNotEqual(base[1], updated[1])
         self.assertEqual(second, self.digests(APPLICATION))
 
+    def _check_single_group(self, name, predicate, other):
+        group = manifest.observation_predicates(name)
+        self.assertEqual(group, frozenset({predicate}))
+        self.assertEqual(self.select(group=group)[1],
+                         manifest.ERR_INCOMPLETE_CRL_OBSERVATION_EVIDENCE)
+        self.seed("one", predicate)
+        before = self.digests(group)
+        self.seed("other-1", other)
+        self.seed("other-2", other)
+        self.assertEqual(self.digests(group), before)
+        self.seed("two", predicate)
+        self.assertNotEqual(self.digests(group), before)
+
+    def test_sbom_group_selects_alone_and_ignores_vuln_updates(self):
+        self._check_single_group("sbom", fixture.CDX, fixture.VULN)
+
+    def test_vuln_group_selects_alone_and_ignores_sbom_updates(self):
+        self._check_single_group("vuln", fixture.VULN, fixture.CDX)
+
+    def test_single_snapshot_rejects_empty_and_wrong_group(self):
+        for name in ("sbom", "vuln", "application"):
+            self.assertIsNone(verification.derive_batch_snapshot(
+                self.conn, fixture.ARTIFACT_ID, fixture.BASIS, observation_group=name))
+        self.seed("sbom", fixture.CDX)
+        self.seed("vuln", fixture.VULN)
+        snapshot = verification.derive_batch_snapshot(
+            self.conn, fixture.ARTIFACT_ID, fixture.BASIS, observation_group="sbom")
+        with self.assertRaises(verification.PerEvidenceRequestError) as error:
+            verification.validate_batch_snapshot_current(
+                self.conn, fixture.ARTIFACT_ID, snapshot, fixture.BASIS,
+                observation_group="vuln")
+        self.assertEqual(error.exception.code, "manifest_snapshot_set_digest_mismatch")
+        empty = replace(snapshot, set_digest=verification.compute_set_digest_v1([]))
+        with self.assertRaises(verification.PerEvidenceRequestError) as error:
+            verification.validate_batch_snapshot_current(
+                self.conn, fixture.ARTIFACT_ID, empty, fixture.BASIS,
+                observation_group="application")
+        self.assertEqual(error.exception.code, "manifest_snapshot_set_digest_mismatch")
+
+    def test_single_selection_requires_current_crl_object_for_same_subject(self):
+        for name, predicate in (("sbom", fixture.CDX), ("vuln", fixture.VULN)):
+            group = manifest.observation_predicates(name)
+            self.seed(name + "-1", predicate)
+            sha = self.seed(name + "-2", predicate)
+            self.seed(name + "-3", predicate, producer="other")
+            self.seed(name + "-4", predicate, repository=fixture.OTHER_REPOSITORY)
+            self.seed(name + "-5", predicate, discovery="oci_referrers")
+            self.assertEqual(self.select(group=group)[0][0].statement_sha256, sha)
+            with patch.object(self.store, "get", return_value=None):
+                items, error, failures = self.select(group=group)
+            self.assertIsNone(items)
+            self.assertEqual(error, manifest.ERR_CRL_OBSERVATION_OBJECT_MISSING)
+            self.assertEqual(failures[0]["evidenceId"], name + "-2")
+
     def test_invalid_filter_never_defaults_to_base(self):
         self.seed("sbom", fixture.CDX)
         self.seed("vuln", fixture.VULN)
@@ -86,7 +166,7 @@ class ObservationGroupTests(unittest.TestCase):
         self.seed("vuln", fixture.VULN)
         self.seed("app", APP)
         for group in (None, frozenset(), frozenset({"unknown"}),
-                      frozenset({fixture.CDX}), BASE | APPLICATION):
+                      frozenset({fixture.CDX, APP}), BASE | APPLICATION):
             with self.subTest(group=group):
                 items, error, _ = self.select(group=group)
                 self.assertIsNone(items)

@@ -877,6 +877,7 @@ CREATE TABLE artifact_evidence_batch_steps (
     batch_item_id      TEXT NOT NULL,
     sequence           INTEGER NOT NULL,
     operation_type     TEXT NOT NULL,
+    observation_group  TEXT NOT NULL DEFAULT '',
     status             TEXT NOT NULL,
     reason_code        TEXT,
     operation_id       TEXT,
@@ -886,7 +887,9 @@ CREATE TABLE artifact_evidence_batch_steps (
     finished_at        TEXT,
     FOREIGN KEY (batch_item_id) REFERENCES artifact_evidence_batch_items(id) ON DELETE RESTRICT,
     FOREIGN KEY (operation_id) REFERENCES operations(id) ON DELETE RESTRICT,
-    UNIQUE(batch_item_id, operation_type),
+    UNIQUE(batch_item_id, operation_type, observation_group),
+    CHECK((operation_type = 'attest-crl-observation' AND observation_group IN ('sbom','vuln'))
+       OR (operation_type <> 'attest-crl-observation' AND observation_group = '')),
     UNIQUE(operation_id),
     CHECK(operation_type IN (
       'generate-artifact-sbom',

@@ -58,6 +58,13 @@ window.createBatchPage = function (pages, deps) {
     polling: null,
   };
 
+  function batchStepLabel(step) {
+    var label = step.action || step.operationType;
+    if (step.observationGroup === "sbom") return label + " (SBOM)";
+    if (step.observationGroup === "vuln") return label + " (Vulnerability)";
+    return label;
+  }
+
   function aebSelectionHas(id) {
     return !!aebSelection.ids[id];
   }
@@ -273,7 +280,7 @@ window.createBatchPage = function (pages, deps) {
       "<th>Presence</th><th>Status</th><th>Steps</th></tr></thead><tbody>";
     items.forEach(function (item) {
       var steps = (item.steps || []).map(function (s) {
-        return escHtml(s.action) + ": " + escHtml(aebStepStatusLabel(s.status));
+        return escHtml(batchStepLabel(s)) + ": " + escHtml(aebStepStatusLabel(s.status));
       }).join("<br>");
       var reason = item.reasonCode ? " (" + escHtml(item.reasonCode) + ")" : "";
       html += "<tr><td><code class=\"break-all\">" + escHtml(item.artifactId) +
@@ -448,7 +455,7 @@ window.createBatchPage = function (pages, deps) {
           var op = s.links && s.links.operation
             ? " <a href=\"" + escHtml(s.links.operation) + "\" " +
               "class=\"op-link\">op</a>" : "";
-          return escHtml(s.operationType) + ": " +
+          return escHtml(batchStepLabel(s)) + ": " +
             escHtml(aebStepStatusLabel(s.status)) + op;
         }).join("<br>");
         itemsHtml += "<tr><td><code class=\"break-all\">" +

@@ -8,7 +8,7 @@ from . import database
 from .evidence_types import VULN_PREDICATE
 from .api_evidence import application_card_summaries
 from .api_presentation import (
-    _build_crl_observation_attestation,
+    observation_attestations,
     _build_origin_response,
     _build_upstream_declaration,
     _extract_vulnerabilities,
@@ -401,18 +401,11 @@ class CatalogEndpoints:
                         for drow in latest_decl_rows
                     }
 
-                    from .per_evidence_verification import (
-                        crl_observation_attestation_projection,
-                    )
                     crl_att_basis = _expected_basis_for_attestation(self.config)
                     crl_att_store = _get_object_store(self)
                     for _aid in art_ids:
-                        projection = crl_observation_attestation_projection(
-                            conn, _aid, basis=crl_att_basis,
-                            object_store=crl_att_store)
-                        if projection.get("hasAttempt"):
-                            crl_obs_att_map[_aid] = (
-                                _build_crl_observation_attestation(projection))
+                        crl_obs_att_map[_aid] = observation_attestations(
+                            conn, _aid, crl_att_basis, crl_att_store)
 
                     # Fetch the latest verified vuln attestation per artifact.
                     vuln_ev_rows = conn.execute(
@@ -573,7 +566,7 @@ class CatalogEndpoints:
                 art["upstreamDeclarationHistoryCount"] = decl_count_map.get(
                     aid, 0)
             if aid in crl_obs_att_map:
-                art["crlObservationAttestation"] = crl_obs_att_map[aid]
+                art["crlObservationAttestations"] = crl_obs_att_map[aid]
             artifacts.append(art)
 
         result = {"artifacts": artifacts, "limit": 200}

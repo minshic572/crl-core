@@ -1,12 +1,14 @@
 {
-  "schema_version": 1,
-  "generated_from_commit": "0136d146ecebe7e3dcc91d961b952d292b096a17",
+  "schema_version": 2,
+  "generated_from_commit": "643a73fd0e46a7b5ffb521c89d727ce795d50841",
   "projection": "compute_per_evidence_gap",
   "fixture_builder": "tests/test_per_evidence_read_model_golden.py:build_fixture",
   "additive_phase2_fields": [
     "evidence.manifestMemberCount",
     "evidence.manifestMemberVerifiedCount",
-    "manifest.memberVerifiedCount"
+    "manifests.sbom.memberVerifiedCount",
+    "manifests.vuln.memberVerifiedCount",
+    "manifests.application.memberVerifiedCount"
   ],
   "scenarios": {
     "single_verified": {
@@ -19,16 +21,40 @@
         }
       ],
       "originAggregate": "origin_unverified",
-      "manifest": {
-        "status": "verified",
-        "setDigest": "30122e56f4563650cd6db48ad107fe880a19f6c8a4ee3e4cd35416f0a5296604",
-        "setDigestVersion": "v1",
-        "signatureObjectSha256": "de1b1ae89264a74a119dac9b95e3c4cd4c87a25f7f48052756b5648a40f7e138",
-        "currentAttemptId": "op-single-verified",
-        "currentAttemptStatus": "succeeded",
-        "memberCount": 1,
-        "memberVerifiedCount": 1,
-        "denominator": 1
+      "manifests": {
+        "sbom": {
+          "status": "verified",
+          "setDigest": "30122e56f4563650cd6db48ad107fe880a19f6c8a4ee3e4cd35416f0a5296604",
+          "setDigestVersion": "v1",
+          "signatureObjectSha256": "de1b1ae89264a74a119dac9b95e3c4cd4c87a25f7f48052756b5648a40f7e138",
+          "currentAttemptId": "op-single-verified",
+          "currentAttemptStatus": "succeeded",
+          "memberCount": 1,
+          "memberVerifiedCount": 1,
+          "denominator": 1
+        },
+        "vuln": {
+          "status": "missing",
+          "setDigest": null,
+          "setDigestVersion": null,
+          "signatureObjectSha256": null,
+          "currentAttemptId": null,
+          "currentAttemptStatus": null,
+          "memberCount": 0,
+          "memberVerifiedCount": 0,
+          "denominator": 0
+        },
+        "application": {
+          "status": "missing",
+          "setDigest": null,
+          "setDigestVersion": null,
+          "signatureObjectSha256": null,
+          "currentAttemptId": null,
+          "currentAttemptStatus": null,
+          "memberCount": 0,
+          "memberVerifiedCount": 0,
+          "denominator": 0
+        }
       },
       "members": {
         "items": [
@@ -102,16 +128,40 @@
         }
       ],
       "originAggregate": "origin_unverified",
-      "manifest": {
-        "status": "unknown",
-        "setDigest": "30122e56f4563650cd6db48ad107fe880a19f6c8a4ee3e4cd35416f0a5296604",
-        "setDigestVersion": "v1",
-        "signatureObjectSha256": "de1b1ae89264a74a119dac9b95e3c4cd4c87a25f7f48052756b5648a40f7e138",
-        "currentAttemptId": "op-single-pending",
-        "currentAttemptStatus": "running",
-        "memberCount": 1,
-        "memberVerifiedCount": 0,
-        "denominator": 1
+      "manifests": {
+        "sbom": {
+          "status": "unknown",
+          "setDigest": "30122e56f4563650cd6db48ad107fe880a19f6c8a4ee3e4cd35416f0a5296604",
+          "setDigestVersion": "v1",
+          "signatureObjectSha256": "de1b1ae89264a74a119dac9b95e3c4cd4c87a25f7f48052756b5648a40f7e138",
+          "currentAttemptId": "op-single-pending",
+          "currentAttemptStatus": "running",
+          "memberCount": 1,
+          "memberVerifiedCount": 0,
+          "denominator": 1
+        },
+        "vuln": {
+          "status": "missing",
+          "setDigest": null,
+          "setDigestVersion": null,
+          "signatureObjectSha256": null,
+          "currentAttemptId": null,
+          "currentAttemptStatus": null,
+          "memberCount": 0,
+          "memberVerifiedCount": 0,
+          "denominator": 0
+        },
+        "application": {
+          "status": "missing",
+          "setDigest": null,
+          "setDigestVersion": null,
+          "signatureObjectSha256": null,
+          "currentAttemptId": null,
+          "currentAttemptStatus": null,
+          "memberCount": 0,
+          "memberVerifiedCount": 0,
+          "denominator": 0
+        }
       },
       "members": {
         "items": [
@@ -185,16 +235,40 @@
         }
       ],
       "originAggregate": "origin_unverified",
-      "manifest": {
-        "status": "rejected",
-        "setDigest": "30122e56f4563650cd6db48ad107fe880a19f6c8a4ee3e4cd35416f0a5296604",
-        "setDigestVersion": "v1",
-        "signatureObjectSha256": "de1b1ae89264a74a119dac9b95e3c4cd4c87a25f7f48052756b5648a40f7e138",
-        "currentAttemptId": "op-single-rejected",
-        "currentAttemptStatus": "failed",
-        "memberCount": 1,
-        "memberVerifiedCount": 0,
-        "denominator": 1
+      "manifests": {
+        "sbom": {
+          "status": "rejected",
+          "setDigest": "30122e56f4563650cd6db48ad107fe880a19f6c8a4ee3e4cd35416f0a5296604",
+          "setDigestVersion": "v1",
+          "signatureObjectSha256": "de1b1ae89264a74a119dac9b95e3c4cd4c87a25f7f48052756b5648a40f7e138",
+          "currentAttemptId": "op-single-rejected",
+          "currentAttemptStatus": "failed",
+          "memberCount": 1,
+          "memberVerifiedCount": 0,
+          "denominator": 1
+        },
+        "vuln": {
+          "status": "missing",
+          "setDigest": null,
+          "setDigestVersion": null,
+          "signatureObjectSha256": null,
+          "currentAttemptId": null,
+          "currentAttemptStatus": null,
+          "memberCount": 0,
+          "memberVerifiedCount": 0,
+          "denominator": 0
+        },
+        "application": {
+          "status": "missing",
+          "setDigest": null,
+          "setDigestVersion": null,
+          "signatureObjectSha256": null,
+          "currentAttemptId": null,
+          "currentAttemptStatus": null,
+          "memberCount": 0,
+          "memberVerifiedCount": 0,
+          "denominator": 0
+        }
       },
       "members": {
         "items": [
@@ -274,16 +348,40 @@
         }
       ],
       "originAggregate": "origin_verified",
-      "manifest": {
-        "status": "verified",
-        "setDigest": "30122e56f4563650cd6db48ad107fe880a19f6c8a4ee3e4cd35416f0a5296604",
-        "setDigestVersion": "v1",
-        "signatureObjectSha256": "de1b1ae89264a74a119dac9b95e3c4cd4c87a25f7f48052756b5648a40f7e138",
-        "currentAttemptId": "op-single-verified",
-        "currentAttemptStatus": "succeeded",
-        "memberCount": 1,
-        "memberVerifiedCount": 1,
-        "denominator": 1
+      "manifests": {
+        "sbom": {
+          "status": "verified",
+          "setDigest": "30122e56f4563650cd6db48ad107fe880a19f6c8a4ee3e4cd35416f0a5296604",
+          "setDigestVersion": "v1",
+          "signatureObjectSha256": "de1b1ae89264a74a119dac9b95e3c4cd4c87a25f7f48052756b5648a40f7e138",
+          "currentAttemptId": "op-single-verified",
+          "currentAttemptStatus": "succeeded",
+          "memberCount": 1,
+          "memberVerifiedCount": 1,
+          "denominator": 1
+        },
+        "vuln": {
+          "status": "missing",
+          "setDigest": null,
+          "setDigestVersion": null,
+          "signatureObjectSha256": null,
+          "currentAttemptId": null,
+          "currentAttemptStatus": null,
+          "memberCount": 0,
+          "memberVerifiedCount": 0,
+          "denominator": 0
+        },
+        "application": {
+          "status": "missing",
+          "setDigest": null,
+          "setDigestVersion": null,
+          "signatureObjectSha256": null,
+          "currentAttemptId": null,
+          "currentAttemptStatus": null,
+          "memberCount": 0,
+          "memberVerifiedCount": 0,
+          "denominator": 0
+        }
       },
       "members": {
         "items": [
@@ -383,16 +481,40 @@
         }
       ],
       "originAggregate": "origin_unverified",
-      "manifest": {
-        "status": "not_covered",
-        "setDigest": "30122e56f4563650cd6db48ad107fe880a19f6c8a4ee3e4cd35416f0a5296604",
-        "setDigestVersion": "v1",
-        "signatureObjectSha256": null,
-        "currentAttemptId": null,
-        "currentAttemptStatus": null,
-        "memberCount": 1,
-        "memberVerifiedCount": 0,
-        "denominator": 1
+      "manifests": {
+        "sbom": {
+          "status": "not_covered",
+          "setDigest": "30122e56f4563650cd6db48ad107fe880a19f6c8a4ee3e4cd35416f0a5296604",
+          "setDigestVersion": "v1",
+          "signatureObjectSha256": null,
+          "currentAttemptId": null,
+          "currentAttemptStatus": null,
+          "memberCount": 1,
+          "memberVerifiedCount": 0,
+          "denominator": 1
+        },
+        "vuln": {
+          "status": "missing",
+          "setDigest": null,
+          "setDigestVersion": null,
+          "signatureObjectSha256": null,
+          "currentAttemptId": null,
+          "currentAttemptStatus": null,
+          "memberCount": 0,
+          "memberVerifiedCount": 0,
+          "denominator": 0
+        },
+        "application": {
+          "status": "missing",
+          "setDigest": null,
+          "setDigestVersion": null,
+          "signatureObjectSha256": null,
+          "currentAttemptId": null,
+          "currentAttemptStatus": null,
+          "memberCount": 0,
+          "memberVerifiedCount": 0,
+          "denominator": 0
+        }
       },
       "members": {
         "items": [
@@ -450,7 +572,7 @@
         "verifiedEvidenceSetDigest": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
         "verifiedEvidenceSetDigestVersion": "v1",
         "manifestVerifiedCount": 0,
-        "manifestMemberVerifiedCount": null,
+        "manifestMemberVerifiedCount": 0,
         "manifestMemberCount": 1
       },
       "latestVerifiedObservedAt": null,
@@ -459,16 +581,40 @@
     "empty": {
       "origins": [],
       "originAggregate": "missing",
-      "manifest": {
-        "status": "missing",
-        "setDigest": null,
-        "setDigestVersion": null,
-        "signatureObjectSha256": null,
-        "currentAttemptId": null,
-        "currentAttemptStatus": null,
-        "memberCount": 0,
-        "memberVerifiedCount": 0,
-        "denominator": 0
+      "manifests": {
+        "sbom": {
+          "status": "missing",
+          "setDigest": null,
+          "setDigestVersion": null,
+          "signatureObjectSha256": null,
+          "currentAttemptId": null,
+          "currentAttemptStatus": null,
+          "memberCount": 0,
+          "memberVerifiedCount": 0,
+          "denominator": 0
+        },
+        "vuln": {
+          "status": "missing",
+          "setDigest": null,
+          "setDigestVersion": null,
+          "signatureObjectSha256": null,
+          "currentAttemptId": null,
+          "currentAttemptStatus": null,
+          "memberCount": 0,
+          "memberVerifiedCount": 0,
+          "denominator": 0
+        },
+        "application": {
+          "status": "missing",
+          "setDigest": null,
+          "setDigestVersion": null,
+          "signatureObjectSha256": null,
+          "currentAttemptId": null,
+          "currentAttemptStatus": null,
+          "memberCount": 0,
+          "memberVerifiedCount": 0,
+          "denominator": 0
+        }
       },
       "members": {
         "items": [],
@@ -485,7 +631,7 @@
         "verifiedEvidenceSetDigest": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
         "verifiedEvidenceSetDigestVersion": "v1",
         "manifestVerifiedCount": 0,
-        "manifestMemberVerifiedCount": null,
+        "manifestMemberVerifiedCount": 0,
         "manifestMemberCount": 0
       },
       "latestVerifiedObservedAt": null,
@@ -501,16 +647,40 @@
         }
       ],
       "originAggregate": "origin_unknown",
-      "manifest": {
-        "status": "unknown",
-        "setDigest": "30122e56f4563650cd6db48ad107fe880a19f6c8a4ee3e4cd35416f0a5296604",
-        "setDigestVersion": "v1",
-        "signatureObjectSha256": "de1b1ae89264a74a119dac9b95e3c4cd4c87a25f7f48052756b5648a40f7e138",
-        "currentAttemptId": null,
-        "currentAttemptStatus": null,
-        "memberCount": 1,
-        "memberVerifiedCount": 0,
-        "denominator": 1
+      "manifests": {
+        "sbom": {
+          "status": "unknown",
+          "setDigest": "30122e56f4563650cd6db48ad107fe880a19f6c8a4ee3e4cd35416f0a5296604",
+          "setDigestVersion": "v1",
+          "signatureObjectSha256": "de1b1ae89264a74a119dac9b95e3c4cd4c87a25f7f48052756b5648a40f7e138",
+          "currentAttemptId": null,
+          "currentAttemptStatus": null,
+          "memberCount": 1,
+          "memberVerifiedCount": 0,
+          "denominator": 1
+        },
+        "vuln": {
+          "status": "missing",
+          "setDigest": null,
+          "setDigestVersion": null,
+          "signatureObjectSha256": null,
+          "currentAttemptId": null,
+          "currentAttemptStatus": null,
+          "memberCount": 0,
+          "memberVerifiedCount": 0,
+          "denominator": 0
+        },
+        "application": {
+          "status": "missing",
+          "setDigest": null,
+          "setDigestVersion": null,
+          "signatureObjectSha256": null,
+          "currentAttemptId": null,
+          "currentAttemptStatus": null,
+          "memberCount": 0,
+          "memberVerifiedCount": 0,
+          "denominator": 0
+        }
       },
       "members": {
         "items": [
@@ -584,29 +754,53 @@
         }
       ],
       "originAggregate": "origin_unverified",
-      "manifest": {
-        "status": "verified",
-        "setDigest": "1178d8bc105475b389a677b59b696cf10d7e24b1582b6ee10155048ea49b5bc0",
-        "setDigestVersion": "v1",
-        "signatureObjectSha256": "794d37f284b403fee9fdff541e13ee28dec0942a7b69e5a65da99055d41ca7a2",
-        "currentAttemptId": "op-single-ev-y",
-        "currentAttemptStatus": "succeeded",
-        "memberCount": 2,
-        "memberVerifiedCount": 2,
-        "denominator": 1
+      "manifests": {
+        "sbom": {
+          "status": "verified",
+          "setDigest": "30122e56f4563650cd6db48ad107fe880a19f6c8a4ee3e4cd35416f0a5296604",
+          "setDigestVersion": "v1",
+          "signatureObjectSha256": "de1b1ae89264a74a119dac9b95e3c4cd4c87a25f7f48052756b5648a40f7e138",
+          "currentAttemptId": "op-single-ev-x",
+          "currentAttemptStatus": "succeeded",
+          "memberCount": 1,
+          "memberVerifiedCount": 1,
+          "denominator": 1
+        },
+        "vuln": {
+          "status": "verified",
+          "setDigest": "2fb578ebe72a6b9c5531dca62ec5e876a2d5798828463e9fe81d6f100a9b7b2f",
+          "setDigestVersion": "v1",
+          "signatureObjectSha256": "8d69ef1d8e2e05ee9968bd19e72ca48261b69c09ef1d85d3c3890e33b1140534",
+          "currentAttemptId": "op-single-ev-y",
+          "currentAttemptStatus": "succeeded",
+          "memberCount": 1,
+          "memberVerifiedCount": 1,
+          "denominator": 1
+        },
+        "application": {
+          "status": "missing",
+          "setDigest": null,
+          "setDigestVersion": null,
+          "signatureObjectSha256": null,
+          "currentAttemptId": null,
+          "currentAttemptStatus": null,
+          "memberCount": 0,
+          "memberVerifiedCount": 0,
+          "denominator": 0
+        }
       },
       "members": {
         "items": [
           {
-            "memberIdentity": "{\"predicateType\":\"https://cosign.sigstore.dev/attestation/vuln/v1\",\"producerId\":\"crl-observation\",\"statementSha256\":\"1499de008a4387e6cff16286755ed328209b8db8dc3567800f338206902fceb9\"}",
+            "memberIdentity": "{\"predicateType\":\"https://cyclonedx.org/bom\",\"producerId\":\"crl-observation\",\"statementSha256\":\"8f00a38b603e7e284274e2cbe2e99f3cc848f1416c7a8ad7a06774cce04fbb11\"}",
             "producerId": "crl-observation",
-            "predicateType": "https://cosign.sigstore.dev/attestation/vuln/v1",
-            "statementSha256": "1499de008a4387e6cff16286755ed328209b8db8dc3567800f338206902fceb9",
-            "evidenceId": "ev-y",
+            "predicateType": "https://cyclonedx.org/bom",
+            "statementSha256": "8f00a38b603e7e284274e2cbe2e99f3cc848f1416c7a8ad7a06774cce04fbb11",
+            "evidenceId": "ev-x",
             "status": "verified",
             "observedAt": "2026-01-01T00:00:00+00:00",
-            "setDigest": "1178d8bc105475b389a677b59b696cf10d7e24b1582b6ee10155048ea49b5bc0",
-            "signatureObjectSha256": "794d37f284b403fee9fdff541e13ee28dec0942a7b69e5a65da99055d41ca7a2",
+            "setDigest": "30122e56f4563650cd6db48ad107fe880a19f6c8a4ee3e4cd35416f0a5296604",
+            "signatureObjectSha256": "de1b1ae89264a74a119dac9b95e3c4cd4c87a25f7f48052756b5648a40f7e138",
             "verifiedAt": "2026-01-01T00:00:02+00:00",
             "errorCode": null
           }
@@ -676,7 +870,7 @@
         "verifiedEvidenceCount": 2,
         "verifiedEvidenceSetDigest": "0e3c451de7e3848d7616a58e9dc1c18826eca5c8f9a5b3241232bef1035d75da",
         "verifiedEvidenceSetDigestVersion": "v1",
-        "manifestVerifiedCount": 1,
+        "manifestVerifiedCount": 2,
         "manifestMemberVerifiedCount": 2,
         "manifestMemberCount": 2
       },

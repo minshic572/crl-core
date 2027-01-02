@@ -533,7 +533,7 @@ class Phase2ManifestTests(unittest.TestCase):
         return _insert_operation(
             self.conn, operation_id, evidence_id, member.statement_sha256,
             metadata, basis, status=status, created_at=created_at,
-            lease_token=lease_token)
+            lease_token=lease_token, snapshot=set_digest)
 
     def _run_real_single_success(
         self, operation_id: str, member: pev.ManifestMember,
@@ -564,11 +564,11 @@ class Phase2ManifestTests(unittest.TestCase):
         self, gap: dict, *, m: int, c: int, e: int,
         slot: str, target: str | None = None,
     ) -> None:
-        self.assertEqual(gap["manifest"]["status"], slot)
+        self.assertEqual(gap["manifests"]["sbom"]["status"], slot)
         self.assertEqual(gap["evidence"]["manifestVerifiedCount"], m)
         self.assertEqual(gap["evidence"]["manifestMemberVerifiedCount"], c)
         self.assertEqual(gap["evidence"]["verifiedEvidenceCount"], e)
-        self.assertEqual(gap["manifest"]["memberVerifiedCount"], c)
+        self.assertEqual(gap["manifests"]["sbom"]["memberVerifiedCount"], c)
         if target is not None:
             self.assertEqual(gap["members"]["items"][0]["status"], target)
 
@@ -622,8 +622,8 @@ class Phase2ManifestTests(unittest.TestCase):
         y = _member(predicate=VULN, statement_sha="2" * 64)
         _seed_evidence(self.conn, "ev-y", predicate=VULN,
                        statement_sha="2" * 64)
-        raw_s1, _, _ = _bundle([x])
-        _, manifest_s2, set_s2 = _bundle([x, y])
+        raw_s1, _, _ = _bundle([y])
+        _, manifest_s2, set_s2 = _bundle([x])
         _insert_object(self.conn, self.store, raw_s1,
                        manifest_sha=manifest_s2, set_digest=set_s2)
         self.conn.commit()
@@ -750,9 +750,9 @@ class Phase2ManifestTests(unittest.TestCase):
             statement_sha=member.statement_sha256, set_digest=historical_set,
             manifest_sha=manifest_sha)
         gap = _gap(self.conn, self.store)
-        self.assertEqual(gap["manifest"]["status"], "missing")
-        self.assertEqual(gap["manifest"]["denominator"], 0)
-        self.assertEqual(gap["manifest"]["memberVerifiedCount"], 0)
+        self.assertEqual(gap["manifests"]["sbom"]["status"], "missing")
+        self.assertEqual(gap["manifests"]["sbom"]["denominator"], 0)
+        self.assertEqual(gap["manifests"]["sbom"]["memberVerifiedCount"], 0)
         self.assertEqual(gap["evidence"]["manifestVerifiedCount"], 0)
         self.assertEqual(gap["evidence"]["manifestMemberVerifiedCount"], 0)
         self.assertEqual(gap["evidence"]["verifiedEvidenceCount"], 0)
@@ -768,10 +768,10 @@ class Phase2ManifestTests(unittest.TestCase):
             metadata, BASIS_JSON, status="queued", lease_token=None,
             snapshot=set_digest)
         gap = _gap(self.conn, self.store)
-        self.assertEqual(gap["manifest"]["status"], "unknown")
-        self.assertEqual(gap["manifest"]["denominator"], 1)
-        self.assertEqual(gap["manifest"]["currentAttemptId"], "op-pending")
-        self.assertEqual(gap["manifest"]["currentAttemptStatus"], "queued")
+        self.assertEqual(gap["manifests"]["sbom"]["status"], "unknown")
+        self.assertEqual(gap["manifests"]["sbom"]["denominator"], 1)
+        self.assertEqual(gap["manifests"]["sbom"]["currentAttemptId"], "op-pending")
+        self.assertEqual(gap["manifests"]["sbom"]["currentAttemptStatus"], "queued")
         self.assertEqual(gap["evidence"]["manifestVerifiedCount"], 0)
         self.assertEqual(gap["evidence"]["manifestMemberVerifiedCount"], 0)
         self.assertEqual(gap["evidence"]["verifiedEvidenceCount"], 0)
@@ -789,8 +789,8 @@ class Phase2ManifestTests(unittest.TestCase):
                        manifest_sha=manifest_sha, set_digest=set_digest)
         self.conn.commit()
         gap = _gap(self.conn, self.store)
-        self.assertEqual(gap["manifest"]["status"], "not_covered")
-        self.assertEqual(gap["manifest"]["denominator"], 1)
+        self.assertEqual(gap["manifests"]["sbom"]["status"], "not_covered")
+        self.assertEqual(gap["manifests"]["sbom"]["denominator"], 1)
         self.assertEqual(gap["evidence"]["manifestVerifiedCount"], 0)
         self.assertEqual(gap["evidence"]["verifiedEvidenceCount"], 0)
         self.assertEqual(gap["members"]["items"][0]["status"], "unknown")
@@ -813,11 +813,11 @@ class Phase2ManifestTests(unittest.TestCase):
             attempt_scope="batch", member_identity_value=member.identity,
             created_at="2026-01-01T00:00:02+00:00")
         gap = _gap(self.conn, self.store)
-        self.assertEqual(gap["manifest"]["status"], "not_covered")
-        self.assertIsNone(gap["manifest"]["currentAttemptId"])
-        self.assertIsNone(gap["manifest"]["currentAttemptStatus"])
-        self.assertEqual(gap["manifest"]["denominator"], 1)
-        self.assertEqual(gap["manifest"]["memberVerifiedCount"], 0)
+        self.assertEqual(gap["manifests"]["sbom"]["status"], "not_covered")
+        self.assertIsNone(gap["manifests"]["sbom"]["currentAttemptId"])
+        self.assertIsNone(gap["manifests"]["sbom"]["currentAttemptStatus"])
+        self.assertEqual(gap["manifests"]["sbom"]["denominator"], 1)
+        self.assertEqual(gap["manifests"]["sbom"]["memberVerifiedCount"], 0)
         self.assertEqual(gap["evidence"]["manifestVerifiedCount"], 0)
         self.assertEqual(gap["evidence"]["verifiedEvidenceCount"], 0)
         self.assertIsNone(gap["latestVerifiedObservedAt"])
@@ -825,8 +825,8 @@ class Phase2ManifestTests(unittest.TestCase):
         self.assertIsNone(gap["members"]["items"][0]["verifiedAt"])
         self.conn.execute("DELETE FROM signed_manifest_objects")
         gap = _gap(self.conn, self.store)
-        self.assertEqual(gap["manifest"]["status"], "missing")
-        self.assertEqual(gap["manifest"]["denominator"], 0)
+        self.assertEqual(gap["manifests"]["sbom"]["status"], "missing")
+        self.assertEqual(gap["manifests"]["sbom"]["denominator"], 0)
         self.assertEqual(gap["members"]["items"][0]["status"], "unknown")
 
     def test_basis_unavailable_ignores_single_history_member(self) -> None:
@@ -846,16 +846,16 @@ class Phase2ManifestTests(unittest.TestCase):
                 "SELECT COUNT(*) FROM operations").fetchone()[0])
         gap = pev.compute_per_evidence_gap(
             self.conn, "art", basis=None, object_store=self.store)
-        self.assertEqual(gap["manifest"]["status"], "unknown")
-        self.assertIsNone(gap["manifest"]["currentAttemptId"])
-        self.assertIsNone(gap["manifest"]["currentAttemptStatus"])
+        self.assertEqual(gap["manifests"]["sbom"]["status"], "unknown")
+        self.assertIsNone(gap["manifests"]["sbom"]["currentAttemptId"])
+        self.assertIsNone(gap["manifests"]["sbom"]["currentAttemptStatus"])
         self.assertEqual(
-            gap["manifest"]["signatureObjectSha256"], object_sha)
-        self.assertEqual(gap["manifest"]["denominator"], 1)
+            gap["manifests"]["sbom"]["signatureObjectSha256"], object_sha)
+        self.assertEqual(gap["manifests"]["sbom"]["denominator"], 1)
         self.assertEqual(gap["evidence"]["manifestVerifiedCount"], 0)
         self.assertEqual(gap["evidence"]["manifestMemberVerifiedCount"], 0)
         self.assertEqual(gap["evidence"]["verifiedEvidenceCount"], 0)
-        self.assertEqual(gap["manifest"]["memberVerifiedCount"], 0)
+        self.assertEqual(gap["manifests"]["sbom"]["memberVerifiedCount"], 0)
         self.assertEqual(gap["members"]["denominator"], 1)
         row = gap["members"]["items"][0]
         self.assertEqual(row["evidenceId"], evidence_id)
@@ -891,7 +891,7 @@ class Phase2ManifestTests(unittest.TestCase):
                 "SELECT COUNT(*) FROM operations").fetchone()[0])
         gap = pev.compute_per_evidence_gap(
             self.conn, "art", basis=None, object_store=self.store)
-        self.assertEqual(gap["manifest"]["status"], "unknown")
+        self.assertEqual(gap["manifests"]["sbom"]["status"], "unknown")
         self.assertEqual(gap["evidence"]["manifestVerifiedCount"], 0)
         self.assertEqual(gap["evidence"]["manifestMemberVerifiedCount"], 0)
         self.assertEqual(gap["evidence"]["verifiedEvidenceCount"], 0)
@@ -919,25 +919,26 @@ class Phase2ManifestTests(unittest.TestCase):
             available["evidence"]["manifestMemberVerifiedCount"], 1)
         self.assertEqual(available["evidence"]["verifiedEvidenceCount"], 2)
 
-    def _seed_s2_verified(self, member: pev.ManifestMember,
-                          evidence_id: str) -> tuple[bytes, str, str]:
-        y = _member(predicate=VULN, statement_sha="2" * 64)
-        raw, manifest_sha, set_digest = _bundle([member, y])
+    def _seed_s2_verified(self) -> tuple[bytes, str, str]:
+        _seed_evidence(self.conn, "ev-y", statement_sha="2" * 64,
+                       observed_at="2025-01-01T00:00:00+00:00")
+        y = _member(predicate=CDX, statement_sha="2" * 64)
+        raw, manifest_sha, set_digest = _bundle([y])
         _insert_object(self.conn, self.store, raw,
                        manifest_sha=manifest_sha, set_digest=set_digest,
                        created_at="2026-01-01T00:00:00+00:00")
         metadata = _metadata(_request(raw, manifest_sha, set_digest))
         _insert_operation(
-            self.conn, "op-s2-verified", evidence_id,
-            member.statement_sha256, metadata, BASIS_JSON,
+            self.conn, "op-s2-verified", "ev-y",
+            y.statement_sha256, metadata, BASIS_JSON,
             status="succeeded", lease_token=None,
             created_at="2026-01-01T00:00:00+00:00",
             result_json=json.dumps({"manifestStatus": "verified"}),
             snapshot=set_digest)
         _insert_record(
-            self.conn, evidence_id=evidence_id, operation_id="op-s2-verified",
+            self.conn, evidence_id="ev-y", operation_id="op-s2-verified",
             kind=pev.MANIFEST_KIND, status="verified",
-            statement_sha=member.statement_sha256, set_digest=set_digest,
+            statement_sha=y.statement_sha256, set_digest=set_digest,
             manifest_sha=manifest_sha,
             signature_object_sha256=hashlib.sha256(raw).hexdigest())
         return raw, manifest_sha, set_digest
@@ -952,23 +953,26 @@ class Phase2ManifestTests(unittest.TestCase):
             created_at="2026-01-01T00:00:05+00:00")
 
         def _add_member(_request):
-            _seed_evidence(
-                self.conn, "ev-y", predicate=new_member.predicate_type,
-                statement_sha=new_member.statement_sha256)
+            if not self.conn.execute(
+                    "UPDATE evidence_records SET last_seen_at=? WHERE id=?",
+                    ("2027-01-01T00:00:00+00:00", "ev-y")).rowcount:
+                _seed_evidence(
+                    self.conn, "ev-y", predicate=new_member.predicate_type,
+                    statement_sha=new_member.statement_sha256)
             self.conn.commit()
 
         return claimed, _add_member
 
     def test_p2_setdigest_drift_a_verified_s2(self) -> None:
         x, evidence_id = self._target_member()
-        self._seed_s2_verified(x, evidence_id)
+        self._seed_s2_verified()
         s1_raw, s1_manifest, s1_set = _bundle([x])
         _insert_object(self.conn, self.store, s1_raw,
                        manifest_sha=s1_manifest, set_digest=s1_set)
         self.conn.commit()
         claimed, mutate = self._drift_operation(
             "op-drift-a", x, evidence_id, s1_raw, s1_manifest, s1_set,
-            _member(predicate=VULN, statement_sha="2" * 64))
+            _member(predicate=CDX, statement_sha="2" * 64))
         code = _run(
             _worker(self.tmp.name, self.db_path), claimed, on_call=mutate)
         self.assertEqual(code, 1)
@@ -983,13 +987,13 @@ class Phase2ManifestTests(unittest.TestCase):
 
     def test_p2_setdigest_drift_b_pending_s2(self) -> None:
         x, evidence_id = self._target_member()
-        y = _member(predicate=VULN, statement_sha="2" * 64)
-        s2_raw, s2_manifest, s2_set = _bundle([x, y])
+        y = _member(predicate=CDX, statement_sha="2" * 64)
+        s2_raw, s2_manifest, s2_set = _bundle([y])
         _insert_object(self.conn, self.store, s2_raw,
                        manifest_sha=s2_manifest, set_digest=s2_set)
         metadata = _metadata(_request(s2_raw, s2_manifest, s2_set))
         _insert_operation(
-            self.conn, "op-s2-pending", evidence_id, x.statement_sha256,
+            self.conn, "op-s2-pending", "ev-y", y.statement_sha256,
             metadata, BASIS_JSON, status="queued", lease_token=None,
             created_at="2026-01-01T00:00:00+00:00", snapshot=s2_set)
         s1_raw, s1_manifest, s1_set = _bundle([x])
@@ -1008,8 +1012,8 @@ class Phase2ManifestTests(unittest.TestCase):
 
     def test_p2_setdigest_drift_c_no_s2_candidate(self) -> None:
         x, evidence_id = self._target_member()
-        y = _member(predicate=VULN, statement_sha="2" * 64)
-        s2_raw, s2_manifest, s2_set = _bundle([x, y])
+        y = _member(predicate=CDX, statement_sha="2" * 64)
+        s2_raw, s2_manifest, s2_set = _bundle([y])
         _insert_object(self.conn, self.store, s2_raw,
                        manifest_sha=s2_manifest, set_digest=s2_set)
         s1_raw, s1_manifest, s1_set = _bundle([x])
@@ -1028,7 +1032,7 @@ class Phase2ManifestTests(unittest.TestCase):
         statuses = {
             row["evidenceId"]: row["status"]
             for row in gap["members"]["items"]}
-        self.assertEqual(statuses["ev-x"], "unknown")
+        self.assertEqual(statuses["ev-y"], "not_covered")
 
     def test_p2_manifest_rejected(self) -> None:
         member, evidence_id = self._target_member()
@@ -1074,7 +1078,8 @@ class Phase2ManifestTests(unittest.TestCase):
                          "verified")
         self.assertEqual(_record_count(self.conn, kind=pev.MANIFEST_KIND), 0)
         gap = _gap(self.conn, self.store)
-        self._assert_manifest_slot(gap, m=1, c=0, e=0, slot="verified")
+        self._assert_manifest_slot(gap, m=0, c=0, e=0, slot="missing")
+        self.assertNotEqual(gap["manifests"]["vuln"]["status"], "verified")
 
     def test_p2_basis_fixed_unavailable(self) -> None:
         member, evidence_id = self._target_member()
@@ -1204,9 +1209,9 @@ class Phase2ManifestTests(unittest.TestCase):
                 switched_basis["trustAnchorDigest"]))
         self._assert_manifest_slot(
             gap, m=0, c=0, e=0, slot="not_covered", target="unknown")
-        self.assertIsNone(gap["manifest"]["currentAttemptId"])
-        self.assertIsNone(gap["manifest"]["currentAttemptStatus"])
-        self.assertEqual(gap["manifest"]["denominator"], 1)
+        self.assertIsNone(gap["manifests"]["sbom"]["currentAttemptId"])
+        self.assertIsNone(gap["manifests"]["sbom"]["currentAttemptStatus"])
+        self.assertEqual(gap["manifests"]["sbom"]["denominator"], 1)
         self.assertEqual(
             gap["evidence"]["manifestMemberVerifiedCount"], 0)
 
@@ -1249,31 +1254,32 @@ class Phase2ManifestTests(unittest.TestCase):
         x, x_id = self._target_member()
         y, y_id = self._target_member(
             evidence_id="ev-y", predicate=VULN, statement_sha="2" * 64)
-        raw, manifest_sha, set_digest = _bundle([x, y])
-        _insert_object(self.conn, self.store, raw,
-                       manifest_sha=manifest_sha, set_digest=set_digest)
         self.conn.commit()
         worker = _worker(self.tmp.name, self.db_path)
         for operation_id, member, evidence_id, created_at in (
                 ("op-x-verified", x, x_id, "2026-01-01T00:00:01+00:00"),
                 ("op-y-verified", y, y_id, "2026-01-01T00:00:02+00:00")):
+            raw, manifest_sha, set_digest = _bundle([member])
+            _insert_object(self.conn, self.store, raw,
+                           manifest_sha=manifest_sha, set_digest=set_digest)
             claimed = self._operation_for(
                 operation_id, member, evidence_id, raw, manifest_sha,
                 set_digest, created_at=created_at)
             self.assertEqual(_run(worker, claimed), 0)
         baseline = _gap(self.conn, self.store)
-        self.assertEqual(baseline["evidence"]["manifestVerifiedCount"], 1)
+        self.assertEqual(baseline["evidence"]["manifestVerifiedCount"], 2)
         self.assertEqual(
             baseline["evidence"]["manifestMemberVerifiedCount"], 2)
         self.assertEqual(baseline["evidence"]["verifiedEvidenceCount"], 2)
+        raw, manifest_sha, set_digest = _bundle([x])
         claimed = self._operation_for(
             "op-x-later", x, x_id, raw, manifest_sha, set_digest,
             created_at="2026-01-01T00:00:03+00:00")
         self.assertEqual(_run(worker, claimed, status="execution_error"), 1)
         self.assertEqual(_record_count(self.conn, kind=pev.MANIFEST_KIND), 2)
         gap = _gap(self.conn, self.store)
-        self.assertEqual(gap["manifest"]["status"], "execution_error")
-        self.assertEqual(gap["evidence"]["manifestVerifiedCount"], 0)
+        self.assertEqual(gap["manifests"]["sbom"]["status"], "execution_error")
+        self.assertEqual(gap["evidence"]["manifestVerifiedCount"], 1)
         self.assertEqual(
             gap["evidence"]["manifestMemberVerifiedCount"], 1)
         self.assertEqual(gap["evidence"]["verifiedEvidenceCount"], 1)
@@ -1287,28 +1293,29 @@ class Phase2ManifestTests(unittest.TestCase):
         x, x_id = self._target_member()
         y, y_id = self._target_member(
             evidence_id="ev-y", predicate=VULN, statement_sha="2" * 64)
-        raw, manifest_sha, set_digest = _bundle([x, y])
-        _insert_object(self.conn, self.store, raw,
-                       manifest_sha=manifest_sha, set_digest=set_digest)
         self._seed_external_verified(x_id, x.statement_sha256)
         self.conn.commit()
         worker = _worker(self.tmp.name, self.db_path)
         for operation_id, member, evidence_id, created_at in (
                 ("op-x-verified", x, x_id, "2026-01-01T00:00:01+00:00"),
                 ("op-y-verified", y, y_id, "2026-01-01T00:00:02+00:00")):
+            raw, manifest_sha, set_digest = _bundle([member])
+            _insert_object(self.conn, self.store, raw,
+                           manifest_sha=manifest_sha, set_digest=set_digest)
             claimed = self._operation_for(
                 operation_id, member, evidence_id, raw, manifest_sha,
                 set_digest, created_at=created_at)
             self.assertEqual(_run(worker, claimed), 0)
         baseline = _gap(self.conn, self.store)
         self.assertEqual(baseline["evidence"]["verifiedEvidenceCount"], 2)
+        raw, manifest_sha, set_digest = _bundle([x])
         claimed = self._operation_for(
             "op-x-later", x, x_id, raw, manifest_sha, set_digest,
             created_at="2026-01-01T00:00:03+00:00")
         self.assertEqual(_run(worker, claimed, status="execution_error"), 1)
         gap = _gap(self.conn, self.store)
-        self.assertEqual(gap["manifest"]["status"], "execution_error")
-        self.assertEqual(gap["evidence"]["manifestVerifiedCount"], 0)
+        self.assertEqual(gap["manifests"]["sbom"]["status"], "execution_error")
+        self.assertEqual(gap["evidence"]["manifestVerifiedCount"], 1)
         self.assertEqual(gap["evidence"]["manifestMemberVerifiedCount"], 1)
         self.assertEqual(gap["evidence"]["verifiedEvidenceCount"], 2)
         external = {
@@ -1320,22 +1327,22 @@ class Phase2ManifestTests(unittest.TestCase):
         x, x_id = self._target_member()
         y, y_id = self._target_member(
             evidence_id="ev-y", predicate=VULN, statement_sha="2" * 64)
-        raw, manifest_sha, set_digest = _bundle([x, y])
-        _insert_object(self.conn, self.store, raw,
-                       manifest_sha=manifest_sha, set_digest=set_digest)
         self.conn.commit()
         worker = _worker(self.tmp.name, self.db_path)
         for operation_id, member, evidence_id, created_at in (
                 ("op-x", x, x_id, "2026-01-01T00:00:01+00:00"),
                 ("op-y", y, y_id, "2026-01-01T00:00:02+00:00")):
+            raw, manifest_sha, set_digest = _bundle([member])
+            _insert_object(self.conn, self.store, raw,
+                           manifest_sha=manifest_sha, set_digest=set_digest)
             claimed = self._operation_for(
                 operation_id, member, evidence_id, raw, manifest_sha,
                 set_digest, created_at=created_at)
             self.assertEqual(_run(worker, claimed), 0)
         self.assertEqual(_record_count(self.conn, kind=pev.MANIFEST_KIND), 2)
         gap = _gap(self.conn, self.store)
-        self.assertEqual(gap["manifest"]["status"], "verified")
-        self.assertEqual(gap["evidence"]["manifestVerifiedCount"], 1)
+        self.assertEqual(gap["manifests"]["sbom"]["status"], "verified")
+        self.assertEqual(gap["evidence"]["manifestVerifiedCount"], 2)
         self.assertEqual(
             gap["evidence"]["manifestMemberVerifiedCount"], 2)
         self.assertEqual(gap["evidence"]["verifiedEvidenceCount"], 2)
@@ -1584,8 +1591,8 @@ class Phase2ManifestApiTests(_ApiHarness):
         status, parsed = self._get("/api/v1/artifacts/art")
         self.assertEqual(status, 200, parsed)
         gap = parsed["perEvidenceGap"]
-        self.assertEqual(gap["manifest"]["status"], "missing")
-        self.assertEqual(gap["manifest"]["denominator"], 0)
+        self.assertEqual(gap["manifests"]["sbom"]["status"], "missing")
+        self.assertEqual(gap["manifests"]["sbom"]["denominator"], 0)
 
         current = _snapshot(self.conn)
         metadata = _metadata(_request(raw, manifest_sha, current["setDigest"]))
@@ -1597,8 +1604,8 @@ class Phase2ManifestApiTests(_ApiHarness):
         status, parsed = self._get("/api/v1/artifacts/art")
         self.assertEqual(status, 200, parsed)
         gap = parsed["perEvidenceGap"]
-        self.assertEqual(gap["manifest"]["status"], "unknown")
-        self.assertEqual(gap["manifest"]["denominator"], 1)
+        self.assertEqual(gap["manifests"]["sbom"]["status"], "unknown")
+        self.assertEqual(gap["manifests"]["sbom"]["denominator"], 1)
 
 
 class Phase2EnqueueFreezeTests(_ApiHarness):
@@ -1665,7 +1672,7 @@ class Phase2EnqueueFreezeTests(_ApiHarness):
         })
         self.assertEqual(status, 201, parsed)
 
-        _seed_evidence(self.conn, "ev-y", predicate=VULN,
+        _seed_evidence(self.conn, "ev-y", predicate=CDX,
                        statement_sha="2" * 64)
         self.conn.commit()
         from crl.operations.queue import claim_next
@@ -1684,14 +1691,14 @@ class Phase2EnqueueFreezeTests(_ApiHarness):
         self.assertEqual(op["error_code"], "manifest_set_digest_not_current")
         result = json.loads(op["result_json"])
         self.assertEqual(result["manifestStatus"], "execution_error")
-        self.assertIs(result["targetInSet"], True)
+        self.assertIs(result["targetInSet"], False)
         self.assertEqual(
             result["signatureObjectSha256"], hashlib.sha256(raw).hexdigest())
         self.assertEqual(result["setDigest"], snapshot["setDigest"])
         self.assertEqual(_record_count(self.conn, kind=pev.MANIFEST_KIND), 0)
         gap = _gap(self.conn, self.store)
-        self.assertEqual(gap["manifest"]["status"], "missing")
-        self.assertEqual(gap["manifest"]["denominator"], 0)
+        self.assertEqual(gap["manifests"]["sbom"]["status"], "missing")
+        self.assertEqual(gap["manifests"]["sbom"]["denominator"], 0)
         self.assertEqual(gap["members"]["items"][0]["status"], "unknown")
         self.assertEqual(self.conn.execute(
             "SELECT COUNT(*) FROM signed_manifest_objects").fetchone()[0], 1)
@@ -1873,7 +1880,7 @@ class Phase2ReceiptBindingTests(unittest.TestCase):
                          pev.derive_statement_sha256(raw))
         self.assertEqual(_record_count(self.conn, kind=pev.MANIFEST_KIND), 1)
         gap = _gap(self.conn, self.store)
-        self.assertEqual(gap["manifest"]["status"], "verified")
+        self.assertEqual(gap["manifests"]["sbom"]["status"], "verified")
         self.assertEqual(gap["evidence"]["manifestVerifiedCount"], 1)
 
     def test_worker_rejects_single_field_mutated_receipt(self) -> None:
@@ -1904,7 +1911,7 @@ class Phase2ReceiptBindingTests(unittest.TestCase):
                          "execution_error")
         self.assertEqual(_record_count(self.conn, kind=pev.MANIFEST_KIND), 0)
         gap = _gap(self.conn, self.store)
-        self.assertEqual(gap["manifest"]["status"], "execution_error")
+        self.assertEqual(gap["manifests"]["sbom"]["status"], "execution_error")
         self.assertEqual(gap["evidence"]["verifiedEvidenceCount"], 0)
 
 

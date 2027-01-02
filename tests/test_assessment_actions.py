@@ -80,7 +80,7 @@ def _detail(
                 "sbom": {"status": "verified"},
                 "vuln": {"status": "verified"},
             },
-            "manifest": {"status": att, "reason": None},
+            "manifests": {k: {"status": att, "reason": None} for k in ("sbom", "vuln", "application")},
             "upstream": {"status": up, "reason": reason},
         },
         "actions": {},

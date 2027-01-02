@@ -252,6 +252,11 @@ def _create_operation(self, body: bool) -> None:  # type: ignore[no-untyped-def]
                 400, "idempotency_key_required",
                 "an explicit Idempotency-Key is required")
 
+    group = "base"
+    if operation_type == "attest-crl-observation":
+        group = body_obj.get("observationGroup")
+        if group not in ("sbom", "vuln"):
+            raise _HttpError(400, "bad_request", "observationGroup must be sbom or vuln")
     target_kind = target.get("kind")
     if not isinstance(target_kind, str) or not target_kind.strip():
         raise _HttpError(400, "bad_request", "target.kind is required")
@@ -271,6 +276,8 @@ def _create_operation(self, body: bool) -> None:  # type: ignore[no-untyped-def]
         if operation_type == "verify-upstream":
             allowed_top = allowed_top | frozenset(
                 {"upstreamId", "repositoryPath"})
+        if operation_type == "attest-crl-observation":
+            allowed_top = allowed_top | {"observationGroup"}
         if operation_type == "verify-evidence":
             allowed_top = allowed_top | frozenset({"request"})
         for key in body_obj:
@@ -400,8 +407,16 @@ def _create_operation(self, body: bool) -> None:  # type: ignore[no-untyped-def]
         conn.execute("BEGIN IMMEDIATE")
         try:
             from .per_evidence_verification import expected_basis_from_config
+            snapshot = None
+            if operation_type == "attest-crl-observation":
+                from .api_queries import _derive_attestation_snapshot
+                snapshot = _derive_attestation_snapshot(self.config, conn, target, group)
+                if snapshot is None:
+                    raise ValueError("manifest_snapshot_required")
             result = create_operation(
                 conn,
+                observation_group=group,
+                batch_snapshot=snapshot.to_json() if snapshot else None,
                 operation_type=operation_type,
                 target=target,
                 requested_by="api",
@@ -416,7 +431,7 @@ def _create_operation(self, body: bool) -> None:  # type: ignore[no-untyped-def]
                 verification_request=verification_request,
                 expected_basis=(
                     expected_basis_from_config(self.config)
-                    if operation_type == "verify-evidence"
+                    if operation_type in ("verify-evidence", "attest-crl-observation")
                     else None
                 ),
             )

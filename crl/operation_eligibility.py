@@ -219,14 +219,13 @@ def _select_observations(
 def _observations_complete(
     selected: dict[str, dict[str, Any]],
 ) -> tuple[bool, list[dict[str, Any]]]:
-    """True only when BOTH Phase D observation objects are complete.
+    """True only when all selected observation objects are complete.
 
     Merely seeing two database rows is not enough — the subject
     Repository/digest and the content SHA-256 must match.
     """
     failures: list[dict[str, Any]] = []
-    for predicate_type in BASE_OBSERVATION_PREDICATES:
-        entry = selected[predicate_type]
+    for predicate_type, entry in selected.items():
         if entry["item"] is None:
             failures.append({
                 "predicateType": predicate_type,
@@ -272,6 +271,7 @@ def _attestation_gap(
     *,
     basis: Any = None,
     object_store: Any = None,
+    group: str,
 ) -> dict[str, Any]:
     """Gap status for the CRL Observation manifest signature.
 
@@ -294,14 +294,14 @@ def _attestation_gap(
 
     observation_items = [
         selected[predicate_type]["item"]
-        for predicate_type in BASE_OBSERVATION_PREDICATES
+        for predicate_type in selected
     ]
     current_set_sha256 = compute_crl_observation_evidence_set_sha256(
         artifact["id"], artifact["repository_uri"], artifact["digest_hex"],
         observation_items,
     )
     projection = crl_observation_attestation_projection(
-        conn, artifact["id"], basis=basis, object_store=object_store)
+        conn, artifact["id"], basis=basis, object_store=object_store, observation_group=group)
     status_map = {
         "available": GAP_AVAILABLE,
         "missing": GAP_MISSING,
@@ -655,7 +655,7 @@ def _attest_crl_observation(
     conn: sqlite3.Connection,
     config: Any,
     scope: dict[str, Any],
-    gaps: dict[str, Any],
+    signature: dict[str, Any],
     artifact_id: str,
 ) -> dict[str, Any]:
     active = _active_operation(conn, artifact_id, "attest-crl-observation")
@@ -668,10 +668,10 @@ def _attest_crl_observation(
         gate_fail = RC_SIGNING_DISABLED
     else:
         gate_fail = _scope_gate_fail(scope)
-    if gate_fail is None and not gaps["crlObservationAttestation"].get(
+    if gate_fail is None and not signature.get(
             "observationsComplete", False):
         gate_fail = RC_INCOMPLETE_CRL_OBSERVATION_EVIDENCE
-    gap_status = gaps["crlObservationAttestation"]["status"]
+    gap_status = signature["status"]
     recommended = gap_status in (GAP_MISSING, GAP_INVALID, GAP_REJECTED,
                                  GAP_EXECUTION_ERROR, GAP_STALE)
     eligible, is_recommended, reason = _eligibility(
@@ -820,10 +820,6 @@ def compute_artifact_eligibility(
             observation_selected, CYCLONEDX_PREDICATE),
         "crlVulnerabilityObservation": _crl_observation_gap(
             observation_selected, VULNERABILITY_PREDICATE),
-        "crlObservationAttestation": _attestation_gap(
-            conn, artifact, observation_selected,
-            basis=expected_basis_from_config(config),
-            object_store=store),
         "artifactVerification": _verification_gap(conn, artifact["id"]),
         "upstreamOriginVerification": _upstream_origin_gap(
             conn, config, artifact),
@@ -831,10 +827,21 @@ def compute_artifact_eligibility(
             conn, config, artifact),
     }
 
+    basis = expected_basis_from_config(config)
+    signatures = {
+        name: _attestation_gap(conn, artifact, {predicate: observation_selected[predicate]},
+                               basis=basis, object_store=store, group=name)
+        for name, predicate in (("sbom", CYCLONEDX_PREDICATE),
+                                ("vuln", VULNERABILITY_PREDICATE))
+    }
+    gaps["crlObservationAttestations"] = signatures
+    signature = min(signatures.values(), key=lambda item: (
+        not item["observationsComplete"], item["status"] == GAP_AVAILABLE))
+
     operations = [
         _generate_artifact_sbom(conn, config, scope, gaps, artifact["id"]),
         _scan_artifact_vulnerabilities(conn, config, scope, gaps, artifact["id"]),
-        _attest_crl_observation(conn, config, scope, gaps, artifact["id"]),
+        _attest_crl_observation(conn, config, scope, signature, artifact["id"]),
         _verify_artifact(conn, config, scope, gaps, artifact["id"]),
         _verify_upstream(
             conn, config, scope, gaps, artifact["id"],

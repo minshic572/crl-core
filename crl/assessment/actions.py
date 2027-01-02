@@ -64,7 +64,11 @@ def _detail_view(
         if not isinstance(predicate, str) or not isinstance(status, str):
             raise _invalid()
         statuses[predicate] = status
-    attestation = gaps.get("manifest", gaps.get("attestation"))
+    signatures = gaps["manifests"]
+    available = [name for name in ("sbom", "vuln") if statuses.get(name) == "available"]
+    complete = bool(available)
+    attestation = next((signatures[k] for k in available
+                        if signatures[k]["status"] in _ATTEST_FILLABLE), {"status": "verified"})
     upstream = gaps.get("upstream")
     if not isinstance(attestation, dict) or not isinstance(upstream, dict):
         raise _invalid()

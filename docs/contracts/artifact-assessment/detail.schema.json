@@ -185,9 +185,11 @@
       "type": ["string", "null"],
       "enum": [null, "object_missing", "object_unreadable", "object_mismatch", "projection_invalid", "binding_or_projection_unavailable", "basis_unavailable", "ownership_indeterminate", "manifest_missing"]
     },
+    "manifests": {"type": "object", "additionalProperties": false, "required": ["sbom", "vuln", "application"], "properties": {"sbom": {"$ref": "#/$defs/manifest"}, "vuln": {"$ref": "#/$defs/manifest"}, "application": {"$ref": "#/$defs/manifest"}}},
     "manifest": {
       "type": "object",
       "properties": {
+        "inFlight": {"type": "object", "properties": {"id": {"$ref": "#/$defs/attemptId"}, "status": {"enum": ["queued", "running"]}}, "required": ["id", "status"], "additionalProperties": false},
         "status": {"$ref": "#/$defs/manifestStatus"},
         "currentness": {"$ref": "#/$defs/manifestCurrentness"},
         "reason": {"$ref": "#/$defs/manifestReason"},
@@ -316,9 +318,9 @@
         },
         "upstream": {"$ref": "#/$defs/upstreamGap"},
         "vendor": {"$ref": "#/$defs/vendorGap"},
-        "manifest": {"$ref": "#/$defs/manifestGap"}
+        "manifests": {"type": "object", "additionalProperties": false, "required": ["sbom", "vuln", "application"], "properties": {"sbom": {"$ref": "#/$defs/manifestGap"}, "vuln": {"$ref": "#/$defs/manifestGap"}, "application": {"$ref": "#/$defs/manifestGap"}}}
       },
-      "required": ["evidence", "upstream", "vendor", "manifest"],
+      "required": ["evidence", "upstream", "vendor", "manifests"],
       "additionalProperties": false
     },
     "originStatus": {
@@ -423,7 +425,7 @@
     "evaluatedAt": {"$ref": "#/$defs/timestamp"},
     "scope": {"$ref": "#/$defs/scope"},
     "evidence": {"$ref": "#/$defs/evidence"},
-    "manifest": {"$ref": "#/$defs/manifest"},
+    "manifests": {"$ref": "#/$defs/manifests"},
     "members": {"$ref": "#/$defs/members"},
     "observations": {"$ref": "#/$defs/observations"},
     "gaps": {"$ref": "#/$defs/gaps"},
@@ -431,6 +433,6 @@
     "legacy": {"$ref": "#/$defs/legacy"},
     "actions": {"$ref": "#/$defs/actions"}
   },
-  "required": ["artifactId", "repositoryUri", "digest", "evaluatedAt", "scope", "evidence", "manifest", "members", "observations", "gaps", "origins", "legacy", "actions"],
+  "required": ["artifactId", "repositoryUri", "digest", "evaluatedAt", "scope", "evidence", "manifests", "members", "observations", "gaps", "origins", "legacy", "actions"],
   "additionalProperties": false
 }

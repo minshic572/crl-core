@@ -140,7 +140,7 @@ class EvidenceLevelTests(unittest.TestCase):
         sbom = core._member(sbom_sha, CDX)
         vuln = core._member(vuln_sha, VULN)
         members = [sbom, vuln]
-        raw, manifest_sha, set_digest = core._bundle(members)
+        raw, manifest_sha, set_digest = core._bundle([sbom])
         meta_sbom = core._metadata(raw, manifest_sha, set_digest, "req-1")
         op_sbom = "att-sbom-0001"
         core._insert_verify_operation(
@@ -160,7 +160,7 @@ class EvidenceLevelTests(unittest.TestCase):
             created_at="2026-12-20T11:00:00+00:00",
         )
         if verify_all:
-            raw_vuln = raw + b"\n"
+            raw_vuln, manifest_sha, set_digest = core._bundle([vuln])
             meta_vuln = core._metadata(
                 raw_vuln, manifest_sha, set_digest, "req-2")
             op_vuln = "att-vuln-0001"
@@ -250,7 +250,7 @@ class EvidenceLevelTests(unittest.TestCase):
 
     def test_application_updates_leave_verified_base_at_l3(self) -> None:
         from crl.assessment.facts import load_facts
-        from crl.assessment.state import evaluate
+        from crl.assessment.state import evaluate, evaluate_artifact
         from crl.evidence_types import APPLICATION_OBSERVATION_PREDICATES
 
         self._seed_current_chain()
@@ -264,7 +264,7 @@ class EvidenceLevelTests(unittest.TestCase):
         initial = snapshot()
         with self.assertRaisesRegex(ValueError, "invalid_observation_group"):
             evaluate(initial, observation_group="typo")
-        base = evaluate(initial)
+        base = evaluate_artifact(initial)
         self.assertEqual(self._level(), "L3")
         self.assertEqual(evaluate(initial, observation_group="application")["members"], [])
         predicate, = APPLICATION_OBSERVATION_PREDICATES
@@ -276,7 +276,10 @@ class EvidenceLevelTests(unittest.TestCase):
             app = evaluate(current, observation_group="application")
             self.assertEqual([m["evidenceId"] for m in app["members"]], [eid])
             self.assertEqual(app["manifest"]["status"], "missing")
-            self.assertEqual(evaluate(current), base)
+            after = evaluate_artifact(current)
+            for projection in (after, base):
+                projection["manifests"].pop("application", None)
+            self.assertEqual(after, base)
             self.assertEqual(self._level(), "L3")
 
     def test_l0_l1_l2_remain_unchanged_and_current_chain_reaches_l3(self) -> None:

@@ -18,7 +18,10 @@ from typing import Any, Iterable, Mapping, Sequence
 from urllib.parse import urlsplit
 
 from .database import _utcnow
-from .evidence_types import CYCLONEDX_PREDICATE, VULN_PREDICATE, observation_group_for_target
+from .evidence_types import (
+    CYCLONEDX_PREDICATE, VULN_PREDICATE, observation_group_for_target,
+    observation_predicates,
+)
 from .shared import stable_id
 
 MAX_REQUEST_BYTES = 24 * 1024 * 1024
@@ -1643,8 +1646,6 @@ def complete_basis(
 
 
 def signing_snapshot(request_json: str) -> tuple[str, BatchSnapshot | None]:
-    from .operations.crl_observation_manifest import observation_predicates
-
     request = json.loads(request_json)
     if not isinstance(request, dict):
         raise ValueError("invalid_signing_request")
@@ -1666,9 +1667,7 @@ def crl_observation_members(
     ).fetchone()
     if artifact is None:
         return []
-    from .operations.crl_observation_manifest import (
-        observation_predicates, select_crl_observation_member_rows,
-    )
+    from .operations.crl_observation_manifest import select_crl_observation_member_rows
     rows = select_crl_observation_member_rows(
         conn,
         artifact_id=artifact_id,
@@ -1719,7 +1718,7 @@ def validate_batch_snapshot_current(
     members = crl_observation_members(
         conn, artifact_id, observation_group=observation_group)
     current_set_digest = compute_set_digest_v1(members)
-    if snapshot.set_digest != current_set_digest:
+    if (observation_group != "base" and not members) or snapshot.set_digest != current_set_digest:
         raise PerEvidenceRequestError(
             "manifest_snapshot_set_digest_mismatch",
             "manifest snapshot setDigest does not match the current members")
@@ -1738,7 +1737,7 @@ def derive_batch_snapshot(
     members = crl_observation_members(
         conn, artifact_id, observation_group=observation_group)
     values = complete_basis(basis)
-    if values is None:
+    if values is None or (observation_group != "base" and not members):
         return None
     policy, signer, public_key, anchor = values
     return BatchSnapshot(
@@ -2507,22 +2506,10 @@ def crl_observation_attestation_projection(
     return result
 
 
-def _project_per_evidence_gap(
-    conn: sqlite3.Connection,
-    artifact_id: str,
-    *,
-    basis: Sequence[str | None] | None = None,
-    object_store: Any = None,
-    limit: int = 200,
-    offset: int = 0,
-    include_verification_summary: bool = False,
-    observation_group: str = "base",
-) -> tuple[dict[str, Any], dict[str, Any] | None]:
-    """Project the per-evidence verification slots and manifest slot.
-
-    The denominator is fixed by the current evidence candidates and the
-    current manifest object; pagination only slices the returned member rows.
-    """
+def _group_gap(
+    conn: sqlite3.Connection, artifact_id: str, artifact: Any,
+    basis: Sequence[str | None] | None, object_store: Any, observation_group: str,
+) -> tuple[dict[str, Any], list[dict[str, Any]]]:
     current_basis = complete_basis(basis)
     members = crl_observation_members(
         conn, artifact_id, observation_group=observation_group)
@@ -2530,14 +2517,6 @@ def _project_per_evidence_gap(
     member_keys = {
         (member.predicate_type, member.producer_id, member.statement_sha256)
         for member in members}
-    artifact = conn.execute(
-        "SELECT repository_uri, digest_hex FROM artifacts WHERE id = ?",
-        (artifact_id,),
-    ).fetchone()
-    artifact_subject = (
-        f"{artifact['repository_uri']}@sha256:{artifact['digest_hex']}"
-        if artifact is not None else None)
-
     single_attempts = load_manifest_attempts(
         conn, artifact_id, observation_group=observation_group)
     single_target_ids = {attempt.evidence_id for attempt in single_attempts}
@@ -2740,6 +2719,56 @@ def _project_per_evidence_gap(
             "errorCode": record["error_code"] if record else None,
         })
 
+    if precise_driven:
+        manifest_denominator = manifest_denominator_override or 0
+    elif single_driven:
+        manifest_denominator = 1
+    else:
+        manifest_denominator = int(any_object)
+    return {
+        "status": manifest_status,
+        "setDigest": set_digest,
+        "setDigestVersion": SET_DIGEST_VERSION_V1 if set_digest else None,
+        "signatureObjectSha256": current_object_sha,
+        "currentAttemptId": current_attempt_id,
+        "currentAttemptStatus": current_attempt_status,
+        "memberCount": len(member_rows),
+        "memberVerifiedCount": verified_member_count,
+        "denominator": manifest_denominator,
+    }, member_rows
+
+
+def _project_per_evidence_gap(
+    conn: sqlite3.Connection,
+    artifact_id: str,
+    *,
+    basis: Sequence[str | None] | None = None,
+    object_store: Any = None,
+    limit: int = 200,
+    offset: int = 0,
+    include_verification_summary: bool = False,
+    observation_group: str | None = None,
+) -> tuple[dict[str, Any], dict[str, Any] | None]:
+    """Project the per-evidence verification slots and manifest slot.
+
+    The denominator is fixed by the current evidence candidates and the
+    current manifest object; pagination only slices the returned member rows.
+    """
+    artifact = conn.execute(
+        "SELECT repository_uri, digest_hex FROM artifacts WHERE id = ?",
+        (artifact_id,),
+    ).fetchone()
+    artifact_subject = (
+        f"{artifact['repository_uri']}@sha256:{artifact['digest_hex']}"
+        if artifact is not None else None)
+
+    names = (observation_group,) if observation_group is not None else ("sbom", "vuln", "application")
+    manifests = {}
+    member_rows = []
+    for name in names:
+        manifest, rows = _group_gap(conn, artifact_id, artifact, basis, object_store, name)
+        manifests[name] = manifest
+        member_rows.extend(rows)
     external = compute_external_currentness(
         conn, artifact_id, basis=basis, object_store=object_store)
     evidence_slots = external["items"]
@@ -2747,7 +2776,7 @@ def _project_per_evidence_gap(
         tuple(slot["identity"]) for slot in evidence_slots
         if slot["status"] == STATUS_VERIFIED}
     latest_verified = external["latestVerifiedObservedAt"]
-    if single_driven:
+    if member_rows:
         for row in member_rows:
             if row["status"] != MANIFEST_VERIFIED or artifact_subject is None:
                 continue
@@ -2772,57 +2801,38 @@ def _project_per_evidence_gap(
     origins = aggregate_origins(origin_candidates)
     origin_aggregate = origin_aggregate_status(
         [candidate.status for candidate in origin_candidates])
-    if precise_driven:
-        manifest_denominator = manifest_denominator_override or 0
-    elif single_driven:
-        manifest_denominator = 1
-    else:
-        manifest_denominator = int(any_object)
-    projection = project_verification_projection(
-        manifest_status=manifest_status,
-        manifest_denominator=manifest_denominator,
-        external_items=evidence_slots,
-        member_rows=member_rows,
-        limit=limit,
-        offset=offset,
-        include_verification_summary=include_verification_summary,
-    )
     result = {
         "origins": origins,
         "originAggregate": origin_aggregate,
-        "manifest": {
-            "status": manifest_status,
-            "setDigest": set_digest,
-            "setDigestVersion": SET_DIGEST_VERSION_V1 if set_digest else None,
-            "signatureObjectSha256": current_object_sha,
-            "currentAttemptId": current_attempt_id,
-            "currentAttemptStatus": current_attempt_status,
-            "memberCount": projection["manifest"]["memberCount"],
-            "memberVerifiedCount": verified_member_count,
-            "denominator": projection["manifest"]["denominator"],
+        **({"manifest": manifest} if observation_group else {"manifests": manifests}),
+        "members": {
+            "items": member_rows[offset:offset + limit], "limit": limit, "offset": offset,
+            "total": len(member_rows), "denominator": len(member_rows),
         },
-        "members": projection["members"],
         "evidence": {
-            "items": projection["evidence"]["items"],
+            "items": evidence_slots,
             "basisAvailable": external["basisAvailable"],
-            "candidateCount": projection["evidence"]["candidateCount"],
+            "candidateCount": len(evidence_slots),
             "verifiedEvidenceCount": len(verified_identities),
             "verifiedEvidenceSetDigest": identity_set_digest(
                 verified_identities),
             "verifiedEvidenceSetDigestVersion": (
                 external["verifiedEvidenceSetDigestVersion"]),
-            "manifestVerifiedCount": (
-                1 if manifest_status == MANIFEST_VERIFIED else 0),
-            "manifestMemberVerifiedCount": (
-                verified_member_count
-                if (single_attempts or precise_driven) else None),
-            "manifestMemberCount": (
-                projection["evidence"]["manifestMemberCount"]),
+            "manifestVerifiedCount": sum(
+                m["status"] == MANIFEST_VERIFIED for m in manifests.values()),
+            "manifestMemberVerifiedCount": sum(
+                m["memberVerifiedCount"] for m in manifests.values()),
+            "manifestMemberCount": len(member_rows),
         },
         "latestVerifiedObservedAt": latest_verified,
         "latestObservedAt": external["latestObservedAt"],
     }
-    summary = projection.get("verification")
+    summary = None
+    if include_verification_summary:
+        statuses = [normalize_verification_status(item["status"])
+                    for item in (*evidence_slots, *manifests.values(), *member_rows)]
+        summary = {"status": evidence_status_priority(statuses),
+                   "statusCounts": verification_status_counts(statuses)}
     return result, summary
 
 
@@ -2834,7 +2844,7 @@ def compute_per_evidence_gap(
     object_store: Any = None,
     limit: int = 200,
     offset: int = 0,
-    observation_group: str = "base",
+    observation_group: str | None = None,
 ) -> dict[str, Any]:
     result, _summary = _project_per_evidence_gap(
         conn, artifact_id, basis=basis, object_store=object_store,

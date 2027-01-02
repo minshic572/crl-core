@@ -471,10 +471,10 @@ class AssessmentCoreTests(unittest.TestCase):
         sbom = _member(sbom_sha, CDX)
         vuln = _member(sha := vuln_sha, VULN)
         members = [sbom, vuln]
-        raw, manifest_sha, set_digest = _bundle(members)
-        raw_vuln = raw + b"\n"
+        raw, manifest_sha, set_digest = _bundle([sbom])
+        raw_vuln, vuln_manifest, vuln_set = _bundle([vuln])
         meta_sbom = _metadata(raw, manifest_sha, set_digest, "req-1")
-        meta_vuln = _metadata(raw_vuln, manifest_sha, set_digest, "req-2")
+        meta_vuln = _metadata(raw_vuln, vuln_manifest, vuln_set, "req-2")
         op_sbom, op_vuln = "att-sbom-0001", "att-vuln-0001"
         _insert_verify_operation(
             self.conn, op_sbom, "evd-sbom-0001", sbom_sha, meta_sbom,
@@ -482,15 +482,15 @@ class AssessmentCoreTests(unittest.TestCase):
             finished_at="2026-12-20T11:00:00+00:00")
         _insert_verify_operation(
             self.conn, op_vuln, "evd-vuln-0001", vuln_sha, meta_vuln,
-            set_digest, created_at="2026-12-20T11:04:00+00:00",
+            vuln_set, created_at="2026-12-20T11:04:00+00:00",
             finished_at="2026-12-20T11:05:00+00:00")
         obj_sbom = _insert_signed_object(
             self.conn, self.store, raw, manifest_sha=manifest_sha,
             set_digest=set_digest, created_by_operation=op_sbom,
             created_at="2026-12-20T10:59:00+00:00")
         obj_vuln = _insert_signed_object(
-            self.conn, self.store, raw_vuln, manifest_sha=manifest_sha,
-            set_digest=set_digest, created_by_operation=op_vuln,
+            self.conn, self.store, raw_vuln, manifest_sha=vuln_manifest,
+            set_digest=vuln_set, created_by_operation=op_vuln,
             created_at="2026-12-20T11:04:00+00:00")
         _insert_record(
             self.conn, evidence_id="evd-sbom-0001", operation_id=op_sbom,
@@ -499,11 +499,12 @@ class AssessmentCoreTests(unittest.TestCase):
             created_at="2026-12-20T11:00:00+00:00")
         _insert_record(
             self.conn, evidence_id="evd-vuln-0001", operation_id=op_vuln,
-            member=vuln, object_sha=obj_vuln, manifest_sha=manifest_sha,
-            set_digest=set_digest, verified_at="2026-12-20T11:05:00+00:00",
+            member=vuln, object_sha=obj_vuln, manifest_sha=vuln_manifest,
+            set_digest=vuln_set, verified_at="2026-12-20T11:05:00+00:00",
             created_at="2026-12-20T11:05:00+00:00")
         self.conn.commit()
         return {
+            "vuln_set": vuln_set, "vuln_manifest": vuln_manifest,
             "members": members, "raw": raw, "raw_vuln": raw_vuln,
             "manifest_sha": manifest_sha, "set_digest": set_digest,
             "sbom_sha": sbom_sha, "vuln_sha": vuln_sha,
@@ -623,7 +624,7 @@ class AssessmentCoreTests(unittest.TestCase):
             self.assertEqual(item["observedAt"], expected[1])
             self.assertEqual(item["verifiedAt"], expected[2])
             self.assertEqual(item["attemptId"], expected[3])
-        self.assertEqual(result["manifest"], {
+        self.assertEqual(result["manifests"]["vuln"], {
             "status": "verified", "currentness": "current", "reason": None,
             "source": "single", "attemptId": "att-vuln-0001",
             "verifiedAt": "2026-12-20T11:05:00.000Z",
@@ -655,7 +656,7 @@ class AssessmentCoreTests(unittest.TestCase):
                 },
                 "nonVerifiedRefs": [], "nonVerifiedTruncated": False,
             })
-        self.assertEqual(gaps["manifest"], {"status": "verified", "reason": None})
+        self.assertEqual(gaps["manifests"]["vuln"], {"status": "verified", "reason": None})
         self.assertEqual(gaps["upstream"],
                          {"status": "not_applicable", "reason": "not_configured"})
         self.assertEqual(gaps["vendor"], {"status": "not_applicable"})
@@ -681,13 +682,13 @@ class AssessmentCoreTests(unittest.TestCase):
         self._full_current()
         result = self._assess(basis=None)
         self._assert_b1(result)
-        manifest = result["manifest"]
+        manifest = result["manifests"]["vuln"]
         self.assertEqual(manifest["status"], "unknown")
         self.assertEqual(manifest["currentness"], "unknown")
         self.assertEqual(manifest["reason"], "basis_unavailable")
         self.assertIsNone(manifest["verifiedAt"])
         self.assertEqual(manifest["attemptId"], "att-vuln-0001")
-        self.assertEqual(result["gaps"]["manifest"],
+        self.assertEqual(result["gaps"]["manifests"]["vuln"],
                          {"status": "unknown", "reason": "basis_unavailable"})
         self.assertEqual(result["evidence"]["verifiedCount"], 0)
         self.assertEqual(result["evidence"]["counts"]["unknown"], 2)
@@ -701,7 +702,7 @@ class AssessmentCoreTests(unittest.TestCase):
         new_op = "att-vuln-0002"
         _insert_verify_operation(
             self.conn, new_op, "evd-vuln-0001", info["vuln_sha"],
-            info["meta_vuln"], info["set_digest"],
+            info["meta_vuln"], info["vuln_set"],
             created_at="2026-12-20T12:00:00+00:00",
             finished_at="2026-12-20T12:00:01+00:00")
         self.conn.commit()
@@ -711,20 +712,20 @@ class AssessmentCoreTests(unittest.TestCase):
                     self.conn, evidence_id="evd-vuln-0001",
                     operation_id=new_op, member=info["members"][1],
                     object_sha=info["obj_vuln"],
-                    manifest_sha=info["manifest_sha"],
-                    set_digest=info["set_digest"], status="unknown",
+                    manifest_sha=info["vuln_manifest"],
+                    set_digest=info["vuln_set"], status="unknown",
                     verified_at=None, created_at="2026-12-20T12:00:02+00:00")
                 self.conn.commit()
             result = self._assess()
             self._assert_b1(result)
-            manifest = result["manifest"]
+            manifest = result["manifests"]["vuln"]
             self.assertEqual(manifest["status"], "unknown")
             self.assertEqual(manifest["currentness"], "unknown")
             self.assertEqual(manifest["reason"],
                              "binding_or_projection_unavailable")
             self.assertEqual(manifest["attemptId"], new_op)
             self.assertIsNone(manifest["verifiedAt"])
-            self.assertEqual(result["gaps"]["manifest"], {
+            self.assertEqual(result["gaps"]["manifests"]["vuln"], {
                 "status": "unknown",
                 "reason": "binding_or_projection_unavailable",
             })
@@ -748,12 +749,12 @@ class AssessmentCoreTests(unittest.TestCase):
         path.write_bytes(corrupted)
         result = self._assess()
         self._assert_b1(result)
-        self.assertEqual(result["manifest"], {
+        self.assertEqual(result["manifests"]["vuln"], {
             "status": "unknown", "currentness": "unknown",
             "reason": "object_mismatch", "source": "single",
             "attemptId": "att-vuln-0001", "verifiedAt": None,
         })
-        self.assertEqual(result["gaps"]["manifest"], {
+        self.assertEqual(result["gaps"]["manifests"]["vuln"], {
             "status": "invalid", "reason": "object_mismatch"})
         members = {i["predicate"]: i for i in result["members"]["items"]}
         self.assertEqual(members["sbom"]["status"], "verified")
@@ -780,8 +781,8 @@ class AssessmentCoreTests(unittest.TestCase):
                          {"predicate": "vuln", "status": "invalid",
                           "reason": "object_missing"})
         self.assertFalse(result["observations"]["complete"])
-        self.assertEqual(result["manifest"]["status"], "verified")
-        self.assertEqual(result["manifest"]["verifiedAt"],
+        self.assertEqual(result["manifests"]["vuln"]["status"], "verified")
+        self.assertEqual(result["manifests"]["vuln"]["verifiedAt"],
                          "2026-12-20T11:05:00.000Z")
         self.assertEqual(result["members"]["verifiedCount"], 2)
         self.assertEqual(result["evidence"]["verifiedCount"], 2)
@@ -806,7 +807,7 @@ class AssessmentCoreTests(unittest.TestCase):
         self.assertEqual(inactive["scope"], {"status": "inactive"})
         self.assertEqual(inactive["evidence"]["candidateCount"], 2)
         self.assertEqual(inactive["evidence"]["verifiedCount"], 2)
-        self.assertEqual(inactive["manifest"]["status"], "verified")
+        self.assertEqual(inactive["manifests"]["vuln"]["status"], "verified")
         self.assertEqual(inactive["members"]["verifiedCount"], 2)
         self.conn.execute(
             "DELETE FROM scope_repositories WHERE repository_uri=?",
@@ -817,7 +818,7 @@ class AssessmentCoreTests(unittest.TestCase):
         self.assertEqual(missing["scope"], {"status": "not_in_scope"})
         self.assertEqual(missing["evidence"]["candidateCount"], 2)
         self.assertEqual(missing["evidence"]["verifiedCount"], 2)
-        self.assertEqual(missing["manifest"]["verifiedAt"],
+        self.assertEqual(missing["manifests"]["vuln"]["verifiedAt"],
                          "2026-12-20T11:05:00.000Z")
         self.assertEqual(missing["members"]["verifiedCount"], 2)
 
@@ -855,8 +856,8 @@ class AssessmentCoreTests(unittest.TestCase):
             set(vuln_gap["nonVerifiedRefs"]),
             {f"evd-extra-{index:02d}" for index in range(20)})
         self.assertFalse(vuln_gap["nonVerifiedTruncated"])
-        self.assertEqual(expanded["manifest"]["status"], "verified")
-        self.assertEqual(expanded["manifest"]["verifiedAt"],
+        self.assertEqual(expanded["manifests"]["vuln"]["status"], "verified")
+        self.assertEqual(expanded["manifests"]["vuln"]["verifiedAt"],
                          "2026-12-20T11:05:00.000Z")
         self.assertEqual(expanded["members"]["verifiedCount"], 2)
         self.assertEqual(expanded["observations"], base["observations"])

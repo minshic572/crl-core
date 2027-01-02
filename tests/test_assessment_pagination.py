@@ -171,14 +171,14 @@ def make_raw(
             "latestObservedAt": _max_ts(items, "observedAt"),
             "latestVerifiedObservedAt": _max_ts(verified, "observedAt"),
         },
-        "manifest": {
+        "manifests": {group: {
             "status": "verified",
             "currentness": "current",
             "reason": None,
             "source": "single",
-            "attemptId": "att-manifest-0001",
+            "attemptId": f"att-{group}-0001",
             "verifiedAt": VER,
-        },
+        } for group in ("sbom", "vuln", "application")},
         "members": {
             "items": member_items,
             "memberCount": len(member_items),
@@ -195,7 +195,8 @@ def make_raw(
             "evidence": {"sbom": _gap(sbom), "vuln": _gap(vuln)},
             "upstream": {"status": "not_applicable", "reason": "not_configured"},
             "vendor": {"status": "not_applicable"},
-            "manifest": {"status": "verified", "reason": None},
+            "manifests": {group: {"status": "verified", "reason": None}
+                          for group in ("sbom", "vuln", "application")},
         },
         "origins": {
             "status": "verified" if origins else "missing",

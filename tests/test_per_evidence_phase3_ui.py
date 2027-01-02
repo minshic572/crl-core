@@ -45,7 +45,7 @@ async function exerciseProjection() {
   ok.artifactId = cid;
   ok.repositoryUri = "oci://registry.example.test/" + xss;
   ok.gaps.evidence.sbom.counts = counts;
-  Object.assign(ok.manifest, { status: xss, currentness: xss, source: xss, reason: xss });
+  Object.assign(ok.manifests.sbom, { status: xss, currentness: xss, source: xss, reason: xss });
   ok.actions.items[0].cause = xss;
   ok.evidence.items[0].predicate = xss;
   ok.members.items[0].predicate = xss;
@@ -64,7 +64,7 @@ async function exerciseProjection() {
   bad.evidence.verifiedCount = -1;
   bad.repositoryUri = "oci://invalid/" + marker;
   bad.actions.items[0].cause = marker;
-  bad.manifest.reason = marker;
+  bad.manifests.vuln.reason = marker;
   await respond(start(badId), bad);
   assert.ok(!html().includes(marker), "invalid counts must fail closed");
   assert.equal(pending.length, 0);

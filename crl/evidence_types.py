@@ -19,9 +19,23 @@ PREDICATE_LABELS = MappingProxyType({
 BASE_OBSERVATION_PREDICATES = (CYCLONEDX_PREDICATE, VULN_PREDICATE)
 APPLICATION_OBSERVATION_PREDICATES = frozenset({APPLICATION_ANALYSIS_PREDICATE})
 
+OBSERVATION_GROUPS = MappingProxyType({
+    "base": frozenset(BASE_OBSERVATION_PREDICATES),
+    "sbom": frozenset({CYCLONEDX_PREDICATE}),
+    "vuln": frozenset({VULN_PREDICATE}),
+    "application": APPLICATION_OBSERVATION_PREDICATES,
+})
+
+
+def observation_predicates(name: str) -> frozenset[str]:
+    if not isinstance(name, str) or name not in OBSERVATION_GROUPS:
+        raise ValueError("invalid_observation_group")
+    return OBSERVATION_GROUPS[name]
+
 
 def observation_group_for_target(predicate: str, producer: str, discovery: str) -> str:
-    if (predicate in APPLICATION_OBSERVATION_PREDICATES
-            and producer == "crl-observation" and discovery == "crl_observation"):
-        return "application"
+    if producer == "crl-observation" and discovery == "crl_observation":
+        for group in ("sbom", "vuln", "application"):
+            if predicate in OBSERVATION_GROUPS[group]:
+                return group
     return "base"

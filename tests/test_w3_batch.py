@@ -19,7 +19,8 @@ SUMMARY_PATHS = (
     "artifactId", "repositoryUri", "digest", "evaluatedAt", "scope.status",
     "evidence.verifiedCount", "evidence.candidateCount", "evidence.counts.verified", "evidence.counts.rejected", "evidence.counts.execution_error",
     "evidence.counts.unknown", "evidence.counts.not_covered", "evidence.counts.unverified", "evidence.latestObservedAt", "evidence.latestVerifiedObservedAt",
-    "manifest.status", "manifest.currentness", "manifest.reason", "manifest.source", "manifest.attemptId", "manifest.verifiedAt",
+    *(f"manifests.{group}.{field}" for group in ("sbom", "vuln", "application")
+      for field in ("status", "currentness", "reason", "source", "attemptId", "verifiedAt")),
     "members.memberCount", "members.verifiedCount",
     "legacy.fixedPolicyPresent", "legacy.batchPresent", "legacy.legacyHistoryOnly", "legacy.summaryRef",
 )
@@ -71,7 +72,7 @@ def all_keys(o: Any) -> set[str]: return {p for path in paths_of(o) for p in pat
 
 def project_summary(d: dict) -> dict:
     e = d["evidence"]; c = e["counts"]
-    return {"artifactId": d["artifactId"], "repositoryUri": d["repositoryUri"], "digest": d["digest"], "evaluatedAt": d["evaluatedAt"], "scope": {"status": d["scope"]["status"]}, "evidence": {"verifiedCount": e["verifiedCount"], "candidateCount": e["candidateCount"], "counts": dict(c), "latestObservedAt": e["latestObservedAt"], "latestVerifiedObservedAt": e["latestVerifiedObservedAt"]}, "manifest": dict(d["manifest"]), "members": {"memberCount": d["members"]["memberCount"], "verifiedCount": d["members"]["verifiedCount"]}, "legacy": dict(d["legacy"])}
+    return {"artifactId": d["artifactId"], "repositoryUri": d["repositoryUri"], "digest": d["digest"], "evaluatedAt": d["evaluatedAt"], "scope": {"status": d["scope"]["status"]}, "evidence": {"verifiedCount": e["verifiedCount"], "candidateCount": e["candidateCount"], "counts": dict(c), "latestObservedAt": e["latestObservedAt"], "latestVerifiedObservedAt": e["latestVerifiedObservedAt"]}, "manifests": dict(d["manifests"]), "members": {"memberCount": d["members"]["memberCount"], "verifiedCount": d["members"]["verifiedCount"]}, "legacy": dict(d["legacy"])}
 
 def check_summary(s: Any) -> list[str]:
     if not isinstance(s, dict): return ["summary-type"]
@@ -313,7 +314,7 @@ def check_pages(ps: list[dict], full_items: list[dict], limit: int) -> list[str]
         if p["evidence"]["truncated"] is not False or p["evidence"]["candidateCount"] != len(exp): e.append("logical")
         got.extend(i["evidenceId"] for i in p["evidence"]["items"])
         if [i["evidenceId"] for i in p["evidence"]["items"]] != [i["evidenceId"] for i in ordered(p["evidence"]["items"])]: e.append("order")
-        stable = json.dumps({"e": p["evaluatedAt"], "m": p["manifest"], "mem": p["members"], "o": p["origins"], "l": p["legacy"], "a": p["actions"], "c": p["evidence"]["counts"], "v": p["evidence"]["verifiedCount"], "n": p["evidence"]["candidateCount"], "lo": p["evidence"]["latestObservedAt"], "lv": p["evidence"]["latestVerifiedObservedAt"]}, sort_keys=True)
+        stable = json.dumps({"e": p["evaluatedAt"], "m": p["manifests"], "mem": p["members"], "o": p["origins"], "l": p["legacy"], "a": p["actions"], "c": p["evidence"]["counts"], "v": p["evidence"]["verifiedCount"], "n": p["evidence"]["candidateCount"], "lo": p["evidence"]["latestObservedAt"], "lv": p["evidence"]["latestVerifiedObservedAt"]}, sort_keys=True)
         if not base: base = stable
         elif stable != base: e.append("stable")
     if got != [i["evidenceId"] for i in exp]: e.append("union")
@@ -535,7 +536,7 @@ class W3DContractTests(unittest.TestCase):
             for p in parts[:-1]: cur = cur[p]
             cur[parts[-1]] = val
             self.assertNotEqual(check_summary(m), [], path)
-        m = copy.deepcopy(s); m["manifest"]["reason"] = CANARY
+        m = copy.deepcopy(s); m["manifests"]["sbom"]["reason"] = CANARY
         self.assertNotEqual(check_summary(m), [])
         env = error_envelope("invalid_assessment_request")
         self.assertEqual(check_envelope(env, "invalid_assessment_request"), [])
@@ -580,7 +581,7 @@ class W3DContractTests(unittest.TestCase):
         self.assertEqual(BATCH['detailPagination']['evidenceCursor'], {'min': 0, 'max': 1, 'singleOpaqueToken': True})
         self.assertEqual(BATCH['detailPagination']['order'], ['predicate:sbom', 'predicate:vuln', 'evidenceId:asc'])
         self.assertEqual((BATCH['detailPagination']['pageOffsetStart'], BATCH['detailPagination']['nextHeader'], BATCH['detailPagination']['cursorInBody'], BATCH['detailPagination']['membersComplete'], BATCH['detailPagination']['evidenceTruncated']), (0, 'X-Assessment-Evidence-Next-Cursor', False, True, False))
-        self.assertEqual(BATCH['detailPagination']['stableAcrossPages'], ['evaluatedAt', 'evidence.verifiedCount', 'evidence.candidateCount', 'evidence.counts', 'evidence.latestObservedAt', 'evidence.latestVerifiedObservedAt', 'manifest', 'members', 'origins', 'legacy', 'actions'])
+        self.assertEqual(BATCH['detailPagination']['stableAcrossPages'], ['evaluatedAt', 'evidence.verifiedCount', 'evidence.candidateCount', 'evidence.counts', 'evidence.latestObservedAt', 'evidence.latestVerifiedObservedAt', 'manifests', 'members', 'origins', 'legacy', 'actions'])
         self.assertEqual(BATCH['detailPagination']['caps'], {'evidenceTotal': 4096, 'members': 64})
         self.assertEqual((BATCH['detailPagination']['caps']['evidenceTotal'], BATCH['detailPagination']['caps']['members']), (BATCH['limits']['evidenceTotalMax'], BATCH['limits']['membersMax']))
         self.assertEqual(BATCH['detailPagination']['contextChange'], {'status': 409, 'code': 'context_mismatch'})
@@ -607,7 +608,7 @@ class W3DContractTests(unittest.TestCase):
         self.assertEqual((BATCH['cursor']['key']['bytes'], BATCH['cursor']['key']['keyIdBytes']), (BATCH['limits']['cursorKeyBytes'], BATCH['limits']['cursorKeyIdBytes']))
         self.assertEqual(BATCH['cursor']['expiry'], {'ttlMs': 600000, 'rule': 'now >= issuedAt + 600000', 'renews': False})
         self.assertEqual(BATCH['cursor']['expiry']['ttlMs'], BATCH['limits']['cursorTtlMs'])
-        self.assertEqual(BATCH['cursor']['snapshotFingerprint'], {'algorithm': 'SHA-256', 'includes': ['artifact identity', 'repositoryUri', 'digest', 'scope', 'complete evidence facts and order metadata', 'evidence counts', 'evidence latest times', 'manifest', 'members', 'observations', 'gaps', 'origins', 'legacy', 'actions'], 'excludes': ['evaluatedAt', 'evidence.items', 'evidence.truncated', 'pagination']})
+        self.assertEqual(BATCH['cursor']['snapshotFingerprint'], {'algorithm': 'SHA-256', 'includes': ['artifact identity', 'repositoryUri', 'digest', 'scope', 'complete evidence facts and order metadata', 'evidence counts', 'evidence latest times', 'manifests', 'members', 'observations', 'gaps', 'origins', 'legacy', 'actions'], 'excludes': ['evaluatedAt', 'evidence.items', 'evidence.truncated', 'pagination']})
         self.assertEqual(BATCH['cursor']['validationOrder'], ['request_syntax', 'cursor_shape', 'keyId_and_integrity', 'collection', 'artifact', 'expiry', 'limit_and_snapshot_context', 'position'])
         self.assertEqual(BATCH['samples']['bounds'], {'limitAbove': 101, 'limitBelow': 0, 'offsetZero': 0, 'offsetAtTotal': 250, 'evidenceOver': 4097, 'membersOver': 65, 'rawAbove': 21})
         for aid in BATCH['samples']['aliases'].values():

@@ -155,7 +155,7 @@ async function exerciseBatchList() {
       Object.assign(summary,{artifactId:id,digest:art.digest,repositoryUri:art.repositoryUri});
       summary.evidence.latestVerifiedObservedAt=null;
       summary.evidence.verifiedCount=0;
-      summary.manifest.status=id.endsWith("1")?"rejected":"verified";
+      summary.manifests.sbom.status=id.endsWith("1")?"rejected":"verified";
       return {artifactId:id,status:"available",summary};
     }).reverse();
     return {req,items,ids};
@@ -180,7 +180,7 @@ async function exerciseBatchList() {
   for(const item of [...first.items.slice(1),...last.items]){
     const block=card(item.artifactId);
     assert.ok(block.includes(b2.evaluatedAt));
-    assert.ok(block.includes(item.summary.manifest.status));
+    assert.ok(block.includes(item.summary.manifests.sbom.status));
     assert.ok(block.includes("<dt>Status</dt>"));
     assert.ok(block.includes("active"));
   }

@@ -173,9 +173,21 @@ def _evidence_section(section: Any, predicates: frozenset[str]) -> dict[str, Any
     }
 
 
+def manifest_sections(sections: Any) -> dict[str, Any]:
+    _require(isinstance(sections, dict) and set(sections) == {"sbom", "vuln", "application"})
+    return {name: _manifest_section(value) for name, value in sections.items()}
+
+
 def _manifest_section(section: Any) -> dict[str, Any]:
     _require(isinstance(section, dict))
+    flight = section.get("inFlight")
+    extra = {}
+    if flight is not None:
+        _require(isinstance(flight, dict) and is_attempt_id(flight.get("id")))
+        extra["inFlight"] = {"id": flight["id"], "status": _enum(
+            flight.get("status"), frozenset({"queued", "running"}))}
     return {
+        **extra,
         "status": _enum(section.get("status"), MANIFEST_STATUS),
         "currentness": _enum(section.get("currentness"), MANIFEST_CURRENTNESS),
         "reason": _enum(section.get("reason"), MANIFEST_REASON),
@@ -252,8 +264,8 @@ def _gaps_section(section: Any) -> dict[str, Any]:
     _require(isinstance(evidence, dict))
     upstream = section.get("upstream")
     vendor = section.get("vendor")
-    manifest = section.get("manifest")
-    _require(isinstance(upstream, dict) and isinstance(vendor, dict) and isinstance(manifest, dict))
+    manifests = section.get("manifests")
+    _require(isinstance(upstream, dict) and isinstance(vendor, dict) and isinstance(manifests, dict))
     return {
         "evidence": {
             name: _evidence_gap(evidence.get(name)) for name in PRED_ORDER
@@ -266,10 +278,10 @@ def _gaps_section(section: Any) -> dict[str, Any]:
         "vendor": {
             "status": _enum(vendor.get("status"), VENDOR_STATUS),
         },
-        "manifest": {
+        "manifests": {name: {
             "status": _enum(manifest.get("status"), MANIFEST_GAP_STATUS),
             "reason": _enum(manifest.get("reason"), MANIFEST_REASON),
-        },
+        } for name, manifest in manifests.items()},
     }
 
 
@@ -353,7 +365,7 @@ def serialize(aggregate: Any, evaluated_at: str) -> dict[str, Any]:
         "evaluatedAt": evaluated_at,
         "scope": {"status": scope_status},
         "evidence": _evidence_section(aggregate.get("evidence"), frozenset(gaps["evidence"])),
-        "manifest": _manifest_section(aggregate.get("manifest")),
+        "manifests": manifest_sections(aggregate.get("manifests")),
         "members": _members_section(aggregate.get("members")),
         "observations": _observations_section(aggregate.get("observations")),
         "gaps": gaps,

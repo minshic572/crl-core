@@ -1,5 +1,13 @@
 # ArtifactAssessment 只读下游消费接口
 
+E4.4 直接更新 B2/B3 接口，路径不变。客户端须同步升级，单个 `manifest` 和 `gaps.manifest` 字段已移除。
+
+- 详情的 `manifests` 与缺口的 `gaps.manifests` 以 `sbom`、`vuln`、`application` 分组。各组可独立返回签名任务 `inFlight`。逐证据缺口使用 `perEvidenceGap.manifests`。
+- 制品签名投影使用 `crlObservationAttestations`。补全资格的 `gaps.crlObservationAttestations` 分列两组基础观测。
+- 手动提交 `attest-crl-observation` 必须带顶层 `observationGroup`，值为 `sbom` 或 `vuln`。服务端按组冻结当前成员。应用分析由生成流程自动签名。
+- L3 要求来源条件满足，两组基础观测完整且各自签名与成员验证通过。应用分析独立展示，不影响 L3。
+
+
 状态：P1 §3.3 收口文档（2026-12-27）；当前稳定合同版本 `b2-artifact-assessment-v1`，基于
 `b1-artifact-assessment-v1` 的声明兼容扩展。实现与资产边界以
 `docs/contracts/artifact-assessment/` 与 `docs/COMPATIBILITY.md` 为准。
@@ -59,7 +67,7 @@ Artifacts 列表 `GET /api/v1/artifacts` 对有可读摘要的制品附加 `appl
 
 - `policyDecision`、`policyResult`、`trustDecision`、`trusted`、`policyDigest` 等不得被
   消费方从 Assessment 推断，也不得要求 API 追加为 B2 字段；
-- `gaps`/`manifest`/`legacy`/`actions` 只表达可观察证据/缺口/历史标记与动作资格，不是
+- `gaps`/`manifests`/`legacy`/`actions` 只表达可观察证据/缺口/历史标记与动作资格，不是
   Policy 接受或部署授权；
 - 需要 Policy/Trust 结论的下游必须使用各自独立、显式合同的 Policy/Trust 读取面；
 - 历史 fixed-policy Trust 记录只读保留并在 `legacy` 边界下作为历史事实，不能被当作当前
@@ -71,9 +79,9 @@ Artifacts 列表 `GET /api/v1/artifacts` 对有可读摘要的制品附加 `appl
 
 - `artifactId`、`repositoryUri`、`digest`、`evaluatedAt`、`scope`：身份、范围与评估时间；
 - `evidence`：逐证据状态、来源、计数与时间；`unknown` ≠ `absent`；
-- `manifest`、`members`：CRL 观测 Manifest/成员状态；Manifest 签名有效不自动推导成员验证；
+- `manifests`、`members`：CRL 观测 Manifest/成员状态；Manifest 签名有效不自动推导成员验证；
 - `observations`：CRL SBOM/漏洞观测可用性；
-- `gaps`：evidence(sbom/vuln)、manifest、upstream、vendor 缺口；
+- `gaps`：evidence(sbom/vuln)、manifests、upstream、vendor 缺口；
 - `origins`：来源组状态与可追溯引用；
 - `legacy`：历史标记，不进入当前状态/计数/动作；
 - `actions`：B2/C 固定四动作 `generate-artifact-sbom`、
@@ -141,7 +149,7 @@ B3 当前页的 `evidence.items[]` 和应用分析缺口接口的非空 `member`
 
 | 值 | 含义与下一步 |
 | --- | --- |
-| `manifest_object_missing` | 当前分组没有对应签名记录或对象。基础组先补齐缺少的观测，再执行 Attest CRL observations。应用分析组等待自动签名，失败后重新运行 Analyze application code (Bandit)。 |
+| `manifest_object_missing` | 当前分组没有对应签名记录或对象。对缺签的 SBOM 或漏洞观测执行 Attest CRL observations，无须等待另一组。应用分析组等待自动签名，失败后重新运行 Analyze application code (Bandit)。 |
 | `manifest_member_not_current` | 该记录已不属于当前签名集合，选择同类型的最新观测。 |
 | `evidence_object_missing` | 外部证据的签名包缺失，确认上游已发布后执行 Sync evidence。 |
 

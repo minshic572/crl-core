@@ -104,12 +104,13 @@ def _load_detail(
                 loaded.selector_matches = bool(options)
             except Exception:
                 raise AssessmentError("assessment_unavailable") from None
-        evaluated = state.evaluate(loaded, include_provenance=include_provenance)
+        evaluated = state.evaluate_artifact(loaded, include_provenance=include_provenance)
         raw = aggregate.aggregate(loaded, evaluated)
         raw["evaluatedAt"] = evaluated_at
         detail = b1.serialize(raw, evaluated_at)
         raw["actions"] = actions.project_actions(conn, detail, config)
-        return raw, material_index(conn, loaded, "base") if include_provenance else {}
+        return raw, (material_index(conn, loaded, "sbom") |
+                     material_index(conn, loaded, "vuln")) if include_provenance else {}
 
 
 def _handle_batch(

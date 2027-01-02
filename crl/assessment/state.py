@@ -9,7 +9,7 @@ from typing import Any
 
 from ..evidence_types import (
     APPLICATION_OBSERVATION_PREDICATES, BASE_OBSERVATION_PREDICATES,
-    SLSA_PREDICATE, observation_group_for_target,
+    SLSA_PREDICATE, observation_group_for_target, observation_predicates,
 )
 from .facts import AssessmentError, Facts, ObjectReader, is_hex64, is_timestamp
 
@@ -1164,14 +1164,17 @@ def _member_outcome(
     }
 
 
-def evaluate(facts: Facts, *, observation_group: str = "base",
+def evaluate(facts: Facts, *, observation_group: str,
              include_provenance: bool = False) -> dict[str, Any]:
-    if observation_group == "base":
-        predicates = PRED_SHORT
-    elif observation_group == "application":
+    if observation_group == "application":
         predicates = APPLICATION_SHORT
+    elif observation_group in PRED_SHORT.values():
+        predicates = {p: observation_group for p in observation_predicates(observation_group)}
     else:
         raise ValueError("invalid_observation_group")
+    evidence_types = dict(predicates)
+    if include_provenance:
+        evidence_types[SLSA_PREDICATE] = "provenance"
     artifact = facts.artifact
     assert artifact is not None
     repository_uri = artifact["repository_uri"]
@@ -1183,13 +1186,8 @@ def evaluate(facts: Facts, *, observation_group: str = "base",
         and row.get("subject_uri") == repository_uri
         and row.get("subject_digest_hex") == digest_hex
     }
-    evidence_groups = {
-        eid: observation_group_for_target(
-            row.get("predicate_type"), row.get("producer_id"), row.get("discovery_method"))
-        for eid, row in evidence_by_id.items()
-    }
-    evidence_rows = [row for eid, row in evidence_by_id.items()
-                     if evidence_groups[eid] == observation_group]
+    evidence_rows = [row for row in evidence_by_id.values()
+                     if row.get("predicate_type") in evidence_types]
     records_idx: dict[tuple[Any, Any, Any], list[dict[str, Any]]] = {}
     for record in facts.records:
         records_idx.setdefault(
@@ -1199,7 +1197,10 @@ def evaluate(facts: Facts, *, observation_group: str = "base",
             ),
             [],
         ).append(record)
-    members = _current_members(evidence_rows, repository_uri, digest_hex, predicates)
+    eligible = [row for row in evidence_rows if observation_group_for_target(
+        row.get("predicate_type"), row.get("producer_id"), row.get("discovery_method")
+    ) == observation_group]
+    members = _current_members(eligible, repository_uri, digest_hex, predicates)
     member_by_id = {row["id"]: row for row in members}
     current_set = _set_digest(members)
     basis = _basis_tuple(facts.basis)
@@ -1207,6 +1208,7 @@ def evaluate(facts: Facts, *, observation_group: str = "base",
     manifest_candidates: list[dict[str, Any]] = []
     external_ops: dict[str, list[dict[str, Any]]] = {}
     member_ops: dict[str, list[dict[str, Any]]] = {}
+    flight = None
     precise_ops: list[dict[str, Any]] = []
     operation_groups: dict[str, str] = {}
     for op in facts.operations:
@@ -1222,9 +1224,13 @@ def evaluate(facts: Facts, *, observation_group: str = "base",
             )
             if target_row is None:
                 continue
-            group = evidence_groups[target_eid]
+            if target_row.get("predicate_type") not in evidence_types:
+                continue
+            group = observation_group_for_target(
+                target_row.get("predicate_type"), target_row.get("producer_id"),
+                target_row.get("discovery_method"))
             operation_groups[parsed["id"]] = group
-            if group != observation_group or not _verify_target_ok(parsed, artifact, target_row):
+            if (parsed["kind"] != EXTERNAL_KIND and group != observation_group) or not _verify_target_ok(parsed, artifact, target_row):
                 continue
             kind = parsed["kind"]
             if kind == EXTERNAL_KIND:
@@ -1251,7 +1257,10 @@ def evaluate(facts: Facts, *, observation_group: str = "base",
             if group != observation_group:
                 continue
             if not parsed_precise["legacy"] and _precise_target_ok(parsed_precise, artifact):
-                precise_ops.append(parsed_precise)
+                if op.get("status") in ("queued", "running"):
+                    flight = {"id": op["id"], "status": op["status"]}
+                else:
+                    precise_ops.append(parsed_precise)
     facts = replace(facts, manifests=[
         row for row in facts.manifests
         if operation_groups.get(row.get("created_by_operation"), "base") == observation_group
@@ -1335,7 +1344,6 @@ def evaluate(facts: Facts, *, observation_group: str = "base",
             "observedAt": raw_observed,
             "attemptId": attempt_id,
         })
-    evidence_types = DETAIL_PREDICATES if include_provenance and observation_group == "base" else predicates
     deduped_evidence: dict[tuple[Any, ...], dict[str, Any]] = {}
     for row in evidence_rows:
         if row.get("predicate_type") not in evidence_types:
@@ -1421,5 +1429,29 @@ def evaluate(facts: Facts, *, observation_group: str = "base",
         },
         "latestObservedAt": latest_observed,
         "latestVerifiedObservedAt": latest_verified_observed,
-        "manifest": manifest_state,
+        "manifest": {**manifest_state, **({"inFlight": flight} if flight else {})},
+    }
+
+
+def evaluate_artifact(facts: Facts, *, include_provenance: bool = False) -> dict[str, Any]:
+    groups = {
+        name: evaluate(facts, observation_group=name,
+                       include_provenance=include_provenance and name == "vuln")
+        for name in ("sbom", "vuln", "application")
+    }
+    basic = (groups["sbom"], groups["vuln"])
+    def latest(key: str) -> str | None:
+        return max((item[key] for item in basic if item[key]), default=None)
+
+    return {
+        "manifests": {name: item["manifest"] for name, item in groups.items()},
+        "members": [member for item in basic for member in item["members"]],
+        "observations": {
+            "items": [row for item in basic for row in item["observations"]["items"]],
+            "complete": all(item["observations"]["complete"] for item in basic),
+        },
+        "evidence": [row for item in basic for row in item["evidence"]],
+        "evidencePredicates": tuple((DETAIL_PREDICATES if include_provenance else PRED_SHORT).values()),
+        "latestObservedAt": latest("latestObservedAt"),
+        "latestVerifiedObservedAt": latest("latestVerifiedObservedAt"),
     }

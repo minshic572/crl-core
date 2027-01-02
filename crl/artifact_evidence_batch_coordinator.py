@@ -42,6 +42,7 @@ from typing import Any
 
 from .artifact_evidence_batch_planner import (
     BATCH_MODE_FILL_GAPS,
+    GENERATION_BY_GROUP,
     ITEM_BLOCKED,
     ITEM_PLANNED,
     ITEM_SKIPPED,
@@ -580,8 +581,8 @@ def materialize_batch(
     widened).
 
     Recovery contract (AEB-SR-02): materialization is crash-resilient.  Every
-    Item/Step uses a deterministic ID derived from ``batch_id`` and its plan
-    sequence, and inserts are ``INSERT OR IGNORE``; a Worker that crashed after
+    Item/Step uses a deterministic ID derived from ``batch_id`` and its action
+    and signature group, and inserts are ``INSERT OR IGNORE``; a Worker that crashed after
     materializing only part of the batch can retry the parent handler and the
     missing Item/Step rows are filled in place.  No already-created child
     Operation is ever deleted and no ghost Operation is produced (child
@@ -703,14 +704,14 @@ def _verify_materialized(
             if actual.get(artifact_id) != sequence:
                 raise BatchError(RC_BATCH_MATERIALIZATION_DRIFT)
             step_rows = conn.execute(
-                "SELECT s.operation_type "
+                "SELECT s.operation_type, s.observation_group "
                 "FROM artifact_evidence_batch_steps s "
                 "JOIN artifact_evidence_batch_items i ON i.id = s.batch_item_id "
                 "WHERE i.batch_id = ? AND i.artifact_id = ?",
                 (batch_id, artifact_id),
             ).fetchall()
-            actual_steps = {r["operation_type"] for r in step_rows}
-            expected_steps = {s["action"] for s in item["steps"]}
+            actual_steps = {(r["operation_type"], r["observation_group"]) for r in step_rows}
+            expected_steps = {(s["action"], s.get("observationGroup", "")) for s in item["steps"]}
             missing = expected_steps - actual_steps
             if missing:
                 raise BatchError(RC_BATCH_MATERIALIZATION_DRIFT)
@@ -803,13 +804,13 @@ def _materialize_item(
 
     # A Step whose gap is already satisfied (fill-gaps) becomes
     # ``already_satisfied`` and never enqueues a child Operation.
-    satisfied_actions: set[str] = set()
+    satisfied_actions = set()
     for step in item["steps"]:
         if step.get("status") != STEP_PLANNED:
             continue
         if mode == BATCH_MODE_FILL_GAPS and _gap_now_satisfied(
-                step["action"], eligibility):
-            satisfied_actions.add(step["action"])
+                step["action"], eligibility, step.get("observationGroup")):
+            satisfied_actions.add((step["action"], step.get("observationGroup")))
 
     planned_actions = {
         s["action"] for s in item["steps"] if s.get("status") == STEP_PLANNED
@@ -820,42 +821,35 @@ def _materialize_item(
     for step_seq, step in enumerate(item["steps"], start=1):
         if step.get("status") != STEP_PLANNED:
             if _insert_step_with_status(
-                    db_path, item_id, step_seq, step["action"],
+                    db_path, item_id, step_seq, step,
                     STEP_BLOCKED, step.get("reason")):
                 did_work = True
             continue
-        if step["action"] in satisfied_actions:
+        if (step["action"], step.get("observationGroup")) in satisfied_actions:
             if _insert_step_with_status(
-                    db_path, item_id, step_seq, step["action"],
+                    db_path, item_id, step_seq, step,
                     STEP_ALREADY_SATISFIED, RC_ALREADY_SATISFIED):
                 did_work = True
             continue
-        # Dependency state: a Step whose prerequisites are still pending in
-        # this batch waits (attest waits for sbom+vuln, verify waits for
-        # attest when one is planned).  A prerequisite that is already BLOCKED
-        # (e.g. a closed tool/signing gate during a recovery) makes the
-        # dependent Step block with dependency_failed instead of becoming
-        # 'planned' — otherwise it would be enqueued with unsatisfiable deps
-        # (RR-02).
         deps = step.get("dependsOn", [])
         blocked_deps = [d for d in deps if d in blocked_actions]
         pending = [
             d for d in deps
-            if d in planned_actions and d not in satisfied_actions
+            if d in planned_actions and (d, None) not in satisfied_actions
         ]
         if blocked_deps:
             if _insert_step_with_status(
-                    db_path, item_id, step_seq, step["action"],
+                    db_path, item_id, step_seq, step,
                     STEP_BLOCKED, RC_DEPENDENCY_FAILED):
                 did_work = True
         elif pending:
             if _insert_step_with_status(
-                    db_path, item_id, step_seq, step["action"],
+                    db_path, item_id, step_seq, step,
                     "waiting_dependency", None):
                 did_work = True
         else:
             if _insert_step_with_status(
-                    db_path, item_id, step_seq, step["action"],
+                    db_path, item_id, step_seq, step,
                     STEP_PLANNED, None):
                 did_work = True
 
@@ -868,14 +862,14 @@ def _materialize_item(
     if mode == BATCH_MODE_FILL_GAPS and eligibility is not None:
         with open_connection(db_path) as conn:
             pending = conn.execute(
-                "SELECT operation_type FROM artifact_evidence_batch_steps "
+                "SELECT id, operation_type, observation_group FROM artifact_evidence_batch_steps "
                 "WHERE batch_item_id = ? AND status IN "
                 "('planned','waiting_dependency')",
                 (item_id,),
             ).fetchall()
         to_reconcile = [
-            r["operation_type"] for r in pending
-            if _gap_now_satisfied(r["operation_type"], eligibility)
+            r["id"] for r in pending
+            if _gap_now_satisfied(r["operation_type"], eligibility, r["observation_group"])
         ]
         if to_reconcile:
             with open_connection(db_path) as conn:
@@ -886,12 +880,16 @@ def _materialize_item(
                     "started_at = COALESCE(started_at, ?), finished_at = ? "
                     "WHERE batch_item_id = ? AND status IN "
                     "('planned','waiting_dependency') "
-                    "AND operation_type IN (%s)" % placeholders,
+                    "AND id IN (%s)" % placeholders,
                     (RC_ALREADY_SATISFIED, utcnow(), utcnow(), item_id,
                      *sorted(to_reconcile)),
                 )
                 conn.commit()
     return did_work
+
+
+def _step_id(item_id: str, step: dict[str, Any]) -> str:
+    return stable_id(_STEP_PREFIX, f"{item_id}|{step['action']}|{step.get('observationGroup', '')}")
 
 
 def _insert_blocked_item_steps(
@@ -914,13 +912,13 @@ def _insert_blocked_item_steps(
         for step_seq, step in enumerate(item["steps"], start=1):
             cur = conn.execute(
                 "INSERT OR IGNORE INTO artifact_evidence_batch_steps ("
-                "id, batch_item_id, sequence, operation_type, status, "
+                "id, batch_item_id, sequence, operation_type, observation_group, status, "
                 "reason_code, operation_id, operation_source, created_at, "
                 "started_at, finished_at) "
-                "VALUES (?, ?, ?, ?, 'blocked', ?, NULL, 'created', ?, ?, ?)",
+                "VALUES (?, ?, ?, ?, ?, 'blocked', ?, NULL, 'created', ?, ?, ?)",
                 (
-                    stable_id(_STEP_PREFIX, f"{item_id}|{step_seq}"),
-                    item_id, step_seq, step["action"], reason_code,
+                    _step_id(item_id, step),
+                    item_id, step_seq, step["action"], step.get("observationGroup", ""), reason_code,
                     now, now, now,
                 ),
             )
@@ -930,7 +928,7 @@ def _insert_blocked_item_steps(
 
 
 def _insert_step_with_status(
-    db_path: str, item_id: str, sequence: int, operation_type: str,
+    db_path: str, item_id: str, sequence: int, step: dict[str, Any],
     status: str, reason_code: str | None,
 ) -> bool:
     """Insert a Step row with ``INSERT OR IGNORE`` (deterministic ID).
@@ -941,13 +939,13 @@ def _insert_step_with_status(
     with open_connection(db_path) as conn:
         cur = conn.execute(
             "INSERT OR IGNORE INTO artifact_evidence_batch_steps ("
-            "id, batch_item_id, sequence, operation_type, status, "
+            "id, batch_item_id, sequence, operation_type, observation_group, status, "
             "reason_code, operation_id, operation_source, created_at, "
             "started_at, finished_at) "
-            "VALUES (?, ?, ?, ?, ?, ?, NULL, 'created', ?, NULL, NULL)",
+            "VALUES (?, ?, ?, ?, ?, ?, ?, NULL, 'created', ?, NULL, NULL)",
             (
-                stable_id(_STEP_PREFIX, f"{item_id}|{sequence}"),
-                item_id, sequence, operation_type, status, reason_code,
+                _step_id(item_id, step),
+                item_id, sequence, step["action"], step.get("observationGroup", ""), status, reason_code,
                 utcnow(),
             ),
         )
@@ -999,7 +997,7 @@ def _map_create_error(message: str) -> str:
     return RC_COORDINATOR_ERROR
 
 
-def _gap_now_satisfied(operation_type: str, eligibility: Any) -> bool:
+def _gap_now_satisfied(operation_type: str, eligibility: Any, group: str | None) -> bool:
     """fill-gaps recheck: is the Step's gap already satisfied on the current
     evidence state?"""
     gaps = eligibility["gaps"]
@@ -1011,8 +1009,8 @@ def _gap_now_satisfied(operation_type: str, eligibility: Any) -> bool:
             "missing", "invalid")
     if operation_type == "attest-crl-observation":
         return (
-            gaps["crlObservationAttestation"].get("observationsComplete", False)
-            and gaps["crlObservationAttestation"]["status"] == "available"
+            gaps["crlObservationAttestations"][group].get("observationsComplete", False)
+            and gaps["crlObservationAttestations"][group]["status"] == "available"
         )
     return False
 
@@ -1088,13 +1086,6 @@ def _current_item_admission(
         "reason": RC_REGISTRY_PRESENCE_UNKNOWN,
         "presence": presence,
     }
-
-
-def _deps_for_operation_type(operation_type: str) -> tuple[str, ...]:
-    """Dependency graph for the three child Operation types (design §5)."""
-    if operation_type == "attest-crl-observation":
-        return ("generate-artifact-sbom", "scan-artifact-vulnerabilities")
-    return ()
 
 
 def _set_step_terminal(
@@ -1221,12 +1212,18 @@ def _reconcile_batch_admission(
         # Converge pending (not-yet-bound) Steps of this Item FIRST so the Item
         # status written below can be derived from the converged Step set.
         item_steps = [s for s in steps if s["batch_item_id"] == item_id]
+        remaining = {
+            (s["action"], s.get("observationGroup", ""))
+            for s in (plan_item or {}).get("steps", [])
+        }
         for step in item_steps:
             if step["status"] not in ("planned", "waiting_dependency"):
                 continue
             if step["operation_id"] is not None:
                 continue
-            if already_satisfied:
+            filled = (target_status == ITEM_PLANNED and plan.get("mode") == BATCH_MODE_FILL_GAPS
+                      and (step["operation_type"], step["observation_group"]) not in remaining)
+            if already_satisfied or filled:
                 _set_step_terminal(
                     db_path, step["id"], STEP_ALREADY_SATISFIED,
                     RC_ALREADY_SATISFIED)
@@ -1249,12 +1246,9 @@ def _reconcile_batch_admission(
                 # Dependency-aware: a pending Step whose prerequisite Step in
                 # this Item is blocked/failed/cancelled can never run.  The
                 # in-memory statuses reflect the just-applied convergence.
-                dep_statuses = {
-                    s["operation_type"]: s["status"] for s in item_steps
-                }
-                deps = _deps_for_operation_type(step["operation_type"])
-                if any(d in dep_statuses and dep_statuses[d] in (
-                        "blocked", "failed", "cancelled") for d in deps):
+                dependency = GENERATION_BY_GROUP.get(step["observation_group"])
+                if any(s["operation_type"] == dependency and
+                       s["status"] in ("blocked", "failed", "cancelled") for s in item_steps):
                     _set_step_terminal(
                         db_path, step["id"], "blocked", RC_DEPENDENCY_FAILED)
                     step["status"] = "blocked"
@@ -1400,41 +1394,6 @@ def _item_scan_platform_status(
     return status, None
 
 
-def _mark_step_blocked(
-    db_path: str, item_id: str, sequence: int, operation_type: str, code: str,
-) -> None:
-    """Block an existing Step after a child-creation failure (AEB-SR-03).
-
-    The Step row was already materialized (status ``planned``).  A second
-    INSERT would violate ``UNIQUE(batch_item_id, operation_type)`` and the
-    deterministic ID, so this is an idempotent UPSERT: UPDATE the existing row
-    to ``blocked`` (keeping Item/Step status, reason and finished_at
-    consistent) and only INSERT as a defensive fallback if the row is missing.
-    """
-    now = utcnow()
-    with open_connection(db_path) as conn:
-        cur = conn.execute(
-            "UPDATE artifact_evidence_batch_steps "
-            "SET status = 'blocked', reason_code = ?, "
-            "started_at = COALESCE(started_at, ?), finished_at = ? "
-            "WHERE batch_item_id = ? AND operation_type = ?",
-            (code, now, now, item_id, operation_type),
-        )
-        if cur.rowcount == 0:
-            conn.execute(
-                "INSERT OR IGNORE INTO artifact_evidence_batch_steps ("
-                "id, batch_item_id, sequence, operation_type, status, "
-                "reason_code, operation_id, operation_source, created_at, "
-                "started_at, finished_at) "
-                "VALUES (?, ?, ?, ?, 'blocked', ?, NULL, 'created', ?, ?, ?)",
-                (
-                    stable_id(_STEP_PREFIX, f"{item_id}|{sequence}"),
-                    item_id, sequence, operation_type, code, now, now, now,
-                ),
-            )
-        conn.commit()
-
-
 def _block_item_and_steps(
     db_path: str, item_id: str, reason_code: str,
 ) -> None:
@@ -1559,7 +1518,7 @@ def _reconcile_steps(db_path: str, batch_id: str) -> None:
     with open_connection(db_path) as conn:
         rows = conn.execute(
             "SELECT s.id AS step_id, s.status AS step_status, "
-            "       s.operation_type, s.batch_item_id, s.operation_id, "
+            "       s.operation_type, s.observation_group, s.batch_item_id, s.operation_id, "
             "       o.status AS op_status, o.error_code AS op_error "
             "FROM artifact_evidence_batch_steps s "
             "JOIN artifact_evidence_batch_items i ON i.id = s.batch_item_id "
@@ -1596,24 +1555,25 @@ def _reconcile_steps(db_path: str, batch_id: str) -> None:
                     (utcnow(), step_id),
                 )
 
-        # Dependency propagation: attest waits for sbom+vuln.  A dependency
-        # that terminated failed/blocked/cancelled blocks the dependent step.
         for step in steps:
             if step["operation_type"] != "attest-crl-observation":
                 continue
             item_id = step["batch_item_id"]
-            deps = _item_step_statuses(conn, item_id, {
-                "generate-artifact-sbom", "scan-artifact-vulnerabilities"})
-            if deps and all(
-                    d in ("succeeded", "already_satisfied") for d in deps):
+            dependency = conn.execute(
+                "SELECT status FROM artifact_evidence_batch_steps "
+                "WHERE batch_item_id = ? AND operation_type = ?",
+                (item_id, GENERATION_BY_GROUP[step["observation_group"]]),
+            ).fetchone()
+            if dependency is None:
+                continue
+            if dependency["status"] in ("succeeded", "already_satisfied"):
                 if step["step_status"] == "waiting_dependency":
                     conn.execute(
                         "UPDATE artifact_evidence_batch_steps "
                         "SET status = 'planned' WHERE id = ?",
                         (step["step_id"],),
                     )
-            elif deps and any(
-                    d in ("blocked", "failed", "cancelled") for d in deps):
+            elif dependency["status"] in ("blocked", "failed", "cancelled"):
                 if step["step_status"] in ("planned", "waiting_dependency"):
                     conn.execute(
                         "UPDATE artifact_evidence_batch_steps "
@@ -1623,18 +1583,6 @@ def _reconcile_steps(db_path: str, batch_id: str) -> None:
                         (utcnow(), step["step_id"]),
                     )
         conn.commit()
-
-
-def _item_step_statuses(
-    conn: sqlite3.Connection, item_id: str, types: set[str],
-) -> list[str]:
-    rows = conn.execute(
-        "SELECT status FROM artifact_evidence_batch_steps "
-        "WHERE batch_item_id = ? AND operation_type IN (%s)"
-        % ",".join("?" * len(types)),
-        (item_id, *sorted(types)),
-    ).fetchall()
-    return [r["status"] for r in rows]
 
 
 def _cancel_queued_children(db_path: str, batch_id: str) -> None:
@@ -1726,7 +1674,7 @@ def _advance_and_create(
     # satisfied — the reconcile already promoted those to 'planned').
     with open_connection(db_path) as conn:
         rows = conn.execute(
-            "SELECT s.id AS step_id, s.operation_type, s.sequence, "
+            "SELECT s.id AS step_id, s.operation_type, s.observation_group, s.sequence, "
             "       i.id AS item_id, i.artifact_id, i.repository_uri, "
             "       i.digest, i.status AS item_status "
             "FROM artifact_evidence_batch_steps s "
@@ -1762,6 +1710,29 @@ def _advance_and_create(
             active += 1
 
 
+def _adopt_active_child(
+    conn: sqlite3.Connection, step: dict[str, Any], snapshot: dict[str, Any] | None,
+) -> bool:
+    active = conn.execute(
+        "SELECT id, request_json FROM operations "
+        "WHERE operation_type = ? AND target_id = ? "
+        "AND status IN ('queued','running') ORDER BY created_at DESC, id DESC",
+        (step["operation_type"], step["artifact_id"]))
+    for op in active:
+        if snapshot is not None:
+            request = json.loads(op["request_json"])
+            if (request.get("observationGroup") != step["observation_group"] or
+                    request.get("manifestSnapshot") != snapshot):
+                continue
+        conn.execute(
+            "UPDATE artifact_evidence_batch_steps "
+            "SET operation_id = ?, operation_source = 'adopted', "
+            "status = 'waiting_existing_operation' WHERE id = ?",
+            (op["id"], step["step_id"]))
+        return True
+    return False
+
+
 def _create_step_child(
     db_path: str, config: Any, objects_dir: str, batch_id: str,
     step: dict[str, Any],
@@ -1771,7 +1742,7 @@ def _create_step_child(
     artifact_id = step["artifact_id"]
     operation_type = step["operation_type"]
     item_id = step["item_id"]
-    sequence = step["sequence"]
+    group = step["observation_group"]
 
     # Final admission gate before enqueue (RR-02): re-validate the CURRENT
     # presence / scope / identity against the live DB.  An absent, unknown,
@@ -1779,8 +1750,8 @@ def _create_step_child(
     # Step (and its Item) are blocked with the authoritative reason instead.
     admission = _current_item_admission(db_path, config, artifact_id)
     if admission["status"] != "planned":
-        _mark_step_blocked(
-            db_path, item_id, sequence, operation_type,
+        _set_step_terminal(
+            db_path, step["step_id"], "blocked",
             admission["reason"] or RC_COORDINATOR_ERROR)
         with open_connection(db_path) as conn:
             conn.execute(
@@ -1812,25 +1783,6 @@ def _create_step_child(
             _block_item_and_steps(db_path, item_id, RC_COORDINATOR_ERROR)
             return False
 
-    with open_connection(db_path) as conn:
-        active = conn.execute(
-            "SELECT id, status FROM operations "
-            "WHERE operation_type = ? AND target_id = ? "
-            "AND status IN ('queued','running') "
-            "ORDER BY created_at DESC, id DESC LIMIT 1",
-            (operation_type, artifact_id),
-        ).fetchone()
-    if active is not None:
-        with open_connection(db_path) as conn:
-            conn.execute(
-                "UPDATE artifact_evidence_batch_steps "
-                "SET operation_id = ?, operation_source = 'adopted', "
-                "status = 'waiting_existing_operation' WHERE id = ?",
-                (active["id"], step["step_id"]),
-            )
-            conn.commit()
-        return False
-
     ops_config = _build_ops_config(config)
     try:
         with open_connection(db_path) as conn:
@@ -1848,7 +1800,27 @@ def _create_step_child(
                 ).fetchone()
                 if cancelled is not None:
                     conn.rollback()
-                    _set_step_terminal(db_path, step["id"], "cancelled", None)
+                    _set_step_terminal(db_path, step["step_id"], "cancelled", None)
+                    return False
+                if not conn.execute(
+                        "SELECT 1 FROM artifact_evidence_batch_steps WHERE id=? "
+                        "AND status='planned' AND operation_id IS NULL",
+                        (step["step_id"],)).fetchone():
+                    return False
+                options = {}
+                if group:
+                    from .per_evidence_verification import (
+                        derive_batch_snapshot, expected_basis_from_config,
+                    )
+                    basis = expected_basis_from_config(config)
+                    snapshot = derive_batch_snapshot(
+                        conn, artifact_id, basis, observation_group=group)
+                    if snapshot is None:
+                        raise ValueError("manifest_snapshot_required")
+                    options = dict(observation_group=group, batch_snapshot=snapshot.to_json(),
+                                   expected_basis=basis)
+                if _adopt_active_child(conn, step, options.get("batch_snapshot")):
+                    conn.commit()
                     return False
                 result = create_operation(
                     conn,
@@ -1861,8 +1833,8 @@ def _create_step_child(
                     },
                     requested_by=f"batch:{batch_id}",
                     idempotency_key=_child_idempotency_key(
-                        batch_id, artifact_id, operation_type),
-                    ops_config=ops_config,
+                        batch_id, artifact_id, operation_type + ":" + group),
+                    ops_config=ops_config, **options,
                 )
             except Exception:
                 # Child creation re-validated scope/identity/gate and failed
@@ -1884,7 +1856,7 @@ def _create_step_child(
         if code == RC_REPOSITORY_INACTIVE:
             _block_item_and_steps(db_path, item_id, code)
         else:
-            _mark_step_blocked(db_path, item_id, sequence, operation_type, code)
+            _set_step_terminal(db_path, step["step_id"], "blocked", code)
         return False
 
 
@@ -1977,12 +1949,15 @@ def _item_status(
     statuses = [s["status"] for s in steps]
     if any(s in ("queued", "running") for s in statuses):
         return "running" if "running" in statuses else "queued"
+    if any(s in ("planned", "waiting_dependency", "waiting_existing_operation")
+           for s in statuses):
+        return "running"
     # All terminal.
     ok = {"succeeded", "already_satisfied"}
     if all(s in ok for s in statuses):
         return "succeeded"
     if any(s == "failed" for s in statuses):
-        return "failed"
+        return "partial" if any(s in ok for s in statuses) else "failed"
     if any(s == "cancelled" for s in statuses):
         return "cancelled"
     if any(s == "blocked" for s in statuses):

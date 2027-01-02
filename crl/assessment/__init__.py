@@ -67,7 +67,7 @@ def assess(
         )
         if loaded.artifact is None:
             raise AssessmentError("artifact_not_found")
-        evaluated = state.evaluate(loaded, include_provenance=include_provenance)
+        evaluated = state.evaluate_artifact(loaded, include_provenance=include_provenance)
         aggregated = aggregate.aggregate(loaded, evaluated)
         return b1.serialize(aggregated, evaluated_at)
     except AssessmentError as exc:
@@ -103,20 +103,19 @@ def evidence_level_l3_satisfied(
         )
         if loaded.artifact is None:
             return False
-        evaluated = state.evaluate(loaded)
+        evaluated = state.evaluate_artifact(loaded)
     except Exception:
         return False
-    manifest = evaluated.get("manifest")
+    manifests = evaluated["manifests"]
     observations = evaluated.get("observations")
     members = evaluated.get("members")
     return (
-        isinstance(manifest, dict)
-        and manifest.get("status") == "verified"
-        and manifest.get("currentness") == "current"
+        all(manifests[group]["status"] == "verified"
+            and manifests[group]["currentness"] == "current" for group in ("sbom", "vuln"))
         and isinstance(observations, dict)
         and observations.get("complete") is True
         and isinstance(members, list)
-        and len(members) > 0
+        and len(members) == 2
         and all(
             isinstance(member, dict) and member.get("status") == "verified"
             for member in members

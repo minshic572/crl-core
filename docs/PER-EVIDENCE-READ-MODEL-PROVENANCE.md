@@ -3,6 +3,10 @@
 本文记录 `crl.per_evidence_verification.compute_per_evidence_gap` 的字段来源。
 D6 移除旧批量成员回退，保留单条验证、精确签名和对象空态。§7 字段清单由测试直接解析。
 
+## E4.4 分组合同
+
+默认详情返回 `manifests.sbom`、`manifests.vuln`、`manifests.application`。下文的 `manifest.*` 规则分别应用于各组。每组只读取本组签名、成员和验证尝试。组内计算完成后按上述顺序合并成员再分页，外部证据只计一次。签名验证数和已验证成员数分别求和，无验证时为 0。显式单组内部调用只返回对应组。应用分析参与逐证据展示，不改变 L3。
+
 ## 1. 输入与入口条件
 
 `compute_per_evidence_gap(conn, artifact_id, *, basis=None, object_store=None, limit=200,
@@ -244,16 +248,37 @@ origins[].status
 origins[].observedAt
 origins[].candidateId
 originAggregate
-manifest
-manifest.status
-manifest.setDigest
-manifest.setDigestVersion
-manifest.signatureObjectSha256
-manifest.currentAttemptId
-manifest.currentAttemptStatus
-manifest.memberCount
-manifest.memberVerifiedCount
-manifest.denominator
+manifests
+manifests.sbom
+manifests.sbom.status
+manifests.sbom.setDigest
+manifests.sbom.setDigestVersion
+manifests.sbom.signatureObjectSha256
+manifests.sbom.currentAttemptId
+manifests.sbom.currentAttemptStatus
+manifests.sbom.memberCount
+manifests.sbom.memberVerifiedCount
+manifests.sbom.denominator
+manifests.vuln
+manifests.vuln.status
+manifests.vuln.setDigest
+manifests.vuln.setDigestVersion
+manifests.vuln.signatureObjectSha256
+manifests.vuln.currentAttemptId
+manifests.vuln.currentAttemptStatus
+manifests.vuln.memberCount
+manifests.vuln.memberVerifiedCount
+manifests.vuln.denominator
+manifests.application
+manifests.application.status
+manifests.application.setDigest
+manifests.application.setDigestVersion
+manifests.application.signatureObjectSha256
+manifests.application.currentAttemptId
+manifests.application.currentAttemptStatus
+manifests.application.memberCount
+manifests.application.memberVerifiedCount
+manifests.application.denominator
 members
 members.items
 members.items[].memberIdentity

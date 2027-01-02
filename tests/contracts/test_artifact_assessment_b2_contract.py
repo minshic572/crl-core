@@ -26,12 +26,12 @@ ACTIONS_SRC = "docs/contracts/artifact-assessment/actions.json"
 BATCH_SRC = "docs/contracts/artifact-assessment/batch.json"
 SEED = "B2-FIXED-20261220"
 SOURCE_HASHES = {
-    B1_DETAIL: "db66ce2683daaf9bb24fc00ac1fb6c3423cf33898f25b17b95f08b4e8e624af0",
-    B1_CONTRACT: "87be59b0e9660cb7ac8f8a55ed2ee8aea820f2ed22038a21b42ba53453283245",
-    B1_EXAMPLE: "d9afc95a1f78fe378a539023d6249f6ae5132388a0ff20e7609a70dcf14a6f61",
+    B1_DETAIL: "6e278d5c98fe015414cdd4b3f889487da84a8ece3a6eafe12657e05710e35351",
+    B1_CONTRACT: "f10899f774885f6d5dd9fc4511443fb1c8e2cab880e6d011c74d80fd5c804b75",
+    B1_EXAMPLE: "02abcec865dedb3b1606a03874a445c64b4d6c179cbcafe9548184acc32adeb5",
     B1_ERROR: "5a580a5efb6923e89524caa834225f0835ff703277cebee2b2cff59c39ed1471",
     ACTIONS_SRC: "ab508837b3f9e7fd6a0a67fc86c50a6ae02297c7b3d1abd10dea2e26a6494a11",
-    BATCH_SRC: "e2b5e69f0eba4d7b29b57f98e8aa31af89f327e1d2dfdf799dd4ece00f3d9d42",
+    BATCH_SRC: "6fa2469445e1eddaffd904ab394e93df8915413b26c508a80f5fd7e0a383c119",
 }
 
 
@@ -168,7 +168,7 @@ def build_detail_schema() -> dict[str, Any]:
         "digest": "digest",
         "evaluatedAt": "timestamp",
         "scope": "scope",
-        "manifest": "manifest",
+        "manifests": "manifests",
         "members": "members",
         "observations": "observations",
         "gaps": "gaps",
@@ -242,7 +242,7 @@ def build_batch_schema() -> dict[str, Any]:
                 "evaluatedAt": {"$ref": "detail.schema.json#/$defs/timestamp"},
                 "scope": {"$ref": "detail.schema.json#/$defs/scope"},
                 "evidence": {"$ref": "#/$defs/summaryEvidence"},
-                "manifest": {"$ref": "detail.schema.json#/$defs/manifest"},
+                "manifests": {"$ref": "detail.schema.json#/$defs/manifests"},
                 "members": {"$ref": "#/$defs/summaryMembers"},
                 "legacy": {"$ref": "detail.schema.json#/$defs/legacy"},
             },
@@ -1257,7 +1257,7 @@ class B2ContractTests(unittest.TestCase):
             self.assertEqual(page["evidence"]["truncated"], False)
             self.assertEqual(page["evidence"]["counts"], full["evidence"]["counts"])
             self.assertEqual(page["evaluatedAt"], full["evaluatedAt"])
-            for key in ("manifest", "members", "origins", "legacy", "actions"):
+            for key in ("manifests", "members", "origins", "legacy", "actions"):
                 self.assertEqual(page[key], full[key])
         self.assertEqual(seen, [item["evidenceId"] for item in d.ordered(facts)])
         self.assertEqual(len(set(seen)), 250)

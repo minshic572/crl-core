@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import base64
+import contextlib
 import copy
 import hashlib
 import http.client
@@ -594,6 +595,10 @@ class Phase5AttestationTests(unittest.TestCase):
             "recovered": False,
         }
 
+    def _sign_sbom(self):
+        claimed = self._claim_group("sbom")
+        return claimed, self._worker()._execute(claimed)
+
     def _run_real_attest(self):
         claimed = self._insert_attest_operation()
         exit_code = self._worker()._execute(claimed)
@@ -620,7 +625,7 @@ class Phase5AttestationTests(unittest.TestCase):
         self.assertEqual(self._calls(self.signer_calls, "POST", "/v1/sign-manifest"), [])
         self.assertEqual(self._signed_rows(), [])
 
-    def _enqueue_group(self, group):
+    def _enqueue_group(self, group, key=None):
         from crl.operations.queue import create_operation
         snapshot = pev.derive_batch_snapshot(
             self.conn, ARTIFACT_ID, self.basis, observation_group=group)
@@ -628,15 +633,15 @@ class Phase5AttestationTests(unittest.TestCase):
             self.conn, operation_type="attest-crl-observation",
             target={"kind": "ociArtifact", "artifactId": ARTIFACT_ID,
                     "repositoryUri": REPOSITORY, "digest": "sha256:" + DIGEST_HEX},
-            requested_by="test", idempotency_key=None, ops_config={},
+            requested_by="test", idempotency_key=key, ops_config={},
             batch_snapshot=snapshot.to_json(), expected_basis=self.basis,
             observation_group=group)
         self.conn.commit()
         return result["operation"]["id"]
 
-    def _claim_group(self, group):
+    def _claim_group(self, group, key=None):
         from crl.operations.queue import claim_next
-        op_id = self._enqueue_group(group)
+        op_id = self._enqueue_group(group, key)
         claimed = claim_next(self.conn, "phase5-worker", 120, operation_id=op_id)
         self.conn.commit()
         return claimed
@@ -661,7 +666,7 @@ class Phase5AttestationTests(unittest.TestCase):
             facts = load_facts(self.config.db_path, self.store, ARTIFACT_ID,
                                tuple(self.basis.values()), False, False, False)
             return {name: evaluate(facts, observation_group=name)
-                    for name in ("base", "application")}
+                    for name in ("sbom", "vuln", "application")}
 
         def consumers():
             evaluated_at = "2026-01-02T00:00:00.000Z"
@@ -676,7 +681,11 @@ class Phase5AttestationTests(unittest.TestCase):
                 plans = [compute_batch_plan(self.conn, self.config, self.config.objects_dir,
                                             mode, [ARTIFACT_ID])
                          for mode in ("fill-gaps", "refresh-crl-evidence")]
-            self.assertEqual(len(plans[1]["items"][0]["steps"]), 3)
+            self.assertEqual(len(plans[1]["items"][0]["steps"]), 4)
+            self.assertEqual(detail["manifests"], summary["summary"]["manifests"])
+            for result in (detail, summary["summary"]):
+                result["manifests"].pop("application")
+            detail["gaps"]["manifests"].pop("application")
             return detail, summary, plans
 
         def gap(group):
@@ -701,9 +710,9 @@ class Phase5AttestationTests(unittest.TestCase):
         self.assertEqual(self._worker()._execute(task), 0)
         payload = json.loads(self._operation(task["id"])["result_json"])
         self.assertEqual(consumers(), baseline)
-        self.assertEqual(gap("base")["manifest"]["status"], "missing")
+        self.assertEqual(gap("sbom")["manifest"]["status"], "missing")
         signed = groups()
-        self.assertEqual(signed["base"], initial["base"])
+        self.assertEqual(signed["sbom"], initial["sbom"])
         self.assertEqual(signed["application"]["currentSet"], payload["setDigest"])
         self.assertEqual(signed["application"]["manifest"]["status"], "verified")
         self.assertEqual(signed["application"]["members"][0]["status"], "unknown")
@@ -735,17 +744,17 @@ class Phase5AttestationTests(unittest.TestCase):
         self.conn.commit()
         self.assertEqual(self._worker()._execute(claimed), 0)
         self.assertEqual(gap("application")["manifest"]["memberVerifiedCount"], 1)
-        self.assertEqual(gap("base")["manifest"]["status"], "missing")
+        self.assertEqual(gap("sbom")["manifest"]["status"], "missing")
         self.assertEqual(consumers(), baseline)
-        base = self._claim_group("base")
+        base = self._claim_group("sbom")
         self.assertEqual(self._worker()._execute(base), 0)
         both = groups()
-        self.assertEqual(both["base"]["manifest"]["status"], "verified")
-        self.assertEqual({m["evidenceId"] for m in both["base"]["members"]}, {"ev-cdx", "ev-vuln"})
+        self.assertEqual(both["sbom"]["manifest"]["status"], "verified")
+        self.assertEqual({m["evidenceId"] for m in both["sbom"]["members"]}, {"ev-cdx"})
         member, = both["application"]["members"]
         self.assertEqual((member["evidenceId"], member["status"], member["attemptId"]),
                          ("ev-app", "verified", op_id))
-        before = gap("base")["manifest"]
+        before = gap("sbom")["manifest"]
         stable = consumers()
         self._add_app("new")
         failed = self._claim_group("application")
@@ -757,9 +766,9 @@ class Phase5AttestationTests(unittest.TestCase):
         self.assertIsNone(current["signatureObjectSha256"])
         self.assertEqual(current["status"], "execution_error")
         self.assertEqual(current["currentAttemptId"], failed["id"])
-        self.assertEqual(gap("base")["manifest"], before)
+        self.assertEqual(gap("sbom")["manifest"], before)
         updated = groups()
-        self.assertEqual(updated["base"], both["base"])
+        self.assertEqual(updated["sbom"], both["sbom"])
         self.assertEqual(updated["application"]["manifest"]["status"], "execution_error")
         member, = updated["application"]["members"]
         self.assertEqual((member["evidenceId"], member["status"]), ("ev-new", "unknown"))
@@ -784,6 +793,335 @@ class Phase5AttestationTests(unittest.TestCase):
             self.conn, ARTIFACT_ID)], [base["id"]])
         self.assertEqual(self._enqueue_group("application"), app["id"])
         self.assertEqual(len(self._calls(self.signer_calls, "POST", "/v1/sign-manifest")), 2)
+
+    def _generate_observation(self, predicate, key, *, lose_lease=False,
+                              batch_source=None, fresh=False, failed=False, existing_id=None):
+        from crl.operations.queue import claim_next, create_operation
+
+        kind = "generate-artifact-sbom" if predicate == CDX else "scan-artifact-vulnerabilities"
+        if existing_id:
+            op = {"id": existing_id}
+        else:
+            op = create_operation(
+                self.conn, operation_type=kind, requested_by="test", idempotency_key=key,
+                target={"kind": "ociArtifact", "artifactId": ARTIFACT_ID,
+                        "repositoryUri": REPOSITORY, "digest": "sha256:" + DIGEST_HEX},
+                ops_config={})["operation"]
+        self.conn.commit()
+        claimed = claim_next(self.conn, "generator", 120, operation_id=op["id"])
+        self.conn.commit()
+        if fresh:
+            self.conn.execute("SAVEPOINT fixture")
+            _insert_observation(self.conn, self.store, "ev-" + key, predicate, key,
+                                observed_at=TS_LATE)
+        entry = dict(self.conn.execute(
+            "SELECT * FROM evidence_records WHERE predicate_type=? "
+            "ORDER BY observed_at DESC, id DESC LIMIT 1", (predicate,)).fetchone())
+        if fresh:
+            self.conn.execute("ROLLBACK TO fixture")
+            self.conn.execute("RELEASE fixture")
+        if batch_source:
+            self.conn.execute(
+                "INSERT INTO artifact_evidence_batches (id,parent_operation_id,mode,status,"
+                "plan_digest,request_sha256,idempotency_key,selected_count,total_count,"
+                "succeeded_count,partial_count,running_count,queued_count,skipped_count,"
+                "blocked_count,failed_count,cancelled_count,created_at) VALUES "
+                "(?,?,'fill-gaps','running',?,?,?,1,1,0,0,1,0,0,0,0,0,?)",
+                (key, op["id"], "sha256:" + DIGEST_HEX, DIGEST_HEX, key, TS))
+            self.conn.execute(
+                "INSERT INTO artifact_evidence_batch_items (id,batch_id,sequence,artifact_id,"
+                "repository_uri,digest,registry_presence,status,created_at) "
+                "VALUES (?,?,1,?,?,?,'present','running',?)",
+                (key, key, ARTIFACT_ID, REPOSITORY, "sha256:" + DIGEST_HEX, TS))
+            self.conn.execute(
+                "INSERT INTO artifact_evidence_batch_steps (id,batch_item_id,sequence,"
+                "operation_type,status,operation_id,operation_source,created_at) "
+                "VALUES (?,?,1,?,'running',?,?,?)", (key, key, kind, op["id"], batch_source, TS))
+            self.conn.commit()
+        worker = self._worker()
+        result = ({"status": "failed", "error_code": "tool_error"} if failed else
+                  {"status": "succeeded", "evidence_entry": entry, "result_json": "{}"})
+        finish = (mock.patch("crl.operations.queue.finish_operation", return_value=False)
+                  if lose_lease else contextlib.nullcontext())
+        with mock.patch.object(worker, "_dispatch_claimed_operation", return_value=result), finish:
+            self.assertEqual(worker._execute(claimed), int(lose_lease or failed))
+        if not lose_lease:
+            self.assertEqual(self._operation(op["id"])["status"], result["status"])
+        return self.conn.execute(
+            "SELECT id, request_json, status FROM operations "
+            "WHERE operation_type='attest-crl-observation'").fetchall()
+
+    def _batch_fixture(self, mode="fill-gaps", window=4):
+        from crl.artifact_evidence_batch_planner import compute_batch_plan
+        from crl.artifact_evidence_batch_coordinator import (
+            create_batch_and_parent, materialize_batch,
+        )
+        self.config.ops_artifact_evidence_batches_allowed = lambda: True
+        self.config.ops_refresh_crl_evidence_gate_open = lambda: True
+        self.config.ops_allowed_operation_types.append("complete-artifact-evidence-batch")
+        self.config.ops_allow_tool_operations = True
+        self.config.ops_artifact_evidence_batches_max_active_child_operations = window
+        self.conn.execute(
+            "INSERT INTO repository_observations (id, repository_uri, adapter_id, "
+            "observed_at, completeness, baseline_advancing, source_operation_id) "
+            "VALUES ('ro-batch', ?, 'oci.default', ?, 'complete', 1, 'op-scope')",
+            (REPOSITORY, TS))
+        self.conn.execute("UPDATE artifacts SET last_seen_at = ? WHERE id = ?",
+                          (TS_LATE, ARTIFACT_ID))
+        self.conn.execute(
+            "INSERT INTO tag_observations (id, repository_uri, tag, digest, observed_at, "
+            "source_operation_id, source_run_id) VALUES "
+            "('tag-batch', ?, 'latest', ?, ?, 'op-scope', 'ro-batch')",
+            (REPOSITORY, "sha256:" + DIGEST_HEX, TS))
+        self.conn.commit()
+        plan = compute_batch_plan(self.conn, self.config, self.config.objects_dir,
+                                  mode, [ARTIFACT_ID])
+        self.conn.execute("BEGIN IMMEDIATE")
+        batch = create_batch_and_parent(
+            self.conn, config=self.config, objects_dir=self.config.objects_dir,
+            mode=mode, artifact_ids=[ARTIFACT_ID], plan_digest=plan["planDigest"],
+            idempotency_key="group-batch", requested_by="test")
+        self.conn.commit()
+        materialize_batch(self.config.db_path, self.config, self.config.objects_dir,
+                          batch["batchId"])
+        return batch["batchId"]
+
+    def _batch_tick(self):
+        from crl.artifact_evidence_batch_coordinator import coordinator_tick
+        coordinator_tick(self.config.db_path, self.config, self.config.objects_dir)
+        return {row["observation_group"]: dict(row) for row in self.conn.execute(
+            "SELECT * FROM artifact_evidence_batch_steps "
+            "WHERE operation_type='attest-crl-observation'")}
+
+    def test_batch_signatures_adopt_only_matching_group(self):
+        from crl.operations.queue import claim_next
+        existing = self._enqueue_group("vuln")
+        batch_id = self._batch_fixture()
+        steps = self._batch_tick()
+        self.assertEqual(set(steps), {"sbom", "vuln"})
+        self.assertEqual(steps["vuln"]["operation_id"], existing)
+        self.assertEqual(steps["vuln"]["operation_source"], "adopted")
+        self.assertEqual(steps["sbom"]["operation_source"], "created")
+        for group in ("sbom", "vuln"):
+            claimed = claim_next(self.conn, "phase5-worker", 120,
+                                 operation_id=steps[group]["operation_id"])
+            self.conn.commit()
+            self.assertEqual(self._worker()._execute(claimed), 0)
+            self.assertEqual(self._batch_tick()[group]["status"], "succeeded")
+        self.assertEqual(self.conn.execute(
+            "SELECT COUNT(*) FROM operations WHERE operation_type='attest-crl-observation'"
+        ).fetchone()[0], 2)
+        self.assertEqual(self.conn.execute(
+            "SELECT status FROM artifact_evidence_batches WHERE id=?", (batch_id,)
+        ).fetchone()[0], "succeeded")
+
+    def test_batch_refresh_failure_isolated_and_recoverable(self):
+        from crl.operations.queue import claim_next
+        from crl.artifact_evidence_batch_planner import compute_batch_plan
+        with mock.patch("crl.operations.scan_resolver.resolve_scan_platform_status",
+                        return_value=(None, "single")):
+            batch_id = self._batch_fixture("refresh-crl-evidence")
+        ids = dict(self.conn.execute(
+            "SELECT operation_type, operation_id FROM artifact_evidence_batch_steps "
+            "WHERE observation_group=''"))
+        self.assertFalse(self._generate_observation(
+            CDX, "refresh", fresh=True, existing_id=ids["generate-artifact-sbom"]))
+        steps = self._batch_tick()
+        self.assertEqual(steps["sbom"]["status"], "queued")
+        self.assertEqual(steps["vuln"]["status"], "waiting_dependency")
+        self._generate_observation(VULN, "failed", failed=True,
+                                   existing_id=ids["scan-artifact-vulnerabilities"])
+        self.assertEqual(self._batch_tick()["vuln"]["status"], "blocked")
+        claimed = claim_next(self.conn, "phase5-worker", 120,
+                             operation_id=steps["sbom"]["operation_id"])
+        self.conn.commit()
+        self.assertEqual(self._worker()._execute(claimed), 0)
+        self.assertEqual(self._batch_tick()["sbom"]["status"], "succeeded")
+        self.assertEqual(self.conn.execute(
+            "SELECT status FROM artifact_evidence_batches WHERE id=?", (batch_id,)
+        ).fetchone()[0], "completed_with_failures")
+        plan = compute_batch_plan(self.conn, self.config, self.config.objects_dir,
+                                  "fill-gaps", [ARTIFACT_ID])
+        self.assertEqual([s["observationGroup"] for s in plan["items"][0]["steps"]],
+                         ["vuln"])
+
+    def test_batch_signature_completed_while_waiting(self):
+        self._batch_fixture(window=1)
+        self.assertEqual(self._batch_tick()["vuln"]["status"], "planned")
+        claimed = self._claim_group("vuln")
+        self.assertEqual(self._worker()._execute(claimed), 0)
+        steps = self._batch_tick()
+        self.assertEqual(steps["vuln"]["status"], "already_satisfied")
+        self.assertIsNone(steps["vuln"]["operation_id"])
+        self.assertEqual(steps["sbom"]["status"], "queued")
+
+    def test_batch_only_missing_signature(self):
+        self.assertEqual(self._sign_sbom()[1], 0)
+        self._batch_fixture()
+        steps = self._batch_tick()
+        self.assertEqual(set(steps), {"vuln"})
+        self.assertEqual(steps["vuln"]["status"], "queued")
+        self.assertEqual(self._record_count("artifact_evidence_batch_steps"), 1)
+
+    def test_manual_signing_by_group(self):
+        port = self._start_api()
+        body = {
+            "operationType": "attest-crl-observation",
+            "target": {"kind": "ociArtifact", "artifactId": ARTIFACT_ID,
+                       "repositoryUri": REPOSITORY, "digest": "sha256:" + DIGEST_HEX},
+        }
+        headers = {"X-CRL-Admin-Token": ADMIN_TOKEN, "Idempotency-Key": "manual-vuln"}
+        for group in (None, "base", "application", "vuln"):
+            if group:
+                body["observationGroup"] = group
+            status, response, _, _ = self._http(
+                port, "POST", "/api/v1/operations", body, headers)
+            self.assertEqual(status, 201 if group == "vuln" else 400, response)
+        row, = self.conn.execute(
+            "SELECT request_json FROM operations WHERE operation_type='attest-crl-observation'")
+        self.assertEqual(json.loads(row["request_json"])["observationGroup"], "vuln")
+
+    def test_generation_auto_signing(self):
+        from crl.assessment import assess
+
+        first, = self._generate_observation(CDX, "first", fresh=True)
+        self.assertEqual(json.loads(first["request_json"])["observationGroup"], "sbom")
+        self.assertEqual(self._generate_observation(CDX, "repeat"), [first])
+        both = self._generate_observation(VULN, "other")
+        self.assertEqual(sorted(json.loads(r["request_json"])["observationGroup"]
+                                for r in both), ["sbom", "vuln"])
+        self.assertEqual(self._record_count("evidence_verification_records"), 0)
+        detail = assess(self.config.db_path, self.store, ARTIFACT_ID, "2026-01-01T00:00:00.000Z", basis=self.basis)
+        for row in both:
+            group = json.loads(row["request_json"])["observationGroup"]
+            self.assertEqual(detail["manifests"][group]["inFlight"]["id"], row["id"])
+
+    def test_generation_signing_disabled_and_rollback(self):
+        with mock.patch.object(self.config, "ops_signing_enabled", False):
+            self.assertEqual(self._generate_observation(CDX, "disabled"), [])
+        with mock.patch.object(self.config, "expected_signer_id", None):
+            self.assertEqual(self._generate_observation(VULN, "missing"), [])
+        self.assertEqual(self._generate_observation(CDX, "lost", lose_lease=True, fresh=True), [])
+        self.assertIsNone(self.conn.execute(
+            "SELECT 1 FROM evidence_records WHERE id='ev-lost'").fetchone())
+
+    def test_generation_failure_and_unavailable_signer(self):
+        self.assertEqual(self._generate_observation(CDX, "failed", failed=True), [])
+        with mock.patch.object(self.config, "ops_operation_secret_available",
+                               side_effect=lambda action: action != "attest-crl-observation"):
+            self.assertEqual(self._generate_observation(VULN, "secret", fresh=True), [])
+        self.assertIsNotNone(self.conn.execute(
+            "SELECT 1 FROM evidence_records WHERE id='ev-secret'").fetchone())
+        with mock.patch.object(self.config, "ops_allowed_operation_types",
+                               ["generate-artifact-sbom"]):
+            self.assertEqual(self._generate_observation(CDX, "not-allowed"), [])
+
+    def test_generation_replacement_before_claim(self):
+        from crl.operations.queue import claim_next
+        old, = self._generate_observation(VULN, "old")
+        self.assertEqual(len(self._generate_observation(VULN, "new", fresh=True)), 2)
+        task = claim_next(self.conn, "signer", 120, operation_id=old["id"])
+        self.conn.commit()
+        self._worker()._execute(task)
+        self.assertEqual(self._operation(old["id"])["error_code"],
+                         "manifest_snapshot_set_digest_mismatch")
+        self.assertEqual(self._calls(self.signer_calls, "POST", "/v1/sign-manifest"), [])
+
+    def test_generation_batch_owns_signing(self):
+        for source in ("created", "adopted"):
+            self.assertEqual(self._generate_observation(CDX, source, batch_source=source), [])
+
+    def test_generation_retry_failed_signing(self):
+        original, = self._generate_observation(VULN, "first")
+        self.conn.execute("UPDATE operations SET status='failed' WHERE id=?", (original["id"],))
+        self.conn.commit()
+        for key in ("retry", "replay"):
+            rows = self._generate_observation(VULN, key)
+            self.assertEqual(sorted(r["status"] for r in rows), ["failed", "queued"])
+
+    def _verify_generated_member(self, payload, eid):
+        from crl.operations.queue import claim_next, create_operation
+        raw = self.store.get(payload["signatureObjectSha256"])
+        request = self._precise_verify_request(
+            raw, {}, manifest_sha=payload["manifestSha256"], set_digest=payload["setDigest"])
+        del request["object"]["encoding"], request["object"]["bytes"], request["statement"]["sha256"]
+
+        def enqueue(eid):
+            sha = self.conn.execute(
+                "SELECT statement_sha256 FROM evidence_records WHERE id = ?", (eid,)
+            ).fetchone()[0]
+            return create_operation(
+                self.conn, operation_type="verify-evidence", requested_by="test",
+                target={"kind": "evidence", "artifactId": ARTIFACT_ID, "evidenceId": eid,
+                        "repositoryUri": REPOSITORY, "digest": "sha256:" + sha},
+                idempotency_key="verify-" + eid, ops_config={}, expected_basis=self.basis,
+                verification_request=request)["operation"]["id"]
+
+        op_id = enqueue(eid)
+        self.conn.commit()
+        task = claim_next(self.conn, "worker", 120, operation_id=op_id)
+        self.conn.commit()
+        self._worker()._execute(task)
+        row = self._operation(op_id)
+        self.assertEqual(row["status"], "succeeded", row["error_code"])
+
+    def _check_single_signature(self, group, predicate, other):
+        from crl.assessment.facts import load_facts
+        from crl.assessment.material import material_index
+
+        self.conn.execute("UPDATE evidence_records SET producer_id='external' "
+                          "WHERE predicate_type=?", (other,))
+        self.conn.commit()
+        from crl.operations.queue import claim_next
+        queued, = self._generate_observation(predicate, "generate")
+        task = claim_next(self.conn, "signer", 120, operation_id=queued["id"])
+        self.conn.commit()
+        self.assertEqual(self._worker()._execute(task), 0)
+        row = self._operation(task["id"])
+        self.assertEqual(row["status"], "succeeded", row["error_code"])
+        payload = json.loads(row["result_json"])
+        self.assertEqual(payload["manifestStatus"], "verified")
+        self.assertEqual(len(self._calls(self.verifier_calls, "POST", "/v1/verify-evidence")), 1)
+        signature = payload["signatureObjectSha256"]
+        bundle = json.loads(self.store.get(signature))
+        statement = json.loads(base64.b64decode(bundle["dsseEnvelope"]["payload"]))
+        member, = statement["predicate"]["evidence"]
+        self.assertEqual(member["predicateType"], predicate)
+        self.assertEqual(self._enqueue_group(group), task["id"])
+
+        from crl.assessment.state import evaluate
+
+        def selected(name, *, signed=False):
+            loaded = load_facts(self.config.db_path, self.store, ARTIFACT_ID,
+                                tuple(self.basis.values()), False, False, False)
+            projection = evaluate(loaded, observation_group=name)
+            self.assertEqual(projection["manifest"]["status"] == "verified", signed)
+            self.assertFalse(any(m["status"] == "verified" for m in projection["members"]))
+            return material_index(self.conn, loaded, name)
+
+        eid = "ev-cdx" if predicate == CDX else "ev-vuln"
+        self.assertEqual(selected(group, signed=True)[eid][1], signature)
+        _insert_observation(self.conn, self.store, "ev-other", other, "other", observed_at=TS_LATE)
+        self.conn.commit()
+        opposite = "vuln" if group == "sbom" else "sbom"
+        self.assertEqual(selected(opposite)["ev-other"], ("manifest_object_missing", None))
+        self.assertEqual(selected(group, signed=True)[eid][1], signature)
+        self._verify_generated_member(payload, eid)
+        verified = evaluate(load_facts(
+            self.config.db_path, self.store, ARTIFACT_ID, tuple(self.basis.values()),
+            False, False, False), observation_group=group)
+        self.assertEqual(verified["members"][0]["status"], "verified")
+        _insert_observation(self.conn, self.store, "ev-new", predicate, "new", observed_at=TS_LATE)
+        self.conn.commit()
+        index = selected(group)
+        self.assertEqual(index[eid], ("manifest_member_not_current", None))
+        self.assertEqual(index["ev-new"], ("manifest_object_missing", None))
+
+    def test_real_sbom_single_signature(self):
+        self._check_single_signature("sbom", CDX, VULN)
+
+    def test_real_vuln_single_signature(self):
+        self._check_single_signature("vuln", VULN, CDX)
 
     def test_invalid_signing_group_and_basis_blocked(self):
         self._add_app()
@@ -850,7 +1188,7 @@ class Phase5AttestationTests(unittest.TestCase):
 
     def test_acceptance_n1_real_precise_attest_and_single_verify_chain(
             self) -> None:
-        claimed, exit_code = self._run_real_attest()
+        claimed, exit_code = self._sign_sbom()
         self.assertEqual(exit_code, 0)
         op = self._operation(claimed["id"])
         self.assertEqual(op["status"], "succeeded")
@@ -874,7 +1212,8 @@ class Phase5AttestationTests(unittest.TestCase):
             self.assertEqual(payload[key], self.basis[key], key)
         self.assertNotIn("manifestSnapshot", payload)
         self.assertNotIn("evidenceSetSha256", payload)
-        self.assertNotIn("manifestSnapshot", json.loads(op["request_json"]))
+        self.assertEqual(json.loads(op["request_json"])["manifestSnapshot"]["setDigest"],
+                         payload["setDigest"])
         rows = self._signed_rows()
         self.assertEqual(len(rows), 1)
         row = rows[0]
@@ -906,8 +1245,8 @@ class Phase5AttestationTests(unittest.TestCase):
         gap = pev.compute_per_evidence_gap(
             self.conn, ARTIFACT_ID, basis=tuple(self.basis.values()),
             object_store=self.store)
-        self.assertEqual(gap["manifest"]["status"], "verified")
-        self.assertEqual(gap["manifest"]["memberVerifiedCount"], 0)
+        self.assertEqual(gap["manifests"]["sbom"]["status"], "verified")
+        self.assertEqual(gap["manifests"]["sbom"]["memberVerifiedCount"], 0)
         self.assertEqual(gap["evidence"]["manifestVerifiedCount"], 1)
         self.assertEqual(gap["evidence"]["verifiedEvidenceCount"], 0)
         self.assertEqual(gap["evidence"]["manifestMemberVerifiedCount"], 0)
@@ -924,7 +1263,7 @@ class Phase5AttestationTests(unittest.TestCase):
         eligibility = compute_artifact_eligibility(
             self.conn, self.config, self.config.objects_dir, ARTIFACT_ID)
         self.assertEqual(
-            eligibility["gaps"]["crlObservationAttestation"]["status"],
+            eligibility["gaps"]["crlObservationAttestations"]["sbom"]["status"],
             "available")
         self.assertTrue(
             eligibility["gaps"]["artifactVerification"] is not None)
@@ -933,7 +1272,7 @@ class Phase5AttestationTests(unittest.TestCase):
         status, detail, detail_raw, _ = self._api_get(
             port, f"/api/v1/artifacts/{ARTIFACT_ID}")
         self.assertEqual(status, 200)
-        crl_att = detail["crlObservationAttestation"]
+        crl_att = detail["crlObservationAttestations"]["sbom"]
         self.assertEqual(crl_att["latestStatus"], "precise_manifest_verified")
         self.assertTrue(crl_att["preciseAttestation"])
         self.assertEqual(crl_att["setDigest"], payload["setDigest"])
@@ -957,13 +1296,13 @@ class Phase5AttestationTests(unittest.TestCase):
         listed = next(item for item in listing["artifacts"]
                       if item["id"] == ARTIFACT_ID)
         self.assertEqual(
-            listed["crlObservationAttestation"]["latestStatus"],
+            listed["crlObservationAttestations"]["sbom"]["latestStatus"],
             "precise_manifest_verified")
         status, elig, elig_raw, _ = self._api_get(
             port, f"/api/v1/artifacts/{ARTIFACT_ID}/operation-eligibility")
         self.assertEqual(status, 200)
         self.assertEqual(
-            elig["gaps"]["crlObservationAttestation"]["status"], "available")
+            elig["gaps"]["crlObservationAttestations"]["sbom"]["status"], "available")
         self.assertIn("artifactVerification", elig["gaps"])
         self.assertNotIn("fixed trust policy",
                          json.dumps(detail, sort_keys=True).lower())
@@ -1007,8 +1346,8 @@ class Phase5AttestationTests(unittest.TestCase):
         gap_after = pev.compute_per_evidence_gap(
             self.conn, ARTIFACT_ID, basis=tuple(self.basis.values()),
             object_store=self.store)
-        self.assertEqual(gap_after["manifest"]["status"], "verified")
-        self.assertEqual(gap_after["manifest"]["memberVerifiedCount"], 1)
+        self.assertEqual(gap_after["manifests"]["sbom"]["status"], "verified")
+        self.assertEqual(gap_after["manifests"]["sbom"]["memberVerifiedCount"], 1)
         self.assertEqual(gap_after["evidence"]["verifiedEvidenceCount"], 1)
         self.assertEqual(
             gap_after["evidence"]["manifestMemberVerifiedCount"], 1)
@@ -1225,7 +1564,7 @@ class Phase5AttestationTests(unittest.TestCase):
 
         with self.subTest(case="verifier_rejected"):
             self.setUp()
-            claimed = self._insert_attest_operation()
+            claimed = self._claim_group("sbom")
 
             def rejected(self_client, request, **kwargs):
                 return {
@@ -1250,11 +1589,11 @@ class Phase5AttestationTests(unittest.TestCase):
             gap = pev.compute_per_evidence_gap(
                 self.conn, ARTIFACT_ID, basis=tuple(self.basis.values()),
                 object_store=self.store)
-            self.assertNotEqual(gap["manifest"]["status"], "verified")
+            self.assertNotEqual(gap["manifests"]["sbom"]["status"], "verified")
             eligibility = compute_artifact_eligibility(
                 self.conn, self.config, self.config.objects_dir, ARTIFACT_ID)
             self.assertEqual(
-                eligibility["gaps"]["crlObservationAttestation"]["status"],
+                eligibility["gaps"]["crlObservationAttestations"]["sbom"]["status"],
                 "rejected")
 
         with self.subTest(case="terminal_member_change_in_flight"):
@@ -1809,7 +2148,7 @@ class Phase5AttestationTests(unittest.TestCase):
                 "ORDER BY id").fetchall()]
         gap = compute_artifact_eligibility(
             self.conn, self.config, self.config.objects_dir, ARTIFACT_ID)
-        att_gap = gap["gaps"]["crlObservationAttestation"]
+        att_gap = gap["gaps"]["crlObservationAttestations"]["sbom"]
         self.assertEqual(att_gap["status"], "missing")
         self.assertTrue(att_gap["observationsComplete"])
         self.assertNotEqual(att_gap["status"], "available")
@@ -1827,7 +2166,7 @@ class Phase5AttestationTests(unittest.TestCase):
         status, detail, detail_raw, _ = self._api_get(
             port, f"/api/v1/artifacts/{ARTIFACT_ID}")
         self.assertEqual(status, 200)
-        self.assertIsNone(detail.get("crlObservationAttestation"))
+        self.assertIsNone(detail["crlObservationAttestations"]["sbom"])
         self.assertNotIn("fixed trust policy",
                          detail_raw.decode("utf-8").lower())
         self.assertNotIn("verification_failed_after_sign",
@@ -1837,7 +2176,7 @@ class Phase5AttestationTests(unittest.TestCase):
         self.assertEqual(status, 200)
         listed = next(item for item in listing["artifacts"]
                       if item["id"] == ARTIFACT_ID)
-        self.assertIsNone(listed.get("crlObservationAttestation"))
+        self.assertIsNone(listed["crlObservationAttestations"]["sbom"])
         self.assertEqual(
             [tuple(row) for row in self.conn.execute(
                 "SELECT * FROM operations WHERE id LIKE 'op-legacy-%' "
@@ -1845,7 +2184,7 @@ class Phase5AttestationTests(unittest.TestCase):
             legacy_ops_before)
 
         current_set = pev.compute_set_digest_v1(pev.crl_observation_members(
-            self.conn, ARTIFACT_ID))
+            self.conn, ARTIFACT_ID, observation_group="sbom"))
 
         def insert_precise_failure(op_id, failure_stage, manifest_status,
                                    reason, created_at):
@@ -1867,7 +2206,7 @@ class Phase5AttestationTests(unittest.TestCase):
                 "?, 'test', ?, 'failed', ?, ?, ?, ?, ?)",
                 (op_id, REPOSITORY, "sha256:" + DIGEST_HEX, ARTIFACT_ID,
                  json.dumps({
-                     "operationType": "attest-crl-observation",
+                     "operationType": "attest-crl-observation", "observationGroup": "sbom",
                      "target": {
                          "kind": "ociArtifact", "artifactId": ARTIFACT_ID,
                          "repositoryUri": REPOSITORY,
@@ -1882,13 +2221,13 @@ class Phase5AttestationTests(unittest.TestCase):
             "signer_rejected", "2026-01-03T00:00:00+00:00")
         att_gap = compute_artifact_eligibility(
             self.conn, self.config, self.config.objects_dir, ARTIFACT_ID
-        )["gaps"]["crlObservationAttestation"]
+        )["gaps"]["crlObservationAttestations"]["sbom"]
         self.assertEqual(att_gap["status"], "rejected")
         self.assertEqual(att_gap["reasonCode"], "signer_rejected")
         status, detail, _, _ = self._api_get(
             port, f"/api/v1/artifacts/{ARTIFACT_ID}")
         self.assertEqual(status, 200)
-        signer_att = detail["crlObservationAttestation"]
+        signer_att = detail["crlObservationAttestations"]["sbom"]
         self.assertEqual(signer_att["latestStatus"], "signer_rejected")
         self.assertEqual(signer_att["error"]["code"], "signer_rejected")
         self.assertEqual(signer_att["status"], "rejected")
@@ -1900,12 +2239,12 @@ class Phase5AttestationTests(unittest.TestCase):
             "verifier_rejected", "2026-01-03T00:00:01+00:00")
         att_gap = compute_artifact_eligibility(
             self.conn, self.config, self.config.objects_dir, ARTIFACT_ID
-        )["gaps"]["crlObservationAttestation"]
+        )["gaps"]["crlObservationAttestations"]["sbom"]
         self.assertEqual(att_gap["status"], "rejected")
         self.assertEqual(att_gap["reasonCode"], "verifier_rejected")
         status, detail, _, _ = self._api_get(
             port, f"/api/v1/artifacts/{ARTIFACT_ID}")
-        manifest_att = detail["crlObservationAttestation"]
+        manifest_att = detail["crlObservationAttestations"]["sbom"]
         self.assertEqual(manifest_att["latestStatus"],
                          "precise_manifest_rejected")
         self.assertEqual(manifest_att["error"]["code"], "verifier_rejected")
@@ -1919,11 +2258,11 @@ class Phase5AttestationTests(unittest.TestCase):
             "verifier_execution_error", "2026-01-03T00:00:02+00:00")
         att_gap = compute_artifact_eligibility(
             self.conn, self.config, self.config.objects_dir, ARTIFACT_ID
-        )["gaps"]["crlObservationAttestation"]
+        )["gaps"]["crlObservationAttestations"]["sbom"]
         self.assertEqual(att_gap["status"], "execution_error")
         status, detail, _, _ = self._api_get(
             port, f"/api/v1/artifacts/{ARTIFACT_ID}")
-        exec_att = detail["crlObservationAttestation"]
+        exec_att = detail["crlObservationAttestations"]["sbom"]
         self.assertEqual(exec_att["latestStatus"],
                          "precise_manifest_execution_error")
         self.assertEqual(exec_att["status"], "execution_error")
@@ -1932,7 +2271,7 @@ class Phase5AttestationTests(unittest.TestCase):
 
         with self.subTest(case="stale_after_set_change"):
             self.setUp()
-            claimed, exit_code = self._run_real_attest()
+            claimed, exit_code = self._sign_sbom()
             self.assertEqual(exit_code, 0)
             old_payload = json.loads(self._operation(claimed["id"])[
                 "result_json"])
@@ -1963,11 +2302,11 @@ class Phase5AttestationTests(unittest.TestCase):
             gap = compute_artifact_eligibility(
                 self.conn, self.config, self.config.objects_dir, ARTIFACT_ID)
             self.assertEqual(
-                gap["gaps"]["crlObservationAttestation"]["status"], "stale")
+                gap["gaps"]["crlObservationAttestations"]["sbom"]["status"], "stale")
             port = self._start_api()
             status, detail, _, _ = self._api_get(
                 port, f"/api/v1/artifacts/{ARTIFACT_ID}")
-            att = detail["crlObservationAttestation"]
+            att = detail["crlObservationAttestations"]["sbom"]
             self.assertEqual(att["status"], "stale")
             self.assertEqual(att["latestStatus"], "stale")
             self.assertNotEqual(att["latestStatus"],
@@ -1996,7 +2335,7 @@ class Phase5AttestationTests(unittest.TestCase):
 
     def test_n5_counts_single_verify_failure_and_object_corruption(
             self) -> None:
-        claimed, exit_code = self._run_real_attest()
+        claimed, exit_code = self._sign_sbom()
         self.assertEqual(exit_code, 0)
         payload = json.loads(self._operation(claimed["id"])["result_json"])
         object_sha = payload["signatureObjectSha256"]
@@ -2048,9 +2387,10 @@ class Phase5AttestationTests(unittest.TestCase):
         gap = pev.compute_per_evidence_gap(
             self.conn, ARTIFACT_ID, basis=tuple(self.basis.values()),
             object_store=self.store)
-        self.assertEqual(gap["manifest"]["status"], "rejected")
+        self.assertEqual(gap["manifests"]["sbom"]["status"], "verified")
+        self.assertNotEqual(gap["manifests"]["vuln"]["status"], "verified")
         self.assertEqual(gap["evidence"]["verifiedEvidenceCount"], 1)
-        self.assertEqual(gap["manifest"]["memberVerifiedCount"], 1)
+        self.assertEqual(gap["manifests"]["sbom"]["memberVerifiedCount"], 1)
         self.assertEqual(gap["latestVerifiedObservedAt"], TS)
         statuses = {
             row["evidenceId"]: row["status"]
@@ -2060,7 +2400,7 @@ class Phase5AttestationTests(unittest.TestCase):
 
         with self.subTest(case="same_length_object_tamper"):
             self.setUp()
-            claimed, exit_code = self._run_real_attest()
+            claimed, exit_code = self._sign_sbom()
             self.assertEqual(exit_code, 0)
             payload = json.loads(self._operation(claimed["id"])[
                 "result_json"])
@@ -2074,14 +2414,14 @@ class Phase5AttestationTests(unittest.TestCase):
             gap = pev.compute_per_evidence_gap(
                 self.conn, ARTIFACT_ID, basis=tuple(self.basis.values()),
                 object_store=self.store)
-            self.assertNotEqual(gap["manifest"]["status"], "verified")
-            self.assertEqual(gap["manifest"]["memberVerifiedCount"], 0)
+            self.assertNotEqual(gap["manifests"]["sbom"]["status"], "verified")
+            self.assertEqual(gap["manifests"]["sbom"]["memberVerifiedCount"], 0)
             self.assertEqual(gap["evidence"]["manifestVerifiedCount"], 0)
             self.assertEqual(gap["evidence"]["verifiedEvidenceCount"], 0)
             self.assertIsNone(gap["latestVerifiedObservedAt"])
             eligibility = compute_artifact_eligibility(
                 self.conn, self.config, self.config.objects_dir, ARTIFACT_ID)
-            att_gap = eligibility["gaps"]["crlObservationAttestation"]
+            att_gap = eligibility["gaps"]["crlObservationAttestations"]["sbom"]
             self.assertIn(att_gap["status"], ("invalid", "execution_error"))
             self.assertEqual(len(self._signed_rows()), 1)
             self.assertEqual(self._operation(claimed["id"])["status"],
@@ -2089,14 +2429,14 @@ class Phase5AttestationTests(unittest.TestCase):
             port = self._start_api()
             status, detail, _, _ = self._api_get(
                 port, f"/api/v1/artifacts/{ARTIFACT_ID}")
-            att = detail["crlObservationAttestation"]
+            att = detail["crlObservationAttestations"]["sbom"]
             self.assertEqual(att["status"], "invalid")
             self.assertEqual(att["latestStatus"], "precise_manifest_invalid")
             status, _, material_raw, _ = self._api_get(
                 port, "/api/v1/evidence/ev-cdx/verification-request")
             self.assertFalse(json.loads(material_raw).get("available", False))
 
-            new_claimed = self._insert_attest_operation()
+            new_claimed = self._claim_group("sbom", "repair")
             exit_code = self._worker()._execute(new_claimed)
             self.assertEqual(exit_code, 0)
             rows = self._signed_rows()
@@ -2110,7 +2450,7 @@ class Phase5AttestationTests(unittest.TestCase):
 
         with self.subTest(case="missing_object"):
             self.setUp()
-            claimed, exit_code = self._run_real_attest()
+            claimed, exit_code = self._sign_sbom()
             self.assertEqual(exit_code, 0)
             payload = json.loads(self._operation(claimed["id"])[
                 "result_json"])
@@ -2119,33 +2459,33 @@ class Phase5AttestationTests(unittest.TestCase):
             gap = pev.compute_per_evidence_gap(
                 self.conn, ARTIFACT_ID, basis=tuple(self.basis.values()),
                 object_store=self.store)
-            self.assertNotEqual(gap["manifest"]["status"], "verified")
+            self.assertNotEqual(gap["manifests"]["sbom"]["status"], "verified")
             self.assertEqual(gap["evidence"]["manifestVerifiedCount"], 0)
             self.assertEqual(gap["evidence"]["verifiedEvidenceCount"], 0)
             eligibility = compute_artifact_eligibility(
                 self.conn, self.config, self.config.objects_dir, ARTIFACT_ID)
             self.assertEqual(
-                eligibility["gaps"]["crlObservationAttestation"]["status"],
+                eligibility["gaps"]["crlObservationAttestations"]["sbom"]["status"],
                 "missing")
             self.assertEqual(len(self._signed_rows()), 1)
 
         with self.subTest(case="basis_change_degrades_verified"):
             self.setUp()
-            claimed, exit_code = self._run_real_attest()
+            claimed, exit_code = self._sign_sbom()
             self.assertEqual(exit_code, 0)
             changed = dict(self.basis, trustAnchorDigest="f" * 64)
             self.config.expected_trust_anchor_digest = changed["trustAnchorDigest"]
             gap = pev.compute_per_evidence_gap(
                 self.conn, ARTIFACT_ID, basis=tuple(changed.values()),
                 object_store=self.store)
-            self.assertNotEqual(gap["manifest"]["status"], "verified")
+            self.assertNotEqual(gap["manifests"]["sbom"]["status"], "verified")
             self.assertEqual(gap["evidence"]["manifestVerifiedCount"], 0)
             self.assertEqual(gap["evidence"]["verifiedEvidenceCount"], 0)
             self.assertIsNone(gap["latestVerifiedObservedAt"])
             eligibility = compute_artifact_eligibility(
                 self.conn, self.config, self.config.objects_dir, ARTIFACT_ID)
             self.assertEqual(
-                eligibility["gaps"]["crlObservationAttestation"]["status"],
+                eligibility["gaps"]["crlObservationAttestations"]["sbom"]["status"],
                 "stale")
             self.assertEqual(len(self._signed_rows()), 1)
             self.assertEqual(self._operation(claimed["id"])["status"],
@@ -2153,7 +2493,7 @@ class Phase5AttestationTests(unittest.TestCase):
 
     def test_r2_f1_member_currentness_after_later_rejection_and_object_integrity(
             self) -> None:
-        claimed, exit_code = self._run_real_attest()
+        claimed, exit_code = self._sign_sbom()
         self.assertEqual(exit_code, 0)
         payload = json.loads(self._operation(claimed["id"])["result_json"])
         object_sha = payload["signatureObjectSha256"]
@@ -2191,9 +2531,10 @@ class Phase5AttestationTests(unittest.TestCase):
         gap = pev.compute_per_evidence_gap(
             self.conn, ARTIFACT_ID, basis=tuple(self.basis.values()),
             object_store=self.store)
-        self.assertEqual(gap["manifest"]["status"], "rejected")
+        self.assertEqual(gap["manifests"]["sbom"]["status"], "verified")
+        self.assertNotEqual(gap["manifests"]["vuln"]["status"], "verified")
         self.assertEqual(gap["evidence"]["verifiedEvidenceCount"], 1)
-        self.assertEqual(gap["manifest"]["memberVerifiedCount"], 1)
+        self.assertEqual(gap["manifests"]["sbom"]["memberVerifiedCount"], 1)
         self.assertEqual(gap["latestVerifiedObservedAt"], TS)
         statuses = {
             row["evidenceId"]: row["status"]
@@ -2212,9 +2553,9 @@ class Phase5AttestationTests(unittest.TestCase):
         gap_missing = pev.compute_per_evidence_gap(
             self.conn, ARTIFACT_ID, basis=tuple(self.basis.values()),
             object_store=self.store)
-        self.assertNotEqual(gap_missing["manifest"]["status"], "verified")
+        self.assertNotEqual(gap_missing["manifests"]["sbom"]["status"], "verified")
         self.assertEqual(gap_missing["evidence"]["verifiedEvidenceCount"], 0)
-        self.assertEqual(gap_missing["manifest"]["memberVerifiedCount"], 0)
+        self.assertEqual(gap_missing["manifests"]["sbom"]["memberVerifiedCount"], 0)
         self.assertEqual(
             gap_missing["evidence"]["manifestMemberVerifiedCount"], 0)
         self.assertIsNone(gap_missing["latestVerifiedObservedAt"])
@@ -2237,7 +2578,7 @@ class Phase5AttestationTests(unittest.TestCase):
             self.conn, ARTIFACT_ID, basis=tuple(self.basis.values()),
             object_store=self.store)
         self.assertEqual(gap_restored["evidence"]["verifiedEvidenceCount"], 1)
-        self.assertEqual(gap_restored["manifest"]["memberVerifiedCount"], 1)
+        self.assertEqual(gap_restored["manifests"]["sbom"]["memberVerifiedCount"], 1)
         self.assertEqual(gap_restored["latestVerifiedObservedAt"], TS)
         self.assertEqual({
             row["evidenceId"]: row["status"]
@@ -2250,9 +2591,9 @@ class Phase5AttestationTests(unittest.TestCase):
         gap_tampered = pev.compute_per_evidence_gap(
             self.conn, ARTIFACT_ID, basis=tuple(self.basis.values()),
             object_store=self.store)
-        self.assertNotEqual(gap_tampered["manifest"]["status"], "verified")
+        self.assertNotEqual(gap_tampered["manifests"]["sbom"]["status"], "verified")
         self.assertEqual(gap_tampered["evidence"]["verifiedEvidenceCount"], 0)
-        self.assertEqual(gap_tampered["manifest"]["memberVerifiedCount"], 0)
+        self.assertEqual(gap_tampered["manifests"]["sbom"]["memberVerifiedCount"], 0)
         self.assertEqual(
             gap_tampered["evidence"]["manifestMemberVerifiedCount"], 0)
         self.assertIsNone(gap_tampered["latestVerifiedObservedAt"])
@@ -2267,7 +2608,7 @@ class Phase5AttestationTests(unittest.TestCase):
 
         with self.subTest(case="different_bound_object_neighbor"):
             self.setUp()
-            claimed, exit_code = self._run_real_attest()
+            claimed, exit_code = self._sign_sbom()
             self.assertEqual(exit_code, 0)
             payload = json.loads(self._operation(claimed["id"])[
                 "result_json"])
@@ -2323,7 +2664,7 @@ class Phase5AttestationTests(unittest.TestCase):
                 self.conn, ARTIFACT_ID, basis=tuple(self.basis.values()),
                 object_store=self.store)
             self.assertEqual(gap_before["evidence"]["verifiedEvidenceCount"], 1)
-            self.assertEqual(gap_before["manifest"]["memberVerifiedCount"], 1)
+            self.assertEqual(gap_before["manifests"]["sbom"]["memberVerifiedCount"], 1)
             self.assertEqual(gap_before["latestVerifiedObservedAt"], TS)
             self.assertEqual({
                 row["evidenceId"]: row["status"]
@@ -2335,11 +2676,11 @@ class Phase5AttestationTests(unittest.TestCase):
             gap_neighbor = pev.compute_per_evidence_gap(
                 self.conn, ARTIFACT_ID, basis=tuple(self.basis.values()),
                 object_store=self.store)
-            self.assertNotEqual(gap_neighbor["manifest"]["status"], "verified")
+            self.assertNotEqual(gap_neighbor["manifests"]["sbom"]["status"], "verified")
             self.assertEqual(
                 gap_neighbor["evidence"]["verifiedEvidenceCount"], 0)
             self.assertEqual(
-                gap_neighbor["manifest"]["memberVerifiedCount"], 0)
+                gap_neighbor["manifests"]["sbom"]["memberVerifiedCount"], 0)
             self.assertIsNone(gap_neighbor["latestVerifiedObservedAt"])
             self.assertNotEqual({
                 row["evidenceId"]: row["status"]
@@ -2355,7 +2696,7 @@ class Phase5AttestationTests(unittest.TestCase):
             self.assertEqual(
                 gap_recovered["evidence"]["verifiedEvidenceCount"], 1)
             self.assertEqual(
-                gap_recovered["manifest"]["memberVerifiedCount"], 1)
+                gap_recovered["manifests"]["sbom"]["memberVerifiedCount"], 1)
             self.assertEqual(gap_recovered["latestVerifiedObservedAt"], TS)
 
     def test_r2_f2_terminal_recheck_observation_object_integrity(

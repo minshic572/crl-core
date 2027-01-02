@@ -33,15 +33,10 @@ from .evidence_importer import (
 )
 from .evidence_types import (
     APPLICATION_ANALYSIS_PREDICATE,
-    APPLICATION_OBSERVATION_PREDICATES,
     observation_group_for_target,
 )
 from .object_store import ObjectStore
-from .operations.crl_observation_manifest import (
-    select_crl_observation_member_rows,
-)
-from .operations.queue import create_operation
-from .per_evidence_verification import derive_batch_snapshot
+from .operations.observation_signing import enqueue_signature
 
 
 def analyze_and_record_application(
@@ -216,34 +211,11 @@ def analyze_and_record_application(
                 files_json=file_index_json,
                 created_at=row["observed_at"],
             )
-            latest = select_crl_observation_member_rows(
-                conn, artifact_id=artifact_id,
-                repository_uri=repository_uri, digest_hex=root_hex,
-                predicate_types=APPLICATION_OBSERVATION_PREDICATES)
-            if len(latest) != 1 or latest[0]["id"] != row["id"] \
-                    or latest[0]["statement_sha256"] != sha:
+            queued = enqueue_signature(conn, row, "application", basis)
+            if queued is None:
                 conn.rollback()
-                return {"status": "blocked",
-                        "errorCode": "analysis_not_current"}
-            snapshot = derive_batch_snapshot(
-                conn, artifact_id, basis, observation_group="application")
-            if snapshot is None:
-                conn.rollback()
-                return {"status": "failed",
-                        "errorCode": "manifest_snapshot_required"}
-            created = create_operation(
-                conn,
-                operation_type="attest-crl-observation",
-                target={"kind": "ociArtifact", "artifactId": artifact_id,
-                        "repositoryUri": repository_uri,
-                        "digest": root_digest},
-                requested_by="worker",
-                idempotency_key=None,
-                ops_config={},
-                batch_snapshot=snapshot.to_json(),
-                expected_basis=basis,
-                observation_group="application",
-            )
+                return {"status": "blocked", "errorCode": "analysis_not_current"}
+            snapshot, created = queued
             if lease_valid is not None and not lease_valid(conn):
                 conn.rollback()
                 return {"status": "blocked", "errorCode": "lease_lost"}

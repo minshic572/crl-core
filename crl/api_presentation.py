@@ -183,6 +183,18 @@ def _registry_presence_from_baseline(last_seen_at: str | None, baseline: Any) ->
     return registry_presence_from_baseline(last_seen_at, baseline)
 
 
+def observation_attestations(conn: Any, artifact_id: str, basis: Any, store: Any) -> dict[str, Any]:
+    from .per_evidence_verification import crl_observation_attestation_projection
+
+    result = {}
+    for group in ("sbom", "vuln", "application"):
+        projection = crl_observation_attestation_projection(
+            conn, artifact_id, basis=basis, object_store=store, observation_group=group)
+        result[group] = (_build_crl_observation_attestation(projection)
+                         if projection.get("hasAttempt") else None)
+    return result
+
+
 def _build_crl_observation_attestation(projection: Any) -> dict[str, Any]:
     """Build the safe current precise CRL observation manifest projection."""
     latest_status = projection.get("latestStatus")
@@ -841,6 +853,7 @@ def _aeb_step(step: Any) -> dict[str, Any]:
         "id": step["id"],
         "sequence": step["sequence"],
         "operationType": step["operation_type"],
+        "observationGroup": step["observation_group"] or None,
         "status": step["status"],
         "reasonCode": step["reason_code"],
         "operationId": step["operation_id"],
